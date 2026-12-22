@@ -1,0 +1,14 @@
+/target
+Cargo.lock.bak
+**/*.rs.bk
+.DS_Store
+
+# Never commit local runtime data, backups, or real evaluation logs
+.siltbed/
+*.db
+*.db-wal
+*.db-shm
+*.sock
+evals/local/
+evals/*.jsonl
+fixtures/local/

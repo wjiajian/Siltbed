@@ -1,0 +1,241 @@
+-- Siltbed store.db initial schema (v1).
+-- Connection PRAGMAs enforced by siltbed-store before migration:
+--   PRAGMA foreign_keys = ON;
+--   PRAGMA secure_delete = ON;
+--   PRAGMA journal_mode = WAL;
+--   PRAGMA synchronous = FULL;
+-- All timestamps are UTC milliseconds.
+
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value ANY NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('repo', 'dir', 'unsorted')),
+    no_egress INTEGER NOT NULL DEFAULT 0 CHECK (no_egress IN (0, 1)),
+    allow_l1_sync INTEGER NOT NULL DEFAULT 0 CHECK (allow_l1_sync IN (0, 1)),
+    merged_into TEXT REFERENCES projects(id),
+    created_at INTEGER NOT NULL,
+    CHECK (NOT (kind = 'unsorted' AND no_egress = 0)),
+    CHECK (NOT (no_egress = 1 AND allow_l1_sync = 1))
+) STRICT;
+
+CREATE TABLE project_aliases (
+    kind TEXT NOT NULL CHECK (kind IN ('git_remote', 'git_common_dir', 'cwd', 't3_workspace')),
+    value TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    PRIMARY KEY (kind, value)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE sources (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    locator TEXT NOT NULL,
+    fingerprint TEXT,
+    cursor TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cursor)),
+    parser_version INTEGER NOT NULL,
+    last_ok_at INTEGER,
+    last_error TEXT,
+    UNIQUE (provider, locator)
+) STRICT;
+
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    native_session_id TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id),
+    parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    vendor_meta TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(vendor_meta)),
+    started_at INTEGER,
+    last_event_at INTEGER,
+    UNIQUE (provider, native_session_id)
+) STRICT;
+
+CREATE INDEX ix_sessions_project ON sessions(project_id, last_event_at DESC);
+
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    provider TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    native_event_id TEXT,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human', 'agent', 'harness', 'compaction', 'unknown')),
+    author_basis TEXT NOT NULL,
+    author_rule_version INTEGER NOT NULL,
+    origin_kind TEXT NOT NULL CHECK (origin_kind IN ('direct', 'delegated', 'unknown')),
+    text TEXT NOT NULL,
+    quoted_spans TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(quoted_spans)),
+    actions TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(actions)),
+    vendor_meta TEXT NOT NULL CHECK (json_valid(vendor_meta)),
+    content_hash BLOB NOT NULL,
+    parser_version INTEGER NOT NULL,
+    redactor_version INTEGER NOT NULL,
+    occurred_at INTEGER,
+    recorded_at INTEGER NOT NULL,
+    UNIQUE (provider, dedupe_key)
+) STRICT;
+
+CREATE INDEX ix_events_time ON events(occurred_at);
+
+CREATE TABLE session_events (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    inherited INTEGER NOT NULL DEFAULT 0 CHECK (inherited IN (0, 1)),
+    source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    PRIMARY KEY (session_id, event_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX ix_se_order ON session_events(session_id, ordinal);
+CREATE INDEX ix_se_event ON session_events(event_id);
+
+CREATE TABLE tombstones (
+    target TEXT NOT NULL CHECK (target IN ('session', 'event', 'memory')),
+    provider TEXT NOT NULL DEFAULT '',
+    key_hmac BLOB NOT NULL,
+    key_kind TEXT NOT NULL CHECK (key_kind IN ('native', 'composite')),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (target, provider, key_hmac)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE memories (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+    project_id TEXT REFERENCES projects(id),
+    origin_project_id TEXT REFERENCES projects(id),
+    lifecycle TEXT NOT NULL CHECK (lifecycle IN ('durable', 'handoff')),
+    topic_key TEXT,
+    head_version_id TEXT NOT NULL,
+    head_state TEXT NOT NULL CHECK (head_state IN ('proposed', 'active', 'dismissed')),
+    effective_version_id TEXT,
+    effective_basis TEXT CHECK (effective_basis IN ('human_approved', 'human_verbatim', 'policy_override')),
+    superseded_by TEXT REFERENCES memories(id) ON DELETE SET NULL,
+    pinned_at INTEGER,
+    archived_at INTEGER,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    CHECK ((scope = 'global') = (project_id IS NULL)),
+    CHECK (lifecycle <> 'handoff' OR expires_at IS NOT NULL),
+    CHECK ((effective_version_id IS NULL) = (effective_basis IS NULL)),
+    CHECK (NOT (scope = 'global' AND effective_basis IS 'human_verbatim')),
+    FOREIGN KEY (id, head_version_id) REFERENCES memory_versions(memory_id, id) DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (id, effective_version_id) REFERENCES memory_versions(memory_id, id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+-- Avoid SQLite NULL distinctness trap so global and project topic keys are both unique.
+CREATE UNIQUE INDEX uq_memories_topic
+ON memories(scope, ifnull(project_id, ''), topic_key)
+WHERE topic_key IS NOT NULL AND archived_at IS NULL AND superseded_by IS NULL;
+
+CREATE INDEX ix_memories_boot
+ON memories(scope, project_id)
+WHERE effective_version_id IS NOT NULL AND archived_at IS NULL AND superseded_by IS NULL;
+
+CREATE TABLE memory_versions (
+    id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+    base_version_id TEXT,
+    supersedes_memory_id TEXT,
+    category TEXT NOT NULL CHECK (category IN ('preference', 'decision', 'fact', 'lesson', 'workflow')),
+    stance TEXT NOT NULL DEFAULT 'affirmed' CHECK (stance IN ('affirmed', 'rejected')),
+    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    body TEXT NOT NULL,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human', 'agent')),
+    provider TEXT,
+    native_session_id TEXT,
+    device_id TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0 CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    valid_from INTEGER,
+    valid_to INTEGER,
+    recorded_at INTEGER NOT NULL,
+    content_hash BLOB NOT NULL,
+    dedupe_hash BLOB NOT NULL UNIQUE,
+    UNIQUE (memory_id, id),
+    CHECK (valid_from IS NULL OR valid_to IS NULL OR valid_to > valid_from)
+) STRICT;
+
+CREATE INDEX ix_mv_session ON memory_versions(provider, native_session_id);
+CREATE INDEX ix_mv_memory_time ON memory_versions(memory_id, recorded_at);
+
+CREATE TRIGGER memory_versions_immutable
+BEFORE UPDATE ON memory_versions
+BEGIN
+    SELECT RAISE(ABORT, 'memory_versions is immutable');
+END;
+
+CREATE TABLE memory_reviews (
+    id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    version_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN (
+        'approve', 'dismiss', 'auto_verify', 'revoke',
+        'pin', 'unpin', 'archive', 'propose_archive', 'restore'
+    )),
+    actor TEXT NOT NULL CHECK (actor IN ('human', 'agent', 'daemon')),
+    content_hash BLOB NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    FOREIGN KEY (memory_id, version_id) REFERENCES memory_versions(memory_id, id) ON DELETE CASCADE,
+    CHECK (action NOT IN ('approve', 'dismiss', 'pin', 'unpin', 'restore') OR actor = 'human')
+) STRICT;
+
+CREATE TABLE memory_evidence (
+    version_id TEXT NOT NULL REFERENCES memory_versions(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL,
+    quote TEXT,
+    event_id TEXT REFERENCES events(id) ON DELETE SET NULL,
+    source_state TEXT NOT NULL CHECK (source_state IN (
+        'pending', 'matched', 'ambiguous', 'unmatched', 'stale', 'purged'
+    )),
+    evidence_stamp BLOB,
+    checked_at INTEGER,
+    PRIMARY KEY (version_id, ord),
+    CHECK (source_state <> 'matched' OR (event_id IS NOT NULL AND evidence_stamp IS NOT NULL)),
+    CHECK (source_state <> 'purged' OR quote IS NULL)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX ix_evidence_event ON memory_evidence(event_id);
+
+CREATE TRIGGER events_purge_evidence
+BEFORE DELETE ON events
+BEGIN
+    UPDATE memory_evidence
+    SET quote = NULL,
+        evidence_stamp = NULL,
+        source_state = 'purged',
+        event_id = NULL
+    WHERE event_id = OLD.id;
+END;
+
+CREATE TABLE memory_refs (
+    version_id TEXT NOT NULL REFERENCES memory_versions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('tag', 'file', 'repo', 'command', 'symbol', 'url')),
+    value TEXT NOT NULL,
+    PRIMARY KEY (version_id, kind, value)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX ix_refs_lookup ON memory_refs(kind, value);
+
+CREATE TABLE ingest_issues (
+    id INTEGER PRIMARY KEY,
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    position TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    line_type TEXT,
+    shape TEXT,
+    byte_len INTEGER NOT NULL,
+    redacted_snippet TEXT,
+    parser_version INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE change_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity TEXT NOT NULL CHECK (entity IN ('event', 'memory')),
+    entity_id TEXT NOT NULL,
+    op TEXT NOT NULL CHECK (op IN ('upsert', 'delete'))
+) STRICT;

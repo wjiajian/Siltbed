@@ -1,0 +1,21 @@
+[package]
+name = "siltbed-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Versioned /v1 RPC wire types, AgentApi/HumanApi boundary, and UDS HTTP client for Siltbed."
+
+[lints]
+workspace = true
+
+[dependencies]
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+siltbed-core = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

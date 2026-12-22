@@ -1,0 +1,24 @@
+[package]
+name = "siltbed-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Single-writer memoryd daemon for Siltbed (flock, UDS peer_cred, SQLite store, /v1 RPC)."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+http = { workspace = true }
+libc = { workspace = true }
+siltbed-api = { workspace = true }
+siltbed-core = { workspace = true }
+siltbed-store = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

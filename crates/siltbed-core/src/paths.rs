@@ -1,0 +1,130 @@
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+/// Environment variable overriding the default `~/.siltbed` home directory.
+pub const SILTBED_HOME_ENV: &str = "SILTBED_HOME";
+
+/// Conservative Unix Domain Socket path limit on macOS (`sizeof(sun_path) == 104`,
+/// reserving room for the trailing NUL byte).
+pub const MAX_UDS_PATH_BYTES: usize = 103;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PathError {
+    #[error("unable to determine Siltbed home directory (set {SILTBED_HOME_ENV} or HOME)")]
+    MissingHomeDir,
+    #[error(
+        "UDS socket path exceeds platform byte limit ({len} > {max}): {path}. \
+         Set {SILTBED_HOME_ENV} to a shorter directory path."
+    )]
+    SocketPathTooLong {
+        path: String,
+        len: usize,
+        max: usize,
+    },
+}
+
+/// Pure layout specification for a Siltbed home directory (`~/.siltbed/` by default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiltbedPaths {
+    root: PathBuf,
+}
+
+impl SiltbedPaths {
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Resolve paths purely from provided env values (keeping `siltbed-core` free of I/O).
+    pub fn resolve_from_env(
+        siltbed_home: Option<&str>,
+        user_home: Option<&str>,
+    ) -> Result<Self, PathError> {
+        if let Some(custom) = siltbed_home
+            && !custom.trim().is_empty()
+        {
+            return Ok(Self::from_root(PathBuf::from(custom)));
+        }
+        let home = user_home
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(PathError::MissingHomeDir)?;
+        Ok(Self::from_root(Path::new(home).join(".siltbed")))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn run_dir(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    pub fn evals_dir(&self) -> PathBuf {
+        self.root.join("evals")
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.root.join("config.toml")
+    }
+
+    pub fn store_db(&self) -> PathBuf {
+        self.root.join("store.db")
+    }
+
+    pub fn index_db(&self) -> PathBuf {
+        self.root.join("index.db")
+    }
+
+    pub fn daemon_lock(&self) -> PathBuf {
+        self.run_dir().join("memoryd.lock")
+    }
+
+    pub fn daemon_socket(&self) -> PathBuf {
+        self.run_dir().join("memoryd.sock")
+    }
+
+    /// Validate that the UDS socket path fits within macOS `sockaddr_un.sun_path`.
+    pub fn validated_daemon_socket(&self) -> Result<PathBuf, PathError> {
+        let sock = self.daemon_socket();
+        let bytes = sock.as_os_str().as_encoded_bytes().len();
+        if bytes > MAX_UDS_PATH_BYTES {
+            return Err(PathError::SocketPathTooLong {
+                path: sock.display().to_string(),
+                len: bytes,
+                max: MAX_UDS_PATH_BYTES,
+            });
+        }
+        Ok(sock)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_override_before_default_home() {
+        let p = SiltbedPaths::resolve_from_env(Some("/tmp/sb-test"), Some("/Users/alice")).unwrap();
+        assert_eq!(p.root(), Path::new("/tmp/sb-test"));
+        assert_eq!(p.store_db(), PathBuf::from("/tmp/sb-test/store.db"));
+        assert_eq!(p.index_db(), PathBuf::from("/tmp/sb-test/index.db"));
+        assert_eq!(
+            p.daemon_socket(),
+            PathBuf::from("/tmp/sb-test/run/memoryd.sock")
+        );
+    }
+
+    #[test]
+    fn rejects_overlong_uds_socket_path() {
+        let long_root = format!("/tmp/{}", "a".repeat(100));
+        let p = SiltbedPaths::from_root(long_root);
+        assert!(matches!(
+            p.validated_daemon_socket(),
+            Err(PathError::SocketPathTooLong { .. })
+        ));
+    }
+}

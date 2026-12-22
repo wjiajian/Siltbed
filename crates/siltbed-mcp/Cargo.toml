@@ -1,0 +1,18 @@
+[package]
+name = "siltbed-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "rmcp stdio MCP server for Siltbed (depends strictly on siltbed-core and AgentApi)."
+
+[lints]
+workspace = true
+
+[dependencies]
+rmcp = { workspace = true }
+siltbed-api = { workspace = true }
+siltbed-core = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
