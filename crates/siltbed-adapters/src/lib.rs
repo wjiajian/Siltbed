@@ -3,10 +3,8 @@
 //! This crate intentionally does **not** depend on `rusqlite` or `siltbed-store`, so adapters can
 //! be developed and tested in isolation. Formats are specified in `docs/VENDOR_FORMATS.md`.
 
-// Used by the modules that are still to come.
-#![allow(dead_code)]
-
 mod antigravity;
+mod claude;
 mod json;
 mod reader;
 mod scan;
@@ -136,3 +134,4 @@ pub trait TranscriptAdapter: Send + Sync {
 }
 
 pub use antigravity::AntigravityAdapter;
+pub use claude::ClaudeAdapter;

@@ -1,0 +1,3 @@
+{"type":"user","uuid":"trunc-u-001","sessionId":"truncated_tail","timestamp":"2026-12-23T13:00:00.000Z","cwd":"/work/demo/trunc","version":"2.1.352","entrypoint":"cli","origin":{"kind":"human"},"message":{"role":"user","content":"First complete line before truncation."}}
+{"type":"assistant","uuid":"trunc-a-001","sessionId":"truncated_tail","timestamp":"2026-12-23T13:00:01.000Z","cwd":"/work/demo/trunc","version":"2.1.352","entrypoint":"cli","message":{"id":"msg-t1","role":"assistant","content":[{"type":"text","text":"Complete reply before trailing half line."}]}}
+{"type":"user","uuid":"trunc-u-002","sessionId":"truncated_tail","timestamp":"2026-12-23T13:00:02.000Z","message":{"role":"user","content":"Half-written line without newline
