@@ -1,130 +1,138 @@
-//! Provider-agnostic traits and normalized intermediate event types for L1 ingestion.
+//! Vendor transcript parsers and author attribution for L1 ingestion.
 //!
-//! This crate intentionally does **not** depend on `rusqlite` or `siltbed-store` so
-//! community contributors can develop and unit-test adapters in complete isolation.
+//! This crate intentionally does **not** depend on `rusqlite` or `siltbed-store`, so adapters can
+//! be developed and tested in isolation. Formats are specified in `docs/VENDOR_FORMATS.md`.
+
+// Used by the modules that are still to come.
+#![allow(dead_code)]
+
+mod antigravity;
+mod json;
+mod reader;
+mod scan;
+#[cfg(test)]
+mod testkit;
+mod text;
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole};
+pub use siltbed_core::ingest::{IngestIssue, NormalizedEvent, SourceCursor, ToolAction};
+pub use siltbed_core::model::QuotedSpan;
 use thiserror::Error;
 
-/// Lightweight summary of a tool call without storing full tool outputs or raw reasoning.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolAction {
-    pub kind: String,
-    pub tool: String,
-    pub target: String,
-    pub ok: Option<bool>,
-}
-
-/// Byte/char span inside a human message identified as pasted/quoted external material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuotedSpan {
-    pub char_start: usize,
-    pub char_end: usize,
-}
-
-/// Normalized L1 intermediate event emitted by a `TranscriptAdapter`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NormalizedEvent {
-    pub provider: String,
-    pub native_session_id: String,
-    pub dedupe_key: String,
-    pub native_event_id: Option<String>,
-    pub ordinal: i64,
-    pub inherited: bool,
-    pub role: TranscriptRole,
-    pub author_kind: AuthorKind,
-    pub author_basis: String,
-    pub author_rule_version: i64,
-    pub origin_kind: OriginKind,
-    pub text: String,
-    pub quoted_spans: Vec<QuotedSpan>,
-    pub actions: Vec<ToolAction>,
-    /// Allowlisted vendor metadata required to recompute `author_kind` when rules evolve.
-    pub vendor_meta: serde_json::Value,
-    pub parser_version: i64,
-    pub occurred_at: Option<i64>,
-}
-
-/// Coverage/anomaly report emitted when a parser encounters unknown line shapes or errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IngestIssue {
-    pub position: String,
-    pub reason: String,
-    pub line_type: Option<String>,
-    pub shape: Option<String>,
-    pub byte_len: usize,
-    pub redacted_snippet: Option<String>,
-}
-
-/// Opaque persisted cursor for incremental streaming ingestion.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceCursor {
-    pub byte_offset: u64,
-    pub extra: serde_json::Value,
-}
-
-/// Output of parsing one incremental batch from a vendor log source.
+/// Root directories of the installed vendors; `None` skips that vendor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParseBatch {
-    pub events: Vec<NormalizedEvent>,
-    pub issues: Vec<IngestIssue>,
-    pub next_cursor: SourceCursor,
+pub struct VendorHomes {
+    pub claude: Option<PathBuf>,
+    pub codex: Option<PathBuf>,
+    pub gemini: Option<PathBuf>,
+    pub t3: Option<PathBuf>,
 }
 
-/// Discovered log source descriptor.
+/// One transcript file found on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredSource {
-    pub provider: String,
-    pub locator: PathBuf,
+    pub provider: &'static str,
+    /// Stable identity stored in `sources.locator`. It is not always the path: a Codex rollout
+    /// keeps its locator when it is archived and compressed.
+    pub locator: String,
+    pub path: PathBuf,
+    /// The file belongs to an agent hosted by T3 Code, so its prompts may not come from a human.
+    pub t3_managed: bool,
 }
 
-/// Enrichment metadata supplied asynchronously by an optional host enricher (e.g. T3 Code).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEnrichment {
-    pub provider: String,
+/// Outcome of scanning the vendor directories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// Sorted by locator, without duplicates.
+    pub sources: Vec<DiscoveredSource>,
+    /// Directories or files that exist but cannot be read, or whose name is not usable. Symbolic
+    /// links are ignored.
+    pub skipped: usize,
+}
+
+/// What the store remembers about a source from the previous batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceState {
+    pub cursor: SourceCursor,
+    pub fingerprint: Option<String>,
+}
+
+/// Session fields known from the transcript itself; absent fields never overwrite stored ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionMeta {
     pub native_session_id: String,
-    pub title: Option<String>,
-    pub parent_provider: Option<String>,
     pub parent_native_session_id: Option<String>,
-    pub workspace_root: Option<String>,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub git_remote: Option<String>,
+    /// Single-layer object with allowlisted keys only.
+    pub vendor_meta: serde_json::Map<String, serde_json::Value>,
+    pub started_at: Option<i64>,
+    pub last_event_at: Option<i64>,
+}
+
+/// One unit of parsed output, small enough to be ingested in a single store transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParseBatch {
+    /// `None` if there was nothing new to read; then there is nothing to store either.
+    pub session: Option<SessionMeta>,
+    pub events: Vec<NormalizedEvent>,
+    pub issues: Vec<IngestIssue>,
+    pub parser_version: i64,
+    /// State to store with this batch. Reading again from here yields exactly what follows.
+    pub next: SourceState,
+    /// The file is not the one the previous state described, so it is being read from the start.
+    pub restarted: bool,
+    /// Nothing more can be read. Open the file again once it has changed.
+    pub at_end: bool,
+}
+
+/// Upper bounds for one [`ParseBatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseLimits {
+    pub max_events: usize,
+    /// Raw (decompressed) bytes read per batch. Must exceed the longest span an unfinished action
+    /// group can hold the cursor back (24 MiB), or a reader opened anew for every batch would not
+    /// advance.
+    pub max_bytes: u64,
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        Self {
+            max_events: siltbed_core::ingest::MAX_INGEST_BATCH_EVENTS,
+            max_bytes: 32 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
     #[error("adapter I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("unsupported or drifted vendor schema: {0}")]
-    SchemaDrift(String),
-    #[error("line exceeded maximum allowed byte budget ({actual} > {limit})")]
-    LineTooLong { actual: usize, limit: usize },
+    #[error("transcript path is not a regular file")]
+    NotAFile,
 }
 
-/// Implemented per vendor (`claude/`, `codex/`, `antigravity/`, etc.) after Phase 0 verification.
+/// A transcript being read. Dropping it at any point loses nothing: every batch carries the state
+/// to resume from.
+pub trait TranscriptReader: Send {
+    fn next_batch(&mut self, limits: &ParseLimits) -> Result<ParseBatch, AdapterError>;
+}
+
+/// Implemented once per vendor.
 pub trait TranscriptAdapter: Send + Sync {
     /// Stable lowercase identifier, e.g. `"claude_code"`, `"codex"`, `"antigravity"`.
     fn provider_id(&self) -> &'static str;
 
-    /// Monotonic parser version bumped whenever extraction logic changes.
-    fn parser_version(&self) -> i64;
+    fn discover(&self, homes: &VendorHomes) -> Discovery;
 
-    /// Stream-parse new complete records from `source` starting at `cursor`.
-    fn parse_incremental(
+    fn open(
         &self,
         source: &DiscoveredSource,
-        cursor: &SourceCursor,
-    ) -> Result<ParseBatch, AdapterError>;
+        state: &SourceState,
+    ) -> Result<Box<dyn TranscriptReader>, AdapterError>;
 }
 
-/// Optional read-only metadata enricher (e.g., cross-provider parent-child linkage and author attribution).
-pub trait MetadataEnricher: Send + Sync {
-    fn enricher_id(&self) -> &'static str;
-
-    /// Check whether this host environment is present and schema-compatible.
-    fn probe_available(&self) -> bool;
-
-    /// Read-only lookup of enrichment records; must fail softly on lock or schema drift.
-    fn collect_enrichments(&self) -> Result<Vec<SessionEnrichment>, AdapterError>;
-}
+pub use antigravity::AntigravityAdapter;

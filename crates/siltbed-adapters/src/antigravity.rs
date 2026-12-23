@@ -1,0 +1,388 @@
+//! Antigravity transcripts (`docs/VENDOR_FORMATS.md` §3).
+
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde::de::MapAccess;
+use serde_json::{Map, Value};
+use siltbed_core::ingest::ToolAction;
+use siltbed_core::model::{
+    AuthorKind, OriginKind, QuotedSpan, TranscriptRole, is_valid_native_session_id,
+};
+use siltbed_core::time::parse_rfc3339_ms;
+
+use crate::json::{Field, FromJson, Record, TextOrList, parse};
+use crate::reader::{
+    Author, BadLine, ItemRef, JsonlReader, Line, LineParser, Sink, TextItem, Versions,
+};
+use crate::scan::{entries, is_regular_file, subdir};
+use crate::text::tag_blocks;
+use crate::{
+    AdapterError, DiscoveredSource, Discovery, SessionMeta, SourceState, TranscriptAdapter,
+    TranscriptReader, VendorHomes,
+};
+
+const PROVIDER_ID: &str = "antigravity";
+/// Doubled in the version of an event, so that one from a shortened transcript counts as older
+/// than the same one from a full transcript.
+const PARSER_VERSION: i64 = 1;
+const AUTHOR_RULE_VERSION: i64 = 1;
+const AGENT: Author = Author::new(AuthorKind::Agent, OriginKind::Direct, "role_assistant");
+
+const FULL_TRANSCRIPT: &str = "transcript_full.jsonl";
+/// The same lines with long fields cut.
+const SHORT_TRANSCRIPT: &str = "transcript.jsonl";
+
+const REQUEST_OPEN: &str = "<USER_REQUEST>";
+const REQUEST_CLOSE: &str = "</USER_REQUEST>";
+/// Context that Antigravity adds to what the user typed.
+const CONTEXT_TAGS: &[&str] = &[
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SKILL",
+    "service",
+];
+
+/// Arguments that say what a tool was used on, the most telling first.
+const TARGET_KEYS: &[&str] = &[
+    "CommandLine",
+    "command",
+    "AbsolutePath",
+    "TargetFile",
+    "FilePath",
+    "file_path",
+    "path",
+    "SearchPath",
+    "DirectoryPath",
+    "Query",
+    "query",
+    "Url",
+    "url",
+];
+
+/// Reads the transcripts of Antigravity.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AntigravityAdapter;
+
+impl TranscriptAdapter for AntigravityAdapter {
+    fn provider_id(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn discover(&self, homes: &VendorHomes) -> Discovery {
+        let mut found = Discovery::default();
+        if let Some(home) = &homes.gemini {
+            add_sessions(&mut found, home, &["antigravity", "brain"], false);
+            add_sessions(&mut found, home, &["antigravity-cli", "brain"], false);
+        }
+        if let Some(home) = &homes.t3 {
+            let names = ["userdata", "providers", "antigravity"];
+            let instances = subdir(home, &names, &mut found.skipped)
+                .map_or_else(Vec::new, |dir| entries(&dir, &mut found.skipped));
+            for instance in instances.iter().filter(|instance| instance.is_dir) {
+                add_sessions(
+                    &mut found,
+                    &instance.path,
+                    &["antigravity-acp", "brain"],
+                    true,
+                );
+            }
+        }
+        found.sources.sort_by(|a, b| a.locator.cmp(&b.locator));
+        found
+    }
+
+    fn open(
+        &self,
+        source: &DiscoveredSource,
+        state: &SourceState,
+    ) -> Result<Box<dyn TranscriptReader>, AdapterError> {
+        if !is_regular_file(&source.path) {
+            return Err(AdapterError::NotAFile);
+        }
+        let (session_id, is_short) = identify(&source.path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "not an Antigravity transcript")
+        })?;
+        let versions = Versions {
+            parser: 2 * PARSER_VERSION - i64::from(is_short),
+            author_rules: AUTHOR_RULE_VERSION,
+        };
+        let parser = AntigravityParser {
+            session_id: session_id.to_owned(),
+            t3_managed: source.t3_managed,
+            is_short,
+        };
+        Ok(Box::new(JsonlReader::open(
+            source,
+            session_id.to_owned(),
+            versions,
+            parser,
+            state,
+        )?))
+    }
+}
+
+/// Add the transcript of every session in the directory that `names` leads to.
+fn add_sessions(found: &mut Discovery, base: &Path, names: &[&str], t3_managed: bool) {
+    let sessions = subdir(base, names, &mut found.skipped)
+        .map_or_else(Vec::new, |dir| entries(&dir, &mut found.skipped));
+    for session in sessions.iter().filter(|session| session.is_dir) {
+        let names = [".system_generated", "logs"];
+        let Some(logs) = subdir(&session.path, &names, &mut found.skipped) else {
+            continue;
+        };
+        let Some(path) = [FULL_TRANSCRIPT, SHORT_TRANSCRIPT]
+            .map(|name| logs.join(name))
+            .into_iter()
+            .find(|path| is_regular_file(path))
+        else {
+            continue;
+        };
+        if is_valid_native_session_id(&session.name) {
+            found.add_file(PROVIDER_ID, path, t3_managed);
+        } else {
+            found.skipped += 1;
+        }
+    }
+}
+
+/// The session ID and whether the transcript is the shortened one, from
+/// `<id>/.system_generated/logs/<file>`.
+fn identify(path: &Path) -> Option<(&str, bool)> {
+    let is_short = match path.file_name()?.to_str()? {
+        FULL_TRANSCRIPT => false,
+        SHORT_TRANSCRIPT => true,
+        _ => return None,
+    };
+    let session = path.parent()?.parent()?.parent()?;
+    let id = session.file_name()?.to_str()?;
+    (path.parent()? == session.join(".system_generated/logs") && is_valid_native_session_id(id))
+        .then_some((id, is_short))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Head {
+    #[serde(rename = "type")]
+    kind: Field<String>,
+    status: Field<String>,
+}
+
+/// The fields of the lines that events are made from.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Step {
+    #[serde(rename = "step_index")]
+    index: Field<i64>,
+    source: Field<String>,
+    created_at: Field<String>,
+    content: Field<TextOrList<Block>>,
+    tool_calls: Field<Vec<ToolCall>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Block {
+    #[serde(rename = "type")]
+    kind: Field<String>,
+    text: Field<String>,
+    thought: Field<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ToolCall {
+    name: Field<String>,
+    args: Field<Target>,
+}
+
+impl Record for Head {}
+impl Record for Step {}
+impl Record for Block {}
+impl Record for ToolCall {}
+
+/// What a tool was used on, picked from its arguments.
+#[derive(Default)]
+struct Target(String);
+
+impl FromJson for Target {
+    /// The arguments may be JSON inside a string, which a shortened transcript may have cut.
+    fn from_str(args: &str) -> Option<Self> {
+        let args = serde_json::from_str::<Field<Self>>(args).ok();
+        Some(args.and_then(Field::valid).unwrap_or_default())
+    }
+
+    fn from_map<'de, A: MapAccess<'de>>(mut args: A) -> Result<Option<Self>, A::Error> {
+        let mut best = (TARGET_KEYS.len(), String::new());
+        while let Some((key, value)) = args.next_entry::<String, Field<String>>()? {
+            let rank = TARGET_KEYS.iter().position(|known| *known == key);
+            if let Some(rank) = rank.filter(|rank| *rank < best.0)
+                && let Some(value) = value.valid().filter(|value| !value.trim().is_empty())
+            {
+                best = (rank, value);
+            }
+        }
+        Ok(Some(Self(best.1)))
+    }
+}
+
+struct AntigravityParser {
+    session_id: String,
+    t3_managed: bool,
+    is_short: bool,
+}
+
+impl LineParser for AntigravityParser {
+    fn begin(&mut self, _: &[u8]) -> bool {
+        false
+    }
+
+    fn is_provisional(&self, line: &Line<'_>) -> bool {
+        parse::<Head>(line.bytes).is_ok_and(|head| head.status.as_str() == Some("RUNNING"))
+    }
+
+    fn line(&self, line: &Line<'_>, sink: &mut Sink) -> Result<(), BadLine> {
+        // Most lines hold nothing but the output of a tool, which this does not store.
+        let head: Head = parse(line.bytes)?;
+        match head.kind.required_text()?.as_str() {
+            "USER_INPUT" => self.user(parse(line.bytes)?, sink),
+            "PLANNER_RESPONSE" => self.assistant(parse(line.bytes)?, sink),
+            "GENERIC" => {
+                if head.status.optional()?.as_deref() == Some("ERROR") {
+                    sink.last_action_result(false);
+                }
+                Ok(())
+            }
+            "SYSTEM_MESSAGE" | "CHECKPOINT" | "ERROR_MESSAGE" => Ok(()),
+            other => {
+                sink.unknown_type(other, line);
+                Ok(())
+            }
+        }
+    }
+
+    fn session(&self) -> SessionMeta {
+        SessionMeta {
+            vendor_meta: self.vendor_meta(),
+            ..SessionMeta::default()
+        }
+    }
+}
+
+impl AntigravityParser {
+    fn user(&self, step: Step, sink: &mut Sink) -> Result<(), BadLine> {
+        let at = self.position(&step)?;
+        let author = match (step.source.as_str(), self.t3_managed) {
+            // Also said of the prompts of an agent that T3 Code hosts.
+            (Some("USER_EXPLICIT"), true) => {
+                Author::new(AuthorKind::Unknown, OriginKind::Unknown, "t3_unattributed")
+            }
+            (Some("USER_EXPLICIT"), false) => {
+                Author::new(AuthorKind::Human, OriginKind::Direct, "agy_user_explicit")
+            }
+            _ => Author::new(AuthorKind::Unknown, OriginKind::Unknown, "unattributed"),
+        };
+        sink.text(TextItem {
+            at,
+            role: TranscriptRole::User,
+            author,
+            text: user_request(&join_text(step.content)?).to_owned(),
+            quoted: not_typed,
+            vendor_meta: self.vendor_meta(),
+        });
+        Ok(())
+    }
+
+    fn assistant(&self, step: Step, sink: &mut Sink) -> Result<(), BadLine> {
+        let at = self.position(&step)?;
+        let mut actions = Vec::new();
+        for (n, call) in step
+            .tool_calls
+            .optional()?
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let mut at = at.clone();
+            at.key = format!("{}:{n}", at.key);
+            let action = ToolAction {
+                kind: "tool".into(),
+                tool: call.name.required_text()?,
+                target: call.args.optional()?.unwrap_or_default().0,
+                ok: None,
+            };
+            actions.push((at, action));
+        }
+        sink.text(TextItem {
+            at,
+            role: TranscriptRole::Assistant,
+            author: AGENT,
+            text: join_text(step.content)?,
+            quoted: |_| Vec::new(),
+            vendor_meta: self.vendor_meta(),
+        });
+        for (at, action) in actions {
+            sink.action(at, AGENT, None, action);
+        }
+        Ok(())
+    }
+
+    fn position(&self, step: &Step) -> Result<ItemRef, BadLine> {
+        let ordinal = step.index.required()?;
+        if ordinal < 0 {
+            return Err(BadLine::UNEXPECTED_SHAPE);
+        }
+        Ok(ItemRef {
+            key: format!("{}:{ordinal}", self.session_id),
+            native_event_id: None,
+            ordinal,
+            occurred_at: step.created_at.as_str().and_then(parse_rfc3339_ms),
+        })
+    }
+
+    fn vendor_meta(&self) -> Map<String, Value> {
+        let truncated = self.is_short.then(|| ("truncated".to_owned(), true.into()));
+        truncated.into_iter().collect()
+    }
+}
+
+fn join_text(content: Field<TextOrList<Block>>) -> Result<String, BadLine> {
+    let blocks = match content.optional()? {
+        None => return Ok(String::new()),
+        Some(TextOrList::Text(text)) => return Ok(text),
+        Some(TextOrList::List(blocks)) => blocks,
+    };
+    let mut texts = Vec::new();
+    for block in blocks {
+        let is_text = block.kind.optional()?.is_none_or(|kind| kind == "text");
+        if is_text && !block.thought.optional()?.unwrap_or(false) {
+            texts.push(block.text.required()?);
+        }
+    }
+    Ok(texts.join("\n"))
+}
+
+/// What the user typed: the content without the wrapper that Antigravity puts around it. The user
+/// may have typed the closing tag as well, so the last one counts; see [`not_typed`].
+fn user_request(content: &str) -> &str {
+    let Some(request) = content.trim_start().strip_prefix(REQUEST_OPEN) else {
+        return content;
+    };
+    let request = request
+        .rsplit_once(REQUEST_CLOSE)
+        .map_or(request, |(request, _)| request);
+    request.trim_matches(['\r', '\n'])
+}
+
+/// The parts of a user message that may not be from the user. If a tag of the wrapper is left in
+/// it, nothing tells the user's words from what was added to them.
+fn not_typed(text: &str) -> Vec<QuotedSpan> {
+    if text.contains(REQUEST_OPEN) || text.contains(REQUEST_CLOSE) {
+        return vec![QuotedSpan::new(0, text.chars().count())];
+    }
+    tag_blocks(text, CONTEXT_TAGS)
+}

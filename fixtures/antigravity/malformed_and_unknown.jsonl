@@ -1,0 +1,7 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-23T04:00:00.000Z","content":"<USER_REQUEST>Start of messy log.</USER_REQUEST>"}
+{"step_index":1,"source":"SYSTEM","type":"FUTURE_EVENT","status":"DONE","payload":{"secret_value":"must_not_appear_in_shape","count":3}}
+{"step_index":2,"source":"SYSTEM","type":"FUTURE_EVENT","status":"DONE","payload":{"count":4}}
+{not valid json at all
+{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":12345}
+{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Missing step_index"}
+{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T04:00:04.000Z","content":"Recovered after malformed lines."}

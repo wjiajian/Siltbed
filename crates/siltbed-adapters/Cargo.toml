@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Provider-agnostic TranscriptAdapter and MetadataEnricher traits for Siltbed (no database dependency)."
+description = "Vendor transcript parsers and author attribution for Siltbed (no database dependency)."
 
 [lints]
 workspace = true
@@ -14,3 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 siltbed-core = { workspace = true }
 thiserror = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
