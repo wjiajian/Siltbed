@@ -3,13 +3,16 @@
 //! This crate intentionally performs **no I/O** (no filesystem, database, or network access).
 
 pub mod budget;
+pub mod chunk;
 pub mod hash;
 pub mod ids;
+pub mod ingest;
 pub mod lexical;
 pub mod model;
 pub mod paths;
 pub mod quote;
 pub mod redact;
+pub mod t3;
 pub mod time;
 pub mod trust;
 
