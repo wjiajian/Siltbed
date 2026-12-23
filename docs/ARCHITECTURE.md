@@ -101,8 +101,8 @@ SQLite WAL 模式下跨 `ATTACH` 数据库提交不具备崩溃原子性，因�
 
 ### 6.1 L1 采集管道
 - **数据源**：Phase 1A 优先打通 Claude Code + Codex（内置 Rust `zstd` 解码 `.jsonl.zst` 与 `archived_sessions/`）+ T3 作者判定（详见 `docs/ROADMAP.md` Phase 0 核验），随后接入 Antigravity。
-- **字段级流式解析**：流式读取 JSONL，直接跳过大段 tool output 与加密 reasoning 不做字符串分配，设单行字节上限；尾部不完整半行等待下次读取；未知行类型走白名单策略记入 `ingest_issues`（仅记类型/结构/长度/脱敏摘要，不存敏感原文）供 `silt doctor` 审计覆盖率。
-- **秘密脱敏**：入库前执行带 regex 编译上限、lazy DFA 内存预算与超长文本重叠分块的秘密扫描器；扫描异常时拒绝入库并隔离记录。
+- **字段级流式解析**：流式读取 JSONL，直接跳过大段 tool output 与加密 reasoning 不做字符串分配，设单行字节上限；尾部不完整半行或未闭合工具动作组停在开头等待下次重读（不在游标暂存正文或动作）；未知行类型走白名单策略记入 `ingest_issues`（仅记位置、原因、类型、结构与字节长度，不存任何正文或脱敏片段）供 `silt doctor` 审计覆盖率。
+- **秘密脱敏**：入库前执行带 regex 编译上限、lazy DFA 内存预算与单段文本长度上限的秘密扫描器（不分块，避免边界漏检）；扫描异常时拒绝入库并隔离记录。
 - **作者与来源判定**：保存厂商原始判定字段白名单（`vendor_meta`）与 `author_rule_version`，支持规则演进后重算。
 
 ### 6.2 检索演进管道（评测驱动）

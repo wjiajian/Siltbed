@@ -8,16 +8,18 @@
 
 | 编号 | 实测项 | 验证目标 | 状态 | 实测结论 |
 | :---: | :--- | :--- | :---: | :--- |
-| P0-1 | Hook 环境变量与压缩触发 | 核实 Claude Code 与 Codex 在 `SessionStart`（含 `compact`）Hook 中能否拿到 `T3CODE_THREAD_ID`、`CLAUDE_CODE_SESSION_ID` 等上下文变量，以及合理超时阈值 | 待测 | _待填入_ |
-| P0-2 | macOS TCC 与沙箱连通性 | 验证按需拉起与 `launchd` 启动的 `memoryd` 权限差异；验证 Claude / Codex 沙箱内运行的 `silt mcp` / `silt hook` 能否正常连接 `~/.siltbed/run/memoryd.sock` | 待测 | _待填入_ |
-| P0-3 | 三家日志格式与稳定 ID | 核对 Claude、Codex（含 `.zst` 解码与 `archived_sessions/`）、Antigravity（确认全部 `brain` 根目录及 `transcript.jsonl` vs `transcript_full.jsonl` 关系）的稳定消息 ID、分叉结构与字段白名单 | 待测 | _待填入_ |
-| P0-4 | T3 作者判定规则 | 核对 T3 `statev2.sqlite` 中 `createdBy=user` + `web/mobile` 与 `user/server` 的准确语义、Schema 校验指纹与只读短查询延迟 | 待测 | _待填入_ |
-| P0-5 | Claude 原生记忆截胡率 | 用自然说法（“记住这个…”）测试约 20 次，统计 Claude 写入自身原生记忆 vs 调用 `silt` MCP 的比例，校准 `AGENTS.md` / Hook 引导文案 | 待测 | _待填入_ |
-| P0-6 | 合成样本与初始评测基线 | 在仓库 `fixtures/` 构建三家**手工合成**样本；在本机 `~/.siltbed/evals/` 冻结首批 30 条真实回归查询（含正例、同话题无答案负例与跨项目负例） | 待测 | _待填入_ |
+| P0-1 | Hook 环境变量与压缩触发 | 核实 Claude Code 与 Codex 在 `SessionStart`（含 `compact`）Hook 中能否拿到 `T3CODE_THREAD_ID`、`CLAUDE_CODE_SESSION_ID` 等上下文变量，以及合理超时阈值 | **已测** | Claude：Hook 与 MCP 进程均可见 `T3CODE_THREAD_ID`、`CLAUDE_CODE_SESSION_ID`（与 stdin `session_id` 一致），`source` 实测出现 `startup/resume/compact`。Codex：Hook 可见 `T3CODE_THREAD_ID`，会话 ID 只在 stdin；**MCP 子进程环境被清空**，须在 `mcp_servers.<id>.env_vars` 显式放行，拿不到时按「无会话 ID」降级。`additionalContext` 注入在两家均生效 |
+| P0-2 | macOS TCC 与沙箱连通性 | 验证按需拉起与 `launchd` 启动的 `memoryd` 权限差异；验证 Claude / Codex 沙箱内运行的 `silt mcp` / `silt hook` 能否正常连接 `~/.siltbed/run/memoryd.sock` | **部分已测** | 两家的 Hook 与 stdio MCP 进程运行在沙箱外，UDS 可达。Codex 沙箱内的 **shell 命令**连接 UDS 返回 `EPERM`（`read-only` 与默认 `workspace-write`），仅开启 `network_access` 后可达；沙箱内也无法拉起 `memoryd`。CLI 须识别 `EPERM` 并给出明确提示。`launchd` 权限差异随 1B 常驻服务一起测 |
+| P0-3 | 三家日志格式与稳定 ID | 核对 Claude、Codex（含 `.zst` 解码与 `archived_sessions/`）、Antigravity（确认全部 `brain` 根目录及 `transcript.jsonl` vs `transcript_full.jsonl` 关系）的稳定消息 ID、分叉结构与字段白名单 | **已测** | 见 [VENDOR_FORMATS.md](VENDOR_FORMATS.md)。要点：Claude 分叉副本保留 `uuid`、改写 `sessionId`，且多数没有分叉标记；Codex 以 `item_completed` 条目为准；Antigravity 另有 T3 托管的 `brain` 根目录，`transcript.jsonl` 会截断字段，必须读 `transcript_full.jsonl` |
+| P0-4 | T3 作者判定规则 | 核对 T3 `statev2.sqlite` 中 `createdBy=user` + `web/mobile` 与 `user/server` 的准确语义、Schema 校验指纹与只读短查询延迟 | **已测** | `user` + `web/mobile` = 真人；`user` + `server` 几乎全部来自 `v1_import` 历史导入且混有注入标签，判 `unknown`；`agent` + 任意来源 = 委派或通知。会话经 `nativeThreadRef`（`strength=strong`）一对一映射。细则见 [VENDOR_FORMATS.md](VENDOR_FORMATS.md) |
+| P0-5 | Claude 原生记忆截胡率 | 用自然说法（“记住这个…”）测试约 20 次，统计 Claude 写入自身原生记忆 vs 调用 `silt` MCP 的比例，校准 `AGENTS.md` / Hook 引导文案 | 待测（依赖 M5） | 需要真实可用的 `remember` 工具才能测，移至 1A 的 M5 之后执行 |
+| P0-6 | 合成样本与初始评测基线 | 在仓库 `fixtures/` 构建三家**手工合成**样本；在本机 `~/.siltbed/evals/` 冻结首批 30 条真实回归查询（含正例、同话题无答案负例与跨项目负例） | 拆分 | 合成样本随 M3 交付；30 条真实查询需要用户确认标准答案，移至 M6 |
 
 ---
 
 ## Phase 1A：最小跨 Agent 本地安全闭环（MVP）
+
+> 里程碑拆分、设计决策与验收测试见 [PHASE_1A_PLAN.md](PHASE_1A_PLAN.md)。
 
 **交付范围**：
 - `siltbed-core`：领域模型、信任门控、`topic_key`/`stance=rejected`、CJK 分级递减预算器、脱敏器（DFA 预算保护）。
