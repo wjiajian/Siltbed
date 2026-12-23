@@ -10,9 +10,9 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 | # | 内容 | 涉及 crate | 状态 |
 | :-: | :--- | :--- | :-: |
 | M1 | 纯函数层；Schema 修订；L2 写入、审批、归档状态机 | core、store | 完成（17 轮审查，最终通过） |
-| M2a | L1 入库、项目归属、证据自动核验、硬删除的真相库部分 | core、adapters（类型迁移）、store | r2 的 14 项发现已修，第 3 轮审查中 |
-| M2b | `index.db` 构建与检索、硬删除收尾、备份、损坏隔离 | core、store | 实施中 |
-| M3 | Claude、Codex、Antigravity 适配器，T3 增强，合成样本 | adapters、store（T3 只读）、fixtures | 实施中 |
+| M2a | L1 入库、项目归属、证据自动核验、硬删除的真相库部分 | core、adapters（类型迁移）、store | 代码完成，待第 3 轮审查 |
+| M2b | `index.db` 构建与检索、硬删除收尾、备份、损坏隔离 | core、store | 代码完成，待首轮审查 |
+| M3 | Claude、Codex、Antigravity 适配器，T3 增强，合成样本 | adapters、store（T3 只读）、fixtures | 代码完成，待首轮审查 |
 | M4 | `memoryd`：写线程、采集调度、索引追赶、`/v1/*`、按需拉起、备份 | daemon、api | 未开始 |
 | M5 | 5 个 MCP 工具、Hook、人类 CLI、`setup` | mcp、apps/silt | 未开始 |
 | M6 | 验收门禁端到端测试、评测运行器、P0-5 与 P0-6 | 全部 | 未开始 |
