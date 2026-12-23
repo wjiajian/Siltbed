@@ -5,6 +5,7 @@
 
 mod antigravity;
 mod claude;
+mod codex;
 mod json;
 mod reader;
 mod scan;
@@ -135,3 +136,4 @@ pub trait TranscriptAdapter: Send + Sync {
 
 pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
+pub use codex::CodexAdapter;
