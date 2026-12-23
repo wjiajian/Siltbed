@@ -9,6 +9,7 @@ mod codex;
 mod json;
 mod reader;
 mod scan;
+pub mod t3;
 #[cfg(test)]
 mod testkit;
 mod text;
