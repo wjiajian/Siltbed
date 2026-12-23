@@ -17,6 +17,7 @@ mod m2b_purge_cleanup;
 mod m2b_search;
 mod m2b_search_edges;
 mod m2b_search_followup;
+mod m3_t3;
 mod query_plans;
 mod randomized;
 mod regressions;

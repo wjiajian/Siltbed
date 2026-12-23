@@ -12,6 +12,7 @@ mod projects;
 mod purge;
 mod queries;
 mod search;
+pub mod t3;
 #[cfg(test)]
 mod tests;
 mod truth;
@@ -46,6 +47,7 @@ pub use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
 pub use siltbed_core::recall::{
     ExcludeSession, RecallInvalidReason, RecallLayer, RecallProjectFilter, RecallTrustTier, Snippet,
 };
+pub use t3::{T3Reader, T3Unavailable};
 pub use truth::TruthStore;
 pub use types::{
     ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
