@@ -2,9 +2,6 @@
 //!
 //! This is the **only** crate in the workspace that depends on `rusqlite`.
 
-// Used by the modules that are still to come.
-#![allow(dead_code)]
-
 mod backup;
 mod index;
 mod index_render;
@@ -14,6 +11,7 @@ mod memory;
 mod projects;
 mod purge;
 mod queries;
+mod search;
 #[cfg(test)]
 mod tests;
 mod truth;
@@ -39,6 +37,10 @@ pub use projects::{
 pub use purge::{
     DeletedMemoryNotice, DeletedMemoryReason, PurgeOutcome, PurgePlan, PurgePlanOutcome,
     PurgeReport, PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
+};
+pub use search::{
+    EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
+    RecallResult, count_events_sharing_text, recall,
 };
 pub use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
 pub use siltbed_core::recall::{
