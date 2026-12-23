@@ -19,3 +19,14 @@
 5. **代码卫生与合规**：
    - 严禁从 AGPL / Polyform NC 等受限许可项目复制或翻译代码（见 `docs/PRIOR_ART.md`）。
    - 任何改动提交前必须通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+
+# Project conventions
+
+1. For every agent working in this repository.
+2. Reply me with simple chinese.
+
+## PR instructions
+
+1. Title format: use conventional commit messages.
+2. Use English to write PR title and descriptions.
+3. If you are codex, add prefix for branches like codex/.....; claude/pi/dsh/cursor do like this.
