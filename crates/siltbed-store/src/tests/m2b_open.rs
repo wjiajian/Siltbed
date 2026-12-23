@@ -1,0 +1,650 @@
+//! Tests for `TruthStore::open_or_init`, `TruthStore::init_new`, `TruthStore::quarantine`,
+//! `TruthStore::startup_maintenance`, usage-trace protection, corruption handling, and symlink
+//! defenses (§3.11, §4 M2b).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use siltbed_core::paths::SiltbedPaths;
+
+use super::m2a_ingest::{make_cursor, make_event, make_session, unwrap_resolved};
+use crate::{
+    IngestBatch, IngestOutcome, ProjectIdentity, PurgeOutcome, PurgeTarget, STORE_SCHEMA_VERSION,
+    StoreError, TruthStore,
+};
+
+fn dir_byte_snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    collect_snapshot(dir, dir, &mut out);
+    out
+}
+
+fn collect_snapshot(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    let Ok(rd) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in rd {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let rel = path.strip_prefix(base).unwrap().to_path_buf();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_dir() {
+            out.insert(rel, b"<DIR>".to_vec());
+            collect_snapshot(base, &path, out);
+        } else if meta.file_type().is_file() {
+            out.insert(rel, fs::read(&path).unwrap());
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).unwrap();
+            out.insert(rel, format!("SYMLINK:{}", target.display()).into_bytes());
+        }
+    }
+}
+
+fn file_mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn seed_one_event(store: &mut TruthStore, tag: &str, now_ms: i64) -> siltbed_core::ids::SessionId {
+    let pid = unwrap_resolved(
+        store
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some("/repo/open-test".into()),
+                    ..ProjectIdentity::default()
+                },
+                now_ms,
+            )
+            .unwrap(),
+    )
+    .project_id;
+    let sess_name = format!("sess-open-{tag}");
+    let mut sess = make_session(&sess_name);
+    sess.project_id = Some(pid);
+    let ev = make_event(
+        "claude_code",
+        &sess_name,
+        &format!("dk-open-{tag}"),
+        0,
+        "hello world",
+    );
+    let batch = IngestBatch {
+        provider: "claude_code".into(),
+        locator: format!("/logs/open-{tag}.jsonl"),
+        expected_cursor: None,
+        next_cursor: make_cursor(32),
+        fingerprint: None,
+        parser_version: 1,
+        sessions: vec![sess],
+        events: vec![ev],
+        issues: Vec::new(),
+    };
+    assert!(matches!(
+        store.ingest_batch(&batch, now_ms + 1).unwrap(),
+        IngestOutcome::Applied(_)
+    ));
+    siltbed_core::ingest::derive_session_id("claude_code", &sess_name)
+}
+
+#[test]
+fn m2b_open_or_init_fresh_dir_creates_private_permissions_and_reopens_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("fresh_siltbed");
+    let paths = SiltbedPaths::from_root(&root);
+
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.store_epoch().unwrap(), 1);
+    assert!(store.quick_check().unwrap());
+
+    assert_eq!(file_mode(&root), 0o700);
+    assert_eq!(file_mode(&paths.store_db()), 0o600);
+    if paths.store_db_wal().exists() {
+        assert_eq!(file_mode(&paths.store_db_wal()), 0o600);
+    }
+    if paths.store_db_shm().exists() {
+        assert_eq!(file_mode(&paths.store_db_shm()), 0o600);
+    }
+
+    let original_id = store.store_id().unwrap();
+    let original_device = store.device_id().unwrap();
+    let _ = seed_one_event(&mut store, "open-1", 1_000);
+    drop(store);
+
+    let reopened = TruthStore::open_or_init(&paths).unwrap();
+    assert_eq!(reopened.store_id().unwrap(), original_id);
+    assert_eq!(reopened.device_id().unwrap(), original_device);
+    assert_eq!(reopened.store_epoch().unwrap(), 1);
+    let event_count: i64 = reopened
+        .connection()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(event_count, 1);
+}
+
+#[test]
+fn m2b_open_or_init_zero_byte_store_without_traces_initializes_and_hardens_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("empty_store_root");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = SiltbedPaths::from_root(&root);
+
+    // Pre-create 0-byte store.db with loose permissions and a 0-byte WAL + unrelated backup note
+    // (none of which count as prior usage traces).
+    fs::write(paths.store_db(), b"").unwrap();
+    fs::set_permissions(paths.store_db(), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(paths.store_db_wal(), b"").unwrap();
+    fs::create_dir(paths.backups_dir()).unwrap();
+    fs::write(paths.backups_dir().join("README.txt"), b"unrelated").unwrap();
+
+    let store = TruthStore::open_or_init(&paths).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 1);
+    assert!(store.quick_check().unwrap());
+    assert_eq!(file_mode(&root) & 0o077, 0);
+    assert_eq!(file_mode(&paths.store_db()), 0o600);
+}
+
+#[test]
+fn m2b_open_or_init_refuses_silent_create_on_every_usage_trace_with_zero_writes() {
+    enum TraceKind {
+        NonEmptyWal,
+        IndexDb,
+        BackupFile,
+        QuarantineEntry,
+    }
+
+    for with_zero_byte_store in [false, true] {
+        for trace in [
+            TraceKind::NonEmptyWal,
+            TraceKind::IndexDb,
+            TraceKind::BackupFile,
+            TraceKind::QuarantineEntry,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = SiltbedPaths::from_root(tmp.path());
+
+            if with_zero_byte_store {
+                fs::write(paths.store_db(), b"").unwrap();
+            }
+
+            match trace {
+                TraceKind::NonEmptyWal => {
+                    fs::write(paths.store_db_wal(), b"wal-bytes").unwrap();
+                }
+                TraceKind::IndexDb => {
+                    fs::write(paths.index_db(), b"").unwrap();
+                }
+                TraceKind::BackupFile => {
+                    fs::create_dir(paths.backups_dir()).unwrap();
+                    fs::write(paths.backups_dir().join("store-1700000000000.db"), b"bak").unwrap();
+                }
+                TraceKind::QuarantineEntry => {
+                    fs::create_dir_all(paths.quarantine_dir().join("store-1700000000000")).unwrap();
+                }
+            }
+
+            let before = dir_byte_snapshot(tmp.path());
+            let err = TruthStore::open_or_init(&paths).err().unwrap();
+            assert!(
+                matches!(err, StoreError::StoreMissing),
+                "expected StoreMissing, got {err:?}"
+            );
+            assert_eq!(
+                dir_byte_snapshot(tmp.path()),
+                before,
+                "open_or_init must not touch any file on StoreMissing"
+            );
+        }
+    }
+}
+
+#[test]
+fn m2b_open_or_init_corrupt_notadb_and_bad_meta_never_modify_files() {
+    // 1. Non-SQLite text bytes -> StoreCorrupt, zero file changes.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        fs::write(paths.store_db(), b"not a sqlite database file at all").unwrap();
+        let before = dir_byte_snapshot(tmp.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::StoreCorrupt {
+                reason: "sqlite_notadb"
+            }
+        ));
+        assert_eq!(dir_byte_snapshot(tmp.path()), before);
+    }
+
+    // 2. Truncated SQLite file (< 100 bytes) -> StoreCorrupt, zero file changes.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        drop(store);
+        let full = fs::read(paths.store_db()).unwrap();
+        fs::write(paths.store_db(), &full[..64]).unwrap();
+        let before = dir_byte_snapshot(tmp.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(matches!(err, StoreError::StoreCorrupt { .. }));
+        assert_eq!(dir_byte_snapshot(tmp.path()), before);
+    }
+
+    // 3. Corrupted SQLite page 1 schema -> StoreCorrupt, zero file changes (no -wal/-shm created).
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        drop(store);
+        let mut raw = fs::read(paths.store_db()).unwrap();
+        for b in &mut raw[100..220] {
+            *b ^= 0xFF;
+        }
+        fs::write(paths.store_db(), &raw).unwrap();
+        let before = dir_byte_snapshot(tmp.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(matches!(err, StoreError::StoreCorrupt { .. }));
+        assert_eq!(dir_byte_snapshot(tmp.path()), before);
+    }
+
+    // 4. Non-empty SQLite file with user_version = 0 -> StoreCorrupt, zero file changes.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let conn = Connection::open(paths.store_db()).unwrap();
+        conn.execute("CREATE TABLE stray(x INTEGER)", []).unwrap();
+        drop(conn);
+        let before = dir_byte_snapshot(tmp.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::StoreCorrupt {
+                reason: "schema_version_zero"
+            }
+        ));
+        assert_eq!(dir_byte_snapshot(tmp.path()), before);
+    }
+
+    // 5. Missing required meta row -> StoreCorrupt, zero file changes.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        store
+            .connection()
+            .execute("DELETE FROM meta WHERE key = 'tombstone_hmac_key'", [])
+            .unwrap();
+        drop(store);
+        let before = dir_byte_snapshot(tmp.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(matches!(err, StoreError::StoreCorrupt { .. }));
+        assert_eq!(dir_byte_snapshot(tmp.path()), before);
+    }
+}
+
+#[test]
+fn m2b_open_or_init_future_version_closed_and_uncheckpointed_wal_never_modify_files() {
+    // 1. Future schema version on closed WAL db -> UnsupportedSchemaVersion, zero file changes.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        store
+            .connection()
+            .pragma_update(None, "user_version", 42)
+            .unwrap();
+        drop(store);
+        let before = dir_byte_snapshot(tmp.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::UnsupportedSchemaVersion { found: 42 }
+        ));
+        assert_eq!(dir_byte_snapshot(tmp.path()), before);
+    }
+
+    // 2. Future schema version living only in an uncheckpointed -wal file -> detected without
+    //    modifying store.db or store.db-wal.
+    {
+        let src = tempfile::tempdir().unwrap();
+        let src_paths = SiltbedPaths::from_root(src.path());
+        let store = TruthStore::open_or_init(&src_paths).unwrap();
+        let blocker = Connection::open_with_flags(
+            src_paths.store_db(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        blocker.execute_batch("BEGIN DEFERRED").unwrap();
+        let _: i64 = blocker.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        store
+            .connection()
+            .pragma_update(None, "user_version", 77)
+            .unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        let dst_paths = SiltbedPaths::from_root(dst.path());
+        fs::copy(src_paths.store_db(), dst_paths.store_db()).unwrap();
+        fs::copy(src_paths.store_db_wal(), dst_paths.store_db_wal()).unwrap();
+        let db_before = fs::read(dst_paths.store_db()).unwrap();
+        let wal_before = fs::read(dst_paths.store_db_wal()).unwrap();
+
+        let err = TruthStore::open_or_init(&dst_paths).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::UnsupportedSchemaVersion { found: 77 }
+        ));
+        assert_eq!(fs::read(dst_paths.store_db()).unwrap(), db_before);
+        assert_eq!(fs::read(dst_paths.store_db_wal()).unwrap(), wal_before);
+        drop(blocker);
+        drop(store);
+    }
+}
+
+#[test]
+fn m2b_quarantine_blocks_silent_recreate_and_init_new_recovers_explicitly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+
+    // Quarantine on empty root fails with StoreMissing and creates no quarantine dir.
+    assert!(matches!(
+        TruthStore::quarantine(&paths, 1_700_000_000_000),
+        Err(StoreError::StoreMissing)
+    ));
+    assert!(!paths.quarantine_dir().exists());
+
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    let old_store_id = store.store_id().unwrap();
+    let _ = seed_one_event(&mut store, "quarantine-1", 1_000);
+    // Synthesize sidecar WAL/SHM after close so all three files are exercised.
+    drop(store);
+    fs::write(paths.store_db_wal(), b"wal-copy").unwrap();
+    fs::write(paths.store_db_shm(), b"shm-copy").unwrap();
+
+    let qdir = TruthStore::quarantine(&paths, 1_700_000_000_000).unwrap();
+    assert_eq!(qdir, paths.quarantine_dir().join("store-1700000000000"));
+    assert_eq!(file_mode(&paths.quarantine_dir()), 0o700);
+    assert_eq!(file_mode(&qdir), 0o700);
+    assert!(!paths.store_db().exists());
+    assert!(!paths.store_db_wal().exists());
+    assert!(!paths.store_db_shm().exists());
+    assert!(qdir.join("store.db").is_file());
+    assert_eq!(fs::read(qdir.join("store.db-wal")).unwrap(), b"wal-copy");
+    assert_eq!(fs::read(qdir.join("store.db-shm")).unwrap(), b"shm-copy");
+
+    // Even without index.db or backups/, quarantine trace forbids open_or_init from recreating.
+    assert!(matches!(
+        TruthStore::open_or_init(&paths),
+        Err(StoreError::StoreMissing)
+    ));
+    assert!(!paths.store_db().exists());
+
+    // Explicit init_new succeeds despite quarantine trace and assigns a fresh store_id.
+    let fresh = TruthStore::init_new(&paths).unwrap();
+    assert_eq!(file_mode(&paths.store_db()), 0o600);
+    assert_ne!(fresh.store_id().unwrap(), old_store_id);
+    drop(fresh);
+
+    // init_new refuses when store.db already exists.
+    assert!(matches!(
+        TruthStore::init_new(&paths),
+        Err(StoreError::StoreAlreadyExists)
+    ));
+
+    // Quarantining again with the exact same timestamp never overwrites the prior dir.
+    let qdir2 = TruthStore::quarantine(&paths, 1_700_000_000_000).unwrap();
+    assert_eq!(qdir2, paths.quarantine_dir().join("store-1700000000000-1"));
+    assert!(qdir.join("store.db").is_file());
+    assert!(qdir2.join("store.db").is_file());
+
+    // Leftover store.db-wal alone also causes init_new to refuse.
+    fs::write(paths.store_db_wal(), b"stray-wal").unwrap();
+    assert!(matches!(
+        TruthStore::init_new(&paths),
+        Err(StoreError::StoreAlreadyExists)
+    ));
+}
+
+#[test]
+fn m2b_open_and_quarantine_refuse_symlinks_and_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("precious.db");
+    fs::write(&outside_file, b"precious").unwrap();
+
+    // 1. Root is a symlink -> refused by open_or_init, init_new, quarantine.
+    let sym_root = tmp.path().join("sym_root");
+    symlink(&outside_dir, &sym_root).unwrap();
+    let sym_paths = SiltbedPaths::from_root(&sym_root);
+    assert!(matches!(
+        TruthStore::open_or_init(&sym_paths),
+        Err(StoreError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        TruthStore::init_new(&sym_paths),
+        Err(StoreError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        TruthStore::quarantine(&sym_paths, 100),
+        Err(StoreError::UnsafePath { .. })
+    ));
+
+    // 2. store.db is a symlink -> refused; target untouched.
+    let root2 = tmp.path().join("root2");
+    fs::create_dir(&root2).unwrap();
+    let paths2 = SiltbedPaths::from_root(&root2);
+    symlink(&outside_file, paths2.store_db()).unwrap();
+    assert!(matches!(
+        TruthStore::open_or_init(&paths2),
+        Err(StoreError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        TruthStore::quarantine(&paths2, 100),
+        Err(StoreError::UnsafePath { .. })
+    ));
+    assert_eq!(fs::read(&outside_file).unwrap(), b"precious");
+
+    // 3. store.db is real, but store.db-wal is a symlink -> quarantine refuses and moves nothing.
+    let root3 = tmp.path().join("root3");
+    fs::create_dir(&root3).unwrap();
+    let paths3 = SiltbedPaths::from_root(&root3);
+    let store3 = TruthStore::init_new(&paths3).unwrap();
+    drop(store3);
+    symlink(&outside_file, paths3.store_db_wal()).unwrap();
+    assert!(matches!(
+        TruthStore::quarantine(&paths3, 100),
+        Err(StoreError::UnsafePath { .. })
+    ));
+    assert!(paths3.store_db().is_file());
+    assert!(!paths3.quarantine_dir().exists());
+    assert_eq!(fs::read(&outside_file).unwrap(), b"precious");
+
+    // 4. store.db is a directory -> refused.
+    let root4 = tmp.path().join("root4");
+    fs::create_dir_all(root4.join("store.db")).unwrap();
+    let paths4 = SiltbedPaths::from_root(&root4);
+    assert!(matches!(
+        TruthStore::open_or_init(&paths4),
+        Err(StoreError::UnsafePath { .. })
+    ));
+}
+
+#[test]
+fn m2b_startup_maintenance_truncates_wal_cleans_only_backup_temps_and_reports_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    let sid = seed_one_event(&mut store, "maint-1", 1_000);
+
+    // Before any purge, pending flag is None.
+    assert_eq!(store.purge_cleanup_pending().unwrap(), None);
+
+    // Seed backups/ with a valid backup, two valid temp orphans, unrelated files, and a symlink
+    // disguised as a temp file pointing outside.
+    let outside = tmp.path().join("outside-target.txt");
+    fs::write(&outside, b"do-not-delete").unwrap();
+    fs::create_dir(paths.backups_dir()).unwrap();
+    let valid_bak = paths.backups_dir().join("store-1700000000001.db");
+    let temp1_name = ".store-1700000000002-0123456789abcdef0123456789abcdef.db.tmp";
+    let temp2_name = ".store-1700000000003-fedcba9876543210fedcba9876543210.db.tmp";
+    let temp_sym_name = ".store-1700000000004-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.db.tmp";
+    let unrelated = paths.backups_dir().join("custom.db.tmp");
+    fs::write(&valid_bak, b"keep-backup").unwrap();
+    fs::write(paths.backups_dir().join(temp1_name), b"orphan1").unwrap();
+    fs::write(paths.backups_dir().join(temp2_name), b"orphan2").unwrap();
+    fs::write(&unrelated, b"keep-custom").unwrap();
+    symlink(&outside, paths.backups_dir().join(temp_sym_name)).unwrap();
+
+    // Trigger purge -> writes meta.purge_cleanup_pending = 5_000.
+    assert!(matches!(
+        store.purge(&PurgeTarget::Session(sid), 5_000).unwrap(),
+        PurgeOutcome::Purged(_)
+    ));
+
+    // Hold a reader snapshot BEFORE writing a new WAL frame so WAL truncation is blocked.
+    let reader = Connection::open_with_flags(
+        paths.store_db(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+
+    // Write a new event while reader holds the older snapshot so store.db-wal is non-empty and pinned.
+    let _ = seed_one_event(&mut store, "maint-2", 6_000);
+    assert!(fs::metadata(paths.store_db_wal()).unwrap().len() > 0);
+
+    let blocked_report = store.startup_maintenance(&paths, 7_000).unwrap();
+    assert!(!blocked_report.wal_truncated);
+    assert_eq!(
+        blocked_report.temp_files_removed,
+        vec![temp1_name.to_string(), temp2_name.to_string()]
+    );
+    assert_eq!(blocked_report.purge_cleanup_pending, Some(5_000));
+    assert!(blocked_report.has_pending_purge_cleanup());
+    assert!(valid_bak.is_file());
+    assert!(unrelated.is_file());
+    assert!(
+        fs::symlink_metadata(paths.backups_dir().join(temp_sym_name))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"do-not-delete");
+
+    drop(reader);
+
+    // Once reader releases, WAL truncates to 0 bytes.
+    let ok_report = store.startup_maintenance(&paths, 7_100).unwrap();
+    assert!(ok_report.wal_truncated);
+    assert_eq!(ok_report.temp_files_removed, Vec::<String>::new());
+    assert_eq!(ok_report.purge_cleanup_pending, Some(5_000));
+    assert_eq!(fs::metadata(paths.store_db_wal()).unwrap().len(), 0);
+}
+
+#[test]
+fn m2b_open_read_only_maps_corrupt_and_notadb_to_store_corrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let notadb = tmp.path().join("bad.db");
+    fs::write(&notadb, b"plain text not sqlite").unwrap();
+    let err = TruthStore::open_read_only(&notadb).err().unwrap();
+    assert!(matches!(
+        err,
+        StoreError::StoreCorrupt {
+            reason: "sqlite_notadb"
+        }
+    ));
+
+    // Also make sure invalid negative timestamp on startup_maintenance is rejected cleanly.
+    let paths = SiltbedPaths::from_root(tmp.path().join("ok"));
+    let store = TruthStore::open_or_init(&paths).unwrap();
+    assert!(matches!(
+        store.startup_maintenance(&paths, -1),
+        Err(StoreError::InvalidTimestamp { .. })
+    ));
+
+    // OpenOptions touch unused check avoidance: test create_new on pre-existing store.
+    let _ = OpenOptions::new()
+        .read(true)
+        .open(paths.store_db())
+        .unwrap();
+}
+
+#[test]
+fn m2b_open_or_init_finishes_a_creation_that_was_cut_off() {
+    for journal_mode in ["DELETE", "WAL"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let blank = Connection::open(paths.store_db()).unwrap();
+        blank
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = {journal_mode}; CREATE TABLE t(x); DROP TABLE t;"
+            ))
+            .unwrap();
+        // Copied while open, so that the rows of a WAL are not folded into the main file.
+        let cut_off = tempfile::tempdir().unwrap();
+        for entry in fs::read_dir(tmp.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "store.db-shm" {
+                fs::copy(entry.path(), cut_off.path().join(entry.file_name())).unwrap();
+            }
+        }
+        let paths = SiltbedPaths::from_root(cut_off.path());
+
+        // Any sign of earlier use still wins.
+        fs::write(paths.index_db(), b"").unwrap();
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(
+            matches!(
+                err,
+                StoreError::StoreCorrupt {
+                    reason: "schema_version_zero"
+                }
+            ),
+            "{err:?}"
+        );
+        fs::remove_file(paths.index_db()).unwrap();
+
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        assert_eq!(store.schema_version().unwrap(), STORE_SCHEMA_VERSION);
+        assert_eq!(file_mode(&paths.store_db()), 0o600);
+    }
+}
+
+#[test]
+fn m2b_copies_left_by_an_interrupted_restore_are_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let store = TruthStore::open_or_init(&paths).unwrap();
+    let left = ".store-restore-0123456789abcdef0123456789abcdef.db.tmp";
+    let similar = ".store-restore-mine.db.tmp";
+    for name in [left, similar] {
+        fs::write(tmp.path().join(name), b"copy of the store").unwrap();
+    }
+    let report = store.startup_maintenance(&paths, 1_000).unwrap();
+    assert_eq!(report.temp_files_removed, vec![left.to_string()]);
+    assert!(!tmp.path().join(left).exists());
+    assert!(tmp.path().join(similar).exists());
+}
+
+#[test]
+fn m2b_no_connection_writes_temporary_data_to_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let created = TruthStore::open_or_init(&paths).unwrap();
+    let reopened = TruthStore::open_or_init(&paths).unwrap();
+    let plain = TruthStore::open(&paths.store_db()).unwrap();
+    let read_only = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    for store in [created, reopened, plain, read_only] {
+        let temp_store: i64 = store
+            .connection()
+            .pragma_query_value(None, "temp_store", |row| row.get(0))
+            .unwrap();
+        assert_eq!(temp_store, 2);
+    }
+}

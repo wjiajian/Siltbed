@@ -1,6 +1,17 @@
 //! Comprehensive M1 unit, schema, state-machine, regression, query-plan, and
 //! randomized sequence tests for `siltbed-store`.
 
+mod m2a_boundaries;
+mod m2a_ingest;
+mod m2a_projects;
+mod m2a_purge;
+mod m2a_query_plans;
+mod m2a_randomized;
+mod m2a_regressions;
+mod m2a_verify;
+mod m2b_backup;
+mod m2b_open;
+mod m2b_purge_cleanup;
 mod query_plans;
 mod randomized;
 mod regressions;

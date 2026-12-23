@@ -8,13 +8,17 @@
 mod backup;
 mod index;
 mod index_render;
+mod ingest;
 mod maintenance;
 mod memory;
+mod projects;
+mod purge;
 mod queries;
 #[cfg(test)]
 mod tests;
 mod truth;
 mod types;
+mod verify;
 
 pub use backup::{
     BackupInfo, BackupOutcome, DEFAULT_BACKUP_KEEP, MAX_BACKUP_TIMESTAMP_MS, RestoreReport,
@@ -24,8 +28,17 @@ pub use index::{
     CATCH_UP_BATCH_SIZE, CatchUpReport, IndexMismatchReason, IndexOpenOutcome, IndexStore,
     RebuildReport,
 };
+pub use ingest::{IngestBatch, IngestOutcome, IngestReport, InvalidBatchReason, SessionInput};
 pub use maintenance::{
     CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport, finish_purge,
+};
+pub use projects::{
+    AliasConflict, EnsureProjectOutcome, EnsureProjectReport, MAX_MERGE_CHAIN_DEPTH,
+    ProjectIdentity,
+};
+pub use purge::{
+    DeletedMemoryNotice, DeletedMemoryReason, PurgeOutcome, PurgePlan, PurgePlanOutcome,
+    PurgeReport, PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
 };
 pub use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
 pub use siltbed_core::recall::{
@@ -41,6 +54,7 @@ pub use types::{
     RevokeOutcome, SourceMismatchReason, SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome,
     ValidationFailure, VerifyEvidenceOutcome,
 };
+pub use verify::{VerifyBatchReport, VerifyPosition, VerifyScope};
 
 use std::str::FromStr;
 
