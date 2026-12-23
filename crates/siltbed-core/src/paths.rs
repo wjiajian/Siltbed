@@ -63,6 +63,10 @@ impl SiltbedPaths {
         self.root.join("backups")
     }
 
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.root.join("quarantine")
+    }
+
     pub fn evals_dir(&self) -> PathBuf {
         self.root.join("evals")
     }
@@ -75,8 +79,24 @@ impl SiltbedPaths {
         self.root.join("store.db")
     }
 
+    pub fn store_db_wal(&self) -> PathBuf {
+        self.root.join("store.db-wal")
+    }
+
+    pub fn store_db_shm(&self) -> PathBuf {
+        self.root.join("store.db-shm")
+    }
+
     pub fn index_db(&self) -> PathBuf {
         self.root.join("index.db")
+    }
+
+    pub fn index_db_wal(&self) -> PathBuf {
+        self.root.join("index.db-wal")
+    }
+
+    pub fn index_db_shm(&self) -> PathBuf {
+        self.root.join("index.db-shm")
     }
 
     pub fn daemon_lock(&self) -> PathBuf {
@@ -111,7 +131,13 @@ mod tests {
         let p = SiltbedPaths::resolve_from_env(Some("/tmp/sb-test"), Some("/Users/alice")).unwrap();
         assert_eq!(p.root(), Path::new("/tmp/sb-test"));
         assert_eq!(p.store_db(), PathBuf::from("/tmp/sb-test/store.db"));
+        assert_eq!(p.store_db_wal(), PathBuf::from("/tmp/sb-test/store.db-wal"));
+        assert_eq!(p.store_db_shm(), PathBuf::from("/tmp/sb-test/store.db-shm"));
         assert_eq!(p.index_db(), PathBuf::from("/tmp/sb-test/index.db"));
+        assert_eq!(p.index_db_wal(), PathBuf::from("/tmp/sb-test/index.db-wal"));
+        assert_eq!(p.index_db_shm(), PathBuf::from("/tmp/sb-test/index.db-shm"));
+        assert_eq!(p.backups_dir(), PathBuf::from("/tmp/sb-test/backups"));
+        assert_eq!(p.quarantine_dir(), PathBuf::from("/tmp/sb-test/quarantine"));
         assert_eq!(
             p.daemon_socket(),
             PathBuf::from("/tmp/sb-test/run/memoryd.sock")

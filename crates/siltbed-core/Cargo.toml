@@ -10,6 +10,9 @@ description = "Pure domain models, trust gate rules, CJK token budgeting, and pa
 workspace = true
 
 [dependencies]
+regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }

@@ -3,7 +3,15 @@
 //! This crate intentionally performs **no I/O** (no filesystem, database, or network access).
 
 pub mod budget;
+pub mod hash;
 pub mod ids;
 pub mod model;
 pub mod paths;
+pub mod quote;
+pub mod time;
 pub mod trust;
+
+/// Serializes heavy timing-ratio and parallel worker-pool performance tests within
+/// `siltbed-core` so 8-thread D2 matrices do not starve wall-clock D4 doubling checks.
+#[cfg(test)]
+pub(crate) static PERF_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
