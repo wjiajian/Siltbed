@@ -1,0 +1,976 @@
+//! Pure retrieval scoring, IDF-weighted coverage, `match_quality` classification,
+//! snippet extraction, opaque cursor codec, and sharing-text matching per §3.6 & §3.10.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::hash::CanonicalHasher;
+use crate::ids::ProjectId;
+use crate::lexical::{FtsColumn, QueryTerm, TokenizedText, build_fts_query, is_cjk};
+use crate::model::{AuthorKind, EffectiveBasis, HeadState, MatchQuality};
+
+/// Maximum number of queries accepted in one `recall` request (§3.6).
+pub const MAX_RECALL_QUERIES: usize = 8;
+
+/// Maximum Unicode scalar count per query string in `recall` (§3.6).
+pub const MAX_RECALL_QUERY_CHARS: usize = 512;
+
+/// Maximum page size (`limit`) for `recall` (§3.6).
+pub const MAX_RECALL_LIMIT: usize = 50;
+
+/// Maximum Unicode scalar count for returned truth-store snippets (§3.6).
+pub const MAX_SNIPPET_CHARS: usize = 400;
+
+/// How many results a query looks for in each layer.
+pub const FTS_MIN_RESULTS: usize = 200;
+
+/// The most rows of the index that it reads for them.
+pub const FTS_MAX_ROWS: usize = 1_000;
+
+/// Minimum document frequency at or above which a term is treated as common (§3.6).
+pub const COMMON_TERM_MIN_DOCS: u64 = 2_000;
+
+/// Corpus percentage (20%) at or above which a term is treated as common (§3.6).
+pub const COMMON_TERM_FRACTION_PERCENT: u64 = 20;
+
+/// With fewer results than this from the rare terms alone, all terms are looked up.
+pub const RARE_TERMS_MIN_RESULTS: usize = 50;
+
+/// Hybrid score weight for IDF-weighted query coverage (§3.6).
+pub const COVERAGE_WEIGHT: f64 = 0.6;
+
+/// Hybrid score weight for normalized BM25 rank (§3.6).
+pub const BM25_WEIGHT: f64 = 0.4;
+
+/// Named threshold for `MatchQuality::Strong` (§3.6, calibrated in M6).
+pub const MATCH_QUALITY_STRONG_THRESHOLD: f64 = 0.6;
+
+/// Named threshold for `MatchQuality::Weak` (§3.6, calibrated in M6).
+pub const MATCH_QUALITY_WEAK_THRESHOLD: f64 = 0.3;
+
+/// Trust-tier score multipliers (§3.6).
+pub const TRUST_WEIGHT_HUMAN_APPROVED: f64 = 1.0;
+pub const TRUST_WEIGHT_HUMAN_VERBATIM: f64 = 0.95;
+pub const TRUST_WEIGHT_POLICY_OVERRIDE: f64 = 0.85;
+pub const TRUST_WEIGHT_PROPOSED: f64 = 0.7;
+pub const TRUST_WEIGHT_DISMISSED: f64 = 0.5;
+pub const TRUST_WEIGHT_L1_HUMAN: f64 = 0.8;
+pub const TRUST_WEIGHT_L1_OTHER: f64 = 0.65;
+
+/// §3.10 sharing thresholds reused by `count_events_sharing_text` (§3.6).
+pub const MIN_SHARING_TEXT_MATCH_CHARS: usize = 8;
+pub const MIN_SHARING_PARTIAL_WEIGHT: usize = 16;
+pub const MAX_SHARING_TARGET_EVENTS: usize = 200;
+
+const DOMAIN_RECALL_QUERY_HASH: &str = "siltbed:recall_cursor:v1";
+const CURSOR_PREFIX: &str = "rc1.";
+const MAX_CURSOR_BYTES: usize = 4_096;
+
+/// Layer selector for `recall` (§3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallLayer {
+    Refined,
+    Transcripts,
+    All,
+}
+
+impl RecallLayer {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refined => "refined",
+            Self::Transcripts => "transcripts",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Project visibility filter for `recall` (§3.6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallProjectFilter {
+    GlobalOnly,
+    Only(ProjectId),
+    All,
+}
+
+/// Session excluded from L1 transcript recall hits (§3.6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExcludeSession {
+    pub provider: String,
+    pub native_session_id: String,
+}
+
+/// Trust tier assigned to a `recall` hit for scoring and presentation (§3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallTrustTier {
+    HumanApproved,
+    HumanVerbatim,
+    PolicyOverride,
+    Proposed,
+    Dismissed,
+    HumanTranscript,
+    OtherTranscript,
+}
+
+impl RecallTrustTier {
+    /// Score multiplier per §3.6.
+    pub const fn weight(self) -> f64 {
+        match self {
+            Self::HumanApproved => TRUST_WEIGHT_HUMAN_APPROVED,
+            Self::HumanVerbatim => TRUST_WEIGHT_HUMAN_VERBATIM,
+            Self::PolicyOverride => TRUST_WEIGHT_POLICY_OVERRIDE,
+            Self::Proposed => TRUST_WEIGHT_PROPOSED,
+            Self::Dismissed => TRUST_WEIGHT_DISMISSED,
+            Self::HumanTranscript => TRUST_WEIGHT_L1_HUMAN,
+            Self::OtherTranscript => TRUST_WEIGHT_L1_OTHER,
+        }
+    }
+
+    /// Derive the trust tier of a specific L2 memory version from its own status (§3.6).
+    pub const fn for_memory_version(
+        is_effective: bool,
+        effective_basis: Option<EffectiveBasis>,
+        head_state: HeadState,
+    ) -> Self {
+        if is_effective {
+            match effective_basis {
+                Some(EffectiveBasis::HumanApproved) => Self::HumanApproved,
+                Some(EffectiveBasis::HumanVerbatim) => Self::HumanVerbatim,
+                Some(EffectiveBasis::PolicyOverride) => Self::PolicyOverride,
+                None => Self::Proposed,
+            }
+        } else {
+            match head_state {
+                HeadState::Dismissed => Self::Dismissed,
+                HeadState::Proposed | HeadState::Active => Self::Proposed,
+            }
+        }
+    }
+
+    /// Derive the trust tier of an L1 event from its author kind (§3.6).
+    pub const fn for_event_author(author_kind: AuthorKind) -> Self {
+        match author_kind {
+            AuthorKind::Human => Self::HumanTranscript,
+            AuthorKind::Agent
+            | AuthorKind::Harness
+            | AuthorKind::Compaction
+            | AuthorKind::Unknown => Self::OtherTranscript,
+        }
+    }
+}
+
+/// Business validation failures for `recall` requests (§3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallInvalidReason {
+    TooManyQueries,
+    QueryTooLong,
+    InvalidLimit,
+    InvalidCursor,
+    CursorQueryMismatch,
+}
+
+/// Truth-store excerpt with exact Unicode scalar offsets into the source text (§3.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snippet {
+    pub text: String,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+/// Compute BM25-style smooth IDF: `ln(1 + (N - df + 0.5) / (df + 0.5))` (§3.6).
+#[allow(clippy::cast_precision_loss)]
+pub fn compute_idf(total_docs: u64, doc_freq: u64) -> f64 {
+    if total_docs == 0 {
+        return 1.0;
+    }
+    let n = total_docs as f64;
+    let df = doc_freq.min(total_docs) as f64;
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+}
+
+/// Minimum document frequency (`max(2000, ceil(total_docs * 20%))`) for a term to be
+/// treated as common during FTS candidate fetching (§3.6).
+pub fn common_term_df_threshold(total_docs: u64) -> u64 {
+    let pct_ceil = total_docs
+        .saturating_mul(COMMON_TERM_FRACTION_PERCENT)
+        .div_ceil(100);
+    pct_ceil.max(COMMON_TERM_MIN_DOCS)
+}
+
+/// Pre-indexed token sets for fast multi-query coverage calculation over one document.
+#[derive(Debug)]
+pub struct DocTokenSets<'a> {
+    bi: HashSet<&'a str>,
+    uni: HashSet<&'a str>,
+    ident: HashSet<&'a str>,
+}
+
+impl<'a> DocTokenSets<'a> {
+    pub fn from_tokenized(tok: &'a TokenizedText) -> Self {
+        Self {
+            bi: tok.bi.iter().map(String::as_str).collect(),
+            uni: tok.uni.iter().map(String::as_str).collect(),
+            ident: tok.ident.iter().map(String::as_str).collect(),
+        }
+    }
+
+    pub fn contains(&self, term: &QueryTerm) -> bool {
+        match term.column {
+            FtsColumn::Bi => self.bi.contains(term.term.as_str()),
+            FtsColumn::Uni => self.uni.contains(term.term.as_str()),
+            FtsColumn::Ident => self.ident.contains(term.term.as_str()),
+        }
+    }
+}
+
+/// Compute IDF-weighted coverage of `query_terms` in `doc_tokens` in `[0.0, 1.0]` (§3.6).
+pub fn compute_coverage(
+    query_terms: &[QueryTerm],
+    doc_tokens: &DocTokenSets<'_>,
+    idf_lookup: &impl Fn(&QueryTerm) -> f64,
+) -> f64 {
+    if query_terms.is_empty() {
+        return 0.0;
+    }
+    let mut total_weight = 0.0_f64;
+    let mut matched_weight = 0.0_f64;
+    for term in query_terms {
+        let raw_w = idf_lookup(term);
+        let w = if raw_w.is_finite() && raw_w > 0.0 {
+            raw_w
+        } else {
+            0.0
+        };
+        total_weight += w;
+        if doc_tokens.contains(term) {
+            matched_weight += w;
+        }
+    }
+    if total_weight <= 0.0 {
+        0.0
+    } else {
+        (matched_weight / total_weight).clamp(0.0, 1.0)
+    }
+}
+
+/// Normalize a positive BM25 magnitude by the maximum positive BM25 in the candidate set (§3.6).
+pub fn normalize_bm25(raw_positive_bm25: f64, max_positive_bm25: f64) -> f64 {
+    if !raw_positive_bm25.is_finite()
+        || !max_positive_bm25.is_finite()
+        || raw_positive_bm25 <= 0.0
+        || max_positive_bm25 <= 0.0
+    {
+        return 0.0;
+    }
+    (raw_positive_bm25 / max_positive_bm25).clamp(0.0, 1.0)
+}
+
+/// Combine coverage (0.6) and normalized BM25 (0.4), scaled by trust tier (§3.6).
+pub fn compute_hybrid_score(
+    coverage: f64,
+    normalized_bm25: f64,
+    trust_tier: RecallTrustTier,
+) -> f64 {
+    let cov = if coverage.is_finite() {
+        coverage.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bm = if normalized_bm25.is_finite() {
+        normalized_bm25.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw = (COVERAGE_WEIGHT * cov + BM25_WEIGHT * bm) * trust_tier.weight();
+    canonical_score(raw)
+}
+
+/// Classify qualitative match confidence from the highest surviving candidate coverage (§3.6).
+pub fn classify_match_quality(max_coverage: f64) -> MatchQuality {
+    if !max_coverage.is_finite() {
+        return MatchQuality::None;
+    }
+    if max_coverage >= MATCH_QUALITY_STRONG_THRESHOLD {
+        MatchQuality::Strong
+    } else if max_coverage >= MATCH_QUALITY_WEAK_THRESHOLD {
+        MatchQuality::Weak
+    } else {
+        MatchQuality::None
+    }
+}
+
+/// Normalize `-0.0` / non-finite floats so total ordering and cursor bits are strictly canonical.
+pub fn canonical_score(score: f64) -> f64 {
+    if !score.is_finite() || score == 0.0 {
+        0.0
+    } else {
+        score
+    }
+}
+
+/// Strict total ordering for search hits: score DESC, effective time DESC, ID ASC, entity kind ASC.
+pub fn compare_search_key(a: (f64, i64, &str, bool), b: (f64, i64, &str, bool)) -> Ordering {
+    canonical_score(b.0)
+        .total_cmp(&canonical_score(a.0))
+        .then_with(|| b.1.cmp(&a.1))
+        .then_with(|| a.2.cmp(b.2))
+        .then_with(|| a.3.cmp(&b.3))
+}
+
+/// Strict total ordering for queryless enumeration: effective time DESC, ID ASC, entity kind ASC.
+pub fn compare_enum_key(a: (i64, &str, bool), b: (i64, &str, bool)) -> Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| a.1.cmp(b.1))
+        .then_with(|| a.2.cmp(&b.2))
+}
+
+/// Inputs bound into the opaque recall cursor hash so changing any filter/query rejects reuse (§3.6).
+#[derive(Debug, Clone, Copy)]
+pub struct RecallQueryHashInput<'a> {
+    pub queries: &'a [String],
+    pub layer: RecallLayer,
+    pub projects: &'a RecallProjectFilter,
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub as_of: Option<i64>,
+    pub include_human_only_states: bool,
+    pub exclude_session: Option<&'a ExcludeSession>,
+}
+
+/// Compute a canonical 32-byte hash over all semantic recall request parameters.
+pub fn recall_query_hash(input: &RecallQueryHashInput<'_>) -> [u8; 32] {
+    let mut h = CanonicalHasher::new(DOMAIN_RECALL_QUERY_HASH);
+    h.update_list_len(input.queries.len());
+    for q in input.queries {
+        h.update_str(q);
+    }
+    h.update_str(input.layer.as_str());
+    match input.projects {
+        RecallProjectFilter::GlobalOnly => h.update_str("global_only"),
+        RecallProjectFilter::All => h.update_str("all"),
+        RecallProjectFilter::Only(pid) => {
+            h.update_str("only");
+            h.update_str(pid.as_str());
+        }
+    }
+    h.update_opt_i64(input.after);
+    h.update_opt_i64(input.before);
+    h.update_opt_i64(input.as_of);
+    h.update_bool(input.include_human_only_states);
+    match input.exclude_session {
+        None => h.update_bool(false),
+        Some(ex) => {
+            h.update_bool(true);
+            h.update_str(&ex.provider);
+            h.update_str(&ex.native_session_id);
+        }
+    }
+    h.finalize()
+}
+
+/// Decoded pagination position inside an opaque `recall` cursor (§3.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "m", rename_all = "snake_case")]
+pub enum RecallCursorPosition {
+    Search {
+        score_bits: u64,
+        time: i64,
+        id: String,
+        is_memory: bool,
+    },
+    Enum {
+        time: i64,
+        id: String,
+        is_memory: bool,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CursorPayload {
+    v: u8,
+    qh: String,
+    pos: RecallCursorPosition,
+}
+
+/// Encode an opaque recall cursor binding `query_hash` and `position` (§3.6).
+pub fn encode_recall_cursor(query_hash: &[u8; 32], position: &RecallCursorPosition) -> String {
+    let payload = CursorPayload {
+        v: 1,
+        qh: base64url_encode(query_hash),
+        pos: position.clone(),
+    };
+    let json_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let mut out = String::with_capacity(CURSOR_PREFIX.len() + (json_bytes.len() * 4).div_ceil(3));
+    out.push_str(CURSOR_PREFIX);
+    out.push_str(&base64url_encode(&json_bytes));
+    out
+}
+
+/// Decode and validate an opaque recall cursor against `expected_query_hash` and query mode (§3.6).
+pub fn decode_recall_cursor(
+    cursor: &str,
+    expected_query_hash: &[u8; 32],
+    expect_search: bool,
+) -> Result<RecallCursorPosition, RecallInvalidReason> {
+    if cursor.len() > MAX_CURSOR_BYTES {
+        return Err(RecallInvalidReason::InvalidCursor);
+    }
+    let Some(encoded) = cursor.strip_prefix(CURSOR_PREFIX) else {
+        return Err(RecallInvalidReason::InvalidCursor);
+    };
+    let bytes = base64url_decode(encoded).ok_or(RecallInvalidReason::InvalidCursor)?;
+    let payload: CursorPayload =
+        serde_json::from_slice(&bytes).map_err(|_| RecallInvalidReason::InvalidCursor)?;
+    if payload.v != 1 {
+        return Err(RecallInvalidReason::InvalidCursor);
+    }
+    let hash_bytes = base64url_decode(&payload.qh).ok_or(RecallInvalidReason::InvalidCursor)?;
+    if hash_bytes.as_slice() != expected_query_hash {
+        return Err(RecallInvalidReason::CursorQueryMismatch);
+    }
+    let mode_matches = match &payload.pos {
+        RecallCursorPosition::Search { score_bits, .. } => {
+            if !f64::from_bits(*score_bits).is_finite() {
+                return Err(RecallInvalidReason::InvalidCursor);
+            }
+            expect_search
+        }
+        RecallCursorPosition::Enum { .. } => !expect_search,
+    };
+    if !mode_matches {
+        return Err(RecallInvalidReason::CursorQueryMismatch);
+    }
+    Ok(payload.pos)
+}
+
+/// Extract a deterministic truth-store snippet of at most `max_chars` Unicode scalar values
+/// centered around the best-matching query term inside `[focus_char_start, focus_char_end)` (§3.6).
+///
+/// Returned `char_start..char_end` are exact Unicode scalar offsets into `full_text` such that
+/// slicing `full_text` by those char offsets equals `snippet.text`.
+pub fn extract_snippet(
+    full_text: &str,
+    focus_char_start: usize,
+    focus_char_end: usize,
+    prioritized_terms: &[QueryTerm],
+    max_chars: usize,
+) -> Snippet {
+    let mut byte_offsets: Vec<usize> = Vec::new();
+    let mut all_chars: Vec<char> = Vec::new();
+    for (byte_idx, ch) in full_text.char_indices() {
+        byte_offsets.push(byte_idx);
+        all_chars.push(ch);
+    }
+    byte_offsets.push(full_text.len());
+
+    let total = all_chars.len();
+    let f_start = focus_char_start.min(total);
+    let f_end = focus_char_end.clamp(f_start, total);
+    let f_len = f_end - f_start;
+    let limit = max_chars.max(1);
+
+    let (win_start_rel, win_end_rel) = if f_len <= limit {
+        (0, f_len)
+    } else {
+        let focus_chars = all_chars.get(f_start..f_end).unwrap_or(&[]);
+        match find_first_prioritized_hit(focus_chars, prioritized_terms) {
+            Some((hit_start, hit_end)) => {
+                compute_snippet_window(focus_chars, hit_start, hit_end, limit)
+            }
+            None => (0, trim_end_to_boundary(focus_chars, 0, limit, 0)),
+        }
+    };
+
+    let abs_start = f_start + win_start_rel;
+    let abs_end = f_start + win_end_rel;
+    let byte_start = byte_offsets
+        .get(abs_start)
+        .copied()
+        .unwrap_or(full_text.len());
+    let byte_end = byte_offsets
+        .get(abs_end)
+        .copied()
+        .unwrap_or(full_text.len());
+    let text = full_text
+        .get(byte_start..byte_end)
+        .unwrap_or("")
+        .to_string();
+
+    Snippet {
+        text,
+        char_start: abs_start,
+        char_end: abs_end,
+    }
+}
+
+fn find_first_prioritized_hit(
+    focus_chars: &[char],
+    prioritized_terms: &[QueryTerm],
+) -> Option<(usize, usize)> {
+    if prioritized_terms.is_empty() || focus_chars.is_empty() {
+        return None;
+    }
+
+    // Build lowercase char stream preserving each entry's original index in `focus_chars`.
+    let mut lower_chars: Vec<char> = Vec::with_capacity(focus_chars.len());
+    let mut orig_idx: Vec<usize> = Vec::with_capacity(focus_chars.len());
+    for (idx, &ch) in focus_chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower_chars.push(lc);
+            orig_idx.push(idx);
+        }
+    }
+
+    for qt in prioritized_terms {
+        let needle: Vec<char> = qt.term.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() || needle.len() > lower_chars.len() {
+            continue;
+        }
+        if let Some(pos) = find_char_subslice(&lower_chars, &needle) {
+            let start = orig_idx.get(pos).copied().unwrap_or(0);
+            let end_pos = pos + needle.len() - 1;
+            let end = orig_idx
+                .get(end_pos)
+                .copied()
+                .map_or(focus_chars.len(), |i| (i + 1).min(focus_chars.len()));
+            return Some((start, end));
+        }
+    }
+
+    None
+}
+
+fn find_char_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 || n > haystack.len() {
+        return None;
+    }
+    let first = *needle.first()?;
+    let limit = haystack.len() - n;
+    for i in 0..=limit {
+        if haystack.get(i) == Some(&first) && haystack.get(i..i + n) == Some(needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn compute_snippet_window(
+    focus_chars: &[char],
+    hit_start: usize,
+    hit_end: usize,
+    limit: usize,
+) -> (usize, usize) {
+    let f_len = focus_chars.len();
+    let lead = limit / 3;
+    let mut win_start = hit_start.saturating_sub(lead);
+    let mut win_end = win_start.saturating_add(limit).min(f_len);
+    if win_end == f_len {
+        win_start = win_end.saturating_sub(limit);
+    }
+    if hit_start < win_start {
+        win_start = hit_start;
+        win_end = win_start.saturating_add(limit).min(f_len);
+    }
+
+    let required_end = hit_end.min(win_start.saturating_add(limit)).min(f_len);
+    win_start = trim_start_to_boundary(focus_chars, win_start, hit_start);
+    win_end = trim_end_to_boundary(focus_chars, win_start, win_end, required_end);
+    (win_start, win_end)
+}
+
+fn trim_start_to_boundary(chars: &[char], start: usize, hit_start: usize) -> usize {
+    if start == 0 {
+        return 0;
+    }
+    // Only adjust if cutting through the middle of an ASCII alphanumeric word.
+    let prev_word = chars
+        .get(start - 1)
+        .is_some_and(char::is_ascii_alphanumeric);
+    let curr_word = chars.get(start).is_some_and(char::is_ascii_alphanumeric);
+    if !prev_word || !curr_word {
+        return start;
+    }
+    let max_shift = start.saturating_add(16).min(hit_start);
+    for idx in start..max_shift {
+        if chars.get(idx).is_some_and(|c| !c.is_ascii_alphanumeric()) {
+            let next = idx + 1;
+            if next <= hit_start {
+                return next;
+            }
+            break;
+        }
+    }
+    start
+}
+
+fn trim_end_to_boundary(chars: &[char], start: usize, end: usize, required_end: usize) -> usize {
+    if end >= chars.len() {
+        return chars.len();
+    }
+    let prev_word = end > start && chars.get(end - 1).is_some_and(char::is_ascii_alphanumeric);
+    let next_word = chars.get(end).is_some_and(char::is_ascii_alphanumeric);
+    if !prev_word || !next_word {
+        return end;
+    }
+    let floor = end.saturating_sub(16).max(required_end).max(start + 1);
+    for idx in (floor..end).rev() {
+        if chars.get(idx).is_some_and(|c| !c.is_ascii_alphanumeric()) {
+            return idx;
+        }
+    }
+    end
+}
+
+/// Returns whether a normalized deleted-event text reaches the minimum §3.10 character threshold
+/// to ever match another event (exact match requires >= 8 chars; proper containment requires weight >= 16).
+pub fn is_deleted_text_eligible_for_sharing(deleted_norm: &str) -> bool {
+    deleted_norm.chars().count() >= MIN_SHARING_TEXT_MATCH_CHARS
+}
+
+/// Compute the §3.10 partial-containment weight: ASCII char = 1, any other char = 2.
+pub fn sharing_text_weight(norm_text: &str) -> usize {
+    norm_text
+        .chars()
+        .map(|ch| 2 - usize::from(ch.is_ascii()))
+        .sum()
+}
+
+/// Returns `true` iff `other_norm` contains `deleted_norm` and meets §3.10's copy threshold (§3.6).
+pub fn event_shares_deleted_text(deleted_norm: &str, other_norm: &str) -> bool {
+    if !is_deleted_text_eligible_for_sharing(deleted_norm) {
+        return false;
+    }
+    if other_norm == deleted_norm {
+        return true;
+    }
+    sharing_text_weight(deleted_norm) >= MIN_SHARING_PARTIAL_WEIGHT
+        && other_norm.contains(deleted_norm)
+}
+
+/// Extract FTS terms that MUST appear in any event whose normalized text contains `deleted_norm`.
+///
+/// Includes:
+/// - every CJK bigram in `deleted_norm` (adjacent CJK chars stay adjacent regardless of prefix/suffix),
+/// - every term produced by whitespace-bounded interior tokens (not the first or last word).
+pub fn extract_required_sharing_terms(deleted_norm: &str) -> Vec<QueryTerm> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. All CJK bigrams are invariant under arbitrary prefix/suffix attachment.
+    let mut cjk_run: Vec<char> = Vec::new();
+    for ch in deleted_norm.chars() {
+        if is_cjk(ch) {
+            cjk_run.push(ch);
+        } else {
+            push_cjk_bigrams(&cjk_run, &mut seen, &mut out);
+            cjk_run.clear();
+        }
+    }
+    push_cjk_bigrams(&cjk_run, &mut seen, &mut out);
+
+    // 2. Interior whitespace-delimited words are flanked by whitespace in any containing text.
+    let words: Vec<&str> = deleted_norm.split_whitespace().collect();
+    if words.len() >= 3
+        && let Some(interior) = words.get(1..words.len() - 1)
+    {
+        for word in interior {
+            if let Some(fts) = build_fts_query(word) {
+                for qt in fts.terms {
+                    if seen.insert(qt.clone()) {
+                        out.push(qt);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn push_cjk_bigrams(run: &[char], seen: &mut HashSet<QueryTerm>, out: &mut Vec<QueryTerm>) {
+    for pair in run.windows(2) {
+        if let [a, b] = pair {
+            let qt = QueryTerm {
+                column: FtsColumn::Bi,
+                term: format!("{a}{b}"),
+            };
+            if seen.insert(qt.clone()) {
+                out.push(qt);
+            }
+        }
+    }
+}
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        push_b64_char(&mut out, (triple >> 18) & 0x3F);
+        push_b64_char(&mut out, (triple >> 12) & 0x3F);
+        if chunk.len() >= 2 {
+            push_b64_char(&mut out, (triple >> 6) & 0x3F);
+        }
+        if chunk.len() == 3 {
+            push_b64_char(&mut out, triple & 0x3F);
+        }
+    }
+    out
+}
+
+fn push_b64_char(out: &mut String, idx: u32) {
+    if let Ok(i) = usize::try_from(idx)
+        && let Some(&byte) = B64URL_ALPHABET.get(i)
+    {
+        out.push(char::from(byte));
+    }
+}
+
+fn base64url_val(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        match chunk {
+            [c0, c1, c2, c3] => {
+                let v = (base64url_val(*c0)? << 18)
+                    | (base64url_val(*c1)? << 12)
+                    | (base64url_val(*c2)? << 6)
+                    | base64url_val(*c3)?;
+                out.push(((v >> 16) & 0xFF) as u8);
+                out.push(((v >> 8) & 0xFF) as u8);
+                out.push((v & 0xFF) as u8);
+            }
+            [c0, c1, c2] => {
+                let v2 = base64url_val(*c2)?;
+                if (v2 & 0x03) != 0 {
+                    return None;
+                }
+                let v = (base64url_val(*c0)? << 18) | (base64url_val(*c1)? << 12) | (v2 << 6);
+                out.push(((v >> 16) & 0xFF) as u8);
+                out.push(((v >> 8) & 0xFF) as u8);
+            }
+            [c0, c1] => {
+                let v1 = base64url_val(*c1)?;
+                if (v1 & 0x0F) != 0 {
+                    return None;
+                }
+                let v = (base64url_val(*c0)? << 18) | (v1 << 12);
+                out.push(((v >> 16) & 0xFF) as u8);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexical::tokenize;
+    use crate::model::QuotedSpan;
+    use crate::quote::slice_by_char_span;
+
+    #[test]
+    fn idf_and_coverage_weight_rare_terms_higher() {
+        let idf_rare = compute_idf(100, 1);
+        let idf_common = compute_idf(100, 80);
+        assert!(idf_rare > idf_common);
+        assert!(idf_common > 0.0);
+        assert_eq!(compute_idf(0, 0), 1.0);
+
+        let q = build_fts_query("rareword commonword").unwrap();
+        let tok_rare_only = tokenize("contains rareword only");
+        let tok_common_only = tokenize("contains commonword only");
+        let lookup = |qt: &QueryTerm| {
+            if qt.term == "rareword" {
+                idf_rare
+            } else {
+                idf_common
+            }
+        };
+
+        let cov_rare = compute_coverage(
+            &q.terms,
+            &DocTokenSets::from_tokenized(&tok_rare_only),
+            &lookup,
+        );
+        let cov_common = compute_coverage(
+            &q.terms,
+            &DocTokenSets::from_tokenized(&tok_common_only),
+            &lookup,
+        );
+        assert!(cov_rare > cov_common);
+        assert!(cov_rare > 0.6);
+        assert!(cov_common < 0.4);
+    }
+
+    #[test]
+    fn hybrid_score_and_match_quality_follow_spec_thresholds() {
+        assert_eq!(classify_match_quality(0.6), MatchQuality::Strong);
+        assert_eq!(classify_match_quality(0.599_999), MatchQuality::Weak);
+        assert_eq!(classify_match_quality(0.3), MatchQuality::Weak);
+        assert_eq!(classify_match_quality(0.299_999), MatchQuality::None);
+        assert_eq!(classify_match_quality(f64::NAN), MatchQuality::None);
+
+        let approved = compute_hybrid_score(1.0, 1.0, RecallTrustTier::HumanApproved);
+        let verbatim = compute_hybrid_score(1.0, 1.0, RecallTrustTier::HumanVerbatim);
+        let policy = compute_hybrid_score(1.0, 1.0, RecallTrustTier::PolicyOverride);
+        let l1_human = compute_hybrid_score(1.0, 1.0, RecallTrustTier::HumanTranscript);
+        let proposed = compute_hybrid_score(1.0, 1.0, RecallTrustTier::Proposed);
+        let l1_other = compute_hybrid_score(1.0, 1.0, RecallTrustTier::OtherTranscript);
+
+        assert!((approved - 1.0).abs() < 1e-12);
+        assert!((verbatim - 0.95).abs() < 1e-12);
+        assert!((policy - 0.85).abs() < 1e-12);
+        assert!((l1_human - 0.80).abs() < 1e-12);
+        assert!((proposed - 0.70).abs() < 1e-12);
+        assert!((l1_other - 0.65).abs() < 1e-12);
+
+        // Verify 0.6 / 0.4 blend explicitly.
+        let blend = compute_hybrid_score(0.5, 1.0, RecallTrustTier::HumanApproved);
+        assert!((blend - 0.7).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cursor_round_trips_and_rejects_tampering_or_query_change() {
+        let queries = vec!["wal".to_string()];
+        let filter = RecallProjectFilter::Only(ProjectId::from_raw("p1"));
+        let h1 = recall_query_hash(&RecallQueryHashInput {
+            queries: &queries,
+            layer: RecallLayer::All,
+            projects: &filter,
+            after: Some(100),
+            before: Some(200),
+            as_of: None,
+            include_human_only_states: false,
+            exclude_session: None,
+        });
+        let h2 = recall_query_hash(&RecallQueryHashInput {
+            queries: &["wal2".to_string()],
+            layer: RecallLayer::All,
+            projects: &filter,
+            after: Some(100),
+            before: Some(200),
+            as_of: None,
+            include_human_only_states: false,
+            exclude_session: None,
+        });
+        assert_ne!(h1, h2);
+
+        let pos = RecallCursorPosition::Search {
+            score_bits: 0.85_f64.to_bits(),
+            time: 12345,
+            id: "m1".into(),
+            is_memory: true,
+        };
+        let encoded = encode_recall_cursor(&h1, &pos);
+        assert_eq!(decode_recall_cursor(&encoded, &h1, true), Ok(pos));
+        assert_eq!(
+            decode_recall_cursor(&encoded, &h2, true),
+            Err(RecallInvalidReason::CursorQueryMismatch)
+        );
+        assert_eq!(
+            decode_recall_cursor(&encoded, &h1, false),
+            Err(RecallInvalidReason::CursorQueryMismatch)
+        );
+        assert_eq!(
+            decode_recall_cursor("not-a-cursor", &h1, true),
+            Err(RecallInvalidReason::InvalidCursor)
+        );
+        assert_eq!(
+            decode_recall_cursor("rc1.!!!invalid!!!", &h1, true),
+            Err(RecallInvalidReason::InvalidCursor)
+        );
+    }
+
+    #[test]
+    fn snippet_centers_around_match_within_400_chars_with_exact_char_offsets() {
+        let mut full = "前缀说明文字 ".repeat(80); // ~560 chars
+        full.push_str("这里讨论了 SQLite 3.51.3 死锁检测方案");
+        full.push_str(&" 后缀说明文字".repeat(80));
+        let total = full.chars().count();
+
+        let q = build_fts_query("3.51.3 死锁检测").unwrap();
+        let snip = extract_snippet(&full, 0, total, &q.terms, MAX_SNIPPET_CHARS);
+
+        assert!(snip.text.chars().count() <= MAX_SNIPPET_CHARS);
+        assert!(snip.text.contains("3.51.3") || snip.text.contains("死锁"));
+        assert_eq!(
+            slice_by_char_span(&full, QuotedSpan::new(snip.char_start, snip.char_end)),
+            Some(snip.text.as_str())
+        );
+        assert_eq!(snip.char_end - snip.char_start, snip.text.chars().count());
+    }
+
+    #[test]
+    fn sharing_thresholds_and_required_terms_respect_spec() {
+        // Exact match requires >= 8 chars.
+        assert!(!event_shares_deleted_text("1234567", "1234567"));
+        assert!(event_shares_deleted_text("12345678", "12345678"));
+        // Partial match requires ASCII=1 / non-ASCII=2 weight >= 16.
+        assert!(!event_shares_deleted_text(
+            "continue",
+            "please continue now"
+        ));
+        assert!(event_shares_deleted_text(
+            "sixteen_char_str",
+            "prefix sixteen_char_str suffix"
+        ));
+        assert!(event_shares_deleted_text(
+            "八个中文字符恰好",
+            "前面八个中文字符恰好后面"
+        ));
+        assert!(!event_shares_deleted_text(
+            "七个中文字啊吧",
+            "前面七个中文字啊吧后面"
+        ));
+
+        let req_terms = extract_required_sharing_terms("prefix middle_tok 死锁检测 suffix");
+        assert!(
+            req_terms
+                .iter()
+                .any(|t| t.column == FtsColumn::Ident && t.term == "middle_tok")
+        );
+        assert!(
+            req_terms
+                .iter()
+                .any(|t| t.column == FtsColumn::Bi && t.term == "死锁")
+        );
+        assert!(!req_terms.iter().any(|t| t.term == "prefix"));
+        assert!(!req_terms.iter().any(|t| t.term == "suffix"));
+    }
+
+    #[test]
+    fn common_term_threshold_uses_max_of_2000_and_20_percent() {
+        assert_eq!(common_term_df_threshold(0), 2_000);
+        assert_eq!(common_term_df_threshold(5_000), 2_000);
+        assert_eq!(common_term_df_threshold(10_000), 2_000);
+        assert_eq!(common_term_df_threshold(10_001), 2_001);
+        assert_eq!(common_term_df_threshold(100_000), 20_000);
+    }
+}
