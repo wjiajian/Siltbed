@@ -114,7 +114,7 @@ impl BoundDaemon {
         let store_id = store.store_id()?;
         let store_epoch = store.store_epoch()?;
         let store_schema_version = store.schema_version()?;
-        let _index = IndexStore::open(&paths.index_db(), &store_id, store_epoch)?;
+        let (_index, _index_outcome) = IndexStore::open(&paths.index_db(), &store_id, store_epoch)?;
 
         set_file_mode_0600_if_exists(&paths.store_db())?;
         set_file_mode_0600_if_exists(&paths.index_db())?;

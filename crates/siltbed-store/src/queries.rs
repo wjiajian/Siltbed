@@ -1,0 +1,876 @@
+//! Index-backed read queries for human review queues, `bootstrap` candidate assembly
+//! (with same-transaction re-verification of `human_verbatim` evidence, M1-03), and
+//! version-aggregated `no_egress` checks (M1-14).
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use siltbed_core::bootstrap::BootstrapEntry;
+use siltbed_core::hash::evidence_stamp;
+use siltbed_core::ids::{EventId, MemoryId, ProjectId, ReviewId, VersionId};
+use siltbed_core::model::{
+    AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, QuotedSpan, Scope, SourceState,
+    Stance, TranscriptRole,
+};
+use siltbed_core::quote::{normalize_quote, slice_by_char_span};
+use siltbed_core::trust::PromotionDenialReason;
+
+use crate::memory::{
+    EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS, VersionSupersedeStatus, blob_to_hash32,
+    compute_version_supersede_status,
+};
+use crate::truth::TruthStore;
+use crate::types::{
+    BootstrapQuery, EffectiveVersionReviewInfo, EvidenceSummary, PendingArchiveProposal,
+    PendingReviewFilter, PendingReviewItem,
+};
+use crate::{StoreError, parse_json, parse_stored};
+
+/// RAII guard holding a consistent SQLite `DEFERRED` read snapshot on `&Connection`.
+struct ReadSnapshotGuard<'a>(&'a Connection);
+
+impl<'a> ReadSnapshotGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ReadSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
+}
+
+impl TruthStore {
+    /// Returns whether a memory must be treated as `no_egress` (§3.3, M1-14):
+    /// - `true` if ANY version's `origin_project_id` has `no_egress = 1`, OR
+    /// - `scope == Global` and ANY version has `origin_project_id IS NULL`.
+    ///
+    /// Returns `None` if the memory does not exist.
+    pub fn is_memory_no_egress(&self, memory_id: &MemoryId) -> Result<Option<bool>, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let scope_s: Option<String> = conn
+            .query_row(
+                "SELECT scope FROM memories WHERE id = ?1",
+                params![memory_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(scope_s) = scope_s else {
+            return Ok(None);
+        };
+        let scope = parse_stored::<Scope>(&scope_s, "memories.scope")?;
+
+        let restricted: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM memory_versions mv
+                 LEFT JOIN projects p ON p.id = mv.origin_project_id
+                 WHERE mv.memory_id = ?1
+                   AND (
+                       p.no_egress = 1
+                       OR (?2 = 'global' AND mv.origin_project_id IS NULL)
+                   )
+                 LIMIT 1",
+                params![memory_id.as_str(), scope.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        Ok(Some(restricted.is_some()))
+    }
+
+    /// Query all memories requiring human attention (index-backed, zero full-table scans):
+    /// - `head_state = 'proposed'`
+    /// - open `propose_archive` proposals
+    /// - unresolved pending supersedes (M1-18)
+    /// - `human_approved` effective versions with unreviewed `stale` evidence (S-04)
+    pub fn list_pending_reviews(
+        &self,
+        filter: &PendingReviewFilter,
+    ) -> Result<Vec<PendingReviewItem>, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let candidate_ids = collect_pending_review_memory_ids(conn)?;
+        let mut items = Vec::new();
+
+        for mid in candidate_ids {
+            if let Some(item) = load_review_item_if_pending(conn, &mid, filter)? {
+                items.push(item);
+            }
+        }
+
+        items.sort_by(|a, b| {
+            b.head_recorded_at
+                .cmp(&a.head_recorded_at)
+                .then_with(|| a.memory_id.cmp(&b.memory_id))
+        });
+        Ok(items)
+    }
+
+    /// Query candidate entries eligible for `siltbed_core::bootstrap::render_bootstrap`
+    /// inside a single read snapshot using `ix_memories_boot` (M1-03, M1-04, M1-24).
+    ///
+    /// For every `human_verbatim` entry, re-verifies in the same read transaction that
+    /// its evidence is `matched`, `evidence_stamp` matches the live L1 event, the event
+    /// is `role=user, author_kind=human`, and the span is valid & non-overlapping
+    /// `quoted_spans`. Any mismatch skips the entry completely (no `quote` fallback).
+    pub fn query_bootstrap_candidates(
+        &self,
+        query: &BootstrapQuery,
+        now_ms: i64,
+    ) -> Result<Vec<BootstrapEntry>, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let mut raw_rows = query_bootstrap_scope(conn, Scope::Global, "", now_ms)?;
+        if let Some(pid) = query.project_id.as_ref() {
+            raw_rows.extend(query_bootstrap_scope(
+                conn,
+                Scope::Project,
+                pid.as_str(),
+                now_ms,
+            )?);
+        }
+
+        let mut entries = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            if let Some(entry) = hydrate_bootstrap_entry(conn, raw)? {
+                entries.push(entry);
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.recorded_at
+                .cmp(&a.recorded_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(entries)
+    }
+}
+
+/// SQL used by `query_bootstrap_scope`; kept public to crate tests for `EXPLAIN QUERY PLAN` assertions.
+pub(crate) const BOOTSTRAP_SCOPE_SQL: &str = "
+SELECT
+    m.id, m.scope, m.project_id, m.lifecycle, m.head_state, m.effective_basis, m.pinned_at,
+    m.archived_at, m.superseded_by, v.expires_at,
+    v.id, v.stance, v.recorded_at, v.title, v.body,
+    v.valid_from, v.valid_to, v.provider, v.native_session_id, v.origin_project_id, v.git_branch
+FROM memories m
+JOIN memory_versions v
+  ON v.id = CASE
+      WHEN m.lifecycle = 'durable' THEN m.effective_version_id
+      ELSE COALESCE(m.effective_version_id, m.head_version_id)
+  END
+WHERE m.scope = ?1
+  AND ifnull(m.project_id, '') = ?2
+  AND (m.effective_version_id IS NOT NULL OR (m.lifecycle = 'handoff' AND m.head_state = 'proposed'))
+  AND m.archived_at IS NULL
+  AND m.superseded_by IS NULL
+  AND (v.expires_at IS NULL OR v.expires_at > ?3)
+  AND (v.valid_from IS NULL OR v.valid_from <= ?3)
+  AND (v.valid_to IS NULL OR v.valid_to > ?3)
+";
+
+fn query_bootstrap_scope(
+    conn: &Connection,
+    scope: Scope,
+    project_key: &str,
+    now_ms: i64,
+) -> Result<Vec<RawBootstrapRow>, StoreError> {
+    let mut stmt = conn.prepare(BOOTSTRAP_SCOPE_SQL)?;
+    let rows = stmt.query_map(params![scope.as_str(), project_key, now_ms], |r| {
+        Ok(RawBootstrapRow {
+            id: r.get(0)?,
+            scope: r.get(1)?,
+            project_id: r.get(2)?,
+            lifecycle: r.get(3)?,
+            head_state: r.get(4)?,
+            effective_basis: r.get(5)?,
+            pinned_at: r.get(6)?,
+            archived_at: r.get(7)?,
+            superseded_by: r.get(8)?,
+            expires_at: r.get(9)?,
+            version_id: r.get(10)?,
+            stance: r.get(11)?,
+            recorded_at: r.get(12)?,
+            title: r.get(13)?,
+            body: r.get(14)?,
+            valid_from: r.get(15)?,
+            valid_to: r.get(16)?,
+            provider: r.get(17)?,
+            native_session_id: r.get(18)?,
+            origin_project_id: r.get(19)?,
+            git_branch: r.get(20)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn collect_pending_review_memory_ids(conn: &Connection) -> Result<BTreeSet<String>, StoreError> {
+    let mut ids = BTreeSet::new();
+
+    // 1. Proposed heads (ix_memories_proposed).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memories
+             WHERE head_state = 'proposed' AND archived_at IS NULL AND superseded_by IS NULL",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(row?);
+        }
+    }
+
+    // 2. Memories with any archive proposal (ix_reviews_propose_archive).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT memory_id FROM memory_reviews WHERE action = 'propose_archive'",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(row?);
+        }
+    }
+
+    // 3. Unreviewed stale/non-matched evidence (ix_evidence_stale).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT mv.memory_id
+             FROM memory_evidence e
+             JOIN memory_versions mv ON mv.id = e.version_id
+             WHERE e.source_state IN ('stale', 'ambiguous', 'unmatched')
+               AND e.stale_reviewed_at IS NULL",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(row?);
+        }
+    }
+
+    // 4. Versions declaring supersedes (ix_mv_supersedes).
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT memory_id
+             FROM memory_versions
+             WHERE supersedes_memory_id IS NOT NULL",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(row?);
+        }
+    }
+
+    Ok(ids)
+}
+
+struct RawReviewRow {
+    memory_id: String,
+    scope: String,
+    project_id: Option<String>,
+    lifecycle: String,
+    topic_key: Option<String>,
+    head_version_id: String,
+    head_state: String,
+    head_category: String,
+    head_stance: String,
+    head_title: String,
+    head_body: String,
+    head_reason: String,
+    head_content_hash: Vec<u8>,
+    head_recorded_at: i64,
+    head_supersedes_memory_id: Option<String>,
+    head_provider: Option<String>,
+    head_native_session_id: Option<String>,
+    effective_version_id: Option<String>,
+    effective_basis: Option<String>,
+    pinned_at: Option<i64>,
+}
+
+struct RawBootstrapRow {
+    id: String,
+    scope: String,
+    project_id: Option<String>,
+    lifecycle: String,
+    head_state: String,
+    effective_basis: Option<String>,
+    pinned_at: Option<i64>,
+    archived_at: Option<i64>,
+    superseded_by: Option<String>,
+    expires_at: Option<i64>,
+    version_id: String,
+    stance: String,
+    recorded_at: i64,
+    title: String,
+    body: String,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    provider: Option<String>,
+    native_session_id: Option<String>,
+    origin_project_id: Option<String>,
+    git_branch: Option<String>,
+}
+
+fn load_raw_review_row(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Option<RawReviewRow>, StoreError> {
+    conn.query_row(
+        "SELECT
+            m.id, m.scope, m.project_id, m.lifecycle, m.topic_key,
+            m.head_version_id, m.head_state,
+            hv.category, hv.stance, hv.title, hv.body, hv.reason,
+            hv.content_hash, hv.recorded_at, hv.supersedes_memory_id,
+            hv.provider, hv.native_session_id,
+            m.effective_version_id, m.effective_basis, m.pinned_at
+         FROM memories m
+         JOIN memory_versions hv ON hv.id = m.head_version_id
+         WHERE m.id = ?1
+           AND m.archived_at IS NULL
+           AND m.superseded_by IS NULL",
+        params![memory_id],
+        |r| {
+            Ok(RawReviewRow {
+                memory_id: r.get(0)?,
+                scope: r.get(1)?,
+                project_id: r.get(2)?,
+                lifecycle: r.get(3)?,
+                topic_key: r.get(4)?,
+                head_version_id: r.get(5)?,
+                head_state: r.get(6)?,
+                head_category: r.get(7)?,
+                head_stance: r.get(8)?,
+                head_title: r.get(9)?,
+                head_body: r.get(10)?,
+                head_reason: r.get(11)?,
+                head_content_hash: r.get(12)?,
+                head_recorded_at: r.get(13)?,
+                head_supersedes_memory_id: r.get(14)?,
+                head_provider: r.get(15)?,
+                head_native_session_id: r.get(16)?,
+                effective_version_id: r.get(17)?,
+                effective_basis: r.get(18)?,
+                pinned_at: r.get(19)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn matches_review_filter(raw: &RawReviewRow, scope: Scope, filter: &PendingReviewFilter) -> bool {
+    if filter.scope.is_some_and(|s| s != scope) {
+        return false;
+    }
+    if filter
+        .project_id
+        .as_ref()
+        .is_some_and(|pid| raw.project_id.as_deref() != Some(pid.as_str()))
+    {
+        return false;
+    }
+    if filter
+        .provider
+        .as_deref()
+        .is_some_and(|p| raw.head_provider.as_deref() != Some(p))
+    {
+        return false;
+    }
+    if filter
+        .native_session_id
+        .as_deref()
+        .is_some_and(|s| raw.head_native_session_id.as_deref() != Some(s))
+    {
+        return false;
+    }
+    true
+}
+
+fn has_unreviewed_stale_evidence(
+    conn: &Connection,
+    effective_version_id: Option<&str>,
+    effective_basis: Option<EffectiveBasis>,
+) -> Result<bool, StoreError> {
+    let (Some(eff_vid), Some(EffectiveBasis::HumanApproved)) =
+        (effective_version_id, effective_basis)
+    else {
+        return Ok(false);
+    };
+    let stale: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM memory_evidence
+             WHERE version_id = ?1
+               AND source_state IN ('stale', 'ambiguous', 'unmatched')
+               AND stale_reviewed_at IS NULL
+             LIMIT 1",
+            params![eff_vid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stale.is_some())
+}
+
+fn load_review_item_if_pending(
+    conn: &Connection,
+    memory_id: &str,
+    filter: &PendingReviewFilter,
+) -> Result<Option<PendingReviewItem>, StoreError> {
+    let Some(raw) = load_raw_review_row(conn, memory_id)? else {
+        return Ok(None);
+    };
+
+    let scope = parse_stored::<Scope>(&raw.scope, "memories.scope")?;
+    if !matches_review_filter(&raw, scope, filter) {
+        return Ok(None);
+    }
+
+    let lifecycle = parse_stored::<Lifecycle>(&raw.lifecycle, "memories.lifecycle")?;
+    let head_state = parse_stored::<HeadState>(&raw.head_state, "memories.head_state")?;
+    let head_category = parse_stored::<Category>(&raw.head_category, "memory_versions.category")?;
+    let head_stance = parse_stored::<Stance>(&raw.head_stance, "memory_versions.stance")?;
+    let effective_basis = raw
+        .effective_basis
+        .as_deref()
+        .map(|s| parse_stored::<EffectiveBasis>(s, "memories.effective_basis"))
+        .transpose()?;
+    let head_content_hash = blob_to_hash32(&raw.head_content_hash, "memory_versions.content_hash")?;
+
+    let needs_approval = head_state == HeadState::Proposed;
+    let pending_archive_proposal = load_open_archive_proposal(conn, &raw.memory_id)?;
+    // §3.3 / M1-40/M1-47: reuse the single unified supersede status function.
+    let pending_supersede = if head_state == HeadState::Proposed {
+        match compute_version_supersede_status(
+            conn,
+            &raw.memory_id,
+            &raw.head_version_id,
+            raw.head_supersedes_memory_id.as_deref(),
+        )? {
+            VersionSupersedeStatus::Pending(target) => Some(target.to_snapshot()),
+            VersionSupersedeStatus::None
+            | VersionSupersedeStatus::Applied
+            | VersionSupersedeStatus::Declined => None,
+        }
+    } else {
+        None
+    };
+    let effective_evidence_stale =
+        has_unreviewed_stale_evidence(conn, raw.effective_version_id.as_deref(), effective_basis)?;
+
+    if !needs_approval
+        && pending_archive_proposal.is_none()
+        && pending_supersede.is_none()
+        && !effective_evidence_stale
+    {
+        return Ok(None);
+    }
+
+    let head_evidence = load_version_evidence(conn, &raw.head_version_id)?;
+    // §3.3 / M1-43: attach effective version details so non-head effective versions
+    // can be inspected and re-approved via public APIs alone.
+    let effective_detail = match raw.effective_version_id.as_deref() {
+        Some(eff_vid) if eff_vid == raw.head_version_id => Some(EffectiveVersionReviewInfo {
+            version_id: VersionId::from_raw(eff_vid.to_string()),
+            title: raw.head_title.clone(),
+            body: raw.head_body.clone(),
+            content_hash: head_content_hash,
+            evidence: head_evidence.clone(),
+        }),
+        Some(eff_vid) => Some(load_effective_review_info(conn, eff_vid)?),
+        None => None,
+    };
+
+    Ok(Some(PendingReviewItem {
+        memory_id: MemoryId::from_raw(raw.memory_id),
+        scope,
+        project_id: raw.project_id.map(ProjectId::from_raw),
+        lifecycle,
+        topic_key: raw.topic_key,
+        head_version_id: VersionId::from_raw(raw.head_version_id),
+        head_state,
+        head_category,
+        head_stance,
+        head_title: raw.head_title,
+        head_body: raw.head_body,
+        head_reason: raw.head_reason,
+        head_content_hash,
+        head_recorded_at: raw.head_recorded_at,
+        head_supersedes_memory_id: raw.head_supersedes_memory_id.map(MemoryId::from_raw),
+        effective_version_id: raw.effective_version_id.map(VersionId::from_raw),
+        effective_basis,
+        effective_detail,
+        pinned_at: raw.pinned_at,
+        needs_approval,
+        pending_archive_proposal,
+        pending_supersede,
+        head_evidence,
+        effective_evidence_stale,
+    }))
+}
+
+fn load_effective_review_info(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<EffectiveVersionReviewInfo, StoreError> {
+    let (title, body, hash_blob): (String, String, Vec<u8>) = conn
+        .query_row(
+            "SELECT title, body, content_hash FROM memory_versions WHERE id = ?1",
+            params![version_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::CorruptData {
+            context: "memories.effective_version_id",
+        })?;
+    let content_hash = blob_to_hash32(&hash_blob, "memory_versions.content_hash")?;
+    let evidence = load_version_evidence(conn, version_id)?;
+    Ok(EffectiveVersionReviewInfo {
+        version_id: VersionId::from_raw(version_id.to_string()),
+        title,
+        body,
+        content_hash,
+        evidence,
+    })
+}
+
+fn hydrate_bootstrap_entry(
+    conn: &Connection,
+    raw: RawBootstrapRow,
+) -> Result<Option<BootstrapEntry>, StoreError> {
+    let scope = parse_stored::<Scope>(&raw.scope, "memories.scope")?;
+    let lifecycle = parse_stored::<Lifecycle>(&raw.lifecycle, "memories.lifecycle")?;
+    let head_state = parse_stored::<HeadState>(&raw.head_state, "memories.head_state")?;
+    let effective_basis = raw
+        .effective_basis
+        .as_deref()
+        .map(|s| parse_stored::<EffectiveBasis>(s, "memories.effective_basis"))
+        .transpose()?;
+    let stance = parse_stored::<Stance>(&raw.stance, "memory_versions.stance")?;
+
+    // M1-03 & M1-27 / §3.2 & §3.9: re-verify live event fingerprint, author, role, provider,
+    // session, project, time window, and non-pasted span in the same read snapshot; skip on any mismatch.
+    let verified_quote = if effective_basis == Some(EffectiveBasis::HumanVerbatim) {
+        match load_reverified_verbatim_excerpt(conn, scope, &raw)? {
+            Some(excerpt) => Some(excerpt),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    Ok(Some(BootstrapEntry {
+        id: raw.id,
+        lifecycle,
+        stance,
+        head_state,
+        effective_basis,
+        is_pinned: raw.pinned_at.is_some(),
+        archived_at: raw.archived_at,
+        superseded_by: raw.superseded_by,
+        expires_at: raw.expires_at,
+        valid_from: raw.valid_from,
+        valid_to: raw.valid_to,
+        recorded_at: raw.recorded_at,
+        title: raw.title,
+        body: raw.body,
+        verified_quote,
+        provider: raw.provider,
+        git_branch: raw.git_branch,
+    }))
+}
+
+fn load_open_archive_proposal(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Option<PendingArchiveProposal>, StoreError> {
+    // §3.3 / M1-50: order strictly by monotonic autoincrement `seq`, immune to clock rollback.
+    let row: Option<(String, String, String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT id, version_id, action, reason, recorded_at
+             FROM memory_reviews
+             WHERE memory_id = ?1
+               AND action IN ('propose_archive', 'dismiss_archive', 'archive', 'restore')
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![memory_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+
+    match row {
+        Some((id, version_id, action, reason, recorded_at)) if action == "propose_archive" => {
+            Ok(Some(PendingArchiveProposal {
+                review_id: ReviewId::from_raw(id),
+                version_id: VersionId::from_raw(version_id),
+                reason,
+                recorded_at,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+struct RawEvidenceSummaryRow {
+    ord: i64,
+    quote: Option<String>,
+    event_id: Option<String>,
+    source_state: String,
+    span_start: Option<i64>,
+    span_end: Option<i64>,
+    denial_reasons: Option<String>,
+    gate_version: Option<i64>,
+    checked_at: Option<i64>,
+}
+
+fn load_version_evidence(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Vec<EvidenceSummary>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT ord, quote, event_id, source_state, span_start, span_end,
+                denial_reasons, gate_version, checked_at
+         FROM memory_evidence
+         WHERE version_id = ?1
+         ORDER BY ord ASC",
+    )?;
+    let rows = stmt.query_map(params![version_id], |r| {
+        Ok(RawEvidenceSummaryRow {
+            ord: r.get(0)?,
+            quote: r.get(1)?,
+            event_id: r.get(2)?,
+            source_state: r.get(3)?,
+            span_start: r.get(4)?,
+            span_end: r.get(5)?,
+            denial_reasons: r.get(6)?,
+            gate_version: r.get(7)?,
+            checked_at: r.get(8)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row?;
+        let source_state =
+            parse_stored::<SourceState>(&raw.source_state, "memory_evidence.source_state")?;
+        let span = match (raw.span_start, raw.span_end) {
+            (Some(s), Some(e)) => {
+                let start = usize::try_from(s).map_err(|_| StoreError::CorruptData {
+                    context: "memory_evidence.span_start",
+                })?;
+                let end = usize::try_from(e).map_err(|_| StoreError::CorruptData {
+                    context: "memory_evidence.span_end",
+                })?;
+                Some(QuotedSpan::new(start, end))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::CorruptData {
+                    context: "memory_evidence.span_bounds",
+                });
+            }
+        };
+        let denial_reasons: Vec<PromotionDenialReason> = match raw.denial_reasons.as_deref() {
+            Some(json) => parse_json(json, "memory_evidence.denial_reasons")?,
+            None => Vec::new(),
+        };
+        let gate_version = raw
+            .gate_version
+            .map(|v| {
+                u32::try_from(v).map_err(|_| StoreError::CorruptData {
+                    context: "memory_evidence.gate_version",
+                })
+            })
+            .transpose()?;
+
+        out.push(EvidenceSummary {
+            ord: raw.ord,
+            quote: raw.quote,
+            event_id: raw.event_id.map(EventId::from_raw),
+            source_state,
+            span,
+            denial_reasons,
+            gate_version,
+            checked_at: raw.checked_at,
+        });
+    }
+    Ok(out)
+}
+
+struct LiveVerbatimEvidenceRow {
+    event_id: String,
+    stored_quote: Option<String>,
+    stored_stamp: Vec<u8>,
+    span_start: i64,
+    span_end: i64,
+    dedupe_key: String,
+    provider: String,
+    role: String,
+    author_kind: String,
+    event_text: String,
+    quoted_spans_json: String,
+    event_content_hash: Vec<u8>,
+    occurred_at: Option<i64>,
+}
+
+/// Re-verify live L1 event fingerprint, author, role, provider, session, project, time window,
+/// and non-pasted span for a `human_verbatim` memory inside the current read snapshot
+/// (§3.2, §3.9, M1-03, M1-27, M1-33). Returns `None` on ANY discrepancy (no `quote` fallback).
+fn load_reverified_verbatim_excerpt(
+    conn: &Connection,
+    scope: Scope,
+    ver: &RawBootstrapRow,
+) -> Result<Option<String>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT e.event_id, e.quote, e.evidence_stamp, e.span_start, e.span_end,
+                    ev.dedupe_key, ev.provider, ev.role, ev.author_kind, ev.text,
+                    ev.quoted_spans, ev.content_hash, ev.occurred_at
+             FROM memory_evidence e
+             JOIN events ev ON ev.id = e.event_id
+             WHERE e.version_id = ?1
+               AND e.source_state = 'matched'
+               AND e.evidence_stamp IS NOT NULL
+               AND e.span_start IS NOT NULL
+               AND e.span_end IS NOT NULL
+             ORDER BY e.ord ASC
+             LIMIT 1",
+            params![ver.version_id],
+            |r| {
+                Ok(LiveVerbatimEvidenceRow {
+                    event_id: r.get(0)?,
+                    stored_quote: r.get(1)?,
+                    stored_stamp: r.get(2)?,
+                    span_start: r.get(3)?,
+                    span_end: r.get(4)?,
+                    dedupe_key: r.get(5)?,
+                    provider: r.get(6)?,
+                    role: r.get(7)?,
+                    author_kind: r.get(8)?,
+                    event_text: r.get(9)?,
+                    quoted_spans_json: r.get(10)?,
+                    event_content_hash: r.get(11)?,
+                    occurred_at: r.get(12)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(raw) = row else {
+        return Ok(None);
+    };
+    if !live_verbatim_source_valid(conn, scope, ver, &raw)? {
+        return Ok(None);
+    }
+
+    let Ok(quoted_spans) = serde_json::from_str::<Vec<QuotedSpan>>(&raw.quoted_spans_json) else {
+        return Ok(None);
+    };
+    let live_stamp = evidence_stamp(
+        &raw.dedupe_key,
+        &raw.event_content_hash,
+        AuthorKind::Human,
+        &quoted_spans,
+    );
+    if live_stamp.as_slice() != raw.stored_stamp.as_slice() {
+        return Ok(None);
+    }
+
+    let (Ok(start), Ok(end)) = (
+        usize::try_from(raw.span_start),
+        usize::try_from(raw.span_end),
+    ) else {
+        return Ok(None);
+    };
+    let span = QuotedSpan::new(start, end);
+    if span.is_empty() || quoted_spans.iter().any(|qs| qs.overlaps(span)) {
+        return Ok(None);
+    }
+
+    let Some(slice) = slice_by_char_span(&raw.event_text, span) else {
+        return Ok(None);
+    };
+    let Some(stored_quote) = raw.stored_quote.as_deref() else {
+        return Ok(None);
+    };
+    if slice.trim().is_empty() || normalize_quote(slice) != normalize_quote(stored_quote) {
+        return Ok(None);
+    }
+
+    Ok(Some(slice.to_string()))
+}
+
+fn live_verbatim_source_valid(
+    conn: &Connection,
+    scope: Scope,
+    ver: &RawBootstrapRow,
+    ev: &LiveVerbatimEvidenceRow,
+) -> Result<bool, StoreError> {
+    let Ok(role) = TranscriptRole::from_str(&ev.role) else {
+        return Ok(false);
+    };
+    let Ok(author_kind) = AuthorKind::from_str(&ev.author_kind) else {
+        return Ok(false);
+    };
+    if role != TranscriptRole::User || author_kind != AuthorKind::Human {
+        return Ok(false);
+    }
+    let Some(occ) = ev.occurred_at else {
+        return Ok(false);
+    };
+    let lower = ver.recorded_at.saturating_sub(EVIDENCE_WINDOW_BEFORE_MS);
+    let upper = ver.recorded_at.saturating_add(EVIDENCE_WINDOW_AFTER_MS);
+    if occ < lower || occ > upper {
+        return Ok(false);
+    }
+    let Some(ver_provider) = ver.provider.as_deref() else {
+        return Ok(false);
+    };
+    if ev.provider != ver_provider {
+        return Ok(false);
+    }
+    let expected_project_id = match scope {
+        Scope::Project => {
+            let Some(pid) = ver.project_id.as_deref() else {
+                return Ok(false);
+            };
+            Some(pid)
+        }
+        Scope::Global => ver.origin_project_id.as_deref(),
+    };
+    if let Some(ver_session_id) = ver.native_session_id.as_deref() {
+        let sess_proj: Option<Option<String>> = conn
+            .query_row(
+                "SELECT s.project_id
+                 FROM session_events se
+                 JOIN sessions s ON s.id = se.session_id
+                 WHERE se.event_id = ?1
+                   AND s.provider = ?2
+                   AND s.native_session_id = ?3
+                 LIMIT 1",
+                params![ev.event_id, ver_provider, ver_session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(sess_proj.is_some_and(|p| p.as_deref() == expected_project_id))
+    } else {
+        let linked: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM session_events se
+                 JOIN sessions s ON s.id = se.session_id
+                 WHERE se.event_id = ?1
+                   AND s.provider = ?2
+                   AND s.project_id IS ?3
+                 LIMIT 1",
+                params![ev.event_id, ver_provider, expected_project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(linked.is_some())
+    }
+}

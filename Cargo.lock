@@ -1141,7 +1141,11 @@ dependencies = [
 name = "siltbed-store"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "aho-corasick",
+ "getrandom",
  "rusqlite",
+ "serde",
+ "serde_json",
  "siltbed-core",
  "tempfile",
  "thiserror",
