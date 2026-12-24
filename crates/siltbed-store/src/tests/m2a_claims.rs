@@ -236,7 +236,7 @@ fn evidence_stays_valid_while_a_message_is_read_anew() {
 type ClaimSide = (&'static str, usize, usize);
 type ClaimCase = (ClaimSide, ClaimSide, (i64, i64), ClaimSide);
 
-const CLAIM_TRANSITION_CASES: [ClaimCase; 34] = [
+const CLAIM_TRANSITION_CASES: [ClaimCase; 39] = [
     // T3 Code is heard of late: transcript spans union, T3 spans come from the T3 verdict.
     (("pending", 2, 0), ("t3", 0, 5), (1, 1), ("t3", 2, 5)),
     (("pending", 2, 0), ("t3", 3, 4), (1, 1), ("t3", 3, 4)),
@@ -251,6 +251,33 @@ const CLAIM_TRANSITION_CASES: [ClaimCase; 34] = [
     (("t3", 2, 5), ("t3", 1, 2), (1, 1), ("t3", 2, 2)),
     (("t3", 2, 5), ("t3 agent", 4, 0), (1, 1), ("t3 agent", 4, 0)),
     (("t3 agent", 1, 5), ("t3", 3, 2), (1, 1), ("t3", 3, 2)),
+    // `t3_unmatched` is a T3 verdict: it revokes prior T3 human + T3 spans (same or newer parser),
+    // is replaced by a later T3 human verdict, and is preserved when a later pass stays pending.
+    (
+        ("t3", 2, 5),
+        ("t3 unmatched", 1, 0),
+        (1, 1),
+        ("t3 unmatched", 2, 0),
+    ),
+    (
+        ("t3", 3, 4),
+        ("t3 unmatched", 1, 0),
+        (2, 1),
+        ("t3 unmatched", 1, 0),
+    ),
+    (("t3 unmatched", 2, 0), ("t3", 1, 4), (1, 1), ("t3", 2, 4)),
+    (
+        ("t3 unmatched", 2, 0),
+        ("pending", 4, 0),
+        (1, 1),
+        ("t3 unmatched", 4, 0),
+    ),
+    (
+        ("t3 unmatched", 3, 0),
+        ("pending", 1, 0),
+        (2, 1),
+        ("t3 unmatched", 1, 0),
+    ),
     // T3 unavailable on a later pass: same versions keep T3 author + T3 spans and union
     // transcript spans; newer parser (same author rules) keeps T3 author + T3 spans and takes
     // the newer parser's transcript spans; newer author rules replace everything.
@@ -381,6 +408,11 @@ fn a_session_changes_its_mind_only_for_a_reason() {
             ),
             "t3" => (AuthorKind::Human, OriginKind::Direct, "t3_user_web".into()),
             "t3 agent" => (AuthorKind::Agent, OriginKind::Delegated, "t3_agent".into()),
+            "t3 unmatched" => (
+                AuthorKind::Unknown,
+                OriginKind::Unknown,
+                "t3_unmatched".into(),
+            ),
             "in conflict" => (
                 AuthorKind::Unknown,
                 OriginKind::Unknown,
@@ -786,13 +818,13 @@ fn stored_claims(store: &TruthStore) -> BTreeMap<(String, String), Claim> {
 /// independently and need not contain one another (§3.8).
 fn random_claims(rng: &mut XorShift64, versions: (i64, i64)) -> Vec<(&'static str, Claim)> {
     let verdicts = [(); 2].map(|()| {
-        let is_human = rng.next_usize(2) == 0;
-        let t3_span = (rng.next_usize(4) == 0).then(|| {
+        let kind = rng.next_usize(4);
+        let t3_span = (kind != 3 && rng.next_usize(4) == 0).then(|| {
             let start = rng.next_usize(10);
             let len = 1 + rng.next_usize(8);
             QuotedSpan::new(start, start + len)
         });
-        (is_human, t3_span)
+        (kind, t3_span)
     });
     let mut claims: Vec<(&'static str, Claim)> = (0..=rng.next_usize(3))
         .zip(0..)
@@ -805,7 +837,8 @@ fn random_claims(rng: &mut XorShift64, versions: (i64, i64)) -> Vec<(&'static st
                 (AuthorKind::Unknown, OriginKind::Unknown, "sdk_unattributed"),
                 (AuthorKind::Harness, OriginKind::Unknown, "is_meta"),
                 (AuthorKind::Agent, OriginKind::Delegated, "t3_agent"),
-            ][rng.next_usize(5)];
+                (AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched"),
+            ][rng.next_usize(6)];
             let quoted = if rng.next_usize(4) == 0 {
                 let start_at = rng.next_usize(10);
                 let len = 1 + rng.next_usize(8);
@@ -828,11 +861,15 @@ fn random_claims(rng: &mut XorShift64, versions: (i64, i64)) -> Vec<(&'static st
         })
         .collect();
     for (key, claim) in claims.iter_mut().filter(|(_, claim)| claim.is_from_t3()) {
-        let (is_human, t3_span) = verdicts[usize::from(*key == "k1")];
-        claim.author = if is_human {
-            (AuthorKind::Human, OriginKind::Direct, "t3_user_web".into())
-        } else {
-            (AuthorKind::Agent, OriginKind::Delegated, "t3_agent".into())
+        let (verdict_kind, t3_span) = verdicts[usize::from(*key == "k1")];
+        claim.author = match verdict_kind {
+            0 | 1 => (AuthorKind::Human, OriginKind::Direct, "t3_user_web".into()),
+            2 => (AuthorKind::Agent, OriginKind::Delegated, "t3_agent".into()),
+            _ => (
+                AuthorKind::Unknown,
+                OriginKind::Unknown,
+                "t3_unmatched".into(),
+            ),
         };
         claim.t3_quoted = t3_span.into_iter().collect();
     }

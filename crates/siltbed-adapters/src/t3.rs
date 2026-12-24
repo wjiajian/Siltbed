@@ -16,6 +16,7 @@ use crate::text::strip_memory_blocks;
 const MAX_TIME_DIFF_MS: i64 = 120_000;
 const MAX_WINDOW: usize = 200;
 const AMBIGUOUS: Author = Author::new(AuthorKind::Unknown, OriginKind::Unknown, "t3_ambiguous");
+const UNMATCHED: Author = Author::new(AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched");
 /// The transcript names two T3 records for one message. No later look at T3 Code settles that.
 pub(crate) const CLIENT_ID_CONFLICT: Author = Author::new(
     AuthorKind::Unknown,
@@ -93,9 +94,8 @@ pub fn attribute(events: &mut [NormalizedEvent], messages: &[T3Message]) {
         timeless: &timeless,
     };
     for (pi, p) in prompts.iter().enumerate() {
-        if let Some(v) = p.verdict.or_else(|| matcher.decide(pi)) {
-            apply_verdict(events, p, &records, v);
-        }
+        let v = p.verdict.unwrap_or_else(|| matcher.decide(pi));
+        apply_verdict(events, p, &records, v);
     }
 }
 
@@ -135,6 +135,7 @@ impl<'m> Record<'m> {
 
 #[derive(Clone, Copy)]
 enum Verdict {
+    Unmatched,
     Ambiguous,
     Exact(Author),
     Contained(Author, usize),
@@ -168,19 +169,21 @@ fn win_slice<T>(items: &[T], at: i64, ts: impl Fn(&T) -> i64) -> (usize, &[T]) {
 }
 
 impl Matcher<'_, '_> {
-    fn decide(&self, pi: usize) -> Option<Verdict> {
+    fn decide(&self, pi: usize) -> Verdict {
         let has_undated = self
             .records
             .first()
             .is_some_and(|record| record.message.created_at.is_none());
         if has_undated {
-            return Some(Verdict::Ambiguous);
+            return Verdict::Ambiguous;
         }
         let p = &self.prompts[pi];
-        let at = p.at.filter(|_| !p.incomplete && !p.text.is_empty())?;
+        let Some(at) = p.at.filter(|_| !p.incomplete && !p.text.is_empty()) else {
+            return Verdict::Unmatched;
+        };
         let (lo, slice) = win_slice(self.records, at, Record::at);
         if slice.len() > MAX_WINDOW {
-            return Some(Verdict::Ambiguous);
+            return Verdict::Ambiguous;
         }
         let author = |i: usize| author_of(self.records[i].message);
         let key = |i: usize| {
@@ -194,11 +197,11 @@ impl Matcher<'_, '_> {
         let (mut exact, mut hit) = (None, None);
         for (i, record) in (lo..).zip(slice) {
             let Some(rt) = record.text.as_deref() else {
-                return Some(Verdict::Ambiguous);
+                return Verdict::Ambiguous;
             };
             if rt == p.text {
                 if exact.is_some_and(|best| author(best) != author(i)) {
-                    return Some(Verdict::Ambiguous);
+                    return Verdict::Ambiguous;
                 }
                 if exact.is_none_or(|best| key(i) < key(best)) {
                     exact = Some(i);
@@ -213,17 +216,20 @@ impl Matcher<'_, '_> {
         }
         if let Some(ri) = exact {
             let ok = self.recognizes(ri, &p.text, pi, true);
-            return Some(if ok {
+            return if ok {
                 Verdict::Exact(author(ri))
             } else {
                 Verdict::Ambiguous
-            });
+            };
         }
-        match hit? {
-            Some((ri, rt)) if appears_once(&p.text, rt) && self.recognizes(ri, rt, pi, false) => {
-                Some(Verdict::Contained(author(ri), ri))
+        match hit {
+            None => Verdict::Unmatched,
+            Some(Some((ri, rt)))
+                if appears_once(&p.text, rt) && self.recognizes(ri, rt, pi, false) =>
+            {
+                Verdict::Contained(author(ri), ri)
             }
-            _ => Some(Verdict::Ambiguous),
+            Some(_) => Verdict::Ambiguous,
         }
     }
 
@@ -325,6 +331,7 @@ fn apply_verdict(events: &mut [NormalizedEvent], p: &Prompt, records: &[Record<'
     }
     let mut t3_spans = Vec::new();
     let author = match v {
+        Verdict::Unmatched => UNMATCHED,
         Verdict::Exact(a) => a,
         Verdict::Ambiguous => AMBIGUOUS,
         Verdict::Contained(a, ri) => {
@@ -502,6 +509,15 @@ mod tests {
     /// Literal translation of §3.12 without indexing or window-pointer optimizations.
     #[allow(clippy::too_many_lines)]
     fn reference_attribute(events: &mut [NormalizedEvent], messages: &[T3Message]) {
+        const REF_UNMATCHED: Author =
+            Author::new(AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched");
+        #[derive(Clone, Copy)]
+        enum RefVerdict {
+            Unmatched,
+            Ambiguous,
+            Exact(Author),
+            Contained(Author, usize),
+        }
         fn ev_cid(e: &NormalizedEvent) -> Option<&str> {
             let s = cid(e);
             (!s.is_empty()).then_some(s)
@@ -595,10 +611,10 @@ mod tests {
         let mut rec_named = vec![false; recs.len()];
         let mut direct_done = vec![false; prompts.len()];
         let mut matched_by_name = vec![false; prompts.len()];
-        let mut results: Vec<Option<Verdict>> = vec![None; prompts.len()];
+        let mut results: Vec<RefVerdict> = vec![RefVerdict::Unmatched; prompts.len()];
         for (pi, p) in prompts.iter().enumerate() {
             if p.conflict {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
             }
             let Some(cid) = p.cid.as_deref() else {
                 continue;
@@ -617,12 +633,12 @@ mod tests {
                 for ri in hits {
                     rec_named[ri] = true;
                 }
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
                 continue;
             }
             let ri = hits[0];
             if rec_named[ri] {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
                 continue;
             }
             rec_named[ri] = true;
@@ -630,20 +646,20 @@ mod tests {
                 continue;
             }
             let Some(rt) = rec_norm[ri].as_deref().filter(|s| !s.is_empty()) else {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
                 continue;
             };
             let pt = p.text.as_str();
             if pt.is_empty() {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
             } else if pt == rt || rt.contains(pt) {
                 matched_by_name[pi] = true;
-                results[pi] = Some(Verdict::Exact(author_of(recs[ri])));
+                results[pi] = RefVerdict::Exact(author_of(recs[ri]));
             } else if pt.contains(rt) && appears_once(pt, rt) {
                 matched_by_name[pi] = true;
-                results[pi] = Some(Verdict::Contained(author_of(recs[ri]), ri));
+                results[pi] = RefVerdict::Contained(author_of(recs[ri]), ri);
             } else {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
             }
         }
 
@@ -709,20 +725,22 @@ mod tests {
                 continue;
             }
             if has_undated {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
                 continue;
             }
             if p.incomplete || p.text.is_empty() {
+                results[pi] = RefVerdict::Unmatched;
                 continue;
             }
             let Some(at) = p.at else {
+                results[pi] = RefVerdict::Unmatched;
                 continue;
             };
             let nearby: Vec<usize> = (0..recs.len())
                 .filter(|&ri| in_win(recs[ri].created_at.unwrap(), at))
                 .collect();
             if nearby.len() > MAX_WINDOW || nearby.iter().any(|&ri| rec_norm[ri].is_none()) {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
                 continue;
             }
             let exact: Vec<usize> = nearby
@@ -733,7 +751,7 @@ mod tests {
             if !exact.is_empty() {
                 let first_a = author_of(recs[exact[0]]);
                 if !exact.iter().all(|&ri| author_of(recs[ri]) == first_a) {
-                    results[pi] = Some(Verdict::Ambiguous);
+                    results[pi] = RefVerdict::Ambiguous;
                     continue;
                 }
                 let best = *exact
@@ -746,11 +764,11 @@ mod tests {
                         )
                     })
                     .unwrap();
-                results[pi] = Some(if rec_recognizes(best, pi, true) {
-                    Verdict::Exact(first_a)
+                results[pi] = if rec_recognizes(best, pi, true) {
+                    RefVerdict::Exact(first_a)
                 } else {
-                    Verdict::Ambiguous
-                });
+                    RefVerdict::Ambiguous
+                };
                 continue;
             }
             let contained: Vec<usize> = nearby
@@ -763,32 +781,29 @@ mod tests {
                 })
                 .collect();
             if contained.is_empty() {
+                results[pi] = RefVerdict::Unmatched;
                 continue;
             }
             if contained.len() > 1 {
-                results[pi] = Some(Verdict::Ambiguous);
+                results[pi] = RefVerdict::Ambiguous;
                 continue;
             }
             let ri = contained[0];
             let rt = rec_norm[ri].as_deref().unwrap();
-            results[pi] = Some(
-                if appears_once(&p.text, rt) && rec_recognizes(ri, pi, false) {
-                    Verdict::Contained(author_of(recs[ri]), ri)
-                } else {
-                    Verdict::Ambiguous
-                },
-            );
+            results[pi] = if appears_once(&p.text, rt) && rec_recognizes(ri, pi, false) {
+                RefVerdict::Contained(author_of(recs[ri]), ri)
+            } else {
+                RefVerdict::Ambiguous
+            };
         }
 
-        for (p, res) in prompts.iter().zip(results) {
-            let Some(v) = res else {
-                continue;
-            };
+        for (p, v) in prompts.iter().zip(results) {
             let mut t3_spans = Vec::new();
             let author = match v {
-                Verdict::Exact(a) => a,
-                Verdict::Ambiguous => AMBIGUOUS,
-                Verdict::Contained(a, ri) => {
+                RefVerdict::Unmatched => REF_UNMATCHED,
+                RefVerdict::Exact(a) => a,
+                RefVerdict::Ambiguous => AMBIGUOUS,
+                RefVerdict::Contained(a, ri) => {
                     let ev = &events[p.indices[0]];
                     let rt = rec_norm[ri].as_deref().unwrap();
                     if let Some(w) = find_solid(&ev.text, rt) {
@@ -814,16 +829,41 @@ mod tests {
     }
 
     fn attribute_and_verify_ref(events: &mut [NormalizedEvent], messages: &[T3Message]) {
+        let before = events.to_vec();
         let mut expected = events.to_vec();
         reference_attribute(&mut expected, messages);
         attribute(events, messages);
         assert_eq!(events, expected.as_slice(), "diverged from reference spec");
-        for ev in events.iter() {
+
+        let mut max_ver: HashMap<&str, i64> = HashMap::new();
+        for ev in events.iter().filter(|e| e.role == TranscriptRole::User) {
+            max_ver
+                .entry(ev.dedupe_key.as_str())
+                .and_modify(|v| *v = (*v).max(ev.parser_version))
+                .or_insert(ev.parser_version);
+        }
+        for (orig, ev) in before.iter().zip(events.iter()) {
             assert!(
                 ev.vendor_meta.get("t3_message_id").is_none(),
                 "unexpected t3_message_id in vendor_meta for {}",
                 ev.dedupe_key
             );
+            if ev.role == TranscriptRole::User {
+                let top = max_ver[ev.dedupe_key.as_str()];
+                if ev.parser_version < top {
+                    assert_eq!(
+                        ev, orig,
+                        "lower parser_version copy must remain untouched for {}",
+                        ev.dedupe_key
+                    );
+                } else {
+                    assert!(
+                        !is_open(ev),
+                        "highest parser_version user event remained pending for {}",
+                        ev.dedupe_key
+                    );
+                }
+            }
         }
     }
 
@@ -1140,11 +1180,11 @@ mod tests {
             ("run tests, run tests", "run tests", "t3_ambiguous", vec![]),
             ("aaa", "aa", "t3_ambiguous", vec![]),
             // Other words.
-            ("run tests", "run test s.", "sdk_unattributed", vec![]),
-            ("run tests", "Run tests", "sdk_unattributed", vec![]),
-            ("run", "run tests", "sdk_unattributed", vec![]),
-            ("run tests", MEMORY, "sdk_unattributed", vec![]),
-            ("run tests", " \n", "sdk_unattributed", vec![]),
+            ("run tests", "run test s.", "t3_unmatched", vec![]),
+            ("run tests", "Run tests", "t3_unmatched", vec![]),
+            ("run", "run tests", "t3_unmatched", vec![]),
+            ("run tests", MEMORY, "t3_unmatched", vec![]),
+            ("run tests", " \n", "t3_unmatched", vec![]),
         ] {
             let mut events = [user_event("k", prompt, Some(1_000))];
             attribute_and_verify_ref(
@@ -1395,7 +1435,7 @@ mod tests {
             if want_human {
                 assert_eq!(events[i].author_kind, AuthorKind::Human, "idx {i}");
             } else {
-                assert_eq!(events[i].author_basis, "sdk_unattributed", "idx {i}");
+                assert_eq!(events[i].author_basis, "t3_unmatched", "idx {i}");
             }
         }
     }
@@ -1483,7 +1523,7 @@ mod tests {
             let mut events = [candidate, timeless];
             attribute_and_verify_ref(&mut events, &msgs);
             assert_eq!(events[0].author_basis, "t3_ambiguous");
-            assert_eq!(events[1].author_basis, "sdk_unattributed");
+            assert_eq!(events[1].author_basis, "t3_unmatched");
         }
 
         // Incomplete prompt (both `truncated` and `text_truncated`) blocks inside +/-120 s only.
@@ -1498,10 +1538,7 @@ mod tests {
                 } else {
                     assert_eq!(events[0].author_kind, AuthorKind::Human, "{flag} {offset}");
                 }
-                assert_eq!(
-                    events[1].author_basis, "sdk_unattributed",
-                    "{flag} {offset}"
-                );
+                assert_eq!(events[1].author_basis, "t3_unmatched", "{flag} {offset}");
             }
         }
 
@@ -1680,14 +1717,10 @@ mod tests {
         }
         let mut cut_only = [cut.clone(), cut];
         attribute_and_verify_ref(&mut cut_only, &m1);
-        assert!(
-            cut_only
-                .iter()
-                .all(|e| e.author_basis == "sdk_unattributed")
-        );
+        assert!(cut_only.iter().all(|e| e.author_basis == "t3_unmatched"));
 
         // 3. Different parser_version: only highest version is judged; lower version is untouched
-        // even when its text/time/client_id differs.
+        // even when its text/time/client_id differs or when the highest version is unmatched.
         let mut low = user_event("ver", "stale text", Some(5_000));
         low.parser_version = 1;
         low.vendor_meta = json!({"client_id": "m1"});
@@ -1698,6 +1731,90 @@ mod tests {
         attribute_and_verify_ref(&mut mixed, &m1);
         assert_eq!(mixed[0], low_before);
         assert_eq!(mixed[1].author_kind, AuthorKind::Human);
+    }
+
+    #[test]
+    fn unmatched_clears_t3_spans_handles_empty_records_and_spares_lower_versions() {
+        let mut pending_sdk = user_event("k_sdk", "hello world", Some(10_000));
+        pending_sdk.quoted_spans = vec![QuotedSpan::new(0, 2)];
+        pending_sdk.t3_quoted_spans = vec![QuotedSpan::new(2, 5)];
+
+        let mut pending_t3 = user_event("k_t3", "another prompt", Some(10_000));
+        pending_t3.author_basis = "t3_unattributed".into();
+        pending_t3.t3_quoted_spans = vec![QuotedSpan::new(0, 4)];
+
+        let mut low_pending = user_event("k_ver", "hello", Some(10_000));
+        low_pending.parser_version = 1;
+        let mut high_unmatched = user_event("k_ver", "no match here", Some(10_000));
+        high_unmatched.parser_version = 2;
+        high_unmatched.t3_quoted_spans = vec![QuotedSpan::new(0, 2)];
+
+        let mut low_under_human = user_event("k_human_ver", "hello", Some(10_000));
+        low_under_human.parser_version = 1;
+        let mut high_origin_human = user_event("k_human_ver", "hello", Some(10_000));
+        high_origin_human.parser_version = 2;
+        high_origin_human.author_kind = AuthorKind::Human;
+        high_origin_human.origin_kind = OriginKind::Direct;
+        high_origin_human.author_basis = "origin_human".into();
+
+        let conflict_a = user_event("k_conflict", "first", Some(10_000));
+        let conflict_b = user_event("k_conflict", "second", Some(10_000));
+
+        let template = vec![
+            pending_sdk,
+            pending_t3,
+            low_pending.clone(),
+            high_unmatched,
+            low_under_human.clone(),
+            high_origin_human.clone(),
+            conflict_a,
+            conflict_b,
+        ];
+        let unrelated = [t3_msg(
+            "m_other",
+            "agent",
+            "server",
+            false,
+            "unrelated",
+            10_000,
+        )];
+
+        for (label, records) in [("empty", &[][..]), ("unrelated", &unrelated[..])] {
+            let mut events = template.clone();
+            attribute_and_verify_ref(&mut events, records);
+
+            for idx in [0, 1, 3] {
+                assert_eq!(
+                    (
+                        events[idx].author_kind,
+                        events[idx].origin_kind,
+                        events[idx].author_basis.as_str(),
+                    ),
+                    (AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched"),
+                    "{label} idx={idx}"
+                );
+                assert!(
+                    events[idx].t3_quoted_spans.is_empty(),
+                    "{label} idx={idx} must clear stale t3_quoted_spans"
+                );
+            }
+            assert_eq!(
+                events[0].quoted_spans,
+                vec![QuotedSpan::new(0, 2)],
+                "{label}"
+            );
+            assert_eq!(events[2], low_pending, "{label}: lower version untouched");
+            assert_eq!(
+                events[4], low_under_human,
+                "{label}: lower under human untouched"
+            );
+            assert_eq!(
+                events[5], high_origin_human,
+                "{label}: origin_human untouched"
+            );
+            assert_eq!(events[6].author_basis, "t3_ambiguous", "{label}");
+            assert_eq!(events[7].author_basis, "t3_ambiguous", "{label}");
+        }
     }
 
     #[test]
@@ -1851,39 +1968,100 @@ mod tests {
         msgs
     }
 
-    fn gen_duplicate_event(rng: &mut Rng, events: &[NormalizedEvent]) -> NormalizedEvent {
+    fn gen_duplicate_event(
+        rng: &mut Rng,
+        events: &[NormalizedEvent],
+        msgs: &[T3Message],
+        vocab: &[&str],
+        base_ts: i64,
+        span_ms: usize,
+    ) -> NormalizedEvent {
         let mut dup = events[rng.range(events.len())].clone();
-        if dup.text.chars().count() >= 2 && rng.range(2) == 0 {
-            dup.quoted_spans = vec![QuotedSpan::new(0, 1)];
+
+        // Each axis varies independently rather than in mutually exclusive branches.
+        match rng.range(5) {
+            0 | 1 => dup.parser_version += 1,
+            2 if dup.parser_version > 1 => dup.parser_version -= 1,
+            _ => {}
         }
-        match rng.range(14) {
-            0 => dup.vendor_meta = json!({"client_id": "alt_cid"}),
-            1 | 2 => {
-                let flag = dup.vendor_meta["truncated"] == true;
-                dup.vendor_meta["truncated"] = (!flag).into();
-            }
-            3 | 4 => dup.text = format!("{} too", dup.text),
-            5 => dup.occurred_at = dup.occurred_at.map(|at| at + 1),
-            6 => dup.author_basis = "is_meta".into(),
-            7 => {
-                dup.author_basis = "client_id_conflict".into();
-                dup.vendor_meta = json!({});
-            }
-            8 => {
-                dup.author_kind = AuthorKind::Human;
-                dup.author_basis = "origin_human".into();
-            }
-            9 | 10 => {
-                // A newer parser reads at least as much as an older one.
-                dup.parser_version += 1;
-                for flag in ["truncated", "text_truncated"] {
-                    dup.vendor_meta.as_object_mut().unwrap().remove(flag);
+
+        if let Some(meta) = dup.vendor_meta.as_object_mut() {
+            match rng.range(5) {
+                0 => {
+                    meta.remove("client_id");
                 }
-                if rng.range(2) == 0 {
-                    dup.text = format!("{} too", dup.text);
+                1 if !msgs.is_empty() => {
+                    let pick = &msgs[rng.range(msgs.len())];
+                    meta.insert("client_id".into(), pick.message_id.clone().into());
                 }
+                2 => {
+                    meta.insert("client_id".into(), "alt_cid".into());
+                }
+                _ => {}
+            }
+            for flag in ["truncated", "text_truncated"] {
+                match rng.range(5) {
+                    0 => {
+                        meta.insert(flag.into(), true.into());
+                    }
+                    1 => {
+                        meta.remove(flag);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        match rng.range(5) {
+            0 => dup.text = format!("{} too", dup.text),
+            1 => dup.text = vocab[rng.range(vocab.len())].to_string(),
+            _ => {}
+        }
+
+        match rng.range(5) {
+            0 => dup.occurred_at = dup.occurred_at.map(|at| at + 1),
+            1 => dup.occurred_at = None,
+            2 => {
+                dup.occurred_at = Some(base_ts + i64::try_from(rng.range(span_ms)).unwrap());
             }
             _ => {}
+        }
+
+        match rng.range(10) {
+            0 => {
+                dup.author_kind = AuthorKind::Unknown;
+                dup.origin_kind = OriginKind::Unknown;
+                dup.author_basis = if rng.range(2) == 0 {
+                    "sdk_unattributed".into()
+                } else {
+                    "t3_unattributed".into()
+                };
+            }
+            1 => {
+                dup.author_kind = AuthorKind::Harness;
+                dup.origin_kind = OriginKind::Unknown;
+                dup.author_basis = "is_meta".into();
+            }
+            2 => {
+                dup.author_kind = AuthorKind::Unknown;
+                dup.origin_kind = OriginKind::Unknown;
+                dup.author_basis = "client_id_conflict".into();
+                if let Some(meta) = dup.vendor_meta.as_object_mut() {
+                    meta.remove("client_id");
+                }
+            }
+            3 => {
+                dup.author_kind = AuthorKind::Human;
+                dup.origin_kind = OriginKind::Direct;
+                dup.author_basis = "origin_human".into();
+            }
+            _ => {}
+        }
+
+        let char_len = dup.text.chars().count();
+        dup.quoted_spans.retain(|s| s.char_end <= char_len);
+        if char_len >= 2 && rng.range(2) == 0 {
+            dup.quoted_spans = vec![QuotedSpan::new(0, 1)];
         }
         dup
     }
@@ -1903,15 +2081,17 @@ mod tests {
         let msgs = gen_random_msgs(rng, seed, vocab, base_ts, span_ms);
 
         // Generate events from 1-2 sources (concatenated in locator order), with occasional
-        // duplicate `dedupe_key`s that say the same or something else, under the same versions or
-        // newer ones.
+        // duplicate `dedupe_key`s that independently vary versions, `client_id`, truncation,
+        // text, time, and author basis.
         let sources = 1 + rng.range(2);
         let mut events: Vec<NormalizedEvent> = Vec::new();
         for s in 0..sources {
             let count = 1 + rng.range(5);
             for e in 0..count {
                 if s == 1 && !events.is_empty() && rng.range(3) == 0 {
-                    events.push(gen_duplicate_event(rng, &events));
+                    events.push(gen_duplicate_event(
+                        rng, &events, &msgs, vocab, base_ts, span_ms,
+                    ));
                     continue;
                 }
                 let text = match rng.range(5) {
@@ -1970,107 +2150,210 @@ mod tests {
         present.map(|(item, _)| item.clone()).collect()
     }
 
-    #[test]
-    fn randomized_3200_seeds_gradual_sim_store_equals_one_shot_and_one_to_one() {
-        let mut rng = Rng(0x5117_BED0_7304_2026);
-        let (mut human, mut ambig, mut down, mut up, mut dup_keys, mut mem_recs) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut in_conflict = 0;
+    #[derive(Clone, Copy)]
+    enum ArrivalAction {
+        EventArrive(usize),
+        MsgArrive(usize),
+        ThreadDetach(usize),
+        ThreadReattach(usize),
+    }
 
-        for seed in 0..3_200 {
-            let (msgs, base_events) = gen_random_case(&mut rng, seed);
-            if msgs.iter().any(|m| {
-                m.text
-                    .as_deref()
-                    .is_some_and(|t| t.contains("<siltbed_memory>"))
-            }) {
-                mem_recs += 1;
-            }
-            let unique_keys: HashSet<&str> =
-                base_events.iter().map(|e| e.dedupe_key.as_str()).collect();
-            if unique_keys.len() < base_events.len() {
-                dup_keys += 1;
-            }
+    fn count_version_and_cid_changes(events: &[NormalizedEvent]) -> usize {
+        let mut by_key: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
+        for ev in events {
+            by_key
+                .entry(ev.dedupe_key.as_str())
+                .or_default()
+                .push((ev.parser_version, cid(ev)));
+        }
+        by_key
+            .values()
+            .filter(|copies| {
+                copies.iter().enumerate().any(|(i, &(v1, c1))| {
+                    copies[i + 1..].iter().any(|&(v2, c2)| v1 != v2 && c1 != c2)
+                })
+            })
+            .count()
+    }
 
-            // Feed events and records in random arrival order, recomputing on all arrived data
-            // at every step and merging into `sim_store` per §3.8.
-            let mut arrivals: Vec<(bool, usize)> = (0..base_events.len())
-                .map(|i| (false, i))
-                .chain((0..msgs.len()).map(|i| (true, i)))
-                .collect();
-            rng.shuffle(&mut arrivals);
+    #[derive(Default)]
+    struct RandomStats {
+        human: usize,
+        ambig: usize,
+        down: usize,
+        up: usize,
+        dup_keys: usize,
+        mem_recs: usize,
+        in_conflict: usize,
+        human_to_unmatched: usize,
+        revoked_by_detach: usize,
+        version_and_cid_changed: usize,
+    }
 
-            // The same events arrive in the same order, but T3 Code is asked only in the end.
-            let mut one_shot_store = SimStore::default();
-            for &(is_msg, idx) in &arrivals {
-                if !is_msg {
-                    one_shot_store.merge_batch(&base_events[idx..=idx]);
-                }
-            }
-            let mut one_shot_ev = base_events.clone();
-            attribute_and_verify_ref(&mut one_shot_ev, &msgs);
-            one_shot_store.merge_batch(&one_shot_ev);
-            assert_store_one_to_one_human(&one_shot_store, &base_events, &msgs);
+    fn build_arrival_actions(
+        rng: &mut Rng,
+        seed: usize,
+        event_count: usize,
+        msg_count: usize,
+        thread_count: usize,
+    ) -> Vec<ArrivalAction> {
+        let mut actions: Vec<ArrivalAction> = (0..event_count)
+            .map(ArrivalAction::EventArrive)
+            .chain((0..msg_count).map(ArrivalAction::MsgArrive))
+            .collect();
+        rng.shuffle(&mut actions);
 
-            let mut ev_present = vec![false; base_events.len()];
-            let mut msg_present = vec![false; msgs.len()];
-            let mut sim_store = SimStore::default();
-            let mut step = 0usize;
-            while step < arrivals.len() {
-                let take = 1 + rng.range((arrivals.len() - step).min(3));
-                for &(is_msg, idx) in &arrivals[step..step + take] {
-                    if is_msg {
-                        msg_present[idx] = true;
-                    } else {
-                        ev_present[idx] = true;
-                        sim_store.merge_batch(&base_events[idx..=idx]);
-                    }
-                }
-                step += take;
-
-                let cur_raw = only(&base_events, &ev_present);
-                let cur_msgs = only(&msgs, &msg_present);
-                let mut cur_ev = cur_raw.clone();
-                attribute_and_verify_ref(&mut cur_ev, &cur_msgs);
-                let before = sim_store.clone();
-                sim_store.merge_batch(&cur_ev);
-                assert_store_one_to_one_human(&sim_store, &cur_raw, &cur_msgs);
-
-                for (key, Claim { author: old, .. }) in &before.0 {
-                    let is_human = sim_store.author(key).kind == AuthorKind::Human;
-                    if old.kind == AuthorKind::Human && !is_human {
-                        down += 1;
-                    }
-                    if old.basis == "t3_ambiguous" && is_human {
-                        up += 1;
-                    }
-                }
-            }
-
-            assert_eq!(
-                sim_store, one_shot_store,
-                "seed {seed}: gradual store diverged from one-shot"
-            );
-            for Claim { author: st, .. } in one_shot_store.0.values() {
-                if st.kind == AuthorKind::Human {
-                    human += 1;
-                } else if st.basis == "t3_ambiguous" {
-                    ambig += 1;
-                } else if st.basis == "content_conflict" {
-                    in_conflict += 1;
+        let detach_all = seed.is_multiple_of(24);
+        for t in 0..thread_count {
+            if detach_all || rng.range(3) == 0 {
+                let detach_at = 1 + rng.range(actions.len());
+                actions.insert(detach_at, ArrivalAction::ThreadDetach(t));
+                if rng.range(2) == 0 {
+                    let reattach_at =
+                        detach_at + 1 + rng.range(actions.len().saturating_sub(detach_at));
+                    actions.insert(reattach_at, ArrivalAction::ThreadReattach(t));
                 }
             }
         }
+        actions
+    }
 
+    fn run_random_seed(rng: &mut Rng, seed: usize, stats: &mut RandomStats) {
+        let (msgs, base_events) = gen_random_case(rng, seed);
+        if msgs.iter().any(|m| {
+            m.text
+                .as_deref()
+                .is_some_and(|t| t.contains("<siltbed_memory>"))
+        }) {
+            stats.mem_recs += 1;
+        }
+        let unique_keys: HashSet<&str> =
+            base_events.iter().map(|e| e.dedupe_key.as_str()).collect();
+        if unique_keys.len() < base_events.len() {
+            stats.dup_keys += 1;
+        }
+        stats.version_and_cid_changed += count_version_and_cid_changes(&base_events);
+
+        // Partition T3 records across 1..=3 logical threads so whole threads can move out
+        // of the session (and optionally come back later).
+        let thread_count = 1 + rng.range(3);
+        let msg_thread: Vec<usize> = (0..msgs.len()).map(|_| rng.range(thread_count)).collect();
+        let actions = build_arrival_actions(rng, seed, base_events.len(), msgs.len(), thread_count);
+
+        let mut ev_present = vec![false; base_events.len()];
+        let mut msg_arrived = vec![false; msgs.len()];
+        let mut thread_attached = vec![true; thread_count];
+        let mut prev_active = vec![false; msgs.len()];
+        let mut sim_store = SimStore::default();
+        let mut step = 0usize;
+        while step < actions.len() {
+            let take = 1 + rng.range((actions.len() - step).min(3));
+            for &action in &actions[step..step + take] {
+                match action {
+                    ArrivalAction::EventArrive(idx) => {
+                        ev_present[idx] = true;
+                        sim_store.merge_batch(&base_events[idx..=idx]);
+                    }
+                    ArrivalAction::MsgArrive(idx) => msg_arrived[idx] = true,
+                    ArrivalAction::ThreadDetach(t) => thread_attached[t] = false,
+                    ArrivalAction::ThreadReattach(t) => thread_attached[t] = true,
+                }
+            }
+            step += take;
+
+            let cur_active: Vec<bool> = (0..msgs.len())
+                .map(|i| msg_arrived[i] && thread_attached[msg_thread[i]])
+                .collect();
+            let had_removal = prev_active
+                .iter()
+                .zip(&cur_active)
+                .any(|(&was, &now)| was && !now);
+
+            let cur_raw = only(&base_events, &ev_present);
+            let cur_msgs = only(&msgs, &cur_active);
+            let mut cur_ev = cur_raw.clone();
+            attribute_and_verify_ref(&mut cur_ev, &cur_msgs);
+            let before = sim_store.clone();
+            sim_store.merge_batch(&cur_ev);
+            assert_store_one_to_one_human(&sim_store, &cur_raw, &cur_msgs);
+
+            for (key, Claim { author: old, .. }) in &before.0 {
+                let new_author = sim_store.author(key);
+                let is_human = new_author.kind == AuthorKind::Human;
+                if old.kind == AuthorKind::Human && !is_human {
+                    stats.down += 1;
+                    if is_t3_verdict(&old.basis) && new_author.basis == "t3_unmatched" {
+                        stats.human_to_unmatched += 1;
+                    }
+                    if had_removal && is_t3_verdict(&old.basis) {
+                        stats.revoked_by_detach += 1;
+                    }
+                }
+                if old.basis == "t3_ambiguous" && is_human {
+                    stats.up += 1;
+                }
+            }
+            prev_active = cur_active;
+        }
+
+        // The same events arrive in the same order, and T3 Code is consulted once at the end
+        // with the final active record set.
+        let final_msgs = only(&msgs, &prev_active);
+        let mut one_shot_store = SimStore::default();
+        for &action in &actions {
+            if let ArrivalAction::EventArrive(idx) = action {
+                one_shot_store.merge_batch(&base_events[idx..=idx]);
+            }
+        }
+        let mut one_shot_ev = base_events.clone();
+        attribute_and_verify_ref(&mut one_shot_ev, &final_msgs);
+        one_shot_store.merge_batch(&one_shot_ev);
+        assert_store_one_to_one_human(&one_shot_store, &base_events, &final_msgs);
+        assert_eq!(
+            sim_store, one_shot_store,
+            "seed {seed}: gradual store diverged from one-shot"
+        );
+
+        for Claim { author: st, .. } in one_shot_store.0.values() {
+            if st.kind == AuthorKind::Human {
+                stats.human += 1;
+            } else if st.basis == "t3_ambiguous" {
+                stats.ambig += 1;
+            } else if st.basis == "content_conflict" {
+                stats.in_conflict += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_3200_seeds_gradual_sim_store_equals_one_shot_and_one_to_one() {
+        let mut rng = Rng(0x5117_BED0_7304_2026);
+        let mut s = RandomStats::default();
+        for seed in 0..3_200 {
+            run_random_seed(&mut rng, seed, &mut s);
+        }
         assert!(
-            human > 500
-                && ambig > 500
-                && down > 20
-                && up > 20
-                && dup_keys > 200
-                && mem_recs > 200
-                && in_conflict > 50,
-            "insufficient coverage: human={human} ambig={ambig} down={down} up={up} dup={dup_keys} mem={mem_recs} in conflict={in_conflict}"
+            s.human > 500
+                && s.ambig > 500
+                && s.down > 20
+                && s.up > 20
+                && s.dup_keys > 200
+                && s.mem_recs > 200
+                && s.in_conflict > 50
+                && s.human_to_unmatched > 50
+                && s.revoked_by_detach > 50
+                && s.version_and_cid_changed > 200,
+            "insufficient coverage: human={} ambig={} down={} up={} dup={} mem={} in_conflict={} human_to_unmatched={} revoked_by_detach={} version_and_cid_changed={}",
+            s.human,
+            s.ambig,
+            s.down,
+            s.up,
+            s.dup_keys,
+            s.mem_recs,
+            s.in_conflict,
+            s.human_to_unmatched,
+            s.revoked_by_detach,
+            s.version_and_cid_changed,
         );
     }
 

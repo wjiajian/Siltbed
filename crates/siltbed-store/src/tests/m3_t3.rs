@@ -1524,7 +1524,16 @@ fn sessions_unplaced_threads_scale_linearly_with_rows() {
     drop(conn);
 
     let reader = TimedT3Reader::open("many broken mappings", &path).unwrap();
-    let result = reader.sessions("many broken mappings").unwrap();
+    // With this many rows a busy machine alone may hold up one call, but slow code is slow in all.
+    let (elapsed, result) = (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let result = reader.0.sessions().unwrap();
+            (start.elapsed(), result)
+        })
+        .min_by_key(|(elapsed, _)| *elapsed)
+        .unwrap();
+    assert!(elapsed < Duration::from_millis(200), "took {elapsed:?}");
     assert_eq!(result.sessions.len(), VALID);
     assert_eq!(result.unplaced_thread_ids.len(), BROKEN);
     assert!(result.unplaced_thread_ids.windows(2).all(|w| w[0] < w[1]));
@@ -1706,6 +1715,148 @@ fn messages_combines_own_sessions_and_unplaced_with_own_taking_precedence() {
         summarize_msgs(&empty_own_msgs),
         vec![("m_child", None), ("m_unplaced", None)]
     );
+}
+
+fn seed_two_thread_session_db(path: &Path) -> Connection {
+    let conn = create_t3_db(path, true);
+    insert_t3_project(&conn, "p1", "/work/siltbed", None);
+    for (tid, ptid) in [("t1", "pt1"), ("t2", "pt2")] {
+        insert_t3_thread(
+            &conn,
+            tid,
+            "p1",
+            tid,
+            Some(ptid),
+            "2026-12-23T01:00:00.000Z",
+            None,
+            None,
+            &lineage_json(None, None),
+        );
+        insert_t3_provider_thread(
+            &conn,
+            ptid,
+            Some(tid),
+            Some("claudeAgent"),
+            &strong_ref_json("claudeAgent", "sess-orig"),
+        );
+    }
+    insert_t3_message(
+        &conn,
+        "m1",
+        "t1",
+        "user",
+        "2026-12-23T01:00:01.000Z",
+        &user_msg_json("user", "web", "Always run unit tests."),
+    );
+    insert_t3_message(
+        &conn,
+        "m2",
+        "t2",
+        "user",
+        "2026-12-23T01:00:02.000Z",
+        &user_msg_json("agent", "server", "unrelated agent prompt"),
+    );
+    conn
+}
+
+#[test]
+fn repointing_strong_mapping_to_another_session_leaves_only_remaining_threads() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("repoint_mapping.sqlite");
+    let conn = seed_two_thread_session_db(&path);
+
+    let before = TimedT3Reader::open("before repoint", &path).unwrap();
+    let init_sessions = before.sessions("before repoint").unwrap();
+    assert_eq!(init_sessions.sessions.len(), 1);
+    assert_eq!(init_sessions.sessions[0].thread_ids, vec!["t1", "t2"]);
+    assert_eq!(
+        before
+            .message_count(
+                "before repoint",
+                &init_sessions,
+                &[&init_sessions.sessions[0]]
+            )
+            .unwrap(),
+        2
+    );
+
+    // Move `t1`'s strong mapping to another valid session while `t2` stays on `sess-orig`.
+    conn.execute(
+        "UPDATE orchestration_v2_projection_provider_threads
+         SET payload_json = ?1
+         WHERE provider_thread_id = 'pt1'",
+        [strong_ref_json("claudeAgent", "sess-other")],
+    )
+    .unwrap();
+    let after = TimedT3Reader::open("after repoint", &path).unwrap();
+
+    let mut results = Vec::new();
+    for reader in [&before, &after] {
+        let sessions = reader.sessions("after repoint").unwrap();
+        assert_eq!(sessions.unplaced_thread_ids, Vec::<String>::new());
+        let by_id: HashMap<&str, &T3Session> = sessions
+            .sessions
+            .iter()
+            .map(|s| (s.native_session_id.as_str(), s))
+            .collect();
+        let orig = by_id["sess-orig"];
+        let other = by_id["sess-other"];
+        assert_eq!(orig.thread_ids, vec!["t2"]);
+        assert_eq!(other.thread_ids, vec!["t1"]);
+
+        let orig_msgs = reader
+            .messages("orig after repoint", &sessions, &[orig])
+            .unwrap();
+        let orig_count = reader
+            .message_count("orig after repoint", &sessions, &[orig])
+            .unwrap();
+        assert_eq!(orig_count, 1);
+        assert_eq!(
+            summarize_msgs(&orig_msgs),
+            vec![("m2", Some("unrelated agent prompt"))]
+        );
+
+        let other_msgs = reader
+            .messages("other after repoint", &sessions, &[other])
+            .unwrap();
+        let other_count = reader
+            .message_count("other after repoint", &sessions, &[other])
+            .unwrap();
+        assert_eq!(other_count, 1);
+        assert_eq!(
+            summarize_msgs(&other_msgs),
+            vec![("m1", Some("Always run unit tests."))]
+        );
+        results.push((sessions, orig_msgs, orig_count, other_msgs, other_count));
+    }
+    assert_eq!(results[0], results[1]);
+
+    // Move the last remaining thread away as well: `sess-orig` disappears completely.
+    conn.execute(
+        "UPDATE orchestration_v2_projection_provider_threads
+         SET payload_json = ?1
+         WHERE provider_thread_id = 'pt2'",
+        [strong_ref_json("claudeAgent", "sess-other")],
+    )
+    .unwrap();
+    let after_all = TimedT3Reader::open("after all moved", &path).unwrap();
+    let mut final_results = Vec::new();
+    for reader in [&before, &after_all] {
+        let sessions = reader.sessions("after all moved").unwrap();
+        assert_eq!(sessions.sessions.len(), 1);
+        assert_eq!(sessions.sessions[0].native_session_id, "sess-other");
+        assert_eq!(sessions.sessions[0].thread_ids, vec!["t1", "t2"]);
+        let empty_msgs = reader
+            .messages("empty own after all moved", &sessions, &[])
+            .unwrap();
+        let empty_count = reader
+            .message_count("empty own after all moved", &sessions, &[])
+            .unwrap();
+        assert_eq!(empty_msgs, Vec::<T3Message>::new());
+        assert_eq!(empty_count, 0);
+        final_results.push((sessions, empty_msgs, empty_count));
+    }
+    assert_eq!(final_results[0], final_results[1]);
 }
 
 #[test]

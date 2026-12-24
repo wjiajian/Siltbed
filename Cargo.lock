@@ -1131,6 +1131,8 @@ dependencies = [
  "axum",
  "http",
  "libc",
+ "serde_json",
+ "siltbed-adapters",
  "siltbed-api",
  "siltbed-core",
  "siltbed-store",

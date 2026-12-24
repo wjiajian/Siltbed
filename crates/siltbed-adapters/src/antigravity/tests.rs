@@ -1041,7 +1041,7 @@ fn truncated_source_marks_standalone_action_groups_for_every_close_reason_and_t3
     ];
     crate::t3::attribute(&mut t3_events, &msgs);
     assert_eq!(t3_events[1].author_kind, AuthorKind::Unknown);
-    assert_eq!(t3_events[1].author_basis, "t3_unattributed");
+    assert_eq!(t3_events[1].author_basis, "t3_unmatched");
 
     // 2. Standalone action group closed immediately at the 100th action carries `truncated=true`.
     let by_100 = format!("{}\n", tool_only(1, 100));

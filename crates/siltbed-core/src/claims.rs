@@ -110,7 +110,8 @@ impl Claim {
         match new.versions.compare(self.versions) {
             Ordering::Less => Merged::Outdated,
             Ordering::Greater => {
-                // Not finding the message in T3 Code this time is no reason to forget what it said.
+                // Not consulting T3 Code on this pass (still pending) is no reason to forget a
+                // prior verdict.
                 let keeps_author = is_same_text
                     && new.versions.author_rule == self.versions.author_rule
                     && new.author.weight() == Weight::Pending
