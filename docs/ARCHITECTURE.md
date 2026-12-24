@@ -70,14 +70,14 @@
 ```text
 apps/silt (唯一二进制 `silt`)
  ├── siltbed-core       [纯领域类型、ID、枚举、信任门控、CJK 预算器；零 I/O]
- ├── siltbed-adapters   [TranscriptAdapter / MetadataEnricher trait；仅依赖 core，无 DB]
+ ├── siltbed-adapters   [TranscriptAdapter trait、各家日志解析、T3 作者判定；仅依赖 core，无 DB]
  ├── siltbed-store      [store.db & index.db 迁移与存取；唯一直接依赖 rusqlite]
  ├── siltbed-api        [/v1 RPC 契约、AgentApi/HumanApi、UDS 客户端；供 CLI/MCP/Tauri 复用]
  ├── siltbed-daemon     [memoryd 服务、flock、peer_cred、采集与索引编排；不含 MCP]
  └── siltbed-mcp        [rmcp 3.16 stdio 服务；仅依赖 core + api(AgentApi)]
 ```
 
-- **社区扩展模型**：所有外部 Agent 适配器集中放在 `crates/siltbed-adapters/src/<provider>/`（一个 crate、每家一个模块），静态注册，首期不做动态插件 ABI。
+- **社区扩展模型**：所有外部 Agent 适配器集中放在 `crates/siltbed-adapters/src/`（一个 crate、每家一个模块），静态注册，首期不做动态插件 ABI。
 - **后期扩展目录**：`apps/desktop/`（Phase 3 Rust + Tauri，直接复用 `siltbed-api` 走 RPC，不独立打开 SQLite 写连接）与 `workers/sync-worker/`（Phase 2 Cloudflare Worker）按阶段创建，当前不留空工程。
 
 ---

@@ -1,6 +1,10 @@
 # Siltbed (`silt`)
 
-> **Status: Pre-alpha (Architecture frozen, Phase 0 & Workspace initialized).**
+> **Status: Pre-alpha，正在做 Phase 1A，还不能日常使用。**
+>
+> 已有：真相库与索引库（写入、检索、硬删除、备份与恢复）、三家日志解析器、T3 Code 作者判定，都是库代码，正在逐个审查。  
+> 还没有：守护进程的采集与写入、5 个 MCP 工具、Hook、审批等 CLI 命令。目前 `silt` 只有 `daemon`（仅 `/v1/hello`）、`mcp`（空工具列表）和只读的 `doctor`。  
+> 进度见 [docs/PHASE_1A_PLAN.md](docs/PHASE_1A_PLAN.md) 第 1 节。
 
 **Siltbed** 是一个面向多 AI Coding Agent 交错对话与主控调度场景的 **Local-first 个人统一记忆系统**。  
 它以纯 Rust 单二进制 `silt` 交付，用不可变规范化对话归档（**L1**）承载真相源，用结构化、可版本演进、带信任门控的精炼记忆（**L2**）承载长期认知，并通过 5 工具极简 MCP 与生命周期 Hook 接入 Claude Code、Codex、Antigravity 等各类 Agent 入口。
@@ -24,7 +28,7 @@ Siltbed/
 │   └── silt/                 # 唯一二进制入口 `silt`
 ├── crates/
 │   ├── siltbed-core/         # 无 I/O 领域模型、信任门控、CJK 预算器
-│   ├── siltbed-adapters/     # TranscriptAdapter / MetadataEnricher trait 与中间事件
+│   ├── siltbed-adapters/     # Claude Code / Codex / Antigravity 日志解析、T3 作者判定
 │   ├── siltbed-store/        # SQLite >= 3.51.3 迁移、store.db / index.db 存取
 │   ├── siltbed-api/          # /v1 RPC 契约、AgentApi / HumanApi 隔离与 UDS 客户端
 │   ├── siltbed-daemon/       # memoryd 单写守护进程（flock / peer_cred / axum UDS）
@@ -35,6 +39,8 @@ Siltbed/
 │   ├── MCP.md                # 5 工具契约、预算与 Hook 协议
 │   ├── THREAT_MODEL.md       # 信任门控、防注入、外发策略与威胁边界
 │   ├── ROADMAP.md            # Phase 0 实测清单与 1A/1B/2/3 路线图
+│   ├── PHASE_1A_PLAN.md      # Phase 1A 里程碑、进度、设计决策与验收
+│   ├── VENDOR_FORMATS.md     # 三家日志格式与作者判定的实测规范
 │   ├── PRIOR_ART.md          # 先行研究对照与 Clean-Room 合规声明
 │   └── adr/                  # 架构决策记录（ADR-0001 ~ ADR-0005）
 ├── evals/                    # 评测规范（真实查询仅存于 ~/.siltbed/evals/）
@@ -62,6 +68,8 @@ cargo run -p siltbed -- doctor
 - MCP 与 Hook 契约：[docs/MCP.md](docs/MCP.md)
 - 安全与威胁模型：[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - Phase 0 实测清单与路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
+- Phase 1A 实施方案与进度：[docs/PHASE_1A_PLAN.md](docs/PHASE_1A_PLAN.md)
+- 厂商日志格式与作者判定：[docs/VENDOR_FORMATS.md](docs/VENDOR_FORMATS.md)
 - 先行项目对照与合规声明：[docs/PRIOR_ART.md](docs/PRIOR_ART.md)
 
 ## 开源许可

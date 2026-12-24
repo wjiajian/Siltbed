@@ -1,6 +1,6 @@
 # Contributing to Siltbed
 
-感谢你关注 **Siltbed**！本项目特别欢迎为更多 AI Coding Agent / 客户端贡献日志适配器（`TranscriptAdapter`）与元数据增强器（`MetadataEnricher`）。
+感谢你关注 **Siltbed**！本项目特别欢迎为更多 AI Coding Agent / 客户端贡献日志适配器（`TranscriptAdapter`）。
 
 ## 许可协议
 
@@ -16,16 +16,16 @@
 
 ## 贡献新 Agent 适配器流程
 
-所有适配器统一放在 `crates/siltbed-adapters/src/<provider>/` 模块下（不按厂商拆独立 crate）：
+所有适配器统一放在 `crates/siltbed-adapters/src/` 下，每家一个模块（`<provider>.rs`，测试在 `<provider>/tests.rs`），不按厂商拆独立 crate。先把实测到的格式写进 [docs/VENDOR_FORMATS.md](docs/VENDOR_FORMATS.md)，再写代码：
 
-1. 实现 `siltbed_adapters::TranscriptAdapter`（只做无数据库依赖的流式解析与字段映射，输出规范化中间事件与 `author_meta` 白名单）。
+1. 实现 `siltbed_adapters::TranscriptAdapter`（只做无数据库依赖的流式解析与字段映射，输出规范化中间事件与 `vendor_meta` 白名单）。逐行读取、分批、游标与续读由共用的 `reader` 负责，厂商模块只实现 `LineParser`。
 2. 为该适配器补充手工合成样本与单元测试，覆盖：
    - 正常多轮问答与轻量 Tool 动作摘要提取；
    - 跳过大段 `tool_output` / `reasoning` 的流式内存约束；
    - 半行截断 JSONL 容错；
    - `author_kind` 区分（真人、子 Agent、压缩摘要、未知降级）；
    - 幂等去重键稳定性（含同一会话内合法重复消息如连续两句“继续”）。
-3. 在静态适配器注册表中登记并更新文档。
+3. 在 `crates/siltbed-adapters/src/lib.rs` 中导出，并更新文档。
 
 ## 本地提交前检查
 

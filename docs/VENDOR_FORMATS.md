@@ -159,7 +159,7 @@
 
 1. Codex `client_id == message_id`，且两边文字相等或互相包含。
 2. 归一化（剥除注入块，去掉全部空白）后**全文相等**，且 `|Δt| ≤ 120 s`。
-3. T3 文本被原生文本**包含**，且 `|Δt| ≤ 120 s`，且没有全文相等的；原生文本中超出 T3 文本的部分全部计入 `quoted_spans`（它们是主控注入的包装，不是真人原话）。
+3. T3 文本被原生文本**包含**，且 `|Δt| ≤ 120 s`，且没有全文相等的；原生文本中超出 T3 文本的部分全部计入 `t3_quoted_spans`（它们是主控注入的包装，不是真人原话）。
 
 一条记录只证明一条消息，拿不准就不算命中；怎样选、怎样判断拿不准，见 `PHASE_1A_PLAN.md` §3.12。一个原生会话可能对应多个 T3 线程，候选取自全部线程。
 
@@ -173,6 +173,7 @@
 | `createdBy=agent` 其他 | `agent` | `delegated` | `t3_agent` |
 | 其他组合 | `unknown` | `unknown` | `t3_unrecognized` |
 | 候选互相矛盾、无法确定是哪一条，或附近有读不懂的消息 | `unknown` | `unknown` | `t3_ambiguous` |
+| 查过全部记录，没有对得上的 | `unknown` | `unknown` | `t3_unmatched` |
 
 `created_at` 固定为 `YYYY-MM-DDTHH:MM:SS.sssZ`；别的写法一律当作没有时间，它可能属于该会话的任何一条消息，于是除了靠 `client_id` 命中的，都是 `t3_ambiguous`。`nativeThreadRef` 与 `lineage` 必须是 JSON 对象，数组等其他形状按读不懂处理。
 
