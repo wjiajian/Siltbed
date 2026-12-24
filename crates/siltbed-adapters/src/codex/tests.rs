@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
@@ -14,6 +13,7 @@ use siltbed_core::ingest::{
 use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole};
 
 use super::*;
+use crate::json::{MAX_COLLECTION_ELEMENTS, MAX_SHORT_FIELD_CHARS};
 use crate::reader::MAX_LINE_BYTES;
 use crate::testkit::{
     Transcript, assert_interruptions_change_nothing, read_all, read_from, source_at,
@@ -42,6 +42,7 @@ fn codex_source(uuid: &str, path: &Path) -> DiscoveredSource {
     DiscoveredSource {
         provider: PROVIDER_ID,
         locator: format!("rollout:{uuid}"),
+        root: path.parent().unwrap_or(path).to_path_buf(),
         path: path.to_path_buf(),
         t3_managed: false,
     }
@@ -370,6 +371,8 @@ fn expected_desktop_events() -> Vec<NormalizedEvent> {
 }
 
 fn expected_desktop_issues() -> Vec<IngestIssue> {
+    let user_img_line = r#"{"timestamp":"2026-12-22T09:00:02.000Z","type":"event_msg","ordinal":3,"payload":{"type":"item_completed","item":{"type":"UserMessage","id":"usr-0001","content":[{"type":"text","text":"Please inspect the build.<siltbed_memory>echo_guard</siltbed_memory>"},{"type":"image","data":"SYNTHETIC_IMAGE_DATA_SKIP"},{"type":"text","text":"Focus on crate layout."}]}}}"#;
+    let agent_lower_line = r#"{"timestamp":"2026-12-22T09:00:06.000Z","type":"event_msg","ordinal":12,"payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"msg_0001","phase":"commentary","content":[{"type":"Text","text":"Checked build and patched files."},{"type":"text","text":"lowercase_must_be_ignored"}]}}}"#;
     let future_env_line = r#"{"timestamp":"2026-12-22T09:00:12.000Z","type":"future_envelope","ordinal":26,"payload":{"flag":true}}"#;
     let future_evt_line = r#"{"timestamp":"2026-12-22T09:00:12.200Z","type":"event_msg","ordinal":28,"payload":{"type":"future_event","count":1}}"#;
     let future_item_line = r#"{"timestamp":"2026-12-22T09:00:12.300Z","type":"event_msg","ordinal":29,"payload":{"type":"item_completed","item":{"type":"FutureItem","id":"fut-1"}}}"#;
@@ -377,6 +380,22 @@ fn expected_desktop_issues() -> Vec<IngestIssue> {
     let bad_json_line = "{not valid json";
 
     vec![
+        IngestIssue {
+            native_session_id: UUID_1.into(),
+            position: "type:UserMessage/image".into(),
+            reason: "unknown_line_type".into(),
+            line_type: Some("UserMessage/image".into()),
+            shape: Some("{ordinal:num,payload:{item:{..},type:str},timestamp:str,type:str}".into()),
+            byte_len: user_img_line.len(),
+        },
+        IngestIssue {
+            native_session_id: UUID_1.into(),
+            position: "type:AgentMessage/text".into(),
+            reason: "unknown_line_type".into(),
+            line_type: Some("AgentMessage/text".into()),
+            shape: Some("{ordinal:num,payload:{item:{..},type:str},timestamp:str,type:str}".into()),
+            byte_len: agent_lower_line.len(),
+        },
         IngestIssue {
             native_session_id: UUID_1.into(),
             position: "type:future_envelope".into(),
@@ -718,7 +737,17 @@ fn fixture_tui_reordered_keys_full_field_assertion() {
     );
 
     assert_eq!(transcript.events, expected_tui_events());
-    assert_eq!(transcript.issues, []);
+    assert_eq!(
+        transcript.issues,
+        vec![IngestIssue {
+            native_session_id: UUID_4.into(),
+            position: "type:AgentMessage/text".into(),
+            reason: "unknown_line_type".into(),
+            line_type: Some("AgentMessage/text".into()),
+            shape: Some("{ordinal:num,payload:{item:{..},type:str},timestamp:str,type:str}".into()),
+            byte_len: 272,
+        }]
+    );
     assert_all_invariants(&transcript.events, &transcript.issues);
 }
 
@@ -772,11 +801,17 @@ fn author_matrix_covers_every_rule_and_fail_safe_fallbacks() {
 
     // 2. thread_source=subagent (with and without originator)
     for first in [
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"subagent"}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"thread_source":"subagent"}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"T3 Code","thread_source":"subagent"}}"#,
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"subagent"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","thread_source":"subagent"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"T3 Code","thread_source":"subagent"}}}}"#
+        ),
     ] {
-        let (kind, origin, basis, _) = user_event_author_for(first);
+        let (kind, origin, basis, _) = user_event_author_for(&first);
         assert_eq!(
             (kind, origin, basis.as_str()),
             (
@@ -790,10 +825,14 @@ fn author_matrix_covers_every_rule_and_fail_safe_fallbacks() {
 
     // 3. thread_source other non-user values (e.g. guardian_review)
     for first in [
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"guardian_review"}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"thread_source":"background_cron"}}"#,
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"guardian_review"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","thread_source":"background_cron"}}}}"#
+        ),
     ] {
-        let (kind, origin, basis, _) = user_event_author_for(first);
+        let (kind, origin, basis, _) = user_event_author_for(&first);
         assert_eq!(
             (kind, origin, basis.as_str()),
             (
@@ -806,9 +845,9 @@ fn author_matrix_covers_every_rule_and_fail_safe_fallbacks() {
     }
 
     // 4. originator="T3 Code" && thread_source="user"
-    let (kind, origin, basis, meta) = user_event_author_for(
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"T3 Code","thread_source":"user"}}"#,
-    );
+    let (kind, origin, basis, meta) = user_event_author_for(&format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"T3 Code","thread_source":"user"}}}}"#
+    ));
     assert_eq!(
         (kind, origin, basis.as_str()),
         (AuthorKind::Unknown, OriginKind::Unknown, "t3_unattributed")
@@ -818,10 +857,13 @@ fn author_matrix_covers_every_rule_and_fail_safe_fallbacks() {
         json!({"originator": "T3 Code", "thread_source": "user"})
     );
 
-    // 5. originator in {"Codex Desktop", "codex-tui"} && thread_source="user"
-    for originator in ["Codex Desktop", "codex-tui"] {
+    // 5. originator in {"Codex Desktop", "codex-tui"} && thread_source="user" (case-insensitive id)
+    for (id, originator) in [
+        (UUID_1.to_string(), "Codex Desktop"),
+        (UUID_1.to_ascii_uppercase(), "codex-tui"),
+    ] {
         let first = format!(
-            r#"{{"type":"session_meta","ordinal":0,"payload":{{"originator":"{originator}","thread_source":"user"}}}}"#
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{id}","originator":"{originator}","thread_source":"user"}}}}"#
         );
         let (kind, origin, basis, _) = user_event_author_for(&first);
         assert_eq!(
@@ -830,43 +872,105 @@ fn author_matrix_covers_every_rule_and_fail_safe_fallbacks() {
             "{originator}"
         );
     }
+}
 
-    // 6. Remainder: codex_exec, unrecognized originator, missing fields, wrong types, empty strings, non-session_meta first line
+#[test]
+fn author_matrix_fail_safe_fallbacks_stay_unknown() {
     for first in [
-        // Known non-interactive originator
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"codex_exec","thread_source":"user"}}"#,
-        // Unrecognized originator value
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"future_ide_client","thread_source":"user"}}"#,
-        // Case mismatch on originator
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"codex desktop","thread_source":"user"}}"#,
-        // Missing originator
-        r#"{"type":"session_meta","ordinal":0,"payload":{"thread_source":"user"}}"#,
-        // Missing thread_source
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop"}}"#,
-        // Empty strings
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":""}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"   "}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"","thread_source":"user"}}"#,
-        // Wrong field types
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":123,"thread_source":"user"}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":["Codex Desktop"],"thread_source":"user"}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":true}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":42}}"#,
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":123,"thread_source":"subagent"}}"#,
-        // Non-object payload
-        r#"{"type":"session_meta","ordinal":0,"payload":"bad"}"#,
-        // First line is not session_meta
-        r#"{"type":"turn_context","ordinal":0,"payload":{"cwd":"/work/demo"}}"#,
-        // First line is corrupt JSON
-        "{broken json",
+        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"user"}}"#.to_string(),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_2}","originator":"Codex Desktop","thread_source":"user"}}}}"#
+        ),
+        r#"{"type":"session_meta","ordinal":0,"payload":{"id":null,"originator":"Codex Desktop","thread_source":"user"}}"#.to_string(),
+        r#"{"type":"session_meta","ordinal":0,"payload":{"id":123,"originator":"Codex Desktop","thread_source":"user"}}"#.to_string(),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"codex_exec","thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"future_ide_client","thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"codex desktop","thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":""}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"   "}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"","thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":123,"thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":["Codex Desktop"],"thread_source":"user"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":true}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":42}}}}"#
+        ),
+        format!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":123,"thread_source":"subagent"}}}}"#
+        ),
+        r#"{"type":"session_meta","ordinal":0,"payload":"bad"}"#.to_string(),
+        r#"{"type":"turn_context","ordinal":0,"payload":{"cwd":"/work/demo"}}"#.to_string(),
+        "{broken json".to_string(),
     ] {
-        let (kind, origin, basis, _) = user_event_author_for(first);
+        let (kind, origin, basis, _) = user_event_author_for(&first);
         assert_eq!(
             (kind, origin, basis.as_str()),
             (AuthorKind::Unknown, OriginKind::Unknown, "unattributed"),
             "must fail safe to unknown/unattributed for: {first}"
         );
     }
+}
+
+#[test]
+fn oversized_first_line_or_mismatched_id_never_grants_human_or_session_meta() {
+    let head_prefix = format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","cwd":"/work/spoof","originator":"codex-tui","thread_source":"user"}}}}"#
+    );
+    let pad = " ".repeat(MAX_LINE_BYTES + 1 - head_prefix.len());
+    let user_line = r#"{"timestamp":"2026-12-22T12:00:01.000Z","type":"event_msg","ordinal":1,"payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"hello"}]}}}"#;
+
+    // 1. Oversized first line padded with spaces to 16 MiB + 1 byte -> line_too_long, author unknown.
+    let overlong_first = format!("{head_prefix}{pad}\n{user_line}\n");
+    let (session, tr) = read_str_with_session(UUID_1, &overlong_first);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "line_too_long");
+    assert_eq!(tr.events.len(), 1);
+    assert_eq!(tr.events[0].author_kind, AuthorKind::Unknown);
+    assert_eq!(tr.events[0].author_basis, "unattributed");
+    assert_eq!(session.unwrap().cwd, None);
+
+    // 2. Oversized first line followed by a valid session_meta on line 2 -> line 2 has offset > 0, ignored.
+    let overlong_then_meta = format!("{head_prefix}{pad}\n{head_prefix}\n{user_line}\n");
+    let (session2, tr2) = read_str_with_session(UUID_1, &overlong_then_meta);
+    assert_eq!(tr2.events.len(), 1);
+    assert_eq!(tr2.events[0].author_kind, AuthorKind::Unknown);
+    assert_eq!(tr2.events[0].author_basis, "unattributed");
+    assert_eq!(session2.unwrap().cwd, None);
+
+    // 3. Normal first line with mismatched payload.id discards session metadata too.
+    let mismatch = format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_2}","cwd":"/work/wrong","originator":"codex-tui","thread_source":"user"}}}}"#
+    );
+    let (session3, tr3) = read_str_with_session(UUID_1, &format!("{mismatch}\n{user_line}\n"));
+    assert_eq!(tr3.events[0].author_kind, AuthorKind::Unknown);
+    assert_eq!(tr3.events[0].author_basis, "unattributed");
+    let s3 = session3.unwrap();
+    assert_eq!(s3.cwd, None);
+    assert!(s3.vendor_meta.is_empty());
 }
 
 #[test]
@@ -1046,24 +1150,28 @@ fn discover_sessions_three_level_and_archived_depth_six_and_priority() {
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_1}"),
+                root: root.to_path_buf(),
                 path: s1_plain,
                 t3_managed: false,
             },
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_2}"),
+                root: root.to_path_buf(),
                 path: s2_zst,
                 t3_managed: false,
             },
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_3}"),
+                root: root.to_path_buf(),
                 path: a3_plain,
                 t3_managed: false,
             },
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_4}"),
+                root: root.to_path_buf(),
                 path: a4_d6,
                 t3_managed: false,
             },
@@ -1161,6 +1269,28 @@ fn open_rejects_symlinks_directories_and_invalid_identifiers() {
         CodexAdapter.open(&bad_source, &SourceState::default()),
         Err(AdapterError::Io(err)) if err.kind() == io::ErrorKind::InvalidInput
     ));
+
+    // Replacing a parent directory with a symlink after discovery must fail on open.
+    let home = dir.path().join("codex_swap");
+    let day = home.join("sessions/2026/12/22");
+    let file = day.join(format!("rollout-2026-12-22T09-00-00-{UUID_1}.jsonl"));
+    touch_file(&file, FIXTURE_DESKTOP);
+    let outside = dir.path().join("outside_day");
+    touch_file(
+        &outside.join(format!("rollout-2026-12-22T09-00-00-{UUID_1}.jsonl")),
+        FIXTURE_DESKTOP,
+    );
+    let disc = CodexAdapter.discover(&VendorHomes {
+        codex: Some(home),
+        ..VendorHomes::default()
+    });
+    assert_eq!(disc.sources.len(), 1);
+    fs::remove_dir_all(&day).unwrap();
+    symlink(&outside, &day).unwrap();
+    assert!(matches!(
+        CodexAdapter.open(&disc.sources[0], &SourceState::default()),
+        Err(AdapterError::NotAFile)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,7 +1356,7 @@ fn zst_resume_after_moving_to_archived_sessions_matches_full_read() {
     let combined: Vec<NormalizedEvent> = part1.events.into_iter().chain(batch.events).collect();
     assert_eq!(combined, whole.events);
     assert_eq!(batch.next, whole.state);
-    assert_eq!(batch.issues, []);
+    assert_eq!(batch.issues, whole.issues);
 
     // Also verify reading the compressed archive from scratch yields the exact same output.
     assert_eq!(read_all(&CodexAdapter, src_after), whole);
@@ -1241,10 +1371,10 @@ fn zst_truncated_stream_preserves_complete_lines_and_resumes_cleanly() {
     let source = codex_source(UUID_4, &zst_path);
 
     let mut big = String::new();
-    big.push_str(
-        r#"{"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta","ordinal":0,"payload":{"originator":"codex-tui","thread_source":"user","cwd":"/work/demo"}}"#,
+    let _ = writeln!(
+        big,
+        r#"{{"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_4}","originator":"codex-tui","thread_source":"user","cwd":"/work/demo"}}}}"#
     );
-    big.push('\n');
     for i in 1..=2000_i64 {
         let _ = writeln!(
             big,
@@ -1331,7 +1461,9 @@ fn large_base_instructions_and_aggregated_output_never_appear_in_events() {
 
 #[test]
 fn line_too_long_is_skipped_and_closes_pending_action_group() {
-    let head = r#"{"timestamp":"2026-12-22T09:00:00.000Z","type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"user"}}"#;
+    let head = format!(
+        r#"{{"timestamp":"2026-12-22T09:00:00.000Z","type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"user"}}}}"#
+    );
     let cmd = r#"{"timestamp":"2026-12-22T09:00:01.000Z","type":"event_msg","ordinal":1,"payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c1","command":"ls","exit_code":0}}}"#;
     let oversized = format!(
         r#"{{"timestamp":"2026-12-22T09:00:02.000Z","type":"response_item","ordinal":2,"payload":{{"output":"{}"}}}}"#,
@@ -1356,7 +1488,9 @@ fn line_too_long_is_skipped_and_closes_pending_action_group() {
 
 #[test]
 fn dedupe_key_and_field_validation_edge_cases() {
-    let head = r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"user"}}"#;
+    let head = format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"user"}}}}"#
+    );
 
     let max_len = MAX_EVENT_KEY_LEN - ":actions".len() - UUID_1.len() - 1;
     let max_text_id = "a".repeat(max_len);
@@ -1455,9 +1589,91 @@ fn dedupe_key_and_field_validation_edge_cases() {
 }
 
 #[test]
+fn codex_rejects_reserved_suffix_keys_huge_id_and_oversized_paths_map() {
+    let head = format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"user"}}}}"#
+    );
+    // Reserved derived suffixes on native item.id -> invalid_key.
+    let suffix_lines = format!(
+        concat!(
+            "{head}\n",
+            r#"{{"type":"event_msg","ordinal":1,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"u:actions","content":[{{"type":"text","text":"a"}}]}}}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":2,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"u:1","content":[{{"type":"text","text":"b"}}]}}}}}}"#,
+            "\n",
+        ),
+        head = head
+    );
+    let (_, tr_suf) = read_str_with_session(UUID_1, &suffix_lines);
+    assert_eq!(tr_suf.events, []);
+    assert_eq!(tr_suf.issues.len(), 2);
+    assert!(tr_suf.issues.iter().all(|i| i.reason == "invalid_key"));
+
+    // 1 MiB item.id x 100 FileChange paths -> rejected before expansion with 1 invalid_key issue.
+    let huge_id = "z".repeat(1024 * 1024);
+    let mut changes_100 = Map::new();
+    for i in 0..100 {
+        changes_100.insert(format!("f{i}.rs"), json!({}));
+    }
+    let huge_id_line = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "FileChange", "id": huge_id, "status": "completed", "changes": changes_100}
+        }
+    });
+    let (_, tr_huge_id) = read_str_with_session(UUID_1, &format!("{head}\n{huge_id_line}\n"));
+    assert_eq!(tr_huge_id.events, []);
+    assert_eq!(tr_huge_id.issues.len(), 1);
+    assert_eq!(tr_huge_id.issues[0].reason, "invalid_key");
+
+    // Paths map: 10,000 entries accepted; 10,001 entries and 16 MiB map rejected as unexpected_shape.
+    let build_fc = |n: usize| {
+        let mut s = format!(
+            "{head}\n{{\"type\":\"event_msg\",\"ordinal\":1,\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"FileChange\",\"id\":\"fc-cap\",\"status\":\"completed\",\"changes\":{{"
+        );
+        for i in 0..n {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "\"a{i}\":0");
+        }
+        s.push_str("}}}}\n{\"type\":\"event_msg\",\"ordinal\":2,\"payload\":{\"type\":\"task_complete\"}}\n");
+        s
+    };
+    let (_, tr_exact) = read_str_with_session(UUID_1, &build_fc(MAX_COLLECTION_ELEMENTS));
+    assert_eq!(tr_exact.issues, []);
+    assert_eq!(tr_exact.events.len(), MAX_COLLECTION_ELEMENTS / 100);
+
+    let (_, tr_over) = read_str_with_session(UUID_1, &build_fc(MAX_COLLECTION_ELEMENTS + 1));
+    assert_eq!(tr_over.events, []);
+    assert_eq!(tr_over.issues.len(), 1);
+    assert_eq!(tr_over.issues[0].reason, "unexpected_shape");
+
+    // Near-16 MiB `{"a0":0,"a1":0,...}` map inside FileChange drains without materializing millions of keys.
+    let mut big_fc = format!(
+        "{head}\n{{\"type\":\"event_msg\",\"ordinal\":1,\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"FileChange\",\"id\":\"fc-big\",\"status\":\"completed\",\"changes\":{{"
+    );
+    let mut i = 0usize;
+    while big_fc.len() < MAX_LINE_BYTES - 256 {
+        if i > 0 {
+            big_fc.push(',');
+        }
+        let _ = write!(big_fc, "\"a{i}\":0");
+        i += 1;
+    }
+    big_fc.push_str("}}}}\n");
+    let (_, tr_big) = read_str_with_session(UUID_1, &big_fc);
+    assert_eq!(tr_big.events, []);
+    assert_eq!(tr_big.issues.len(), 1);
+    assert_eq!(tr_big.issues[0].reason, "unexpected_shape");
+}
+
+#[test]
 fn file_change_split_across_action_group_limit_uses_numbered_key() {
-    let mut content = String::from(
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"user"}}"#,
+    let mut content = format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"Codex Desktop","thread_source":"user"}}}}"#
     );
     content.push('\n');
     // Emit 99 single commands, then a 3-file FileChange: path #0 finishes group 1 (100 actions),
@@ -1495,11 +1711,17 @@ fn file_change_split_across_action_group_limit_uses_numbered_key() {
 }
 
 #[test]
-fn the_client_id_closest_to_the_message_counts() {
+fn conflicting_client_ids_are_dropped_and_mark_t3_prompt_ambiguous() {
+    let t3_head = format!(
+        r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{UUID_1}","originator":"T3 Code","thread_source":"user"}}}}"#
+    );
+    // Agreeing or single non-empty client_id is preserved as `t3_unattributed`.
     for (item, payload, metadata, expected) in [
-        ("a", "b", "c", json!("a")),
-        ("", "b", "c", json!("b")),
+        ("a", "", "", json!("a")),
+        ("", "b", "", json!("b")),
         ("", "", "c", json!("c")),
+        ("a", "a", "", json!("a")),
+        ("a", "a", "a", json!("a")),
         ("", "", "", Value::Null),
     ] {
         let line = json!({
@@ -1517,8 +1739,52 @@ fn the_client_id_closest_to_the_message_counts() {
                 },
             },
         });
-        let (_, transcript) = read_str_with_session(UUID_1, &format!("{line}\n"));
+        let (_, transcript) = read_str_with_session(UUID_1, &format!("{t3_head}\n{line}\n"));
         assert_eq!(transcript.events[0].vendor_meta["client_id"], expected);
+        assert_eq!(transcript.events[0].author_kind, AuthorKind::Unknown);
+        assert_eq!(transcript.events[0].author_basis, "t3_unattributed");
+    }
+
+    // Two distinct non-empty client_ids leave no `client_id`, and the prompt is not matched by its
+    // text either.
+    for (item, payload, metadata) in [
+        ("a", "b", "c"),
+        ("a", "b", ""),
+        ("a", "", "c"),
+        ("", "b", "c"),
+    ] {
+        let line = json!({
+            "timestamp": "2026-12-22T12:00:01.000Z",
+            "type": "event_msg",
+            "ordinal": 1,
+            "metadata": {"client_id": metadata},
+            "payload": {
+                "type": "item_completed",
+                "client_id": payload,
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u1",
+                    "client_id": item,
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+        });
+        let (_, mut transcript) = read_str_with_session(UUID_1, &format!("{t3_head}\n{line}\n"));
+        assert!(transcript.events[0].vendor_meta.get("client_id").is_none());
+        assert_eq!(transcript.events[0].author_kind, AuthorKind::Unknown);
+        assert_eq!(transcript.events[0].author_basis, "client_id_conflict");
+
+        let msg = siltbed_core::t3::T3Message {
+            message_id: "a".into(),
+            created_by: "user".into(),
+            creation_source: "web".into(),
+            is_notification: false,
+            text: Some("hello".into()),
+            created_at: transcript.events[0].occurred_at,
+        };
+        crate::t3::attribute(&mut transcript.events, &[msg]);
+        assert_eq!(transcript.events[0].author_kind, AuthorKind::Unknown);
+        assert_eq!(transcript.events[0].author_basis, "client_id_conflict");
     }
 }
 
@@ -1545,20 +1811,242 @@ fn only_a_completed_file_change_succeeded() {
 }
 
 #[test]
-fn empty_file_change_and_image_only_user_message_emit_no_events_or_issues() {
-    let content = concat!(
-        r#"{"type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"user"}}"#,
-        "\n",
-        r#"{"type":"event_msg","ordinal":1,"payload":{"type":"item_completed","item":{"type":"FileChange","id":"fc-empty","status":"completed","changes":{}}}}"#,
-        "\n",
-        r#"{"type":"event_msg","ordinal":2,"payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u-img","content":[{"type":"image","data":"ignored"}]}}}"#,
-        "\n",
-        r#"{"type":"event_msg","ordinal":3,"payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u-mem","content":[{"type":"text","text":"<siltbed_memory>only injected</siltbed_memory>"}]}}}"#,
-        "\n",
+fn empty_file_change_and_unknown_only_user_message_emit_no_events_and_report_unknown_block() {
+    let content = format!(
+        concat!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{uuid}","originator":"Codex Desktop","thread_source":"user"}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":1,"payload":{{"type":"item_completed","item":{{"type":"FileChange","id":"fc-empty","status":"completed","changes":{{}}}}}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":2,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"u-img","content":[{{"type":"image","data":"ignored"}}]}}}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":3,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"u-mem","content":[{{"type":"text","text":"<siltbed_memory>only injected</siltbed_memory>"}}]}}}}}}"#,
+            "\n",
+        ),
+        uuid = UUID_1,
     );
-    let (_, transcript) = read_str_with_session(UUID_1, content);
+    let (_, transcript) = read_str_with_session(UUID_1, &content);
     assert_eq!(transcript.events, []);
-    assert_eq!(transcript.issues, []);
+    assert_eq!(transcript.issues.len(), 1);
+    assert_eq!(transcript.issues[0].position, "type:UserMessage/image");
+    assert_eq!(transcript.issues[0].reason, "unknown_line_type");
+    assert_eq!(
+        transcript.issues[0].line_type.as_deref(),
+        Some("UserMessage/image")
+    );
+}
+
+#[test]
+fn memory_tags_split_between_content_blocks_are_stripped() {
+    let content = format!(
+        concat!(
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{uuid}","originator":"Codex Desktop","thread_source":"user"}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":1,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"u1","content":[{{"type":"text","text":"A<siltbed_"}},{{"type":"text","text":"memory>secret</siltbed_mem"}},{{"type":"text","text":"ory>B"}},{{"type":"text","text":"C"}}]}}}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":2,"payload":{{"type":"item_completed","item":{{"type":"AgentMessage","id":"m1","content":[{{"type":"Text","text":"P<"}},{{"type":"Text","text":"siltbed_memory>hide</siltbed_memory>Q"}}]}}}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","ordinal":3,"payload":{{"type":"item_completed","item":{{"type":"AgentMessage","id":"m2","content":[{{"type":"Text","text":"Keep<siltbed_memor"}},{{"type":"Text","text":"y>unclosed"}}]}}}}}}"#,
+            "\n",
+        ),
+        uuid = UUID_1,
+    );
+    let (_, tr) = read_str_with_session(UUID_1, &content);
+    assert_eq!(tr.issues, []);
+    let texts: Vec<&str> = tr.events.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, vec!["AB\nC", "PQ", "Keep"]);
+}
+
+#[test]
+fn oversized_collections_in_codex_fail_line_as_unexpected_shape() {
+    let head = json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {"id": UUID_1, "originator": "T3 Code", "thread_source": "user"}
+    });
+
+    // Author/attribution-affecting `metadata` map with > 10,000 keys.
+    let mut huge_meta = Map::new();
+    huge_meta.insert("client_id".into(), json!("cid-1"));
+    for i in 0..crate::json::MAX_COLLECTION_ELEMENTS {
+        huge_meta.insert(format!("k{i}"), json!(0));
+    }
+    let meta_line = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "metadata": huge_meta,
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "hi"}]}
+        }
+    });
+    let (_, tr) = read_str_with_session(UUID_1, &format!("{head}\n{meta_line}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+
+    // Non-author `CommandExecution` command array with > 10,000 words.
+    let huge_cmd: Vec<&str> = vec!["a"; crate::json::MAX_COLLECTION_ELEMENTS + 1];
+    let cmd_line = json!({
+        "type": "event_msg",
+        "ordinal": 2,
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "CommandExecution", "id": "c1", "command": huge_cmd, "exit_code": 0}
+        }
+    });
+    let (_, tr) = read_str_with_session(UUID_1, &format!("{head}\n{cmd_line}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+
+    // Non-author `FileChange` changes map with > 10,000 entries.
+    let mut huge_changes = Map::new();
+    for i in 0..=crate::json::MAX_COLLECTION_ELEMENTS {
+        huge_changes.insert(format!("f{i}.rs"), json!({}));
+    }
+    let fc_line = json!({
+        "type": "event_msg",
+        "ordinal": 3,
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "FileChange", "id": "fc1", "status": "completed", "changes": huge_changes}
+        }
+    });
+    let (_, tr) = read_str_with_session(UUID_1, &format!("{head}\n{fc_line}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+}
+
+#[test]
+fn unknown_content_blocks_preserve_user_author_and_unknown_fields_stay_silent() {
+    let head = json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {"id": UUID_1, "originator": "Codex Desktop", "thread_source": "user"}
+    });
+    let user_line = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "future_field": {"nested": true},
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "UserMessage",
+                "id": "u1",
+                "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "future_block", "v": 1}
+                ]
+            }
+        }
+    });
+    let agent_line = json!({
+        "type": "event_msg",
+        "ordinal": 2,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "AgentMessage",
+                "id": "m1",
+                "content": [
+                    {"type": "Text", "text": "world"},
+                    {"type": "future_agent_block"}
+                ]
+            }
+        }
+    });
+    let clean_field_only = json!({
+        "type": "event_msg",
+        "ordinal": 3,
+        "unknown_top_level": 42,
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "UserMessage", "id": "u2", "content": [{"type": "text", "text": "ok"}]}
+        }
+    });
+    let (_, tr) = read_str_with_session(
+        UUID_1,
+        &format!("{head}\n{user_line}\n{agent_line}\n{clean_field_only}\n"),
+    );
+    assert_eq!(tr.events.len(), 3);
+    assert_eq!(tr.events[0].author_kind, AuthorKind::Human);
+    assert_eq!(tr.events[0].author_basis, "codex_interactive");
+    assert_eq!(tr.events[0].text, "hello");
+    assert_eq!(tr.events[1].text, "world");
+    assert_eq!(tr.events[2].text, "ok");
+
+    let positions: Vec<&str> = tr.issues.iter().map(|i| i.position.as_str()).collect();
+    assert_eq!(
+        positions,
+        vec![
+            "type:UserMessage/future_block",
+            "type:AgentMessage/future_agent_block",
+        ]
+    );
+}
+
+#[test]
+fn session_head_path_and_parent_id_enforce_domain_length_bounds() {
+    let ok_path = format!(
+        "/{}",
+        "a".repeat(siltbed_core::ingest::MAX_ALIAS_PATH_BYTES - 1)
+    );
+    let bad_path = format!(
+        "/{}",
+        "a".repeat(siltbed_core::ingest::MAX_ALIAS_PATH_BYTES)
+    );
+    let ok_parent = "p".repeat(siltbed_core::model::MAX_NATIVE_SESSION_ID_LEN);
+    let bad_parent = "p".repeat(siltbed_core::model::MAX_NATIVE_SESSION_ID_LEN + 1);
+    let msg = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "hi"}]}
+        }
+    });
+
+    let ok_head = json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {
+            "id": UUID_1,
+            "cwd": ok_path,
+            "git": {"repository_url": ok_path},
+            "parent_thread_id": ok_parent,
+            "originator": "Codex Desktop",
+            "thread_source": "user"
+        }
+    });
+    let (session, _) = read_str_with_session(UUID_1, &format!("{ok_head}\n{msg}\n"));
+    let session = session.unwrap();
+    assert_eq!(session.cwd.as_deref(), Some(ok_path.as_str()));
+    assert_eq!(session.git_remote.as_deref(), Some(ok_path.as_str()));
+    assert_eq!(
+        session.parent_native_session_id.as_deref(),
+        Some(ok_parent.as_str())
+    );
+
+    let bad_head = json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {
+            "id": UUID_1,
+            "cwd": bad_path,
+            "git": {"repository_url": bad_path},
+            "parent_thread_id": bad_parent,
+            "originator": "Codex Desktop",
+            "thread_source": "user"
+        }
+    });
+    let (session, tr) = read_str_with_session(UUID_1, &format!("{bad_head}\n{msg}\n"));
+    assert_eq!(tr.issues, []);
+    let session = session.unwrap();
+    assert_eq!(session.cwd, None);
+    assert_eq!(session.git_remote, None);
+    assert_eq!(session.parent_native_session_id, None);
 }
 
 #[test]
@@ -1570,13 +2058,14 @@ fn long_command_and_long_text_are_truncated_with_memory_blocks_stripped() {
     let long_text = "x".repeat(1024 * 1024 + 128);
     let content = format!(
         concat!(
-            r#"{{"type":"session_meta","ordinal":0,"payload":{{"originator":"Codex Desktop","thread_source":"user"}}}}"#,
+            r#"{{"type":"session_meta","ordinal":0,"payload":{{"id":"{uuid}","originator":"Codex Desktop","thread_source":"user"}}}}"#,
             "\n",
             r#"{{"type":"event_msg","ordinal":1,"payload":{{"type":"item_completed","item":{{"type":"CommandExecution","id":"c-long","command":"{cmd}","exit_code":0}}}}}}"#,
             "\n",
             r#"{{"type":"event_msg","ordinal":2,"payload":{{"type":"item_completed","item":{{"type":"AgentMessage","id":"m-long","phase":"final_answer","content":[{{"type":"Text","text":"{txt}"}}]}}}}}}"#,
             "\n",
         ),
+        uuid = UUID_1,
         cmd = long_cmd,
         txt = long_text,
     );
@@ -1755,19 +2244,25 @@ fn apply_random_corruption(rng: &mut XorShift64, base: &str) -> Vec<u8> {
 #[test]
 fn seeded_corruption_never_panics_never_escalates_to_human_and_keeps_valid_keys() {
     let mut rng = XorShift64(0x517B_ED00_C0DE_2026);
-    let non_human_guardian = concat!(
-        r#"{"timestamp":"2026-12-22T08:00:00.000Z","type":"session_meta","ordinal":0,"payload":{"originator":"Codex Desktop","thread_source":"guardian_review"}}"#,
-        "\n",
-        r#"{"timestamp":"2026-12-22T08:00:01.000Z","type":"event_msg","ordinal":1,"payload":{"type":"item_completed","item":{"type":"UserMessage","id":"g-u1","content":[{"type":"text","text":"Review patch."}]}}}"#,
-        "\n",
-        r#"{"timestamp":"2026-12-22T08:00:02.000Z","type":"event_msg","ordinal":2,"payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"g-a1","content":[{"type":"Text","text":"Reviewed."}]}}}"#,
-        "\n",
+    let non_human_guardian = format!(
+        concat!(
+            r#"{{"timestamp":"2026-12-22T08:00:00.000Z","type":"session_meta","ordinal":0,"payload":{{"id":"{uuid}","originator":"Codex Desktop","thread_source":"guardian_review"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-12-22T08:00:01.000Z","type":"event_msg","ordinal":1,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"g-u1","content":[{{"type":"text","text":"Review patch."}}]}}}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-12-22T08:00:02.000Z","type":"event_msg","ordinal":2,"payload":{{"type":"item_completed","item":{{"type":"AgentMessage","id":"g-a1","content":[{{"type":"Text","text":"Reviewed."}}]}}}}}}"#,
+            "\n",
+        ),
+        uuid = UUID_2,
     );
-    let non_human_exec = concat!(
-        r#"{"timestamp":"2026-12-22T08:00:00.000Z","type":"session_meta","ordinal":0,"payload":{"originator":"codex_exec","thread_source":"user"}}"#,
-        "\n",
-        r#"{"timestamp":"2026-12-22T08:00:01.000Z","type":"event_msg","ordinal":1,"payload":{"type":"item_completed","item":{"type":"UserMessage","id":"e-u1","content":[{"type":"text","text":"Run CI job."}]}}}"#,
-        "\n",
+    let non_human_exec = format!(
+        concat!(
+            r#"{{"timestamp":"2026-12-22T08:00:00.000Z","type":"session_meta","ordinal":0,"payload":{{"id":"{uuid}","originator":"codex_exec","thread_source":"user"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-12-22T08:00:01.000Z","type":"event_msg","ordinal":1,"payload":{{"type":"item_completed","item":{{"type":"UserMessage","id":"e-u1","content":[{{"type":"text","text":"Run CI job."}}]}}}}}}"#,
+            "\n",
+        ),
+        uuid = UUID_3,
     );
 
     let seeds: [(&str, &str, bool); 6] = [
@@ -1775,8 +2270,8 @@ fn seeded_corruption_never_panics_never_escalates_to_human_and_keeps_valid_keys(
         (UUID_2, FIXTURE_SUBAGENT, false),
         (UUID_3, FIXTURE_T3, false),
         (UUID_4, FIXTURE_TUI, true),
-        (UUID_2, non_human_guardian, false),
-        (UUID_3, non_human_exec, false),
+        (UUID_2, &non_human_guardian, false),
+        (UUID_3, &non_human_exec, false),
     ];
 
     let mut original_non_human_keys: Vec<BTreeSet<String>> = Vec::with_capacity(seeds.len());
@@ -1825,25 +2320,179 @@ fn seeded_corruption_never_panics_never_escalates_to_human_and_keeps_valid_keys(
     }
 }
 
+#[test]
+fn overlong_originator_and_short_fields_bound_memory_and_fail_closed() {
+    // 1 MiB originator + 199 short user messages: originator must be rejected at parse time,
+    // author downgraded to unknown/unattributed, and total vendor_meta across all events < 1 MiB.
+    let huge_originator = "x".repeat(1024 * 1024 - 512);
+    let mut data = format!(
+        "{}\n",
+        json!({
+            "type": "session_meta",
+            "ordinal": 0,
+            "payload": {
+                "id": UUID_1,
+                "originator": huge_originator,
+                "thread_source": "user",
+                "cli_version": "v".repeat(MAX_SHORT_FIELD_CHARS + 1),
+            }
+        })
+    );
+    for i in 1..200 {
+        let _ = writeln!(
+            data,
+            "{}",
+            json!({
+                "type": "event_msg",
+                "ordinal": i,
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": format!("u{i}"),
+                        "content": [{"type": "text", "text": "hi"}]
+                    }
+                }
+            })
+        );
+    }
+
+    let (session, transcript) = read_str_with_session(UUID_1, &data);
+    let session = session.unwrap();
+    assert!(session.vendor_meta.get("originator").is_none());
+    assert!(session.vendor_meta.get("cli_version").is_none());
+    assert_eq!(transcript.events.len(), 199);
+
+    let total_meta_bytes: usize = transcript
+        .events
+        .iter()
+        .map(|ev| serde_json::to_string(&ev.vendor_meta).unwrap().len())
+        .sum();
+    assert!(
+        total_meta_bytes < 1024 * 1024,
+        "vendor_meta across 199 events was {total_meta_bytes} bytes (>= 1 MiB)"
+    );
+    for ev in &transcript.events {
+        assert_eq!(ev.author_kind, AuthorKind::Unknown);
+        assert_eq!(ev.origin_kind, OriginKind::Unknown);
+        assert_eq!(ev.author_basis, "unattributed");
+        assert!(ev.vendor_meta.get("originator").is_none());
+    }
+
+    // Overlong `originator` downgrades even `thread_source = "subagent"`, and overlong
+    // `thread_source` downgrades even `originator = "codex-tui"`.
+    let over = "a".repeat(MAX_SHORT_FIELD_CHARS + 1);
+    for head in [
+        json!({"type": "session_meta", "ordinal": 0, "payload": {"id": UUID_1, "originator": over, "thread_source": "subagent"}}),
+        json!({"type": "session_meta", "ordinal": 0, "payload": {"id": UUID_1, "originator": "codex-tui", "thread_source": over}}),
+    ] {
+        let (kind, origin, basis, meta) = user_event_author_for(&head.to_string());
+        assert_eq!(
+            (kind, origin, basis.as_str()),
+            (AuthorKind::Unknown, OriginKind::Unknown, "unattributed")
+        );
+        assert!(meta.as_object().unwrap().values().all(|v| {
+            v.as_str()
+                .is_none_or(|s| s.chars().count() <= MAX_SHORT_FIELD_CHARS)
+        }));
+    }
+
+    // Overlong `client_id` and `phase` are rejected as `unexpected_shape`.
+    let head = json!({"type": "session_meta", "ordinal": 0, "payload": {"id": UUID_1, "originator": "T3 Code", "thread_source": "user"}});
+    let bad_cid = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "UserMessage",
+                "id": "u-long-cid",
+                "client_id": over,
+                "content": [{"type": "text", "text": "hello"}]
+            }
+        }
+    });
+    let bad_phase = json!({
+        "type": "event_msg",
+        "ordinal": 2,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "AgentMessage",
+                "id": "a-long-phase",
+                "phase": over,
+                "content": [{"type": "Text", "text": "reply"}]
+            }
+        }
+    });
+    let (_, tr) = read_str_with_session(UUID_1, &format!("{head}\n{bad_cid}\n{bad_phase}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 2);
+    assert!(tr.issues.iter().all(|i| i.reason == "unexpected_shape"));
+}
+
+#[test]
+fn memory_blocks_spanning_content_blocks_are_stripped() {
+    let head = json!({"type": "session_meta", "ordinal": 0, "payload": {"id": UUID_1, "originator": "codex-tui", "thread_source": "user"}});
+    let user = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "UserMessage",
+                "id": "u1",
+                "content": [
+                    {"type": "text", "text": "A<siltbed_memory>first"},
+                    {"type": "text", "text": "middle"},
+                    {"type": "text", "text": "last</siltbed_memory>B"}
+                ]
+            }
+        }
+    });
+    let assistant = json!({
+        "type": "event_msg",
+        "ordinal": 2,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "AgentMessage",
+                "id": "a1",
+                "content": [
+                    {"type": "Text", "text": "R1<siltbed_memory>hide"},
+                    {"type": "Text", "text": "still-hide</siltbed_memory>R2"}
+                ]
+            }
+        }
+    });
+    let unclosed = json!({
+        "type": "event_msg",
+        "ordinal": 3,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "AgentMessage",
+                "id": "a2",
+                "content": [
+                    {"type": "Text", "text": "Keep<siltbed_memory>drop1"},
+                    {"type": "Text", "text": "drop2"}
+                ]
+            }
+        }
+    });
+
+    let (_, tr) = read_str_with_session(
+        UUID_1,
+        &format!("{head}\n{user}\n{assistant}\n{unclosed}\n"),
+    );
+    assert_eq!(tr.issues, []);
+    let texts: Vec<&str> = tr.events.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, vec!["AB", "R1R2", "Keep"]);
+}
+
 // ---------------------------------------------------------------------------
 // 7. Release performance & peak memory benchmark (`#[ignore]`)
 // ---------------------------------------------------------------------------
-
-#[cfg(unix)]
-fn current_rss_kib() -> Option<u64> {
-    let out = Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    std::str::from_utf8(&out.stdout)
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-}
 
 #[test]
 #[ignore = "manual release benchmark: cargo test -p siltbed-adapters --release -- --ignored --nocapture"]
@@ -1905,34 +2554,27 @@ fn bench_codex_1gb_throughput_and_peak_memory() {
     let mut total_events = 0usize;
     let mut total_issues = 0usize;
     let mut batch_count = 0usize;
-    let mut peak_rss_kib = 0u64;
     loop {
         let batch: ParseBatch = reader.next_batch(&limits).unwrap();
         total_events += batch.events.len();
         total_issues += batch.issues.len();
         batch_count += 1;
-        #[cfg(unix)]
-        if batch_count.is_multiple_of(20)
-            && let Some(rss) = current_rss_kib()
-        {
-            peak_rss_kib = peak_rss_kib.max(rss);
-        }
         if batch.at_end {
             break;
         }
     }
     let elapsed = start.elapsed();
-    #[cfg(unix)]
-    if let Some(rss) = current_rss_kib() {
-        peak_rss_kib = peak_rss_kib.max(rss);
-    }
 
     let mib = f64::from(u32::try_from(written / 1024).unwrap()) / 1024.0;
     let throughput_mibs = mib / elapsed.as_secs_f64();
-    let rss_mib = f64::from(u32::try_from(peak_rss_kib).unwrap()) / 1024.0;
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
+    let rss_mib = f64::from(u32::try_from(peak_bytes / 1024).unwrap()) / 1024.0;
 
+    #[cfg(unix)]
     eprintln!(
-        "codex 1GiB bench: bytes={written} ({mib:.1} MiB), events={total_events}, issues={total_issues}, batches={batch_count}, elapsed={elapsed:?}, throughput={throughput_mibs:.1} MiB/s, sampled_peak_rss={rss_mib:.1} MiB"
+        "codex 1GiB bench: bytes={written} ({mib:.1} MiB), events={total_events}, issues={total_issues}, batches={batch_count}, elapsed={elapsed:?}, throughput={throughput_mibs:.1} MiB/s, peak_rss={rss_mib:.1} MiB"
     );
 
     assert_eq!(total_issues, 0);
@@ -1942,5 +2584,8 @@ fn bench_codex_1gb_throughput_and_peak_memory() {
         "throughput {throughput_mibs:.1} MiB/s < 100 MiB/s"
     );
     #[cfg(unix)]
-    assert!(rss_mib <= 200.0, "peak RSS {rss_mib:.1} MiB > 200 MiB");
+    assert!(
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
+        "peak RSS {rss_mib:.1} MiB > 200 MiB"
+    );
 }

@@ -11,12 +11,12 @@ use serde_json::{Map, Value};
 use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole, is_valid_native_session_id};
 use siltbed_core::time::parse_rfc3339_ms;
 
-use crate::json::{Field, Record, TextOrList, parse};
+use crate::json::{Field, PathString, Record, SessionIdString, ShortString, TextOrList, parse};
 use crate::reader::{
     Author, BadLine, ItemRef, JsonlReader, Line, LineParser, Sink, TextItem, Versions,
 };
-use crate::scan::{entries, is_regular_file, subdir};
-use crate::text::tag_blocks;
+use crate::scan::{entries, is_uuid, open_regular_file, subdir};
+use crate::text::{join_blocks, tag_blocks};
 use crate::{
     AdapterError, DiscoveredSource, Discovery, SessionMeta, SourceState, ToolAction,
     TranscriptAdapter, TranscriptReader, VendorHomes,
@@ -84,19 +84,21 @@ impl TranscriptAdapter for ClaudeAdapter {
 
     fn discover(&self, homes: &VendorHomes) -> Discovery {
         let mut found = Discovery::default();
-        let projects = homes
-            .claude
-            .as_deref()
-            .and_then(|home| subdir(home, &["projects"], &mut found.skipped))
+        let Some(home) = homes.claude.as_deref() else {
+            return found;
+        };
+        let projects = subdir(home, &["projects"], &mut found.skipped)
             .map_or_else(Vec::new, |dir| entries(&dir, &mut found.skipped));
         for project in projects.iter().filter(|project| project.is_dir) {
             for entry in entries(&project.path, &mut found.skipped) {
                 if !entry.is_dir {
-                    add_transcript(&mut found, &entry.path);
-                } else if let Some(dir) = subdir(&entry.path, &["subagents"], &mut found.skipped) {
+                    add_transcript(&mut found, home, &entry.path);
+                } else if is_uuid(&entry.name)
+                    && let Some(dir) = subdir(&entry.path, &["subagents"], &mut found.skipped)
+                {
                     for agent in entries(&dir, &mut found.skipped) {
                         if !agent.is_dir && agent.name.starts_with("agent-") {
-                            add_transcript(&mut found, &agent.path);
+                            add_transcript(&mut found, home, &agent.path);
                         }
                     }
                 }
@@ -111,9 +113,7 @@ impl TranscriptAdapter for ClaudeAdapter {
         source: &DiscoveredSource,
         state: &SourceState,
     ) -> Result<Box<dyn TranscriptReader>, AdapterError> {
-        if !is_regular_file(&source.path) {
-            return Err(AdapterError::NotAFile);
-        }
+        let file = open_regular_file(&source.root, &source.path)?;
         let identity = Identity::of(&source.path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "not a Claude Code transcript")
         })?;
@@ -130,6 +130,7 @@ impl TranscriptAdapter for ClaudeAdapter {
             version: None,
         };
         Ok(Box::new(JsonlReader::open(
+            file,
             source,
             identity.session_id,
             versions,
@@ -139,12 +140,12 @@ impl TranscriptAdapter for ClaudeAdapter {
     }
 }
 
-fn add_transcript(found: &mut Discovery, path: &Path) {
+fn add_transcript(found: &mut Discovery, root: &Path, path: &Path) {
     if path.extension().is_none_or(|ext| ext != "jsonl") {
         return;
     }
     if Identity::of(path).is_some() {
-        found.add_file(PROVIDER_ID, path.to_path_buf(), false);
+        found.add_file(PROVIDER_ID, root, path.to_path_buf(), false);
     } else {
         found.skipped += 1;
     }
@@ -159,21 +160,26 @@ struct Identity {
 }
 
 impl Identity {
-    /// From `<session>.jsonl` or `<session>/subagents/agent-<id>.jsonl`.
+    /// From `<uuid>.jsonl` or `<uuid>/subagents/agent-<id>.jsonl`.
     fn of(path: &Path) -> Option<Self> {
         let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
         let dir = path.parent()?;
-        let mut parent = None;
-        let mut session_id = stem.to_owned();
         if dir.file_name().is_some_and(|name| name == "subagents") {
             let session = dir.parent()?.file_name()?.to_str()?;
+            if !is_uuid(session) {
+                return None;
+            }
             stem.strip_prefix("agent-").filter(|id| !id.is_empty())?;
-            parent = Some(session.to_owned());
-            session_id = format!("{session}:{stem}");
+            let session_id = format!("{session}:{stem}");
+            return is_valid_native_session_id(&session_id).then_some(Self {
+                session_id,
+                parent: Some(session.to_owned()),
+            });
         }
-        let parent_is_valid = parent.as_deref().is_none_or(is_valid_native_session_id);
-        (parent_is_valid && is_valid_native_session_id(&session_id))
-            .then_some(Self { session_id, parent })
+        is_uuid(stem).then(|| Self {
+            session_id: stem.to_owned(),
+            parent: None,
+        })
     }
 }
 
@@ -183,17 +189,17 @@ impl Identity {
 struct HeadLine {
     #[serde(rename = "type")]
     kind: Field<String>,
-    cwd: Field<String>,
-    entrypoint: Field<String>,
-    version: Field<String>,
+    cwd: Field<PathString>,
+    entrypoint: Field<ShortString>,
+    version: Field<ShortString>,
     sessions: Field<Vec<Ancestor>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Ancestor {
-    id: Field<String>,
-    via: Field<String>,
+    id: Field<SessionIdString>,
+    via: Field<ShortString>,
 }
 
 #[derive(Default, Deserialize)]
@@ -211,20 +217,21 @@ struct Entry {
     is_sidechain: Field<bool>,
     is_meta: Field<bool>,
     origin: Field<Origin>,
-    prompt_source: Field<String>,
-    turn_origin: Field<String>,
-    entrypoint: Field<String>,
+    prompt_source: Field<ShortString>,
+    turn_origin: Field<ShortString>,
+    entrypoint: Field<ShortString>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Origin {
-    kind: Field<String>,
+    kind: Field<ShortString>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Message {
+    role: Field<String>,
     content: Field<TextOrList<Block>>,
 }
 
@@ -273,8 +280,8 @@ struct ClaudeParser {
 }
 
 impl LineParser for ClaudeParser {
-    fn begin(&mut self, line: &[u8]) -> bool {
-        if let Ok(line) = parse::<HeadLine>(line) {
+    fn begin(&mut self, line: &Line<'_>) -> bool {
+        if let Ok(line) = parse::<HeadLine>(line.bytes) {
             if self.parent.is_none() && line.kind.as_str() == Some("derived-from") {
                 self.parent = line
                     .sessions
@@ -285,14 +292,14 @@ impl LineParser for ClaudeParser {
                     .filter_map(|ancestor| ancestor.id.text())
                     .find(|id| *id != self.session_id && is_valid_native_session_id(id));
             }
-            for (known, found) in [
-                (&mut self.cwd, line.cwd),
-                (&mut self.entrypoint, line.entrypoint),
-                (&mut self.version, line.version),
-            ] {
-                if known.is_none() {
-                    *known = found.text();
-                }
+            if self.cwd.is_none() {
+                self.cwd = line.cwd.text();
+            }
+            if self.entrypoint.is_none() {
+                self.entrypoint = line.entrypoint.text();
+            }
+            if self.version.is_none() {
+                self.version = line.version.text();
             }
         }
         [&self.parent, &self.cwd, &self.entrypoint, &self.version]
@@ -316,7 +323,7 @@ impl LineParser for ClaudeParser {
             "derived-from" => entry.sessions.required().map(drop),
             other => {
                 if !IGNORED_TYPES.contains(&other) {
-                    sink.unknown_type(other, line);
+                    sink.unknown_type(other);
                 }
                 Ok(())
             }
@@ -339,10 +346,16 @@ impl LineParser for ClaudeParser {
 
 impl ClaudeParser {
     fn user(&self, entry: Entry, line: &Line<'_>, sink: &mut Sink) -> Result<(), BadLine> {
-        let author = self.user_author(&entry);
         let vendor_meta = author_signs(&entry);
-        let at = position(entry.uuid, &entry.timestamp, line);
-        let text = match entry.message.required()?.content.required()? {
+        let base_author = self.user_author(&entry);
+        let at = position(&entry.uuid, &entry.timestamp, line);
+        let message = entry.message.required()?;
+        let role_conflict = match &message.role {
+            Field::Missing => false,
+            Field::Valid(role) => role != "user",
+            Field::Null | Field::WrongType => true,
+        };
+        let text = match message.content.required()? {
             TextOrList::Text(text) => text,
             TextOrList::List(blocks) => {
                 let mut texts = Vec::new();
@@ -354,7 +367,8 @@ impl ClaudeParser {
                             let failed = block.is_error.optional()?.unwrap_or(false);
                             results.push((block.tool_use_id.required_text()?, !failed));
                         }
-                        _ => {}
+                        "image" => {}
+                        other => sink.unknown_block("user", other),
                     }
                 }
                 for (call_id, ok) in &results {
@@ -363,8 +377,13 @@ impl ClaudeParser {
                 if !results.is_empty() {
                     return Ok(());
                 }
-                texts.join("\n")
+                join_blocks(&texts, QUOTED_TAGS)
             }
+        };
+        let author = if role_conflict {
+            Author::new(AuthorKind::Unknown, OriginKind::Unknown, "unattributed")
+        } else {
+            base_author
         };
         sink.text(TextItem {
             at: at?,
@@ -393,14 +412,31 @@ impl ClaudeParser {
             entry.turn_origin.as_ref(),
             entry.entrypoint.as_ref(),
         ];
-        // It may have been meant to say that this is not a human.
-        if flags.contains(&Field::WrongType) || texts.contains(&Field::WrongType) {
+        // Explicit `null` or wrong type on an author marker may mean a non-human flag was damaged.
+        if flags
+            .iter()
+            .any(|flag| matches!(flag, Field::WrongType | Field::Null))
+            || texts
+                .iter()
+                .any(|text| matches!(text, Field::WrongType | Field::Null))
+        {
             return unknown("unattributed");
         }
         let [is_compact_summary, is_sidechain, is_meta] =
             flags.map(|flag| flag == Field::Valid(true));
         let [origin, prompt_source, turn_origin, entrypoint] =
-            texts.map(|text| text.valid().map(String::as_str));
+            texts.map(|text| text.valid().map(ShortString::as_str));
+
+        // Fail closed when a known non-human marker was mangled in case or separators (`-`, `_`,
+        // space), even if `origin.kind = human` is also present.
+        if origin.is_some_and(|v| is_mangled_non_human(v, &["task-notification"]))
+            || prompt_source.is_some_and(|v| is_mangled_non_human(v, &["system"]))
+            || turn_origin.is_some_and(|v| {
+                is_mangled_non_human(v, &["auto_continuation", "task_notification"])
+            })
+        {
+            return unknown("unattributed");
+        }
 
         if is_compact_summary {
             Author::new(
@@ -426,6 +462,22 @@ impl ClaudeParser {
             unknown("unattributed")
         }
     }
+}
+
+/// Returns `true` if `value` matches one of `canonicals` after ignoring ASCII case and
+/// `-`, `_`, space separators, yet is not equal to any canonical value itself.
+fn is_mangled_non_human(value: &str, canonicals: &[&str]) -> bool {
+    if canonicals.contains(&value) {
+        return false;
+    }
+    let fold = |s: &str| -> String {
+        s.chars()
+            .filter(|&c| !matches!(c, '-' | '_' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let folded = fold(value);
+    canonicals.iter().any(|&c| folded == fold(c))
 }
 
 /// The fields the author was judged by.
@@ -460,17 +512,17 @@ fn known<const N: usize>(
 }
 
 fn position(
-    uuid: Field<String>,
+    uuid: &Field<String>,
     timestamp: &Field<String>,
     line: &Line<'_>,
 ) -> Result<ItemRef, BadLine> {
-    let uuid = uuid.required_text()?;
-    Ok(ItemRef {
-        key: uuid.clone(),
-        native_event_id: Some(uuid),
-        ordinal: i64::try_from(line.offset).map_err(|_| BadLine::UNEXPECTED_SHAPE)?,
-        occurred_at: timestamp.as_str().and_then(parse_rfc3339_ms),
-    })
+    let uuid = uuid
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(BadLine::UNEXPECTED_SHAPE)?;
+    let ordinal = i64::try_from(line.offset).map_err(|_| BadLine::UNEXPECTED_SHAPE)?;
+    let occurred_at = timestamp.as_str().and_then(parse_rfc3339_ms);
+    ItemRef::new(None, uuid, true, ordinal, occurred_at)
 }
 
 enum Said {
@@ -479,10 +531,18 @@ enum Said {
 }
 
 fn assistant(entry: Entry, line: &Line<'_>, sink: &mut Sink) -> Result<(), BadLine> {
-    let TextOrList::List(blocks) = entry.message.required()?.content.required()? else {
+    let message = entry.message.required()?;
+    match &message.role {
+        Field::Missing => {}
+        Field::Valid(role) if role == "assistant" => {}
+        Field::Valid(_) | Field::Null | Field::WrongType => {
+            return Err(BadLine::UNEXPECTED_SHAPE);
+        }
+    }
+    let TextOrList::List(blocks) = message.content.required()? else {
         return Err(BadLine::UNEXPECTED_SHAPE);
     };
-    let first = position(entry.uuid, &entry.timestamp, line)?;
+    let first = position(&entry.uuid, &entry.timestamp, line)?;
     let mut said = Vec::new();
     for (n, block) in blocks.into_iter().enumerate() {
         let what = match block.kind.required_text()?.as_str() {
@@ -492,12 +552,17 @@ fn assistant(entry: Entry, line: &Line<'_>, sink: &mut Sink) -> Result<(), BadLi
                 let input = block.input.optional()?.unwrap_or_default();
                 Said::Action(block.id.optional()?, tool_action(name, input))
             }
-            _ => continue,
+            "thinking" => continue,
+            other => {
+                sink.unknown_block("assistant", other);
+                continue;
+            }
         };
-        let mut at = first.clone();
-        if n > 0 {
-            at.key = format!("{}:{n}", first.key);
-        }
+        let at = if n > 0 {
+            first.derived(n)?
+        } else {
+            first.clone()
+        };
         said.push((at, what));
     }
     for (at, what) in said {

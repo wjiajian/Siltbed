@@ -14,8 +14,11 @@ use siltbed_core::ingest::{
 use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, TranscriptRole};
 
 use super::*;
+use crate::json::{MAX_COLLECTION_ELEMENTS, MAX_SHORT_FIELD_CHARS};
 use crate::reader::MAX_LINE_BYTES;
-use crate::testkit::{assert_interruptions_change_nothing, read_all, read_from};
+use crate::testkit::{
+    assert_interruptions_change_nothing, assert_tags_hide_text_however_split, read_all, read_from,
+};
 use crate::{DiscoveredSource, ParseLimits, SourceState, TranscriptAdapter, VendorHomes};
 
 const FIXTURE_MULTI_TURN: &str =
@@ -38,6 +41,7 @@ fn make_source(root: &Path, brain_id: &str, file_name: &str, t3_managed: bool) -
     DiscoveredSource {
         provider: "antigravity",
         locator: path.to_str().unwrap().to_owned(),
+        root: root.to_path_buf(),
         path,
         t3_managed,
     }
@@ -207,7 +211,13 @@ fn multi_turn_full_fixture_matches_every_field() {
     );
 
     assert_eq!(parser_version, 2);
-    assert_eq!(transcript.issues, vec![]);
+    assert_eq!(transcript.issues.len(), 1);
+    assert_eq!(transcript.issues[0].position, "type:PLANNER_RESPONSE/image");
+    assert_eq!(transcript.issues[0].reason, "unknown_line_type");
+    assert_eq!(
+        transcript.issues[0].line_type.as_deref(),
+        Some("PLANNER_RESPONSE/image")
+    );
     assert_eq!(
         session,
         Some(SessionMeta {
@@ -238,7 +248,13 @@ fn shell_edges_fixture_matches_every_field() {
     );
 
     assert_eq!(parser_version, 2);
-    assert_eq!(transcript.issues, vec![]);
+    assert_eq!(transcript.issues.len(), 1);
+    assert_eq!(transcript.issues[0].position, "type:USER_INPUT/image");
+    assert_eq!(transcript.issues[0].reason, "unknown_line_type");
+    assert_eq!(
+        transcript.issues[0].line_type.as_deref(),
+        Some("USER_INPUT/image")
+    );
     assert_eq!(
         session,
         Some(SessionMeta {
@@ -376,9 +392,32 @@ fn truncated_fixture_sets_version_1_and_truncated_meta() {
     assert_eq!(transcript.events, expected);
 }
 
+fn expected_malformed_events() -> Vec<NormalizedEvent> {
+    vec![
+        expected_event(
+            "brain-messy-04",
+            "brain-messy-04:0",
+            0,
+            TranscriptRole::User,
+            (AuthorKind::Human, OriginKind::Direct, "agy_user_explicit"),
+            "Start of messy log.",
+            "2026-12-23T04:00:00.000Z",
+        ),
+        expected_event(
+            "brain-messy-04",
+            "brain-messy-04:4",
+            4,
+            TranscriptRole::Assistant,
+            (AuthorKind::Agent, OriginKind::Direct, "role_assistant"),
+            "Recovered after malformed lines.",
+            "2026-12-23T04:00:04.000Z",
+        ),
+    ]
+}
+
 #[test]
 fn malformed_and_unknown_fixture_matches_every_field() {
-    let (_session, transcript, parser_version) = write_and_read(
+    let (session, transcript, parser_version) = write_and_read(
         "brain-messy-04",
         FULL_TRANSCRIPT,
         false,
@@ -387,48 +426,19 @@ fn malformed_and_unknown_fixture_matches_every_field() {
 
     assert_eq!(parser_version, 2);
     assert_eq!(
-        transcript.events,
-        vec![
-            NormalizedEvent {
-                provider: "antigravity".into(),
-                native_session_id: "brain-messy-04".into(),
-                dedupe_key: "brain-messy-04:0".into(),
-                native_event_id: None,
-                ordinal: 0,
-                inherited: false,
-                role: TranscriptRole::User,
-                author_kind: AuthorKind::Human,
-                author_basis: "agy_user_explicit".into(),
-                author_rule_version: 1,
-                origin_kind: OriginKind::Direct,
-                text: "Start of messy log.".into(),
-                quoted_spans: vec![],
-                actions: vec![],
-                vendor_meta: json!({}),
-                parser_version: 2,
-                occurred_at: ts("2026-12-23T04:00:00.000Z"),
-            },
-            NormalizedEvent {
-                provider: "antigravity".into(),
-                native_session_id: "brain-messy-04".into(),
-                dedupe_key: "brain-messy-04:4".into(),
-                native_event_id: None,
-                ordinal: 4,
-                inherited: false,
-                role: TranscriptRole::Assistant,
-                author_kind: AuthorKind::Agent,
-                author_basis: "role_assistant".into(),
-                author_rule_version: 1,
-                origin_kind: OriginKind::Direct,
-                text: "Recovered after malformed lines.".into(),
-                quoted_spans: vec![],
-                actions: vec![],
-                vendor_meta: json!({}),
-                parser_version: 2,
-                occurred_at: ts("2026-12-23T04:00:04.000Z"),
-            },
-        ]
+        session,
+        Some(SessionMeta {
+            native_session_id: "brain-messy-04".into(),
+            parent_native_session_id: None,
+            title: None,
+            cwd: None,
+            git_remote: None,
+            vendor_meta: Map::new(),
+            started_at: ts("2026-12-23T04:00:00.000Z"),
+            last_event_at: ts("2026-12-23T04:00:04.000Z"),
+        })
     );
+    assert_eq!(transcript.events, expected_malformed_events());
 
     let lines: Vec<&str> = FIXTURE_MALFORMED.lines().collect();
     let offset_of = |idx: usize| -> usize { lines[..idx].iter().map(|l| l.len() + 1).sum() };
@@ -560,30 +570,35 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
         DiscoveredSource {
             provider: "antigravity",
             locator: r1_full.to_str().unwrap().into(),
+            root: gemini.clone(),
             path: r1_full,
             t3_managed: false,
         },
         DiscoveredSource {
             provider: "antigravity",
             locator: r1_only_trunc.to_str().unwrap().into(),
+            root: gemini.clone(),
             path: r1_only_trunc,
             t3_managed: false,
         },
         DiscoveredSource {
             provider: "antigravity",
             locator: r2_full.to_str().unwrap().into(),
+            root: gemini.clone(),
             path: r2_full,
             t3_managed: false,
         },
         DiscoveredSource {
             provider: "antigravity",
             locator: r3_a.to_str().unwrap().into(),
+            root: t3.clone(),
             path: r3_a,
             t3_managed: true,
         },
         DiscoveredSource {
             provider: "antigravity",
             locator: r3_b.to_str().unwrap().into(),
+            root: t3.clone(),
             path: r3_b,
             t3_managed: true,
         },
@@ -809,6 +824,456 @@ fn author_attribution_fail_safe_on_missing_wrong_type_and_unknown_source() {
             "unattributed",
         ),
     ]);
+}
+
+#[test]
+fn author_attribution_fail_safe_on_t3_root_variants_and_overlong_source() {
+    assert_author_cases(&[
+        (
+            "user_bool_source_gemini",
+            false,
+            r#"{"step_index":0,"source":true,"type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "user_padded_source_gemini",
+            false,
+            r#"{"step_index":0,"source":" USER_EXPLICIT ","type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "user_dash_source_gemini",
+            false,
+            r#"{"step_index":0,"source":"USER-EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "user_missing_source_t3",
+            true,
+            r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "user_null_source_t3",
+            true,
+            r#"{"step_index":0,"source":null,"type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "user_wrong_type_source_t3",
+            true,
+            r#"{"step_index":0,"source":123,"type":"USER_INPUT","status":"DONE","content":"hello"}"#,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+    ]);
+
+    // Overlong `source` (> 200 chars) also fails closed to unknown/unattributed on both roots.
+    let over_source = "U".repeat(MAX_SHORT_FIELD_CHARS + 1);
+    let over_line = json!({
+        "step_index": 0,
+        "source": over_source,
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "hello",
+    })
+    .to_string();
+    assert_author_cases(&[
+        (
+            "user_overlong_source_gemini",
+            false,
+            &over_line,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "user_overlong_source_t3",
+            true,
+            &over_line,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+    ]);
+}
+
+#[test]
+fn oversized_tool_args_map_and_string_rejected_as_unexpected_shape() {
+    let make_args = |extra_keys: usize| -> Value {
+        let mut map = Map::with_capacity(extra_keys + 1);
+        map.insert("path".into(), json!("one"));
+        for i in 0..extra_keys {
+            map.insert(format!("k{i}"), json!(0));
+        }
+        Value::Object(map)
+    };
+
+    // Exactly 10,000 entries -> accepted.
+    let exact_line = json!({
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{"name": "read", "args": make_args(MAX_COLLECTION_ELEMENTS - 1)}]
+    });
+    let reply = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ok"}"#;
+    let (_, tr_ok, _) = write_and_read(
+        "brain-args-ok",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{exact_line}\n{reply}\n").as_bytes(),
+    );
+    assert_eq!(tr_ok.issues, []);
+    assert_eq!(tr_ok.events.len(), 1);
+    assert_eq!(tr_ok.events[0].actions.len(), 1);
+    assert_eq!(tr_ok.events[0].actions[0].target, "one");
+
+    // 10,001 entries (path + 10,000 keys) -> rejected with `unexpected_shape`, no action kept.
+    let over_map = make_args(MAX_COLLECTION_ELEMENTS);
+    let over_line = json!({
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{"name": "read", "args": over_map}]
+    });
+    let (_, tr_over, _) = write_and_read(
+        "brain-args-over",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{over_line}\n{reply}\n").as_bytes(),
+    );
+    assert_eq!(tr_over.issues.len(), 1);
+    assert_eq!(tr_over.issues[0].reason, "unexpected_shape");
+    assert_eq!(tr_over.events.len(), 1);
+    assert_eq!(tr_over.events[0].actions, []);
+
+    // Stringified JSON object with 10,001 entries -> rejected with `unexpected_shape`.
+    let over_str_line = json!({
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{"name": "read", "args": over_map.to_string()}]
+    });
+    let (_, tr_over_str, _) = write_and_read(
+        "brain-args-over-str",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{over_str_line}\n{reply}\n").as_bytes(),
+    );
+    assert_eq!(tr_over_str.issues.len(), 1);
+    assert_eq!(tr_over_str.issues[0].reason, "unexpected_shape");
+    assert_eq!(tr_over_str.events[0].actions, []);
+}
+
+#[test]
+fn truncated_source_marks_standalone_action_groups_for_every_close_reason_and_t3_integration() {
+    let tool_only = |step: usize, count: usize| -> String {
+        let calls: Vec<Value> = (0..count)
+            .map(|i| json!({"name": "read", "args": {"path": format!("/f{i}")}}))
+            .collect();
+        json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": calls
+        })
+        .to_string()
+    };
+    let user_line = |step: usize| -> String {
+        json!({
+            "step_index": step,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "1970-01-01T00:00:01.000Z",
+            "content": "<USER_REQUEST>hello",
+            "truncated_fields": ["content"]
+        })
+        .to_string()
+    };
+
+    // 1. Standalone action group closed by a user message carries `truncated=true`.
+    let by_user = format!("{}\n{}\n", tool_only(1, 1), user_line(2));
+    let (_, tr_user, _) = write_and_read("b-user", SHORT_TRANSCRIPT, true, by_user.as_bytes());
+    assert_eq!(tr_user.events.len(), 2);
+    assert_eq!(tr_user.events[0].dedupe_key, "b-user:1:0:actions");
+    assert_eq!(tr_user.events[0].vendor_meta, json!({"truncated": true}));
+    assert_eq!(tr_user.events[1].vendor_meta, json!({"truncated": true}));
+
+    // End-to-end M3-19 check: truncated user event stays unknown under T3 attribution even when
+    // a human T3 record equals the truncated prefix.
+    let mut t3_events = tr_user.events.clone();
+    let msgs = [
+        siltbed_core::t3::T3Message {
+            message_id: "h".into(),
+            created_by: "user".into(),
+            creation_source: "web".into(),
+            is_notification: false,
+            text: Some("hello".into()),
+            created_at: Some(1_000),
+        },
+        siltbed_core::t3::T3Message {
+            message_id: "a".into(),
+            created_by: "agent".into(),
+            creation_source: "server".into(),
+            is_notification: false,
+            text: Some("hello, agent job".into()),
+            created_at: Some(1_000),
+        },
+    ];
+    crate::t3::attribute(&mut t3_events, &msgs);
+    assert_eq!(t3_events[1].author_kind, AuthorKind::Unknown);
+    assert_eq!(t3_events[1].author_basis, "t3_unattributed");
+
+    // 2. Standalone action group closed immediately at the 100th action carries `truncated=true`.
+    let by_100 = format!("{}\n", tool_only(1, 100));
+    let (_, tr_100, _) = write_and_read("b-100", SHORT_TRANSCRIPT, false, by_100.as_bytes());
+    assert_eq!(tr_100.events.len(), 1);
+    assert_eq!(tr_100.events[0].actions.len(), 100);
+    assert_eq!(tr_100.events[0].vendor_meta, json!({"truncated": true}));
+
+    // 3. Standalone action group closed by the 8 MiB span limit carries `truncated=true`.
+    let big_generic = format!(
+        "{{\"step_index\":2,\"source\":\"TOOL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"{}\"}}",
+        "x".repeat(8 * 1024 * 1024)
+    );
+    let reply = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"after"}"#;
+    let by_span = format!("{}\n{big_generic}\n{reply}\n", tool_only(1, 1));
+    let (_, tr_span, _) = write_and_read("b-span", SHORT_TRANSCRIPT, false, by_span.as_bytes());
+    assert_eq!(tr_span.events.len(), 2);
+    assert_eq!(tr_span.events[0].dedupe_key, "b-span:1:0:actions");
+    assert_eq!(tr_span.events[0].vendor_meta, json!({"truncated": true}));
+    assert_eq!(tr_span.events[1].vendor_meta, json!({"truncated": true}));
+
+    // 4. Action group left open at EOF and closed on a subsequent resumed read carries `truncated=true`.
+    let dir = tempfile::tempdir().unwrap();
+    let source = make_source(dir.path(), "b-resume", SHORT_TRANSCRIPT, false);
+    let part1 = format!("{}\n", tool_only(1, 1));
+    fs::write(&source.path, &part1).unwrap();
+    let r1 = read_all(&AntigravityAdapter, &source);
+    assert_eq!(r1.events, []);
+
+    let full = format!("{part1}{}\n", user_line(2));
+    fs::write(&source.path, &full).unwrap();
+    let r2 = read_from(
+        &AntigravityAdapter,
+        &source,
+        &r1.state,
+        &ParseLimits::default(),
+        false,
+    );
+    assert_eq!(r2.events.len(), 2);
+    assert_eq!(r2.events[0].dedupe_key, "b-resume:1:0:actions");
+    assert_eq!(r2.events[0].vendor_meta, json!({"truncated": true}));
+    assert_eq!(r2.events[1].vendor_meta, json!({"truncated": true}));
+}
+
+#[test]
+fn memory_blocks_spanning_content_blocks_are_stripped() {
+    let user = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": [
+            {"type": "text", "text": "<USER_REQUEST>A<siltbed_memory>secret"},
+            {"type": "text", "text": "middle"},
+            {"type": "text", "text": "end</siltbed_memory>B</USER_REQUEST>"}
+        ]
+    });
+    let assistant = json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": [
+            {"type": "text", "text": "P<siltbed_"},
+            {"type": "text", "text": "memory>hide</siltbed_memory>Q"}
+        ]
+    });
+    let unclosed = json!({
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": [
+            {"type": "text", "text": "Keep<siltbed_memory>drop1"},
+            {"type": "text", "text": "drop2"}
+        ]
+    });
+
+    let content = format!("{user}\n{assistant}\n{unclosed}\n");
+    let (_, tr, _) = write_and_read("brain-mem", FULL_TRANSCRIPT, false, content.as_bytes());
+    assert_eq!(tr.issues, []);
+    let texts: Vec<&str> = tr.events.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, vec!["AB", "PQ", "Keep"]);
+}
+
+#[test]
+fn tags_are_found_however_the_blocks_split_them() {
+    let read = |blocks: &[&str]| {
+        let blocks: Vec<Value> = blocks
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
+        let line = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": blocks,
+        });
+        let bytes = format!("{line}\n");
+        let (_, mut read, _) = write_and_read("b", FULL_TRANSCRIPT, false, bytes.as_bytes());
+        read.events.remove(0)
+    };
+    assert_tags_hide_text_however_split(&ADDED_TAGS[1..], |blocks| {
+        let around = [&["<USER_REQUEST>"], blocks, &["</USER_REQUEST>"]];
+        read(&around.concat())
+    });
+    let wrapped = "<USER_REQUEST>x</USER_REQUEST><SKILL>y</SKILL>";
+    for cut in 0..wrapped.len() {
+        let event = read(&[&wrapped[..cut], &wrapped[cut..]]);
+        assert_eq!((event.text.trim(), event.quoted_spans), ("x", vec![]));
+    }
+}
+
+#[test]
+fn oversized_content_and_tool_calls_arrays_fail_line_as_unexpected_shape() {
+    let huge_blocks: Vec<Value> = (0..=crate::json::MAX_COLLECTION_ELEMENTS)
+        .map(|_| json!({"type": "text", "text": "x"}))
+        .collect();
+    let user_line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": huge_blocks
+    });
+    let (_, tr, _) = write_and_read(
+        "brain-cap-u",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{user_line}\n").as_bytes(),
+    );
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+
+    let huge_calls: Vec<Value> = (0..=crate::json::MAX_COLLECTION_ELEMENTS)
+        .map(|i| json!({"name": format!("t{i}")}))
+        .collect();
+    let plan_line = json!({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": huge_calls
+    });
+    let (_, tr, _) = write_and_read(
+        "brain-cap-p",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{plan_line}\n").as_bytes(),
+    );
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+}
+
+#[test]
+fn unknown_content_blocks_are_reported_while_thinking_and_unknown_fields_are_silent() {
+    let content = format!(
+        "{}\n{}\n{}\n{}\n",
+        // Unknown top-level field alone: silent, author preserved.
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "future_field": true,
+            "content": "<USER_REQUEST>plain</USER_REQUEST>"
+        }),
+        // User unknown content block: author preserved, `type:USER_INPUT/future_block` emitted.
+        json!({
+            "step_index": 1,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": [
+                {"type": "text", "text": "<USER_REQUEST>hello</USER_REQUEST>"},
+                {"type": "future_block", "data": "secret_data"}
+            ]
+        }),
+        // Planner response: `thinking` and `thought: true` silent, `future_plan` reported.
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": [
+                {"type": "thinking", "text": "internal"},
+                {"thought": true, "text": "internal2"},
+                {"type": "text", "text": "reply"},
+                {"type": "future_plan"}
+            ]
+        }),
+        // Empty block type is unexpected_shape.
+        json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": [{"type": "", "text": "bad"}]
+        }),
+    );
+
+    let (_, tr, _) = write_and_read("brain-unk", FULL_TRANSCRIPT, false, content.as_bytes());
+    assert_eq!(tr.events.len(), 3);
+    assert_eq!(tr.events[0].text, "plain");
+    assert_eq!(tr.events[0].author_kind, AuthorKind::Human);
+    assert_eq!(tr.events[0].author_basis, "agy_user_explicit");
+    assert_eq!(tr.events[1].text, "hello");
+    assert_eq!(tr.events[1].author_kind, AuthorKind::Human);
+    assert_eq!(tr.events[1].author_basis, "agy_user_explicit");
+    assert_eq!(tr.events[2].text, "reply");
+
+    let summary: Vec<(&str, &str)> = tr
+        .issues
+        .iter()
+        .map(|i| (i.position.as_str(), i.reason.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("type:USER_INPUT/future_block", "unknown_line_type"),
+            ("type:PLANNER_RESPONSE/future_plan", "unknown_line_type"),
+            (tr.issues[2].position.as_str(), "unexpected_shape"),
+        ]
+    );
+    assert!(tr.issues[2].position.starts_with("offset:"));
+    assert!(
+        !tr.issues[0]
+            .shape
+            .as_deref()
+            .unwrap()
+            .contains("secret_data")
+    );
 }
 
 #[test]
@@ -1056,6 +1521,38 @@ fn only_the_request_is_kept_and_context_is_not_the_users_word() {
 }
 
 #[test]
+fn ambiguous_user_request_wrapper_after_1mib_still_quotes_entire_truncated_text() {
+    let first_body = "A".repeat(1024 * 1024);
+    let content = format!(
+        "<USER_REQUEST>{first_body}</USER_REQUEST><USER_REQUEST>second request</USER_REQUEST>"
+    );
+    let line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-23T06:00:00Z",
+        "content": content,
+    });
+    let (_, tr, _) = write_and_read(
+        "brain-trunc-ambig",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{line}\n").as_bytes(),
+    );
+    assert_eq!(tr.issues, []);
+    assert_eq!(tr.events.len(), 1);
+    let ev = &tr.events[0];
+    assert_eq!(ev.author_kind, AuthorKind::Human);
+    assert_eq!(ev.vendor_meta.get("text_truncated"), Some(&json!(true)));
+    assert_eq!(ev.text.len(), 1024 * 1024);
+    assert_eq!(
+        ev.quoted_spans,
+        vec![QuotedSpan::new(0, ev.text.chars().count())]
+    );
+}
+
+#[test]
 fn malformed_utf8_and_unexpected_shapes_are_reported() {
     let mut raw = Vec::new();
     raw.extend_from_slice(b"\xff\xfe{\"type\":\"USER_INPUT\"}\n");
@@ -1193,6 +1690,7 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let link_source = DiscoveredSource {
         provider: "antigravity",
         locator: link_path.to_str().unwrap().into(),
+        root: dir.path().to_path_buf(),
         path: link_path,
         t3_managed: false,
     };
@@ -1203,6 +1701,7 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let dir_source = DiscoveredSource {
         provider: "antigravity",
         locator: dir.path().to_str().unwrap().into(),
+        root: dir.path().parent().unwrap().to_path_buf(),
         path: dir.path().to_path_buf(),
         t3_managed: false,
     };
@@ -1215,12 +1714,33 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let bad_source = DiscoveredSource {
         provider: "antigravity",
         locator: bad_path.to_str().unwrap().into(),
+        root: dir.path().to_path_buf(),
         path: bad_path,
         t3_managed: false,
     };
     assert!(matches!(
         AntigravityAdapter.open(&bad_source, &SourceState::default()),
         Err(AdapterError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+
+    // Replacing a parent directory with a symlink after discovery must fail on open.
+    let swap_gemini = dir.path().join("swap_gemini");
+    let logs_dir = swap_gemini.join("antigravity/brain/b1/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    fs::write(logs_dir.join(FULL_TRANSCRIPT), "\n").unwrap();
+    let outside_logs = dir.path().join("outside_logs");
+    fs::create_dir_all(&outside_logs).unwrap();
+    fs::write(outside_logs.join(FULL_TRANSCRIPT), "\n").unwrap();
+    let disc = AntigravityAdapter.discover(&VendorHomes {
+        gemini: Some(swap_gemini),
+        ..VendorHomes::default()
+    });
+    assert_eq!(disc.sources.len(), 1);
+    fs::remove_dir_all(&logs_dir).unwrap();
+    symlink(&outside_logs, &logs_dir).unwrap();
+    assert!(matches!(
+        AntigravityAdapter.open(&disc.sources[0], &SourceState::default()),
+        Err(AdapterError::NotAFile)
     ));
 }
 
@@ -1637,16 +2157,6 @@ fn write_synthetic_benchmark_file(path: &Path, target_bytes: u64) -> u64 {
     written
 }
 
-fn current_rss_bytes() -> Option<u64> {
-    let pid = std::process::id().to_string();
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .ok()?;
-    let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-    Some(kb * 1024)
-}
-
 #[test]
 #[ignore = "release performance benchmark: run with cargo test --release -- --ignored --nocapture"]
 fn bench_throughput_and_1gb_peak_memory() {
@@ -1662,30 +2172,25 @@ fn bench_throughput_and_1gb_peak_memory() {
         .unwrap();
     let mut total_events = 0usize;
     let mut total_batches = 0usize;
-    let mut peak_rss: u64 = current_rss_bytes().unwrap_or(0);
 
     loop {
         let batch = reader.next_batch(&limits).unwrap();
         total_events += batch.events.len();
         total_batches += 1;
-        if total_batches.is_multiple_of(20)
-            && let Some(rss) = current_rss_bytes()
-        {
-            peak_rss = peak_rss.max(rss);
-        }
         if batch.at_end {
             break;
         }
-    }
-    if let Some(rss) = current_rss_bytes() {
-        peak_rss = peak_rss.max(rss);
     }
 
     let elapsed = start.elapsed();
     let mb = f64::from(u32::try_from(file_bytes / 1024).unwrap()) / 1024.0;
     let throughput_mb_s = mb / elapsed.as_secs_f64();
-    let peak_rss_mb = f64::from(u32::try_from(peak_rss / 1024).unwrap()) / 1024.0;
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
+    let peak_rss_mb = f64::from(u32::try_from(peak_bytes / 1024).unwrap()) / 1024.0;
 
+    #[cfg(unix)]
     println!(
         "antigravity bench: {:.1} MiB in {:.2}s => {:.1} MiB/s ({} events, {} batches), peak RSS {:.1} MiB",
         mb,
@@ -1701,8 +2206,9 @@ fn bench_throughput_and_1gb_peak_memory() {
         throughput_mb_s >= 100.0,
         "throughput {throughput_mb_s:.1} MiB/s < 100 MiB/s"
     );
+    #[cfg(unix)]
     assert!(
-        peak_rss_mb <= 200.0,
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
         "peak RSS {peak_rss_mb:.1} MiB > 200 MiB"
     );
 }

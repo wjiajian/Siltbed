@@ -9,17 +9,22 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use serde::de::{IgnoredAny, MapAccess};
+use serde::de::MapAccess;
 use serde_json::{Map, Value};
 use siltbed_core::ingest::ToolAction;
 use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole};
 use siltbed_core::time::parse_rfc3339_ms;
 
-use crate::json::{Field, FromJson, Record, TextOrList, parse};
+use crate::json::{
+    Field, FromJson, PathString, Record, SessionIdString, ShortString, TextOrList, parse,
+    read_bounded_map,
+};
 use crate::reader::{
     Author, BadLine, ItemRef, JsonlReader, Line, LineParser, Sink, TextItem, Versions,
 };
-use crate::scan::{Entry, entries, subdir};
+use crate::scan::{Entry, UUID_LEN, entries, is_uuid, open_regular_file, subdir};
+use crate::t3::CLIENT_ID_CONFLICT;
+use crate::text::join_blocks;
 use crate::{
     AdapterError, DiscoveredSource, Discovery, SessionMeta, SourceState, TranscriptAdapter,
     TranscriptReader, VendorHomes,
@@ -29,7 +34,6 @@ const PROVIDER_ID: &str = "codex";
 const PARSER_VERSION: i64 = 1;
 const AUTHOR_RULE_VERSION: i64 = 1;
 const LOCATOR_PREFIX: &str = "rollout:";
-const UUID_LEN: usize = 36;
 /// Directories below `archived_sessions/` that are looked into.
 const MAX_ARCHIVED_DEPTH: usize = 6;
 const AGENT: Author = Author::new(AuthorKind::Agent, OriginKind::Direct, "role_assistant");
@@ -46,21 +50,23 @@ impl TranscriptAdapter for CodexAdapter {
     fn discover(&self, homes: &VendorHomes) -> Discovery {
         let mut found = Rollouts::default();
         let mut skipped = 0;
-        if let Some(home) = &homes.codex {
-            if let Some(dir) = subdir(home, &["sessions"], &mut skipped) {
-                let files = files_by_day(dir, &mut skipped);
-                found.add(files, false, &mut skipped);
-            }
-            if let Some(dir) = subdir(home, &["archived_sessions"], &mut skipped) {
-                let files = files_below(dir, &mut skipped);
-                found.add(files, true, &mut skipped);
-            }
+        let Some(home) = homes.codex.as_ref() else {
+            return Discovery::default();
+        };
+        if let Some(dir) = subdir(home, &["sessions"], &mut skipped) {
+            let files = files_by_day(dir, &mut skipped);
+            found.add(files, false, &mut skipped);
+        }
+        if let Some(dir) = subdir(home, &["archived_sessions"], &mut skipped) {
+            let files = files_below(dir, &mut skipped);
+            found.add(files, true, &mut skipped);
         }
         let sources = found.0.into_iter().map(|(uuid, (_, _, path))| {
             let locator = format!("{LOCATOR_PREFIX}{uuid}");
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator,
+                root: home.clone(),
                 path,
                 t3_managed: false,
             }
@@ -76,6 +82,7 @@ impl TranscriptAdapter for CodexAdapter {
         source: &DiscoveredSource,
         state: &SourceState,
     ) -> Result<Box<dyn TranscriptReader>, AdapterError> {
+        let file = open_regular_file(&source.root, &source.path)?;
         let session_id = source
             .locator
             .strip_prefix(LOCATOR_PREFIX)
@@ -90,6 +97,7 @@ impl TranscriptAdapter for CodexAdapter {
             head: SessionHead::default(),
         };
         Ok(Box::new(JsonlReader::open(
+            file,
             source,
             session_id.to_owned(),
             versions,
@@ -178,14 +186,6 @@ fn rollout_uuid(stem: &str) -> Option<&str> {
     (time.len() > 1 && time.ends_with('-') && is_uuid(uuid)).then_some(uuid)
 }
 
-fn is_uuid(text: &str) -> bool {
-    text.len() == UUID_LEN
-        && text.bytes().enumerate().all(|(at, b)| match at {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Envelope {
@@ -200,7 +200,7 @@ struct Envelope {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Metadata {
-    client_id: Field<String>,
+    client_id: Field<ShortString>,
 }
 
 #[derive(Default, Deserialize)]
@@ -209,7 +209,7 @@ struct Payload {
     #[serde(rename = "type")]
     kind: Field<String>,
     item: Field<Item>,
-    client_id: Field<String>,
+    client_id: Field<ShortString>,
 }
 
 /// The fields of all kinds of items.
@@ -219,9 +219,9 @@ struct Item {
     #[serde(rename = "type")]
     kind: Field<String>,
     id: Field<String>,
-    client_id: Field<String>,
+    client_id: Field<ShortString>,
     content: Field<Vec<Block>>,
-    phase: Field<String>,
+    phase: Field<ShortString>,
     command: Field<TextOrList<String>>,
     exit_code: Field<i64>,
     changes: Field<Paths>,
@@ -250,18 +250,19 @@ struct HeadLine {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct SessionHead {
-    cwd: Field<String>,
-    originator: Field<String>,
-    thread_source: Field<String>,
-    cli_version: Field<String>,
+    id: Field<SessionIdString>,
+    cwd: Field<PathString>,
+    originator: Field<ShortString>,
+    thread_source: Field<ShortString>,
+    cli_version: Field<ShortString>,
     git: Field<Git>,
-    parent_thread_id: Field<String>,
+    parent_thread_id: Field<SessionIdString>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Git {
-    repository_url: Field<String>,
+    repository_url: Field<PathString>,
 }
 
 impl Record for Envelope {}
@@ -273,15 +274,16 @@ impl Record for HeadLine {}
 impl Record for SessionHead {}
 impl Record for Git {}
 
-/// The keys of an object that maps changed files to their diffs.
+/// The keys of an object that maps changed files to their diffs, capped at
+/// [`crate::json::MAX_COLLECTION_ELEMENTS`].
 struct Paths(BTreeSet<String>);
 
 impl FromJson for Paths {
-    fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Option<Self>, A::Error> {
+    fn from_map<'de, A: MapAccess<'de>>(map: A) -> Result<Option<Self>, A::Error> {
         let mut paths = BTreeSet::new();
-        while let Some((path, IgnoredAny)) = map.next_entry()? {
+        read_bounded_map::<_, serde::de::IgnoredAny, _>(map, |path, _| {
             paths.insert(path);
-        }
+        })?;
         Ok(Some(Self(paths)))
     }
 }
@@ -292,12 +294,19 @@ struct CodexParser {
 }
 
 impl LineParser for CodexParser {
-    fn begin(&mut self, line: &[u8]) -> bool {
-        // Only the first line counts: a copied transcript may contain further ones.
-        if let Ok(line) = parse::<HeadLine>(line)
-            && line.kind.as_str() == Some("session_meta")
+    fn begin(&mut self, line: &Line<'_>) -> bool {
+        // Only the complete first line at offset 0 counts, and its `payload.id` must match the
+        // file's UUID (ignoring ASCII case) before trusting originator/thread_source/session info.
+        if line.offset == 0
+            && let Ok(parsed) = parse::<HeadLine>(line.bytes)
+            && parsed.kind.as_str() == Some("session_meta")
+            && let Some(head) = parsed.payload.valid()
+            && head
+                .id
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&self.session_id))
         {
-            self.head = line.payload.valid().unwrap_or_default();
+            self.head = head;
         }
         false
     }
@@ -309,7 +318,7 @@ impl LineParser for CodexParser {
             "session_meta" | "response_item" | "token_usage_record" | "world_state"
             | "turn_context" | "compacted" => return Ok(()),
             other => {
-                sink.unknown_type(other, line);
+                sink.unknown_type(other);
                 return Ok(());
             }
         }
@@ -322,7 +331,7 @@ impl LineParser for CodexParser {
                 return Ok(());
             }
             other => {
-                sink.unknown_type(&format!("event_msg/{other}"), line);
+                sink.unknown_type(&format!("event_msg/{other}"));
                 return Ok(());
             }
         }
@@ -333,19 +342,26 @@ impl LineParser for CodexParser {
             "UserMessage" | "AgentMessage" | "CommandExecution" | "FileChange" | "McpToolCall" => {}
             "Reasoning" | "ImageView" | "Extension" => return Ok(()),
             other => {
-                sink.unknown_type(&format!("item_completed/{other}"), line);
+                sink.unknown_type(&format!("item_completed/{other}"));
                 return Ok(());
             }
         }
-        let native_id = item.id.clone().required_text()?;
-        let at = ItemRef {
-            key: format!("{}:{native_id}", self.session_id),
-            native_event_id: Some(native_id),
-            ordinal: envelope.ordinal.required()?,
-            occurred_at: envelope.timestamp.as_str().and_then(parse_rfc3339_ms),
-        };
+        let native_id = item
+            .id
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(BadLine::UNEXPECTED_SHAPE)?;
+        let ordinal = envelope.ordinal.required()?;
+        let occurred_at = envelope.timestamp.as_str().and_then(parse_rfc3339_ms);
+        let at = ItemRef::new(
+            Some(&self.session_id),
+            native_id,
+            true,
+            ordinal,
+            occurred_at,
+        )?;
         if kind == "UserMessage" {
-            let metadata = envelope.metadata.valid().unwrap_or_default();
+            let metadata = envelope.metadata.optional()?.unwrap_or_default();
             self.user_message(at, item, [payload.client_id, metadata.client_id], sink)
         } else {
             agent_item(&kind, at, item, sink)
@@ -356,9 +372,9 @@ impl LineParser for CodexParser {
         let head = &self.head;
         let git = head.git.as_ref().valid();
         SessionMeta {
-            parent_native_session_id: non_empty(&head.parent_thread_id),
-            cwd: non_empty(&head.cwd),
-            git_remote: git.and_then(|git| non_empty(&git.repository_url)),
+            parent_native_session_id: non_empty(head.parent_thread_id.as_str()),
+            cwd: non_empty(head.cwd.as_str()),
+            git_remote: git.and_then(|git| non_empty(git.repository_url.as_str())),
             vendor_meta: known([
                 ("originator", head.originator()),
                 ("thread_source", head.thread_source()),
@@ -374,20 +390,41 @@ impl CodexParser {
         &self,
         at: ItemRef,
         item: Item,
-        other_client_ids: [Field<String>; 2],
+        other_client_ids: [Field<ShortString>; 2],
         sink: &mut Sink,
     ) -> Result<(), BadLine> {
-        // Where it is depends on the version of Codex.
-        let mut client_id = item.client_id.optional()?;
-        for other in other_client_ids {
-            let other = other.optional()?;
-            client_id = client_id.filter(|id| !id.is_empty()).or(other);
+        // `client_id` may appear in up to three locations across Codex versions. If two distinct
+        // non-empty values disagree, omit `client_id` and say so in the author of T3 prompts, so
+        // that they cannot match another T3 message by text.
+        let mut client_id: Option<String> = None;
+        let mut conflict = false;
+        let [payload_client_id, metadata_client_id] = other_client_ids;
+        for field in [item.client_id, payload_client_id, metadata_client_id] {
+            if let Some(id) = field
+                .optional()?
+                .map(ShortString::into_inner)
+                .filter(|id| !id.is_empty())
+            {
+                match &client_id {
+                    None => client_id = Some(id),
+                    Some(prev) if *prev == id => {}
+                    Some(_) => conflict = true,
+                }
+            }
         }
+        let mut author = self.user_author();
+        if conflict {
+            client_id = None;
+            if author.basis == "t3_unattributed" {
+                author = CLIENT_ID_CONFLICT;
+            }
+        }
+        let text = join_text(item.content, "UserMessage", "text", sink)?;
         sink.text(TextItem {
             at,
             role: TranscriptRole::User,
-            author: self.user_author(),
-            text: join_text(item.content, "text")?,
+            author,
+            text,
             quoted: |_| Vec::new(),
             vendor_meta: known([
                 ("originator", self.head.originator()),
@@ -400,7 +437,7 @@ impl CodexParser {
 
     fn user_author(&self) -> Author {
         let unknown = |basis| Author::new(AuthorKind::Unknown, OriginKind::Unknown, basis);
-        if self.head.originator == Field::WrongType {
+        if self.head.originator == Field::WrongType || self.head.thread_source == Field::WrongType {
             return unknown("unattributed");
         }
         match (self.head.thread_source(), self.head.originator()) {
@@ -427,31 +464,33 @@ fn agent_item(kind: &str, at: ItemRef, item: Item, sink: &mut Sink) -> Result<()
     let action = match kind {
         "AgentMessage" => {
             let phase = item.phase.optional()?;
+            let text = join_text(item.content, "AgentMessage", "Text", sink)?;
             sink.text(TextItem {
                 at,
                 role: TranscriptRole::Assistant,
                 author: AGENT,
-                text: join_text(item.content, "Text")?,
+                text,
                 quoted: |_| Vec::new(),
-                vendor_meta: known([("phase", phase.as_deref())]),
+                vendor_meta: known([("phase", phase.as_ref().map(ShortString::as_str))]),
             });
             return Ok(());
         }
         "FileChange" => {
             let ok = item.status.optional()?.map(|status| status == "completed");
             let Paths(paths) = item.changes.required()?;
+            // Validate the widest derived suffix before emitting any action from this line.
+            if paths.len() > 1 {
+                let _ = at.derived(paths.len() - 1)?;
+            }
             for (n, path) in paths.into_iter().enumerate() {
-                let mut at = at.clone();
-                if n > 0 {
-                    at.key = format!("{}:{n}", at.key);
-                }
+                let derived = if n == 0 { at.clone() } else { at.derived(n)? };
                 let action = ToolAction {
                     kind: "file_change".into(),
                     tool: String::new(),
                     target: path,
                     ok,
                 };
-                sink.action(at, AGENT, None, action);
+                sink.action(derived, AGENT, None, action);
             }
             return Ok(());
         }
@@ -490,19 +529,27 @@ impl SessionHead {
     }
 }
 
-/// The text of all blocks of the given kind, which must have some.
-fn join_text(content: Field<Vec<Block>>, kind: &str) -> Result<String, BadLine> {
+/// The text of all blocks of the given kind, reporting unknown block types via `sink`.
+fn join_text(
+    content: Field<Vec<Block>>,
+    line_type: &str,
+    kind: &str,
+    sink: &mut Sink,
+) -> Result<String, BadLine> {
     let mut texts = Vec::new();
     for block in content.required()? {
-        if block.kind.required_text()? == kind {
+        let block_kind = block.kind.required_text()?;
+        if block_kind == kind {
             texts.push(block.text.required()?);
+        } else {
+            sink.unknown_block(line_type, &block_kind);
         }
     }
-    Ok(texts.join("\n"))
+    Ok(join_blocks(&texts, &[]))
 }
 
-fn non_empty(field: &Field<String>) -> Option<String> {
-    field.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value.filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 fn known<const N: usize>(fields: [(&str, Option<&str>); N]) -> Map<String, Value> {

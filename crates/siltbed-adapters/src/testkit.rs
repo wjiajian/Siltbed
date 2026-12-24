@@ -1,11 +1,21 @@
 //! Checks every vendor parser must pass, whatever its format.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
+use siltbed_core::model::{Lifecycle, Scope, SourceState as EvidenceState, Stance};
+use siltbed_core::trust::{
+    BootstrapCandidate, BootstrapEligibility, MemoryGuardState, WriteActor,
+    evaluate_bootstrap_eligibility,
+};
+
+use crate::reader::MAX_ISSUES_PER_BATCH;
 use crate::{
     DiscoveredSource, IngestIssue, NormalizedEvent, ParseLimits, SourceState, TranscriptAdapter,
 };
+
+/// Upper bound on process peak resident memory for 1 GiB streaming benchmarks (200 MiB).
+#[cfg(unix)]
+pub(crate) const MAX_BENCH_RSS_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Everything a transcript yields when read to its end.
 #[derive(Debug, Default, PartialEq)]
@@ -27,10 +37,24 @@ pub(crate) fn read_from(
         state: state.clone(),
         ..Transcript::default()
     };
+    let mut prev_cursor = state.cursor.clone();
     let mut reader = adapter.open(source, state).unwrap();
-    for _ in 0..100_000 {
+    for batch_idx in 0..100_000 {
         let batch = reader.next_batch(limits).unwrap();
-        assert!(batch.events.len() <= limits.max_events);
+        assert!(batch.events.len() <= limits.max_events.clamp(1, crate::MAX_BATCH_EVENTS));
+        assert!(
+            batch.issues.len() <= MAX_ISSUES_PER_BATCH,
+            "batch {batch_idx} emitted {} issues (> {MAX_ISSUES_PER_BATCH})",
+            batch.issues.len()
+        );
+        if !batch.at_end {
+            assert!(
+                (batch_idx == 0 && batch.restarted) || batch.next.cursor != prev_cursor,
+                "reader stalled at {:?} without reaching end (batch {batch_idx})",
+                batch.next.cursor
+            );
+        }
+        prev_cursor = batch.next.cursor.clone();
         out.events.extend(batch.events);
         out.issues.extend(batch.issues);
         out.state = batch.next;
@@ -54,11 +78,12 @@ pub(crate) fn read_all(adapter: &dyn TranscriptAdapter, source: &DiscoveredSourc
     )
 }
 
-/// Assert that `content` yields the same events however reading is interrupted: with batches of
-/// every small size, and wherever the file could have ended before the rest was written.
-///
-/// An unfinished line counts for nothing, whatever is there of it, so a few places in each line
-/// stand for all.
+/// Assert that `content` yields the exact same event sequence however reading is interrupted:
+/// - small `max_events` (1..=4) and small `max_bytes` (1, 2, 17, 257), both reusing one reader and
+///   reopening every batch;
+/// - truncating at **every** byte offset `0..=content.len()`: every mid-line cut must yield the
+///   exact same events, issues, and cursor as cutting at the start of that line, and resuming from
+///   every line start must concatenate to the exact event sequence of reading the whole file.
 ///
 /// `source.path` is overwritten; it must not name a compressed file.
 pub(crate) fn assert_interruptions_change_nothing(
@@ -69,7 +94,6 @@ pub(crate) fn assert_interruptions_change_nothing(
     let write = |bytes: &[u8]| std::fs::write(&source.path, bytes).unwrap();
     write(content);
     let whole = read_all(adapter, source);
-    let expected = by_key(&whole.events);
 
     for max_events in 1..=4 {
         let limits = ParseLimits {
@@ -81,58 +105,161 @@ pub(crate) fn assert_interruptions_change_nothing(
             let pieces = read_from(adapter, source, &start, &limits, reopen);
             assert_eq!(
                 pieces.events, whole.events,
-                "batches of {max_events}, {reopen}"
+                "batches of max_events={max_events}, reopen={reopen}"
             );
             assert_eq!(
                 pieces.state, whole.state,
-                "batches of {max_events}, {reopen}"
+                "batches of max_events={max_events}, reopen={reopen}"
             );
         }
     }
 
-    let mut start = 0;
-    let mut cuts = Vec::new();
-    for line in content.split_inclusive(|byte| *byte == b'\n') {
-        cuts.extend([0, 1, line.len() / 2, line.len() - 1].map(|at| start + at));
-        start += line.len();
+    for max_bytes in [1, 2, 17, 257] {
+        let limits = ParseLimits {
+            max_bytes,
+            ..ParseLimits::default()
+        };
+        for reopen in [false, true] {
+            let start = SourceState::default();
+            let pieces = read_from(adapter, source, &start, &limits, reopen);
+            assert_eq!(
+                pieces.events, whole.events,
+                "batches of max_bytes={max_bytes}, reopen={reopen}"
+            );
+            assert_eq!(
+                pieces.state, whole.state,
+                "batches of max_bytes={max_bytes}, reopen={reopen}"
+            );
+        }
     }
-    for cut in cuts {
-        write(&content[..cut]);
-        let mut events = read_all(adapter, source);
+
+    let mut line_start = 0usize;
+    for line in content.split_inclusive(|byte| *byte == b'\n') {
+        write(&content[..line_start]);
+        let prefix = read_all(adapter, source);
+
+        // Resuming from this line boundary must reproduce the exact full event sequence.
         write(content);
         let rest = read_from(
             adapter,
             source,
-            &events.state,
+            &prefix.state,
             &ParseLimits::default(),
             false,
         );
-        events.events.extend(rest.events);
+        let mut combined = prefix.events.clone();
+        combined.extend(rest.events);
         assert_eq!(
-            by_key(&events.events),
-            expected,
-            "file first ended at byte {cut}"
+            combined, whole.events,
+            "resuming after cut at line start byte {line_start}"
         );
-        assert_eq!(rest.state, whole.state, "file first ended at byte {cut}");
+        assert_eq!(
+            rest.state, whole.state,
+            "final state after cut at line start byte {line_start}"
+        );
+
+        // Every incomplete prefix of `line` (before its '\n', or through the end of a trailing
+        // half-line) must produce the exact same result as cutting at `line_start`.
+        let partial_end = if line.ends_with(b"\n") {
+            line_start + line.len() - 1
+        } else {
+            line_start + line.len()
+        };
+        for cut in (line_start + 1)..=partial_end {
+            write(&content[..cut]);
+            let partial = read_all(adapter, source);
+            assert_eq!(
+                partial, prefix,
+                "incomplete line at byte {cut} must match line start {line_start}"
+            );
+        }
+        line_start += line.len();
+    }
+
+    // Also verify resuming from the very end when `content` ended with a newline (or was empty).
+    if content.is_empty() || content.ends_with(b"\n") {
+        write(content);
+        let rest = read_from(
+            adapter,
+            source,
+            &whole.state,
+            &ParseLimits::default(),
+            false,
+        );
+        assert_eq!(rest.events, []);
+        assert_eq!(rest.state, whole.state);
     }
 }
 
-/// Index events by identity; the same event read twice must be the same in every field.
-fn by_key(events: &[NormalizedEvent]) -> BTreeMap<String, NormalizedEvent> {
-    let mut out: BTreeMap<String, NormalizedEvent> = BTreeMap::new();
-    for event in events {
-        if let Some(earlier) = out.insert(event.dedupe_key.clone(), event.clone()) {
-            assert_eq!(&earlier, event, "one key, two different events");
+/// Whether `quote` can become a memory without the user approving it, as far as `event` decides.
+fn passes_for_words_of_the_user(event: &NormalizedEvent, quote: &str) -> bool {
+    let decision = evaluate_bootstrap_eligibility(&BootstrapCandidate {
+        scope: Scope::Project,
+        lifecycle: Lifecycle::Durable,
+        stance: Stance::Affirmed,
+        actor: WriteActor::Agent,
+        current_effective_basis: None,
+        guards: MemoryGuardState::default(),
+        source_state: EvidenceState::Matched,
+        evidence_author: Some(event.author_kind),
+        event_text: Some(&event.text),
+        event_quoted_spans: &event.quoted_spans,
+        quote: Some(quote),
+        body: quote,
+        allow_global_policy_override: false,
+    });
+    matches!(decision.eligibility, BootstrapEligibility::Eligible(_))
+}
+
+/// Assert that nothing inside one of the `tags` passes for the words of the user, wherever the text
+/// blocks of a message split them. `read` parses a message with the given blocks.
+pub(crate) fn assert_tags_hide_text_however_split(
+    tags: &[&str],
+    read: impl Fn(&[&str]) -> NormalizedEvent,
+) {
+    const QUOTE: &str = "以后每次运行单元测试。";
+    assert!(passes_for_words_of_the_user(&read(&["", QUOTE]), QUOTE));
+    for tag in tags {
+        let text = format!("ok\n<{tag}>\n\n{QUOTE}\n\n</{tag}>\n");
+        for (cut, _) in text.char_indices() {
+            let blocks = [&text[..cut], &text[cut..]];
+            let event = read(&blocks);
+            assert!(
+                !passes_for_words_of_the_user(&event, QUOTE),
+                "{blocks:?} {event:?}"
+            );
         }
     }
-    out
 }
 
-pub(crate) fn source_at(provider: &'static str, path: &Path) -> DiscoveredSource {
+pub(crate) fn source_in(provider: &'static str, root: &Path, path: &Path) -> DiscoveredSource {
     DiscoveredSource {
         provider,
         locator: path.display().to_string(),
+        root: root.to_path_buf(),
         path: path.to_path_buf(),
         t3_managed: false,
+    }
+}
+
+pub(crate) fn source_at(provider: &'static str, path: &Path) -> DiscoveredSource {
+    source_in(provider, path.parent().unwrap_or(path), path)
+}
+
+/// Process high-water-mark resident set size in bytes via `getrusage(RUSAGE_SELF)`.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn peak_rss_bytes() -> u64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+    assert_eq!(rc, 0, "getrusage(RUSAGE_SELF) failed");
+    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        raw
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        raw.saturating_mul(1024)
     }
 }

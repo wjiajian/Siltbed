@@ -13,13 +13,23 @@ use siltbed_core::ingest::{
 use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, TranscriptRole};
 
 use super::*;
+use crate::json::{MAX_COLLECTION_ELEMENTS, MAX_SHORT_FIELD_CHARS};
 use crate::reader::MAX_LINE_BYTES;
 use crate::testkit::{
-    Transcript, assert_interruptions_change_nothing, read_all, read_from, source_at,
+    Transcript, assert_interruptions_change_nothing, assert_tags_hide_text_however_split, read_all,
+    read_from, source_in,
 };
 use crate::{
     IngestIssue, NormalizedEvent, ParseLimits, SourceState, TranscriptAdapter, VendorHomes,
 };
+
+const UUID_NORMAL: &str = "019488b0-0001-7000-8000-000000000001";
+const UUID_FORK_PARENT: &str = "019488b0-0002-7000-8000-000000000002";
+const UUID_FORK_CHILD: &str = "019488b0-0003-7000-8000-000000000003";
+const UUID_COMPACTION: &str = "019488b0-0004-7000-8000-000000000004";
+const UUID_SUBAGENT_PARENT: &str = "019488b0-0005-7000-8000-000000000005";
+const UUID_TRUNCATED: &str = "019488b0-0006-7000-8000-000000000006";
+const UUID_TEST: &str = "019488b0-0099-7000-8000-000000000099";
 
 const FIXTURE_NORMAL: &str = include_str!("../../../../fixtures/claude/normal_multi_turn.jsonl");
 const FIXTURE_FORK_PARENT: &str = include_str!("../../../../fixtures/claude/fork_parent.jsonl");
@@ -36,7 +46,7 @@ fn read_fixture_at(rel_path: &str, content: &[u8]) -> (SessionMeta, Transcript) 
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(&path, content).unwrap();
-    let source = source_at(PROVIDER_ID, &path);
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
     let mut reader = ClaudeAdapter
         .open(&source, &SourceState::default())
         .unwrap();
@@ -51,11 +61,11 @@ fn read_fixture_at(rel_path: &str, content: &[u8]) -> (SessionMeta, Transcript) 
     (session, transcript)
 }
 
-fn read_lines(session_name: &str, content: &str) -> (Option<SessionMeta>, Transcript) {
+fn read_lines(session_uuid: &str, content: &str) -> (Option<SessionMeta>, Transcript) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(format!("{session_name}.jsonl"));
+    let path = dir.path().join(format!("{session_uuid}.jsonl"));
     fs::write(&path, content).unwrap();
-    let source = source_at(PROVIDER_ID, &path);
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
     let mut reader = ClaudeAdapter
         .open(&source, &SourceState::default())
         .unwrap();
@@ -177,7 +187,7 @@ fn provider_id_is_claude_code() {
 #[test]
 fn fixture_normal_multi_turn_exact() {
     let (session, transcript) =
-        read_fixture_at("normal_multi_turn.jsonl", FIXTURE_NORMAL.as_bytes());
+        read_fixture_at(&format!("{UUID_NORMAL}.jsonl"), FIXTURE_NORMAL.as_bytes());
 
     let mut expected_session_meta = Map::new();
     expected_session_meta.insert("entrypoint".into(), json!("cli"));
@@ -185,7 +195,7 @@ fn fixture_normal_multi_turn_exact() {
     assert_eq!(
         session,
         SessionMeta {
-            native_session_id: "normal_multi_turn".into(),
+            native_session_id: UUID_NORMAL.into(),
             parent_native_session_id: None,
             title: None,
             cwd: Some("/work/demo".into()),
@@ -202,7 +212,7 @@ fn fixture_normal_multi_turn_exact() {
     assert_eq!(
         transcript.issues,
         vec![IngestIssue {
-            native_session_id: "normal_multi_turn".into(),
+            native_session_id: UUID_NORMAL.into(),
             position: "type:future-experimental-event".into(),
             reason: "unknown_line_type".into(),
             line_type: Some("future-experimental-event".into()),
@@ -231,7 +241,7 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     let r_end = u1_text.chars().count();
 
     let mut e1 = make_event(EventSpec {
-        session: "normal_multi_turn",
+        session: UUID_NORMAL,
         key: "u-001",
         native_id: "u-001",
         ordinal: line_offset(FIXTURE_NORMAL, "\"uuid\":\"u-001\""),
@@ -247,7 +257,7 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     ];
 
     let mut e2 = make_event(EventSpec {
-        session: "normal_multi_turn",
+        session: UUID_NORMAL,
         key: "a-001-text",
         native_id: "a-001-text",
         ordinal: line_offset(FIXTURE_NORMAL, "\"uuid\":\"a-001-text\""),
@@ -265,7 +275,7 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     ];
 
     let e3 = make_event(EventSpec {
-        session: "normal_multi_turn",
+        session: UUID_NORMAL,
         key: "u-002",
         native_id: "u-002",
         ordinal: line_offset(FIXTURE_NORMAL, "\"uuid\":\"u-002\""),
@@ -277,7 +287,7 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     });
 
     let e4 = make_event(EventSpec {
-        session: "normal_multi_turn",
+        session: UUID_NORMAL,
         key: "a-002-multi",
         native_id: "a-002-multi",
         ordinal: line_offset(FIXTURE_NORMAL, "\"uuid\":\"a-002-multi\""),
@@ -289,7 +299,7 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     });
 
     let mut e5 = make_event(EventSpec {
-        session: "normal_multi_turn",
+        session: UUID_NORMAL,
         key: "a-002-multi:1:actions",
         native_id: "a-002-multi",
         ordinal: line_offset(FIXTURE_NORMAL, "\"uuid\":\"a-002-multi\""),
@@ -302,7 +312,7 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     e5.actions = vec![action("search", "Grep", "fn main", None)];
 
     let e6 = make_event(EventSpec {
-        session: "normal_multi_turn",
+        session: UUID_NORMAL,
         key: "u-003",
         native_id: "u-003",
         ordinal: line_offset(FIXTURE_NORMAL, "\"uuid\":\"u-003\""),
@@ -316,11 +326,70 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
     vec![e1, e2, e3, e4, e5, e6]
 }
 
+fn expected_fork_events(
+    session: &str,
+    fixture: &str,
+    tail_key: &str,
+    tail_text: &str,
+    tail_ts: &str,
+) -> Vec<NormalizedEvent> {
+    let human = (AuthorKind::Human, OriginKind::Direct, "origin_human");
+    let asst = (AuthorKind::Agent, OriginKind::Direct, "role_assistant");
+    let meta = json!({
+        "entrypoint": "cli",
+        "isSidechain": false,
+        "origin.kind": "human"
+    });
+    let mut e1 = make_event(EventSpec {
+        session,
+        key: "fork-a-001-text",
+        native_id: "fork-a-001-text",
+        ordinal: line_offset(fixture, "\"uuid\":\"fork-a-001-text\""),
+        role: TranscriptRole::Assistant,
+        author: asst,
+        text: "Found src/lib.rs; ready to outline the cache.",
+        vendor_meta: json!({}),
+        occurred_at: ts("2026-12-23T10:00:03.000Z"),
+    });
+    e1.actions = vec![action("search", "Glob", "src/**/*.rs", Some(true))];
+
+    vec![
+        make_event(EventSpec {
+            session,
+            key: "fork-u-001",
+            native_id: "fork-u-001",
+            ordinal: line_offset(fixture, "\"uuid\":\"fork-u-001\""),
+            role: TranscriptRole::User,
+            author: human,
+            text: "Start designing the synthetic cache module.",
+            vendor_meta: meta.clone(),
+            occurred_at: ts("2026-12-23T10:00:00.000Z"),
+        }),
+        e1,
+        make_event(EventSpec {
+            session,
+            key: tail_key,
+            native_id: tail_key,
+            ordinal: line_offset(fixture, &format!("\"uuid\":\"{tail_key}\"")),
+            role: TranscriptRole::User,
+            author: human,
+            text: tail_text,
+            vendor_meta: meta,
+            occurred_at: ts(tail_ts),
+        }),
+    ]
+}
+
 #[test]
 fn fixture_fork_parent_and_child_exact_and_shared_events_match() {
-    let (parent_session, parent) =
-        read_fixture_at("fork_parent.jsonl", FIXTURE_FORK_PARENT.as_bytes());
-    let (child_session, child) = read_fixture_at("fork_child.jsonl", FIXTURE_FORK_CHILD.as_bytes());
+    let (parent_session, parent) = read_fixture_at(
+        &format!("{UUID_FORK_PARENT}.jsonl"),
+        FIXTURE_FORK_PARENT.as_bytes(),
+    );
+    let (child_session, child) = read_fixture_at(
+        &format!("{UUID_FORK_CHILD}.jsonl"),
+        FIXTURE_FORK_CHILD.as_bytes(),
+    );
 
     let mut expected_meta = Map::new();
     expected_meta.insert("entrypoint".into(), json!("cli"));
@@ -329,7 +398,7 @@ fn fixture_fork_parent_and_child_exact_and_shared_events_match() {
     assert_eq!(
         parent_session,
         SessionMeta {
-            native_session_id: "fork_parent".into(),
+            native_session_id: UUID_FORK_PARENT.into(),
             parent_native_session_id: None,
             title: None,
             cwd: Some("/work/demo/forked".into()),
@@ -342,7 +411,7 @@ fn fixture_fork_parent_and_child_exact_and_shared_events_match() {
     assert_eq!(
         child_session,
         SessionMeta {
-            native_session_id: "fork_child".into(),
+            native_session_id: UUID_FORK_CHILD.into(),
             parent_native_session_id: Some("fork_parent".into()),
             title: None,
             cwd: Some("/work/demo/forked".into()),
@@ -355,15 +424,33 @@ fn fixture_fork_parent_and_child_exact_and_shared_events_match() {
 
     assert_eq!(parent.issues, []);
     assert_eq!(child.issues, []);
-    assert_eq!(parent.events.len(), 3);
-    assert_eq!(child.events.len(), 3);
+    assert_eq!(
+        parent.events,
+        expected_fork_events(
+            UUID_FORK_PARENT,
+            FIXTURE_FORK_PARENT,
+            "fork-parent-only-u",
+            "Parent branch continues with LRU eviction.",
+            "2026-12-23T10:01:00.000Z",
+        )
+    );
+    assert_eq!(
+        child.events,
+        expected_fork_events(
+            UUID_FORK_CHILD,
+            FIXTURE_FORK_CHILD,
+            "fork-child-only-u",
+            "Forked branch tries FIFO eviction instead.",
+            "2026-12-23T10:02:00.000Z",
+        )
+    );
 
     // Every shared event must be identical in every field except native_session_id and ordinal.
     for i in 0..2 {
         let mut p = parent.events[i].clone();
         let mut c = child.events[i].clone();
-        assert_eq!(p.native_session_id, "fork_parent");
-        assert_eq!(c.native_session_id, "fork_child");
+        assert_eq!(p.native_session_id, UUID_FORK_PARENT);
+        assert_eq!(c.native_session_id, UUID_FORK_CHILD);
         assert_ne!(p.ordinal, c.ordinal);
         assert!(!p.inherited && !c.inherited);
         p.native_session_id.clear();
@@ -372,40 +459,31 @@ fn fixture_fork_parent_and_child_exact_and_shared_events_match() {
         c.ordinal = 0;
         assert_eq!(p, c, "shared event index {i} differed");
     }
-
-    assert_eq!(parent.events[0].dedupe_key, "fork-u-001");
-    assert_eq!(parent.events[1].dedupe_key, "fork-a-001-text");
-    assert_eq!(
-        parent.events[1].actions,
-        vec![action("search", "Glob", "src/**/*.rs", Some(true))]
-    );
-    assert_eq!(parent.events[2].dedupe_key, "fork-parent-only-u");
-    assert_eq!(
-        parent.events[2].text,
-        "Parent branch continues with LRU eviction."
-    );
-    assert_eq!(child.events[2].dedupe_key, "fork-child-only-u");
-    assert_eq!(
-        child.events[2].text,
-        "Forked branch tries FIFO eviction instead."
-    );
 }
 
 #[test]
 fn fixture_compaction_and_notifications_exact() {
     let (session, transcript) = read_fixture_at(
-        "compaction_and_notifications.jsonl",
+        &format!("{UUID_COMPACTION}.jsonl"),
         FIXTURE_COMPACTION.as_bytes(),
     );
 
-    assert_eq!(session.native_session_id, "compaction_and_notifications");
-    assert_eq!(session.cwd.as_deref(), Some("/work/demo/compact"));
-    assert_eq!(session.parent_native_session_id, None);
+    let mut expected_meta = Map::new();
+    expected_meta.insert("entrypoint".into(), json!("t3-code"));
+    expected_meta.insert("version".into(), json!("2.1.352"));
     assert_eq!(
-        session.vendor_meta.get("entrypoint"),
-        Some(&json!("t3-code"))
+        session,
+        SessionMeta {
+            native_session_id: UUID_COMPACTION.into(),
+            parent_native_session_id: None,
+            title: None,
+            cwd: Some("/work/demo/compact".into()),
+            git_remote: None,
+            vendor_meta: expected_meta,
+            started_at: ts("2026-12-23T11:00:00.000Z"),
+            last_event_at: ts("2026-12-23T11:00:12.000Z"),
+        }
     );
-    assert_eq!(session.vendor_meta.get("version"), Some(&json!("2.1.352")));
     assert_eq!(transcript.issues, []);
     assert_eq!(transcript.events, expected_compaction_events());
 }
@@ -513,7 +591,7 @@ fn expected_compaction_rows(task_text: &'static str) -> [CompactionRow; 11] {
 }
 
 fn expected_compaction_events() -> Vec<NormalizedEvent> {
-    let s = "compaction_and_notifications";
+    let s = UUID_COMPACTION;
     let off = |id: &str| line_offset(FIXTURE_COMPACTION, &format!("\"uuid\":\"{id}\""));
 
     let mut e0 = make_event(EventSpec {
@@ -554,18 +632,19 @@ fn expected_compaction_events() -> Vec<NormalizedEvent> {
 #[test]
 fn fixture_subagent_session_exact() {
     let (session, transcript) = read_fixture_at(
-        "parent-sess/subagents/agent-worker1.jsonl",
+        &format!("{UUID_SUBAGENT_PARENT}/subagents/agent-worker1.jsonl"),
         FIXTURE_SUBAGENT.as_bytes(),
     );
 
+    let sub_id = format!("{UUID_SUBAGENT_PARENT}:agent-worker1");
     let mut expected_meta = Map::new();
     expected_meta.insert("entrypoint".into(), json!("cli"));
     expected_meta.insert("version".into(), json!("2.1.352"));
     assert_eq!(
         session,
         SessionMeta {
-            native_session_id: "parent-sess:agent-worker1".into(),
-            parent_native_session_id: Some("parent-sess".into()),
+            native_session_id: sub_id.clone(),
+            parent_native_session_id: Some(UUID_SUBAGENT_PARENT.into()),
             title: None,
             cwd: Some("/work/demo/sub".into()),
             git_remote: None,
@@ -576,7 +655,7 @@ fn fixture_subagent_session_exact() {
     );
     assert_eq!(transcript.issues, []);
 
-    let s = "parent-sess:agent-worker1";
+    let s = sub_id.as_str();
     let sidechain = (AuthorKind::Agent, OriginKind::Delegated, "sidechain");
     let asst = (AuthorKind::Agent, OriginKind::Direct, "role_assistant");
 
@@ -636,17 +715,64 @@ fn fixture_subagent_session_exact() {
 #[test]
 fn fixture_truncated_tail_exact_and_resumes_when_completed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("truncated_tail.jsonl");
+    let path = dir.path().join(format!("{UUID_TRUNCATED}.jsonl"));
     fs::write(&path, FIXTURE_TRUNCATED).unwrap();
-    let source = source_at(PROVIDER_ID, &path);
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
 
-    let first = read_all(&ClaudeAdapter, &source);
-    assert_eq!(first.issues, []);
-    assert_eq!(first.events.len(), 2);
-    assert_eq!(first.events[0].dedupe_key, "trunc-u-001");
-    assert_eq!(first.events[1].dedupe_key, "trunc-a-001");
+    let mut reader = ClaudeAdapter
+        .open(&source, &SourceState::default())
+        .unwrap();
+    let first_batch = reader.next_batch(&ParseLimits::default()).unwrap();
+    assert!(first_batch.at_end);
+    let mut expected_meta = Map::new();
+    expected_meta.insert("entrypoint".into(), json!("cli"));
+    expected_meta.insert("version".into(), json!("2.1.352"));
+    assert_eq!(
+        first_batch.session,
+        Some(SessionMeta {
+            native_session_id: UUID_TRUNCATED.into(),
+            parent_native_session_id: None,
+            title: None,
+            cwd: Some("/work/demo/trunc".into()),
+            git_remote: None,
+            vendor_meta: expected_meta,
+            started_at: ts("2026-12-23T13:00:00.000Z"),
+            last_event_at: ts("2026-12-23T13:00:01.000Z"),
+        })
+    );
+    assert_eq!(first_batch.issues, []);
+    assert_eq!(
+        first_batch.events,
+        vec![
+            make_event(EventSpec {
+                session: UUID_TRUNCATED,
+                key: "trunc-u-001",
+                native_id: "trunc-u-001",
+                ordinal: line_offset(FIXTURE_TRUNCATED, "\"uuid\":\"trunc-u-001\""),
+                role: TranscriptRole::User,
+                author: (AuthorKind::Human, OriginKind::Direct, "origin_human"),
+                text: "First complete line before truncation.",
+                vendor_meta: json!({"entrypoint": "cli", "origin.kind": "human"}),
+                occurred_at: ts("2026-12-23T13:00:00.000Z"),
+            }),
+            make_event(EventSpec {
+                session: UUID_TRUNCATED,
+                key: "trunc-a-001",
+                native_id: "trunc-a-001",
+                ordinal: line_offset(FIXTURE_TRUNCATED, "\"uuid\":\"trunc-a-001\""),
+                role: TranscriptRole::Assistant,
+                author: (AuthorKind::Agent, OriginKind::Direct, "role_assistant"),
+                text: "Complete reply before trailing half line.",
+                vendor_meta: json!({}),
+                occurred_at: ts("2026-12-23T13:00:01.000Z"),
+            }),
+        ]
+    );
     let complete_prefix_len = FIXTURE_TRUNCATED.rfind('\n').unwrap() + 1;
-    assert_eq!(first.state.cursor.byte_offset, complete_prefix_len as u64);
+    assert_eq!(
+        first_batch.next.cursor.byte_offset,
+        complete_prefix_len as u64
+    );
 
     // Finish writing the half-line and resume from the saved cursor.
     let completed = format!("{FIXTURE_TRUNCATED} now finished\"}}}}\n");
@@ -654,34 +780,40 @@ fn fixture_truncated_tail_exact_and_resumes_when_completed() {
     let rest = read_from(
         &ClaudeAdapter,
         &source,
-        &first.state,
+        &first_batch.next,
         &ParseLimits::default(),
         false,
     );
     assert_eq!(rest.issues, []);
-    assert_eq!(rest.events.len(), 1);
-    assert_eq!(rest.events[0].dedupe_key, "trunc-u-002");
     assert_eq!(
-        rest.events[0].text,
-        "Half-written line without newline now finished"
+        rest.events,
+        vec![make_event(EventSpec {
+            session: UUID_TRUNCATED,
+            key: "trunc-u-002",
+            native_id: "trunc-u-002",
+            ordinal: line_offset(&completed, "\"uuid\":\"trunc-u-002\""),
+            role: TranscriptRole::User,
+            author: (AuthorKind::Unknown, OriginKind::Unknown, "unattributed"),
+            text: "Half-written line without newline now finished",
+            vendor_meta: json!({}),
+            occurred_at: ts("2026-12-23T13:00:02.000Z"),
+        })]
     );
-    assert_eq!(rest.events[0].author_kind, AuthorKind::Unknown);
-    assert_eq!(rest.events[0].author_basis, "unattributed");
     assert_eq!(rest.state.cursor.byte_offset, completed.len() as u64);
 }
 
 #[test]
 fn interruptions_change_nothing_for_all_fixtures() {
     let cases = [
-        ("normal_multi_turn.jsonl", FIXTURE_NORMAL),
-        ("fork_parent.jsonl", FIXTURE_FORK_PARENT),
-        ("fork_child.jsonl", FIXTURE_FORK_CHILD),
-        ("compaction_and_notifications.jsonl", FIXTURE_COMPACTION),
+        (format!("{UUID_NORMAL}.jsonl"), FIXTURE_NORMAL),
+        (format!("{UUID_FORK_PARENT}.jsonl"), FIXTURE_FORK_PARENT),
+        (format!("{UUID_FORK_CHILD}.jsonl"), FIXTURE_FORK_CHILD),
+        (format!("{UUID_COMPACTION}.jsonl"), FIXTURE_COMPACTION),
         (
-            "parent-sess/subagents/agent-worker1.jsonl",
+            format!("{UUID_SUBAGENT_PARENT}/subagents/agent-worker1.jsonl"),
             FIXTURE_SUBAGENT,
         ),
-        ("truncated_tail.jsonl", FIXTURE_TRUNCATED),
+        (format!("{UUID_TRUNCATED}.jsonl"), FIXTURE_TRUNCATED),
     ];
     for (rel_path, content) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -689,7 +821,7 @@ fn interruptions_change_nothing_for_all_fixtures() {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        let source = source_at(PROVIDER_ID, &path);
+        let source = source_in(PROVIDER_ID, dir.path(), &path);
         assert_interruptions_change_nothing(&ClaudeAdapter, &source, content.as_bytes());
     }
 }
@@ -719,36 +851,56 @@ fn discover_finds_main_and_subagent_sources_and_ignores_other_entries() {
     let projects = dir.path().join("projects");
     let proj_a = projects.join("-work-demo-a");
     let proj_b = projects.join("-work-demo-b");
-    fs::create_dir_all(proj_a.join("sess-1/subagents/model-calls")).unwrap();
-    fs::create_dir_all(proj_a.join("tool-results")).unwrap();
-    fs::create_dir_all(proj_a.join("memory")).unwrap();
-    fs::create_dir_all(proj_a.join("other-subdir")).unwrap();
+    fs::create_dir_all(proj_a.join(format!("{UUID_NORMAL}/subagents/model-calls"))).unwrap();
+    fs::create_dir_all(proj_a.join("tool-results/subagents")).unwrap();
+    fs::create_dir_all(proj_a.join("memory/subagents")).unwrap();
+    fs::create_dir_all(proj_a.join("other-subdir/subagents")).unwrap();
     fs::create_dir_all(&proj_b).unwrap();
 
     // Valid sources (2 main + 2 subagent)
-    let f1 = proj_a.join("sess-1.jsonl");
-    let f2 = proj_a.join("sess-1/subagents/agent-a1.jsonl");
-    let f3 = proj_a.join("sess-1/subagents/agent-b2.jsonl");
-    let f4 = proj_b.join("sess-2.jsonl");
+    let f1 = proj_a.join(format!("{UUID_NORMAL}.jsonl"));
+    let f2 = proj_a.join(format!("{UUID_NORMAL}/subagents/agent-a1.jsonl"));
+    let f3 = proj_a.join(format!("{UUID_NORMAL}/subagents/agent-b2.jsonl"));
+    let f4 = proj_b.join(format!("{UUID_FORK_PARENT}.jsonl"));
     for f in [&f1, &f2, &f3, &f4] {
         fs::write(f, "{}\n").unwrap();
     }
 
-    // Entries that must be ignored without incrementing `skipped`.
-    fs::write(projects.join("stray-root.jsonl"), "{}\n").unwrap();
+    // Entries that must be ignored without incrementing `skipped` (including subagents under
+    // non-UUID dirs like `memory/` and `tool-results/`).
+    fs::write(projects.join(format!("{UUID_TEST}.jsonl")), "{}\n").unwrap();
     fs::write(proj_a.join("config.json"), "{}\n").unwrap();
     fs::write(proj_a.join("index.record"), "{}\n").unwrap();
     fs::write(proj_a.join("notes.txt"), "hi\n").unwrap();
     fs::write(proj_a.join("tool-results/out.jsonl"), "{}\n").unwrap();
-    fs::write(proj_a.join("memory/mem.jsonl"), "{}\n").unwrap();
-    fs::write(proj_a.join("other-subdir/misc.jsonl"), "{}\n").unwrap();
     fs::write(
-        proj_a.join("sess-1/subagents/model-calls/agent-z.jsonl"),
+        proj_a.join("tool-results/subagents/agent-child.jsonl"),
         "{}\n",
     )
     .unwrap();
-    fs::write(proj_a.join("sess-1/subagents/not-an-agent.jsonl"), "{}\n").unwrap();
-    fs::write(proj_a.join("sess-1/subagents/meta.json"), "{}\n").unwrap();
+    fs::write(proj_a.join("memory/mem.jsonl"), "{}\n").unwrap();
+    fs::write(proj_a.join("memory/subagents/agent-child.jsonl"), "{}\n").unwrap();
+    fs::write(proj_a.join("other-subdir/misc.jsonl"), "{}\n").unwrap();
+    fs::write(
+        proj_a.join("other-subdir/subagents/agent-child.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_a.join(format!("{UUID_NORMAL}/subagents/model-calls/agent-z.jsonl")),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_a.join(format!("{UUID_NORMAL}/subagents/not-an-agent.jsonl")),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_a.join(format!("{UUID_NORMAL}/subagents/meta.json")),
+        "{}\n",
+    )
+    .unwrap();
 
     let homes = VendorHomes {
         claude: Some(dir.path().to_path_buf()),
@@ -764,6 +916,7 @@ fn discover_finds_main_and_subagent_sources_and_ignores_other_entries() {
         .map(|p| DiscoveredSource {
             provider: "claude_code",
             locator: p.to_str().unwrap().to_owned(),
+            root: dir.path().to_path_buf(),
             path: p,
             t3_managed: false,
         })
@@ -775,20 +928,30 @@ fn discover_finds_main_and_subagent_sources_and_ignores_other_entries() {
 fn discover_skips_invalid_session_ids_and_counts_them() {
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("projects/-work-demo");
-    fs::create_dir_all(proj.join("valid-parent/subagents")).unwrap();
+    fs::create_dir_all(proj.join(format!("{UUID_NORMAL}/subagents"))).unwrap();
+    // Non-UUID directories are ignored without entering or counting.
     fs::create_dir_all(proj.join("bad parent!/subagents")).unwrap();
-    let long_parent = "p".repeat(125);
-    fs::create_dir_all(proj.join(format!("{long_parent}/subagents"))).unwrap();
+    fs::write(proj.join("bad parent!/subagents/agent-1.jsonl"), "{}\n").unwrap();
 
-    // Invalid main filenames (2)
+    // Invalid main `.jsonl` filenames (not UUID) -> skipped (3)
+    fs::write(proj.join("not-a-uuid.jsonl"), "{}\n").unwrap();
     fs::write(proj.join("bad name!.jsonl"), "{}\n").unwrap();
     fs::write(proj.join(format!("{}.jsonl", "x".repeat(129))), "{}\n").unwrap();
 
-    // Invalid subagent filenames (3)
-    fs::write(proj.join("valid-parent/subagents/agent-.jsonl"), "{}\n").unwrap();
-    fs::write(proj.join("bad parent!/subagents/agent-1.jsonl"), "{}\n").unwrap();
+    // Invalid subagent filenames under a valid UUID parent -> skipped (3)
     fs::write(
-        proj.join(format!("{long_parent}/subagents/agent-1.jsonl")),
+        proj.join(format!("{UUID_NORMAL}/subagents/agent-.jsonl")),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join(format!("{UUID_NORMAL}/subagents/agent-bad id!.jsonl")),
+        "{}\n",
+    )
+    .unwrap();
+    let long_agent = "a".repeat(90);
+    fs::write(
+        proj.join(format!("{UUID_NORMAL}/subagents/agent-{long_agent}.jsonl")),
         "{}\n",
     )
     .unwrap();
@@ -799,7 +962,7 @@ fn discover_skips_invalid_session_ids_and_counts_them() {
     };
     let discovery = ClaudeAdapter.discover(&homes);
     assert_eq!(discovery.sources, []);
-    assert_eq!(discovery.skipped, 5);
+    assert_eq!(discovery.skipped, 6);
 }
 
 #[cfg(unix)]
@@ -826,27 +989,31 @@ fn discover_never_follows_symlinks_and_open_rejects_non_regular_files() {
     // Case 2: symlinks inside projects/
     let home2 = dir.path().join("home2");
     let proj = home2.join("projects/-work-demo");
-    let sub = proj.join("sess-ok/subagents");
+    let sub = proj.join(format!("{UUID_NORMAL}/subagents"));
     fs::create_dir_all(&sub).unwrap();
-    let real_main = proj.join("sess-ok.jsonl");
+    let real_main = proj.join(format!("{UUID_NORMAL}.jsonl"));
     fs::write(&real_main, "{}\n").unwrap();
 
     symlink(&outside, home2.join("projects/linked-proj")).unwrap();
-    symlink(&real_file, proj.join("linked-sess.jsonl")).unwrap();
-    symlink(&outside, proj.join("sess-link-sub")).unwrap();
-    fs::create_dir_all(proj.join("sess-link-subagents")).unwrap();
-    symlink(&outside, proj.join("sess-link-subagents/subagents")).unwrap();
+    symlink(&real_file, proj.join(format!("{UUID_FORK_PARENT}.jsonl"))).unwrap();
+    symlink(&outside, proj.join(UUID_FORK_CHILD)).unwrap();
+    fs::create_dir_all(proj.join(UUID_COMPACTION)).unwrap();
+    symlink(&outside, proj.join(format!("{UUID_COMPACTION}/subagents"))).unwrap();
     symlink(&real_file, sub.join("agent-linked.jsonl")).unwrap();
 
     let d2 = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(home2),
+        claude: Some(home2.clone()),
         ..VendorHomes::default()
     });
     assert_eq!(d2.sources.len(), 1);
     assert_eq!(d2.sources[0].path, real_main);
 
     // `open` rejects symlink and invalid filename.
-    let link_source = source_at(PROVIDER_ID, &proj.join("linked-sess.jsonl"));
+    let link_source = source_in(
+        PROVIDER_ID,
+        &home2,
+        &proj.join(format!("{UUID_FORK_PARENT}.jsonl")),
+    );
     assert!(matches!(
         ClaudeAdapter.open(&link_source, &SourceState::default()),
         Err(AdapterError::NotAFile)
@@ -854,11 +1021,141 @@ fn discover_never_follows_symlinks_and_open_rejects_non_regular_files() {
 
     let bad_file = proj.join("bad name!.jsonl");
     fs::write(&bad_file, "{}\n").unwrap();
-    let bad_source = source_at(PROVIDER_ID, &bad_file);
+    let bad_source = source_in(PROVIDER_ID, &home2, &bad_file);
     assert!(matches!(
         ClaudeAdapter.open(&bad_source, &SourceState::default()),
         Err(AdapterError::Io(_))
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn open_rejects_swapped_file_project_dir_and_subagents_dir_symlinks_and_allows_symlinked_root_ancestor()
+ {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let outside_proj = outside.join("proj");
+    let outside_sub = outside.join("sub");
+    fs::create_dir_all(&outside_proj).unwrap();
+    fs::create_dir_all(&outside_sub).unwrap();
+    let decoy_line = "{\"type\":\"user\",\"uuid\":\"decoy\",\"origin\":{\"kind\":\"human\"},\"message\":{\"role\":\"user\",\"content\":\"decoy\"}}\n";
+    fs::write(
+        outside_proj.join(format!("{UUID_NORMAL}.jsonl")),
+        decoy_line,
+    )
+    .unwrap();
+    fs::write(outside_sub.join("agent-w1.jsonl"), decoy_line).unwrap();
+
+    // 1. Replace session file with a symlink after discovery -> NotAFile.
+    let home_file = dir.path().join("home_file");
+    let main_path = home_file.join(format!("projects/-work-a/{UUID_NORMAL}.jsonl"));
+    fs::create_dir_all(main_path.parent().unwrap()).unwrap();
+    fs::write(&main_path, "{}\n").unwrap();
+    let disc = ClaudeAdapter.discover(&VendorHomes {
+        claude: Some(home_file),
+        ..VendorHomes::default()
+    });
+    assert_eq!(disc.sources.len(), 1);
+    fs::remove_file(&main_path).unwrap();
+    symlink(
+        outside_proj.join(format!("{UUID_NORMAL}.jsonl")),
+        &main_path,
+    )
+    .unwrap();
+    assert!(matches!(
+        ClaudeAdapter.open(&disc.sources[0], &SourceState::default()),
+        Err(AdapterError::NotAFile)
+    ));
+
+    // 2. Replace project directory with a symlink after discovery -> NotAFile.
+    let home_proj = dir.path().join("home_proj");
+    let proj_dir = home_proj.join("projects/-work-a");
+    let proj_file = proj_dir.join(format!("{UUID_NORMAL}.jsonl"));
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::write(&proj_file, "{}\n").unwrap();
+    let disc_proj = ClaudeAdapter.discover(&VendorHomes {
+        claude: Some(home_proj),
+        ..VendorHomes::default()
+    });
+    assert_eq!(disc_proj.sources.len(), 1);
+    fs::remove_dir_all(&proj_dir).unwrap();
+    symlink(&outside_proj, &proj_dir).unwrap();
+    assert!(matches!(
+        ClaudeAdapter.open(&disc_proj.sources[0], &SourceState::default()),
+        Err(AdapterError::NotAFile)
+    ));
+
+    // 3. Replace `subagents` directory with a symlink after discovery -> NotAFile.
+    let home_sub = dir.path().join("home_sub");
+    let sub_dir = home_sub.join(format!("projects/-work-a/{UUID_NORMAL}/subagents"));
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("agent-w1.jsonl"), "{}\n").unwrap();
+    let disc_sub = ClaudeAdapter.discover(&VendorHomes {
+        claude: Some(home_sub.clone()),
+        ..VendorHomes::default()
+    });
+    assert_eq!(disc_sub.sources.len(), 1);
+    fs::remove_dir_all(&sub_dir).unwrap();
+    symlink(&outside_sub, &sub_dir).unwrap();
+    assert!(matches!(
+        ClaudeAdapter.open(&disc_sub.sources[0], &SourceState::default()),
+        Err(AdapterError::NotAFile)
+    ));
+
+    // 4. Path outside `root` or using `..` -> NotAFile.
+    let escaped = DiscoveredSource {
+        provider: PROVIDER_ID,
+        locator: "outside".into(),
+        root: home_sub.clone(),
+        path: outside_proj.join(format!("{UUID_NORMAL}.jsonl")),
+        t3_managed: false,
+    };
+    assert!(matches!(
+        ClaudeAdapter.open(&escaped, &SourceState::default()),
+        Err(AdapterError::NotAFile)
+    ));
+    let dotdot = DiscoveredSource {
+        provider: PROVIDER_ID,
+        locator: "dotdot".into(),
+        root: home_sub.clone(),
+        path: home_sub.join(format!("projects/../../outside_proj/{UUID_NORMAL}.jsonl")),
+        t3_managed: false,
+    };
+    assert!(matches!(
+        ClaudeAdapter.open(&dotdot, &SourceState::default()),
+        Err(AdapterError::NotAFile)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn open_allows_symlinked_ancestor_above_root() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_parent = dir.path().join("real_parent");
+    let link_parent = dir.path().join("link_parent");
+    let real_home = real_parent.join("claude_home");
+    let valid_file = real_home.join(format!("projects/-work-a/{UUID_NORMAL}.jsonl"));
+    fs::create_dir_all(valid_file.parent().unwrap()).unwrap();
+    fs::write(
+        &valid_file,
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"origin\":{\"kind\":\"human\"},\"message\":{\"role\":\"user\",\"content\":\"ok\"}}\n",
+    )
+    .unwrap();
+    symlink(&real_parent, &link_parent).unwrap();
+
+    let disc_ok = ClaudeAdapter.discover(&VendorHomes {
+        claude: Some(link_parent.join("claude_home")),
+        ..VendorHomes::default()
+    });
+    assert_eq!(disc_ok.sources.len(), 1);
+    assert_eq!(
+        read_all(&ClaudeAdapter, &disc_ok.sources[0]).events.len(),
+        1
+    );
 }
 
 #[cfg(unix)]
@@ -871,8 +1168,8 @@ fn discover_counts_unreadable_directories() {
     let proj_bad = dir.path().join("projects/-work-locked");
     fs::create_dir_all(&proj_good).unwrap();
     fs::create_dir_all(&proj_bad).unwrap();
-    fs::write(proj_good.join("sess-good.jsonl"), "{}\n").unwrap();
-    fs::write(proj_bad.join("sess-hidden.jsonl"), "{}\n").unwrap();
+    fs::write(proj_good.join(format!("{UUID_NORMAL}.jsonl")), "{}\n").unwrap();
+    fs::write(proj_bad.join(format!("{UUID_FORK_PARENT}.jsonl")), "{}\n").unwrap();
 
     fs::set_permissions(&proj_bad, fs::Permissions::from_mode(0o000)).unwrap();
     let can_still_read = fs::read_dir(&proj_bad).is_ok();
@@ -884,7 +1181,10 @@ fn discover_counts_unreadable_directories() {
 
     if !can_still_read {
         assert_eq!(d.sources.len(), 1);
-        assert_eq!(d.sources[0].path, proj_good.join("sess-good.jsonl"));
+        assert_eq!(
+            d.sources[0].path,
+            proj_good.join(format!("{UUID_NORMAL}.jsonl"))
+        );
         assert_eq!(d.skipped, 1);
     }
 }
@@ -892,11 +1192,14 @@ fn discover_counts_unreadable_directories() {
 #[test]
 fn session_meta_head_scanning_handles_derived_from_ordering_and_limits() {
     // 1. derived-from AFTER cwd/entrypoint/version within first 100 lines.
-    let content = concat!(
-        "{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/work/demo/a\",\"entrypoint\":\"cli\",\"version\":\"2.1.352\",\"message\":{\"content\":\"hi\"}}\n",
-        "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"self-sess\",\"via\":\"fork\"},{\"id\":\"bad id!\",\"via\":\"fork\"},{\"id\":\"parent-ok\",\"via\":\"fork\"}]}\n",
+    let content = format!(
+        concat!(
+            "{{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/work/demo/a\",\"entrypoint\":\"cli\",\"version\":\"2.1.352\",\"message\":{{\"content\":\"hi\"}}}}\n",
+            "{{\"type\":\"derived-from\",\"sessions\":[{{\"id\":\"{uuid}\",\"via\":\"fork\"}},{{\"id\":\"bad id!\",\"via\":\"fork\"}},{{\"id\":\"parent-ok\",\"via\":\"fork\"}}]}}\n",
+        ),
+        uuid = UUID_TEST,
     );
-    let (session, _) = read_lines("self-sess", content);
+    let (session, _) = read_lines(UUID_TEST, &content);
     let session = session.unwrap();
     assert_eq!(session.cwd.as_deref(), Some("/work/demo/a"));
     assert_eq!(
@@ -908,13 +1211,13 @@ fn session_meta_head_scanning_handles_derived_from_ordering_and_limits() {
 
     // 2. derived-from BEFORE cwd, split across lines; resuming from offset still captures head.
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("split-head.jsonl");
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
     let line1 =
         "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"parent-first\",\"via\":\"fork\"}]}\n";
     let line2 = "{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/work/demo/b\",\"message\":{\"content\":\"one\"}}\n";
     let line3 = "{\"type\":\"user\",\"uuid\":\"u2\",\"entrypoint\":\"t3-code\",\"version\":\"2.1.355\",\"message\":{\"content\":\"two\"}}\n";
     fs::write(&path, format!("{line1}{line2}")).unwrap();
-    let source = source_at(PROVIDER_ID, &path);
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
     let first = read_all(&ClaudeAdapter, &source);
     fs::write(&path, format!("{line1}{line2}{line3}")).unwrap();
     let mut reader = ClaudeAdapter.open(&source, &first.state).unwrap();
@@ -936,7 +1239,7 @@ fn session_meta_head_scanning_handles_derived_from_ordering_and_limits() {
         "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"other\",\"via\":\"resume\"}]}\n",
         "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n",
     );
-    let (session, _) = read_lines("non-fork", non_fork);
+    let (session, _) = read_lines(UUID_TEST, non_fork);
     assert_eq!(session.unwrap().parent_native_session_id, None);
 
     // 4. derived-from past line 100 is not picked up as session parent.
@@ -948,7 +1251,7 @@ fn session_meta_head_scanning_handles_derived_from_ordering_and_limits() {
         "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"too-late\",\"via\":\"fork\"}]}\n",
     );
     late.push_str("{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"hi\"}}\n");
-    let (session, _) = read_lines("late-fork", &late);
+    let (session, _) = read_lines(UUID_TEST, &late);
     assert_eq!(session.unwrap().parent_native_session_id, None);
 
     // 5. Subagent file keeps parent dir name even if a derived-from line appears.
@@ -957,13 +1260,16 @@ fn session_meta_head_scanning_handles_derived_from_ordering_and_limits() {
         "{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/work/demo/sub\",\"message\":{\"content\":\"hi\"}}\n",
     );
     let (session, _) = read_fixture_at(
-        "real-parent/subagents/agent-7.jsonl",
+        &format!("{UUID_SUBAGENT_PARENT}/subagents/agent-7.jsonl"),
         sub_content.as_bytes(),
     );
-    assert_eq!(session.native_session_id, "real-parent:agent-7");
+    assert_eq!(
+        session.native_session_id,
+        format!("{UUID_SUBAGENT_PARENT}:agent-7")
+    );
     assert_eq!(
         session.parent_native_session_id.as_deref(),
-        Some("real-parent")
+        Some(UUID_SUBAGENT_PARENT)
     );
     assert_eq!(session.cwd.as_deref(), Some("/work/demo/sub"));
 }
@@ -982,7 +1288,7 @@ fn all_known_sidecar_types_and_system_attachment_are_silently_skipped() {
     content.push_str("{\"type\":\"system\",\"subtype\":\"other_info\",\"message\":\"text\"}\n");
     content.push_str("{\"type\":\"derived-from\",\"sessions\":[]}\n");
 
-    let (_, transcript) = read_lines("sidecars", &content);
+    let (_, transcript) = read_lines(UUID_TEST, &content);
     assert_eq!(transcript.events, []);
     assert_eq!(transcript.issues, []);
 
@@ -992,7 +1298,7 @@ fn all_known_sidecar_types_and_system_attachment_are_silently_skipped() {
         "{\"type\":\"system\",\"subtype\":\"compact_boundary\"}\n",
         "{\"type\":\"assistant\",\"uuid\":\"b-txt\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"After compaction.\"}]}}\n",
     );
-    let (_, boundary) = read_lines("compact-end-turn", boundary_content);
+    let (_, boundary) = read_lines(UUID_TEST, boundary_content);
     assert_eq!(boundary.events.len(), 2);
     assert_eq!(boundary.events[0].dedupe_key, "b-act:actions");
     assert_eq!(boundary.events[1].dedupe_key, "b-txt");
@@ -1038,7 +1344,7 @@ fn unknown_types_and_malformed_lines_record_expected_issues() {
     raw.extend_from_slice(b"{\"type\":\"mystery_record\",\"secret\":\"hide-me-2\"}\n");
     raw.extend_from_slice(b"{\"type\":\"bad type with spaces\"}\n");
 
-    let (_, transcript) = read_fixture_at("errors.jsonl", &raw);
+    let (_, transcript) = read_fixture_at(&format!("{UUID_TEST}.jsonl"), &raw);
     assert_eq!(transcript.events, []);
 
     let reasons: Vec<&str> = transcript
@@ -1089,12 +1395,81 @@ fn line_exceeding_max_line_bytes_is_skipped() {
         "{\"type\":\"user\",\"uuid\":\"after\",\"origin\":{\"kind\":\"human\"},\"message\":{\"content\":\"after\"}}\n",
     );
 
-    let (_, transcript) = read_lines("too-long", &content);
+    let (_, transcript) = read_lines(UUID_TEST, &content);
     assert_eq!(transcript.events.len(), 2);
     assert_eq!(transcript.events[0].dedupe_key, "before");
     assert_eq!(transcript.events[1].dedupe_key, "after");
     assert_eq!(transcript.issues.len(), 1);
     assert_eq!(transcript.issues[0].reason, "line_too_long");
+}
+
+#[test]
+fn invalid_key_with_many_blocks_and_huge_uuid_emit_single_issue_without_amplification() {
+    // 220 blocks sharing a bad key -> single `invalid_key` issue, 0 events.
+    let blocks_220: Vec<Value> = (0..220)
+        .map(|i| json!({"type": "tool_use", "id": format!("c{i}"), "name": "Read", "input": {"file_path": "/work/a"}}))
+        .collect();
+    let line_220 = json!({
+        "type": "assistant",
+        "uuid": "bad key with spaces",
+        "message": {"role": "assistant", "content": blocks_220}
+    });
+    let (_, tr_220) = read_lines(UUID_TEST, &format!("{line_220}\n"));
+    assert_eq!(tr_220.events, []);
+    assert_eq!(tr_220.issues.len(), 1);
+    assert_eq!(tr_220.issues[0].reason, "invalid_key");
+
+    // 1 MiB UUID x 120 text blocks -> rejected before block expansion, 1 issue, 0 events.
+    let huge_uuid = "a".repeat(1024 * 1024);
+    let blocks_120: Vec<Value> = (0..120)
+        .map(|i| json!({"type": "text", "text": format!("b{i}")}))
+        .collect();
+    let line_huge = json!({
+        "type": "assistant",
+        "uuid": huge_uuid,
+        "message": {"role": "assistant", "content": blocks_120}
+    });
+    let (_, tr_huge) = read_lines(UUID_TEST, &format!("{line_huge}\n"));
+    assert_eq!(tr_huge.events, []);
+    assert_eq!(tr_huge.issues.len(), 1);
+    assert_eq!(tr_huge.issues[0].reason, "invalid_key");
+
+    // Native keys ending with reserved derived suffixes (`:actions` or `:<digits>`) -> invalid_key.
+    let reserved = concat!(
+        "{\"type\":\"user\",\"uuid\":\"a:actions\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        "{\"type\":\"user\",\"uuid\":\"a:0\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        "{\"type\":\"user\",\"uuid\":\"a:12\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    );
+    let (_, tr_res) = read_lines(UUID_TEST, reserved);
+    assert_eq!(tr_res.events, []);
+    assert_eq!(tr_res.issues.len(), 3);
+    assert!(tr_res.issues.iter().all(|i| i.reason == "invalid_key"));
+}
+
+#[test]
+fn quoted_spans_are_computed_before_1mib_truncation_and_clamped() {
+    let prefix = "hello ";
+    let open = "<pasted_content>";
+    let body = "x".repeat(1024 * 1024 + 512);
+    let close = "</pasted_content> tail";
+    let line = json!({
+        "type": "user",
+        "uuid": "u-trunc-span",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content": format!("{prefix}{open}{body}{close}")}
+    });
+    let (_, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+    assert_eq!(tr.events.len(), 1);
+    let ev = &tr.events[0];
+    assert_eq!(ev.vendor_meta.get("text_truncated"), Some(&json!(true)));
+    assert_eq!(ev.text.len(), 1024 * 1024);
+    assert_eq!(
+        ev.quoted_spans,
+        vec![QuotedSpan::new(
+            prefix.chars().count(),
+            ev.text.chars().count()
+        )]
+    );
 }
 
 fn run_author_cases(cases: &[(&str, Value, AuthorKind, OriginKind, &str)]) {
@@ -1108,7 +1483,7 @@ fn run_author_cases(cases: &[(&str, Value, AuthorKind, OriginKind, &str)]) {
         let _ = writeln!(content, "{}", Value::Object(obj));
     }
 
-    let (_, transcript) = read_lines("author-matrix", &content);
+    let (_, transcript) = read_lines(UUID_TEST, &content);
     assert_eq!(transcript.issues, []);
     assert_eq!(transcript.events.len(), cases.len());
     for (event, (uuid, _, want_kind, want_origin, want_basis)) in
@@ -1278,6 +1653,139 @@ fn author_attribution_wrong_types_fail_closed() {
 }
 
 #[test]
+fn author_attribution_explicit_null_fails_closed() {
+    let null_cases = [
+        (
+            "null_compact",
+            json!({"isCompactSummary": null, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_sidechain",
+            json!({"isSidechain": null, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_meta",
+            json!({"isMeta": null, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_origin_kind",
+            json!({"origin": {"kind": null}, "entrypoint": "t3-code"}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_origin_plain",
+            json!({"origin": null}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_origin_t3",
+            json!({"origin": null, "entrypoint": "t3-code"}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "sdk_unattributed",
+        ),
+        (
+            "null_prompt_source",
+            json!({"promptSource": null, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_turn_origin",
+            json!({"turnOrigin": null, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "null_entrypoint",
+            json!({"entrypoint": null, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+    ];
+    run_author_cases(&null_cases);
+}
+
+#[test]
+fn author_attribution_message_role_conflicts_fail_closed() {
+    // User line with conflicting / null / wrong-type `message.role` -> unknown/unattributed.
+    for (idx, bad_role) in [
+        json!("assistant"),
+        json!("system"),
+        json!(""),
+        Value::Null,
+        json!(123),
+        json!(["user"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let line = json!({
+            "type": "user",
+            "uuid": format!("rc-u-{idx}"),
+            "origin": {"kind": "human"},
+            "message": {"role": bad_role, "content": "claim human"}
+        });
+        let (_, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+        assert_eq!(tr.issues, [], "user role conflict #{idx}");
+        assert_eq!(tr.events.len(), 1, "user role conflict #{idx}");
+        assert_eq!(tr.events[0].author_kind, AuthorKind::Unknown);
+        assert_eq!(tr.events[0].origin_kind, OriginKind::Unknown);
+        assert_eq!(tr.events[0].author_basis, "unattributed");
+    }
+
+    // Assistant line with conflicting / null / wrong-type `message.role` -> unexpected_shape.
+    for (idx, bad_role) in [
+        json!("user"),
+        json!("system"),
+        json!(""),
+        Value::Null,
+        json!(123),
+        json!(["assistant"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let line = json!({
+            "type": "assistant",
+            "uuid": format!("rc-a-{idx}"),
+            "message": {"role": bad_role, "content": [{"type": "text", "text": "reply"}]}
+        });
+        let (_, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+        assert_eq!(tr.events, [], "assistant role conflict #{idx}");
+        assert_eq!(tr.issues.len(), 1, "assistant role conflict #{idx}");
+        assert_eq!(tr.issues[0].reason, "unexpected_shape");
+    }
+
+    // Missing `message.role` keeps existing behavior for both user and assistant.
+    let missing_role = concat!(
+        "{\"type\":\"user\",\"uuid\":\"mr-u\",\"origin\":{\"kind\":\"human\"},\"message\":{\"content\":\"hi\"}}\n",
+        "{\"type\":\"assistant\",\"uuid\":\"mr-a\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n",
+    );
+    let (_, tr) = read_lines(UUID_TEST, missing_role);
+    assert_eq!(tr.issues, []);
+    assert_eq!(tr.events.len(), 2);
+    assert_eq!(tr.events[0].author_kind, AuthorKind::Human);
+    assert_eq!(tr.events[1].author_kind, AuthorKind::Agent);
+}
+
+#[test]
 fn author_attribution_unrecognized_values_fail_closed() {
     let cases = [
         (
@@ -1371,7 +1879,7 @@ fn all_tool_mappings_multiblock_keys_and_large_payload_skipping() {
     for v in &lines {
         let _ = writeln!(content, "{v}");
     }
-    let (_, transcript) = read_lines("tools-all", &content);
+    let (_, transcript) = read_lines(UUID_TEST, &content);
     assert_eq!(transcript.issues, []);
     assert_eq!(transcript.events.len(), 2);
 
@@ -1597,30 +2105,76 @@ impl Rng {
 }
 
 fn mutate_json_value(rng: &mut Rng, value: &mut Value) {
-    match rng.range(7) {
+    // Change JSON value type (never flip a boolean `true` into `false`, which would forge a valid
+    // non-flag record rather than corrupting a field's type).
+    let was_bool = value.is_boolean();
+    match rng.range(if was_bool { 6 } else { 7 }) {
         0 => *value = json!(rng.next() % 100),
-        1 => *value = json!(rng.next().is_multiple_of(2)),
-        2 => *value = json!("mutated_non_human_token"),
-        3 => *value = Value::Null,
-        4 => *value = json!([1, "x", null]),
-        5 => *value = json!({"nested": true}),
-        _ => *value = json!(""),
+        1 => *value = json!("mutated_non_human_token"),
+        2 => *value = Value::Null,
+        3 => *value = json!([1, "x", null]),
+        4 => *value = json!({"nested": true}),
+        5 => *value = json!(""),
+        _ => *value = json!(rng.next().is_multiple_of(2)),
     }
 }
 
-fn build_mutated_batch(rng: &mut Rng, corpus: &[&str]) -> Vec<u8> {
+/// Set of known author-determining keys present on a JSON object (including `origin.kind` and
+/// `message.role`), used to detect when raw byte corruption damaged a key name itself.
+fn known_author_keys(obj: &Map<String, Value>) -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    for name in [
+        "isCompactSummary",
+        "isSidechain",
+        "isMeta",
+        "origin",
+        "promptSource",
+        "turnOrigin",
+        "entrypoint",
+    ] {
+        if obj.contains_key(name) {
+            keys.push(name);
+        }
+    }
+    if obj
+        .get("origin")
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.contains_key("kind"))
+    {
+        keys.push("origin.kind");
+    }
+    if obj
+        .get("message")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key("role"))
+    {
+        keys.push("message.role");
+    }
+    keys
+}
+
+fn build_mutated_batch(
+    rng: &mut Rng,
+    corpus: &[&str],
+    originally_human: &HashSet<String>,
+) -> Vec<u8> {
     let line_count = 1 + rng.range(8);
     let mut buf: Vec<u8> = Vec::new();
     for _ in 0..line_count {
         let raw_line = corpus[rng.range(corpus.len())];
-        let line_is_human = raw_line.contains("\"origin\":{\"kind\":\"human\"}");
+        let orig_val = serde_json::from_str::<Value>(raw_line).ok();
+        let line_is_human = orig_val
+            .as_ref()
+            .and_then(|v| v.get("uuid"))
+            .and_then(Value::as_str)
+            .is_some_and(|u| originally_human.contains(u));
         match rng.range(5) {
             0 => {
                 buf.extend_from_slice(raw_line.as_bytes());
                 buf.push(b'\n');
             }
             1 | 2 => {
-                if let Ok(mut val) = serde_json::from_str::<Value>(raw_line) {
+                if let Some(mut val) = orig_val {
                     if let Some(obj) = val.as_object_mut()
                         && !obj.is_empty()
                     {
@@ -1656,13 +2210,21 @@ fn build_mutated_batch(rng: &mut Rng, corpus: &[&str]) -> Vec<u8> {
                         _ => bytes[pos] = 0xff,
                     }
                 }
-                if line_is_human
-                    && let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
-                    && let Ok(orig) = serde_json::from_str::<Value>(raw_line)
-                    && let (Some(o_uuid), Some(obj)) = (orig.get("uuid"), v.as_object_mut())
+                if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
+                    && let (Some(orig_obj), Some(mut_obj)) = (
+                        orig_val.as_ref().and_then(Value::as_object),
+                        v.as_object_mut(),
+                    )
                 {
-                    obj.insert("uuid".into(), o_uuid.clone());
-                    bytes = v.to_string().into_bytes();
+                    // Only exclude the specific line if byte corruption damaged a known author
+                    // key name itself (turning e.g. `isMeta` into an unknown field `isMeda`).
+                    if !line_is_human && known_author_keys(orig_obj) != known_author_keys(mut_obj) {
+                        continue;
+                    }
+                    if line_is_human && let Some(o_uuid) = orig_obj.get("uuid") {
+                        mut_obj.insert("uuid".into(), o_uuid.clone());
+                        bytes = v.to_string().into_bytes();
+                    }
                 }
                 buf.extend_from_slice(&bytes);
                 buf.push(b'\n');
@@ -1739,17 +2301,11 @@ fn random_mutations_never_panic_or_promote_to_human() {
     ]
     .iter()
     .flat_map(|f| f.lines())
-    .filter(|line| {
-        !(line.contains("\"origin\":{\"kind\":\"human\"}")
-            && (line.contains("\"isCompactSummary\":true")
-                || line.contains("\"isSidechain\":true")
-                || line.contains("\"isMeta\":true")))
-    })
     .collect();
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fuzz-sess.jsonl");
-    let source = source_at(PROVIDER_ID, &path);
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
 
     let baseline_bytes = format!("{}\n", base_corpus.join("\n"));
     fs::write(&path, &baseline_bytes).unwrap();
@@ -1762,12 +2318,31 @@ fn random_mutations_never_panic_or_promote_to_human() {
         .collect();
     assert!(!originally_human.is_empty());
 
+    // Keep conflicting-marker non-human lines (`cn-compact`, `cn-sidechain`, `cn-meta`) in the
+    // non-human corpus too!
     let non_human_corpus: Vec<&str> = base_corpus
         .iter()
         .copied()
-        .filter(|line| !line.contains("\"origin\":{\"kind\":\"human\"}"))
+        .filter(|line| {
+            let uuid = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|v| v.get("uuid").and_then(Value::as_str).map(str::to_owned));
+            uuid.as_deref()
+                .is_none_or(|u| !originally_human.contains(u))
+        })
         .collect();
-    assert_ne!(non_human_corpus, [] as [&str; 0]);
+    assert!(
+        non_human_corpus
+            .iter()
+            .any(|l| l.contains("\"isCompactSummary\":true")),
+        "compaction sample must remain in non-human corpus"
+    );
+    assert!(
+        non_human_corpus
+            .iter()
+            .any(|l| l.contains("\"isMeta\":true")),
+        "isMeta sample must remain in non-human corpus"
+    );
 
     let mut rng = Rng(0x5117_BED0_C1A0_DE01);
     let mut seen_events = 0usize;
@@ -1780,7 +2355,7 @@ fn random_mutations_never_panic_or_promote_to_human() {
         } else {
             &base_corpus
         };
-        let buf = build_mutated_batch(&mut rng, corpus);
+        let buf = build_mutated_batch(&mut rng, corpus, &originally_human);
         fs::write(&path, &buf).unwrap();
         let out = read_all(&ClaudeAdapter, &source);
         seen_events += out.events.len();
@@ -1829,12 +2404,547 @@ fn bytes_to_mib(total_bytes: u64) -> f64 {
 }
 
 #[test]
+fn mangled_non_human_markers_fail_closed_even_with_origin_human() {
+    let mangled: Vec<(&str, Value, AuthorKind, OriginKind, &str)> = [
+        (
+            "ps_cap",
+            json!({"promptSource": "System", "origin": {"kind": "human"}}),
+        ),
+        (
+            "ps_upper",
+            json!({"promptSource": "SYSTEM", "origin": {"kind": "human"}}),
+        ),
+        (
+            "ps_sep",
+            json!({"promptSource": "sys-tem", "origin": {"kind": "human"}}),
+        ),
+        (
+            "ps_space",
+            json!({"promptSource": " system ", "origin": {"kind": "human"}}),
+        ),
+        (
+            "to_cap",
+            json!({"turnOrigin": "Auto_continuation", "origin": {"kind": "human"}}),
+        ),
+        (
+            "to_camel",
+            json!({"turnOrigin": "autoContinuation", "origin": {"kind": "human"}}),
+        ),
+        (
+            "to_dash",
+            json!({"turnOrigin": "auto-continuation", "origin": {"kind": "human"}}),
+        ),
+        (
+            "to_space",
+            json!({"turnOrigin": "auto continuation", "origin": {"kind": "human"}}),
+        ),
+        (
+            "to_task_dash",
+            json!({"turnOrigin": "task-notification", "origin": {"kind": "human"}}),
+        ),
+        (
+            "to_task_camel",
+            json!({"turnOrigin": "taskNotification", "origin": {"kind": "human"}}),
+        ),
+        ("ok_cap", json!({"origin": {"kind": "Task-Notification"}})),
+        (
+            "ok_underscore",
+            json!({"origin": {"kind": "task_notification"}, "isMeta": true}),
+        ),
+        ("ok_space", json!({"origin": {"kind": "task notification"}})),
+    ]
+    .into_iter()
+    .map(|(id, fields)| {
+        (
+            id,
+            fields,
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        )
+    })
+    .collect();
+    run_author_cases(&mangled);
+
+    // Truly unknown enum value (not a mangled non-human marker) is decided by remaining fields.
+    run_author_cases(&[(
+        "ps_unknown_with_human",
+        json!({"promptSource": "webhook", "origin": {"kind": "human"}}),
+        AuthorKind::Human,
+        OriginKind::Direct,
+        "origin_human",
+    )]);
+}
+
+#[test]
+fn overlong_short_fields_fail_closed_and_are_not_retained() {
+    let over = "x".repeat(MAX_SHORT_FIELD_CHARS + 1);
+    let cases = [
+        (
+            "long_ps",
+            json!({"promptSource": over, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "long_to",
+            json!({"turnOrigin": over, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "long_ep",
+            json!({"entrypoint": over, "origin": {"kind": "human"}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+        (
+            "long_ok",
+            json!({"origin": {"kind": over}}),
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            "unattributed",
+        ),
+    ];
+    run_author_cases(&cases);
+
+    // Overlong session head `entrypoint` and `version` are treated as wrong type and dropped.
+    let line = json!({
+        "type": "user",
+        "uuid": "head-long",
+        "cwd": "/work/ok",
+        "entrypoint": over,
+        "version": over,
+        "message": {"role": "user", "content": "hi"}
+    });
+    let (session, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+    let session = session.unwrap();
+    assert_eq!(session.cwd.as_deref(), Some("/work/ok"));
+    assert!(session.vendor_meta.get("entrypoint").is_none());
+    assert!(session.vendor_meta.get("version").is_none());
+    assert!(tr.events[0].vendor_meta.get("entrypoint").is_none());
+}
+
+#[test]
+fn memory_blocks_span_multiple_text_blocks_within_one_line_with_keys_preserved() {
+    let asst = |uuid: &str, texts: &[&str]| {
+        let blocks: Vec<Value> = texts
+            .iter()
+            .map(|t| json!({"type": "text", "text": t}))
+            .collect();
+        json!({"type": "assistant", "uuid": uuid, "message": {"role": "assistant", "content": blocks}})
+    };
+    let with_tool = json!({
+        "type": "assistant",
+        "uuid": "mb-tool",
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "Start<siltbed_memory>secret"},
+            {"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "/a.rs"}},
+            {"type": "text", "text": "still-secret</siltbed_memory>End"}
+        ]}
+    });
+    let user_multi = json!({
+        "type": "user",
+        "uuid": "mb-user",
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "U1<siltbed_"},
+            {"type": "text", "text": "memory>drop"},
+            {"type": "text", "text": "drop2</siltbed_memory>U2"}
+        ]}
+    });
+
+    let mut content = String::new();
+    for line in [
+        asst(
+            "mb-2",
+            &["A<siltbed_memory>first", "second</siltbed_memory>B"],
+        ),
+        asst(
+            "mb-3",
+            &["P<siltbed_memory>one", "two", "three</siltbed_memory>Q"],
+        ),
+        with_tool,
+        asst("mb-unclosed", &["Keep<siltbed_memory>drop1", "drop2"]),
+        asst("mb-after", &["Fresh line visible"]),
+        asst("mb-split", &["X<siltbed_", "memory>mid</siltbed_memory>Y"]),
+        asst(
+            "mb-reassembled",
+            &[
+                "R<siltbed_<siltbed_memory>in</siltbed_memory>",
+                "memory>mid</siltbed_memory>Z",
+            ],
+        ),
+        user_multi,
+    ] {
+        let _ = writeln!(content, "{line}");
+    }
+
+    let (_, tr) = read_lines(UUID_TEST, &content);
+    assert_eq!(tr.issues, []);
+
+    let got: Vec<(&str, &str, usize)> = tr
+        .events
+        .iter()
+        .map(|e| (e.dedupe_key.as_str(), e.text.as_str(), e.actions.len()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("mb-2", "A", 0),
+            ("mb-2:1", "B", 0),
+            ("mb-3", "P", 0),
+            ("mb-3:2", "Q", 0),
+            ("mb-tool", "Start", 0),
+            ("mb-tool:2", "End", 1),
+            ("mb-unclosed", "Keep", 0),
+            ("mb-after", "Fresh line visible", 0),
+            ("mb-split", "X", 0),
+            ("mb-split:1", "Y", 0),
+            ("mb-reassembled", "R", 0),
+            ("mb-user", "U1U2", 0),
+        ]
+    );
+    for ev in &tr.events {
+        assert!(!ev.text.contains("<siltbed_memory") && !ev.text.contains("</siltbed_memory>"));
+    }
+
+    // Reopening mid-line with max_events=1 must match the one-shot result byte-for-byte.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
+    assert_interruptions_change_nothing(&ClaudeAdapter, &source, content.as_bytes());
+}
+
+#[test]
+fn text_added_to_a_message_is_quoted_however_the_blocks_split_its_tags() {
+    assert_tags_hide_text_however_split(QUOTED_TAGS, |blocks| {
+        let blocks: Vec<Value> = blocks
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
+        let line = json!({
+            "type": "user",
+            "uuid": "u",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": blocks},
+        });
+        read_lines(UUID_TEST, &format!("{line}\n"))
+            .1
+            .events
+            .remove(0)
+    });
+}
+
+#[test]
+fn memory_block_split_at_every_character_boundary_in_claude_assistant_strips_identically() {
+    let whole = "A<siltbed_memory>inner<siltbed_memory>deep</siltbed_memory>tail</siltbed_memory>B";
+    let want = crate::text::strip_memory_blocks(whole);
+    assert_eq!(want, "AB");
+
+    let boundaries: Vec<usize> = whole
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(whole.len()))
+        .collect();
+
+    // Every 2-way split (with and without an interleaved tool_use block).
+    for &i in &boundaries {
+        let line = json!({
+            "type": "assistant",
+            "uuid": "split2",
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": &whole[..i]},
+                {"type": "tool_use", "id": "c1", "name": "Read", "input": {"file_path": "/a.rs"}},
+                {"type": "text", "text": &whole[i..]}
+            ]}
+        });
+        let (_, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+        assert_eq!(tr.issues, []);
+        let joined: String = tr.events.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(joined, want, "2-split at {i}");
+    }
+
+    // Representative 3-way splits across every character of the opening and closing tags.
+    let short = "P<siltbed_memory>mid</siltbed_memory>Q";
+    let short_bounds: Vec<usize> = short
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(short.len()))
+        .collect();
+    for (idx_a, &a) in short_bounds.iter().enumerate() {
+        for &b in &short_bounds[idx_a..] {
+            let line = json!({
+                "type": "assistant",
+                "uuid": "split3",
+                "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": &short[..a]},
+                    {"type": "text", "text": &short[a..b]},
+                    {"type": "text", "text": &short[b..]}
+                ]}
+            });
+            let (_, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+            assert_eq!(tr.issues, []);
+            let joined: String = tr.events.iter().map(|e| e.text.as_str()).collect();
+            assert_eq!(joined, "PQ", "3-split at ({a},{b})");
+        }
+    }
+}
+
+#[test]
+fn oversized_tool_input_map_is_rejected_as_unexpected_shape() {
+    let mut huge_input = Map::new();
+    huge_input.insert("file_path".into(), json!("/work/a.rs"));
+    for i in 0..MAX_COLLECTION_ELEMENTS {
+        huge_input.insert(format!("k{i}"), json!(0));
+    }
+    let line = json!({
+        "type": "assistant",
+        "uuid": "big-input",
+        "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "c1", "name": "Read", "input": huge_input}
+        ]}
+    });
+    let (_, tr) = read_lines(UUID_TEST, &format!("{line}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+}
+
+#[test]
+fn oversized_author_origin_map_and_content_array_fail_line_as_unexpected_shape() {
+    // Author-affecting map (`origin`) exceeding 10,000 keys must fail the whole line instead of
+    // silently degrading to unattributed with no issue.
+    let mut huge_origin = Map::new();
+    huge_origin.insert("kind".into(), json!("human"));
+    for i in 0..MAX_COLLECTION_ELEMENTS {
+        huge_origin.insert(format!("k{i}"), json!(0));
+    }
+    let origin_line = json!({
+        "type": "user",
+        "uuid": "big-origin",
+        "origin": huge_origin,
+        "message": {"role": "user", "content": "hello"}
+    });
+    let (_, tr) = read_lines(UUID_TEST, &format!("{origin_line}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+
+    // Non-author array (`content` with 10,001 blocks) also fails the whole line.
+    let blocks: Vec<Value> = (0..=MAX_COLLECTION_ELEMENTS)
+        .map(|_| json!({"type": "text", "text": "x"}))
+        .collect();
+    let content_line = json!({
+        "type": "user",
+        "uuid": "big-content",
+        "origin": {"kind": "human"},
+        "message": {"role": "user", "content": blocks}
+    });
+    let (_, tr) = read_lines(UUID_TEST, &format!("{content_line}\n"));
+    assert_eq!(tr.events, []);
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+}
+
+#[test]
+fn unknown_content_blocks_are_reported_via_sink_while_unknown_fields_and_known_ignored_are_silent()
+{
+    let content = format!(
+        "{}\n{}\n{}\n{}\n",
+        // Unknown top-level field alone: silent, author preserved.
+        json!({
+            "type": "user",
+            "uuid": "u-field",
+            "origin": {"kind": "human"},
+            "future_flag": true,
+            "message": {"role": "user", "content": "plain"}
+        }),
+        // Unknown content block alongside text + known-ignored image: author preserved, 1 issue.
+        json!({
+            "type": "user",
+            "uuid": "u-block",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "human words"},
+                {"type": "image", "source": {"data": "AAAA"}},
+                {"type": "future_content", "secret": "never_in_shape"}
+            ]}
+        }),
+        // Assistant unknown block alongside text + known-ignored thinking.
+        json!({
+            "type": "assistant",
+            "uuid": "a-block",
+            "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hidden"},
+                {"type": "text", "text": "agent reply"},
+                {"type": "future_assist", "n": 1}
+            ]}
+        }),
+        // Bad block after an unknown block on the same line must discard the unknown-block issue
+        // and report only `unexpected_shape`.
+        json!({
+            "type": "user",
+            "uuid": "u-bad-after-unk",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": [
+                {"type": "discarded_block"},
+                {"type": "text", "text": 123}
+            ]}
+        }),
+    );
+
+    let (_, tr) = read_lines(UUID_TEST, &content);
+    assert_eq!(tr.events.len(), 3);
+    assert_eq!(tr.events[0].text, "plain");
+    assert_eq!(tr.events[0].author_kind, AuthorKind::Human);
+    assert_eq!(tr.events[0].author_basis, "origin_human");
+    assert_eq!(tr.events[1].text, "human words");
+    assert_eq!(tr.events[1].author_kind, AuthorKind::Human);
+    assert_eq!(tr.events[1].author_basis, "origin_human");
+    assert_eq!(tr.events[2].text, "agent reply");
+
+    let summary: Vec<(&str, &str, Option<&str>)> = tr
+        .issues
+        .iter()
+        .map(|i| {
+            (
+                i.position.as_str(),
+                i.reason.as_str(),
+                i.line_type.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "type:user/future_content",
+                "unknown_line_type",
+                Some("user/future_content")
+            ),
+            (
+                "type:assistant/future_assist",
+                "unknown_line_type",
+                Some("assistant/future_assist"),
+            ),
+            (tr.issues[2].position.as_str(), "unexpected_shape", None,),
+        ]
+    );
+    assert!(tr.issues[2].position.starts_with("offset:"));
+    assert!(
+        !tr.issues[0]
+            .shape
+            .as_deref()
+            .unwrap()
+            .contains("never_in_shape")
+    );
+}
+
+#[test]
+fn session_head_cwd_and_ancestor_id_enforce_domain_length_bounds() {
+    let ok_cwd = format!(
+        "/{}",
+        "a".repeat(siltbed_core::ingest::MAX_ALIAS_PATH_BYTES - 1)
+    );
+    let bad_cwd = format!(
+        "/{}",
+        "a".repeat(siltbed_core::ingest::MAX_ALIAS_PATH_BYTES)
+    );
+    let ok_parent = "p".repeat(siltbed_core::model::MAX_NATIVE_SESSION_ID_LEN);
+    let bad_parent = "p".repeat(siltbed_core::model::MAX_NATIVE_SESSION_ID_LEN + 1);
+
+    let ok_lines = format!(
+        "{}\n{}\n",
+        json!({"type": "derived-from", "sessions": [{"id": ok_parent, "via": "fork"}]}),
+        json!({"type": "user", "uuid": "u1", "cwd": ok_cwd, "message": {"role": "user", "content": "hi"}}),
+    );
+    let (session, _) = read_lines(UUID_TEST, &ok_lines);
+    let session = session.unwrap();
+    assert_eq!(session.cwd.as_deref(), Some(ok_cwd.as_str()));
+    assert_eq!(
+        session.parent_native_session_id.as_deref(),
+        Some(ok_parent.as_str())
+    );
+
+    let bad_lines = format!(
+        "{}\n{}\n",
+        json!({"type": "derived-from", "sessions": [{"id": bad_parent, "via": "fork"}]}),
+        json!({"type": "user", "uuid": "u1", "cwd": bad_cwd, "message": {"role": "user", "content": "hi"}}),
+    );
+    let (session, tr) = read_lines(UUID_TEST, &bad_lines);
+    assert_eq!(tr.issues, []);
+    let session = session.unwrap();
+    assert_eq!(session.cwd, None);
+    assert_eq!(session.parent_native_session_id, None);
+}
+
+#[test]
+fn overlong_first_line_replacement_and_clamped_event_budget_for_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
+
+    // M3-24: two files identical past 16 MiB and differing only in the streamed skip tail.
+    let write_overlong = |tail: &str, key: &str| {
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&vec![b' '; MAX_LINE_BYTES + 4096]).unwrap();
+        writeln!(f, "{tail}").unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "user", "uuid": key, "message": {"content": key}})
+        )
+        .unwrap();
+    };
+    write_overlong("A", "one");
+    let first = read_all(&ClaudeAdapter, &source);
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].text, "one");
+
+    write_overlong("B", "two");
+    let mut reader = ClaudeAdapter.open(&source, &first.state).unwrap();
+    let resumed = reader.next_batch(&ParseLimits::default()).unwrap();
+    assert_ne!(resumed.next.fingerprint, first.state.fingerprint);
+    assert!(resumed.restarted);
+    assert_eq!(resumed.events.len(), 1);
+    assert_eq!(resumed.events[0].text, "two");
+
+    // M3-10: 201 Claude events with max_events=201 clamps to 200.
+    let mut content = String::new();
+    for i in 0..201 {
+        let _ = writeln!(
+            content,
+            "{}",
+            json!({"type": "user", "uuid": format!("u-{i}"), "message": {"content": format!("msg {i}")}})
+        );
+    }
+    fs::write(&path, &content).unwrap();
+    let mut reader = ClaudeAdapter
+        .open(&source, &SourceState::default())
+        .unwrap();
+    let b1 = reader
+        .next_batch(&ParseLimits {
+            max_events: 201,
+            max_bytes: u64::MAX,
+        })
+        .unwrap();
+    assert_eq!(b1.events.len(), crate::MAX_BATCH_EVENTS);
+    assert!(!b1.at_end);
+    let b2 = reader.next_batch(&ParseLimits::default()).unwrap();
+    assert_eq!(b2.events.len(), 1);
+    assert!(b2.at_end);
+}
+
+#[test]
 #[ignore = "release performance benchmark"]
 fn bench_claude_throughput_100mb() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bench-100mb.jsonl");
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
     let total_bytes = write_synthetic_benchmark_file(&path, 100 * 1024 * 1024);
-    let source = source_at(PROVIDER_ID, &path);
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
 
     let start = Instant::now();
     let mut reader = ClaudeAdapter
@@ -1866,9 +2976,9 @@ fn bench_claude_throughput_100mb() {
 #[ignore = "release 1 GiB streaming memory benchmark"]
 fn bench_claude_streaming_1gb() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bench-1gb.jsonl");
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
     let total_bytes = write_synthetic_benchmark_file(&path, 1024 * 1024 * 1024);
-    let source = source_at(PROVIDER_ID, &path);
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
 
     let start = Instant::now();
     let mut reader = ClaudeAdapter
@@ -1884,14 +2994,95 @@ fn bench_claude_streaming_1gb() {
         }
     }
     let elapsed = start.elapsed();
+
+    // Also parse an adversarial 1 MiB UUID x 120 blocks line in the same process before measuring
+    // peak RSS so key-amplification regressions fail the 200 MiB memory bound directly.
+    let adv_path = dir.path().join(format!("{UUID_NORMAL}.jsonl"));
+    let huge_uuid = "a".repeat(1024 * 1024);
+    let blocks_120: Vec<Value> = (0..120)
+        .map(|i| json!({"type": "text", "text": format!("b{i}")}))
+        .collect();
+    let adv_line = json!({
+        "type": "assistant",
+        "uuid": huge_uuid,
+        "message": {"role": "assistant", "content": blocks_120}
+    });
+    fs::write(&adv_path, format!("{adv_line}\n")).unwrap();
+    let adv_tr = read_all(
+        &ClaudeAdapter,
+        &source_in(PROVIDER_ID, dir.path(), &adv_path),
+    );
+    assert_eq!(adv_tr.events, []);
+    assert_eq!(adv_tr.issues.len(), 1);
+    assert_eq!(adv_tr.issues[0].reason, "invalid_key");
+
     let mb = bytes_to_mib(total_bytes);
     let mb_per_sec = mb / elapsed.as_secs_f64();
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
     println!(
-        "claude_streaming_1gb: {mb:.1} MiB, {event_count} events in {:.3}s => {mb_per_sec:.1} MiB/s",
-        elapsed.as_secs_f64()
+        "claude_streaming_1gb: {mb:.1} MiB, {event_count} events in {:.3}s => {mb_per_sec:.1} MiB/s, peak_rss={:.1} MiB",
+        elapsed.as_secs_f64(),
+        bytes_to_mib(peak_bytes)
     );
     assert!(
         mb_per_sec >= 100.0,
         "1 GiB throughput {mb_per_sec:.1} MiB/s is below 100 MiB/s"
+    );
+    #[cfg(unix)]
+    assert!(
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
+        "peak RSS {:.1} MiB > 200 MiB",
+        bytes_to_mib(peak_bytes)
+    );
+}
+
+#[test]
+#[ignore = "release 1 GiB unique unknown types memory benchmark"]
+fn bench_claude_1gb_unique_unknown_types_bounded_rss() {
+    use std::io::{BufWriter, Write as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
+    let mut file = BufWriter::new(fs::File::create(&path).unwrap());
+    // 4,194,304 lines x 256 bytes = 1 GiB, each with a distinct 64-char unknown `type`.
+    let padding = "x".repeat(256 - 64 - 12 - 9);
+    let lines: u64 = 1 << 22;
+    for n in 0..lines {
+        writeln!(file, r#"{{"type":"{n:064}","pad":"{padding}"}}"#).unwrap();
+    }
+    drop(file);
+
+    let start = Instant::now();
+    let mut reader = ClaudeAdapter
+        .open(&source, &SourceState::default())
+        .unwrap();
+    let limits = ParseLimits::default();
+    let mut issue_count = 0usize;
+    loop {
+        let batch = reader.next_batch(&limits).unwrap();
+        issue_count += batch.issues.len();
+        if batch.at_end {
+            break;
+        }
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(issue_count as u64, lines);
+
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
+    println!(
+        "claude_1gb_unique_unknown_types: {issue_count} issues in {:.3}s, peak_rss={:.1} MiB",
+        elapsed.as_secs_f64(),
+        bytes_to_mib(peak_bytes)
+    );
+    #[cfg(unix)]
+    assert!(
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
+        "peak RSS {:.1} MiB > 200 MiB",
+        bytes_to_mib(peak_bytes)
     );
 }

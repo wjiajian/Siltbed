@@ -1,30 +1,36 @@
 //! Tells who wrote a prompt that reached an agent through T3 Code (§3.12, `VENDOR_FORMATS` §4).
 //!
-//! The transcript of such a prompt does not say whether a person typed it, but T3 Code's own
-//! record of it does. In doubt a prompt keeps its unknown author: taking the words of an agent for
-//! those of the user is the one mistake that must not happen.
+//! Attribution is a pure function of all user events of a native session (across its sources in
+//! `locator` order) and all T3 records of the session and its fork ancestors.
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
-use siltbed_core::ingest::NormalizedEvent;
+use siltbed_core::ingest::{NormalizedEvent, is_author_pending};
 use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, TranscriptRole, merge_quoted_spans};
 use siltbed_core::t3::{T3Message, T3Session};
 
 use crate::SessionMeta;
 use crate::reader::Author;
+use crate::text::strip_memory_blocks;
 
-/// The most that the two records of a prompt may differ in time.
 const MAX_TIME_DIFF_MS: i64 = 120_000;
+const MAX_WINDOW: usize = 200;
+const AMBIGUOUS: Author = Author::new(AuthorKind::Unknown, OriginKind::Unknown, "t3_ambiguous");
+/// The transcript names two T3 records for one message. No later look at T3 Code settles that.
+pub(crate) const CLIENT_ID_CONFLICT: Author = Author::new(
+    AuthorKind::Unknown,
+    OriginKind::Unknown,
+    "client_id_conflict",
+);
 
 /// Fill in the title and the parent session if the transcript named none.
 pub fn enrich(meta: &mut SessionMeta, session: &T3Session) {
-    let is_missing = |value: &Option<String>| value.as_deref().is_none_or(|v| v.trim().is_empty());
-    if is_missing(&meta.title) && !is_missing(&session.title) {
+    let missing = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+    if missing(&meta.title) && !missing(&session.title) {
         meta.title.clone_from(&session.title);
     }
-    if is_missing(&meta.parent_native_session_id)
-        && !is_missing(&session.parent_native_session_id)
+    if missing(&meta.parent_native_session_id)
+        && !missing(&session.parent_native_session_id)
         && session.parent_native_session_id.as_ref() != Some(&meta.native_session_id)
     {
         meta.parent_native_session_id
@@ -32,248 +38,385 @@ pub fn enrich(meta: &mut SessionMeta, session: &T3Session) {
     }
 }
 
-/// Find the authors of the prompts in `events` that came through T3 Code.
-///
-/// `messages` are T3 Code's records of the session, each once. `claimed` says which event, by its
-/// `dedupe_key`, each message was found to belong to earlier. A message belongs to one event only.
-#[allow(clippy::implicit_hasher)]
-pub fn attribute(
-    events: &mut [NormalizedEvent],
-    messages: &[T3Message],
-    claimed: &HashMap<String, String>,
-) {
-    let mut prompts: Vec<Prompt> = events
-        .iter_mut()
-        .filter(|event| is_unattributed(event))
-        .map(|event| Prompt {
-            text: collapse_whitespace(&event.text),
-            event,
-        })
-        .filter(|prompt| !prompt.text.is_empty())
-        .collect();
-    let mut records: Vec<Record> = messages
-        .iter()
-        .map(|message| Record {
-            message,
-            text: collapse_whitespace(&message.text),
-            author: author_of(message),
-        })
-        .filter(|record| !record.text.is_empty())
-        .collect();
-    records.sort_by_key(|record| record.message.created_at);
-    let mut claims = Claims {
-        owners: claimed
-            .iter()
-            .map(|(message, event)| (message.as_str(), event.clone()))
-            .collect(),
+/// Attribute all eligible T3-managed user prompts in `events` from scratch (§3.12).
+pub fn attribute(events: &mut [NormalizedEvent], messages: &[T3Message]) {
+    let mut prompts = collect_prompts(events);
+    if prompts.is_empty() {
+        return;
+    }
+    let mut records: Vec<Record<'_>> = messages.iter().map(Record::new).collect();
+    records.sort_by_key(|record| (record.message.created_at, &record.message.message_id));
+
+    // Stage 1: direct `client_id` attribution, in `events` order, ignoring timestamps.
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::with_capacity(records.len());
+    for (ri, record) in records.iter().enumerate() {
+        if !record.message.message_id.is_empty() {
+            by_id
+                .entry(&record.message.message_id)
+                .or_default()
+                .push(ri);
+        }
+    }
+    for p in &mut prompts {
+        let cid = cid(&events[p.indices[0]]);
+        let Some(hits) = (!cid.is_empty()).then(|| by_id.get(cid)).flatten() else {
+            continue;
+        };
+        p.verdict = Some(match hits.as_slice() {
+            &[ri] if !records[ri].is_named && p.verdict.is_none() => {
+                match_named(&p.text, &records[ri], ri)
+            }
+            _ => Verdict::Ambiguous,
+        });
+        for &ri in hits {
+            records[ri].is_named = true;
+        }
+    }
+
+    // Stage 2: text-based attribution for prompts not resolved by direct `client_id`.
+    let (mut timed, mut timeless) = (Vec::new(), Vec::new());
+    for (i, p) in prompts.iter().enumerate() {
+        if !matches!(p.verdict, Some(Verdict::Exact(_) | Verdict::Contained(..))) {
+            if p.at.is_some() {
+                timed.push(i);
+            } else {
+                timeless.push(i);
+            }
+        }
+    }
+    timed.sort_unstable_by_key(|&i| (prompts[i].at, prompts[i].indices[0]));
+
+    let matcher = Matcher {
+        prompts: &prompts,
+        records: &records,
+        timed: &timed,
+        timeless: &timeless,
     };
-
-    // The surest matches choose first, so that no weaker one takes a message away from them.
-    let by_id: HashMap<&str, &Record> = records
-        .iter()
-        .map(|record| (record.message.message_id.as_str(), record))
-        .collect();
-    claims.assign(&mut prompts, |prompt, _| {
-        let id = prompt.event.vendor_meta.get("client_id");
-        let record = id.and_then(Value::as_str).and_then(|id| by_id.get(id));
-        record
-            .filter(|r| prompt.text.contains(&r.text) || r.text.contains(&prompt.text))
-            .map_or_else(Vec::new, |record| vec![*record])
-    });
-
-    prompts.retain_mut(|prompt| {
-        let is_ambiguous = has_several_authors(prompt.nearby(&records), &prompt.text);
-        if is_ambiguous {
-            prompt.event.author_basis = "t3_ambiguous".to_string();
+    for (pi, p) in prompts.iter().enumerate() {
+        if let Some(v) = p.verdict.or_else(|| matcher.decide(pi)) {
+            apply_verdict(events, p, &records, v);
         }
-        !is_ambiguous
-    });
-    claims.assign(&mut prompts, |prompt, _| {
-        let nearby = prompt.nearby(&records).iter();
-        nearby.filter(|r| r.text == prompt.text).collect()
-    });
-
-    // T3 Code or the agent may have put something around the prompt.
-    claims.assign(&mut prompts, |prompt, claims| {
-        let nearby = prompt.nearby(&records);
-        let mut inside = nearby
-            .iter()
-            .filter(|r| claims.is_open(r, prompt) && prompt.text.contains(&r.text));
-        match (inside.next(), inside.next()) {
-            (Some(only), None) if !has_several_authors(nearby, &only.text) => vec![only],
-            _ => Vec::new(),
-        }
-    });
+    }
 }
 
-fn is_unattributed(event: &NormalizedEvent) -> bool {
-    event.role == TranscriptRole::User
-        && event.author_kind == AuthorKind::Unknown
-        && matches!(
-            event.author_basis.as_str(),
-            "sdk_unattributed" | "t3_unattributed"
-        )
+/// One message of the transcript, in all the copies that say the same.
+struct Prompt {
+    indices: Vec<usize>,
+    /// Without whitespace.
+    text: String,
+    at: Option<i64>,
+    incomplete: bool,
+    verdict: Option<Verdict>,
 }
 
-fn author_of(message: &T3Message) -> Author {
-    let (kind, origin, basis) = match (
-        message.created_by.as_str(),
-        message.creation_source.as_str(),
-    ) {
+struct Record<'m> {
+    message: &'m T3Message,
+    /// Without whitespace. `None` if the record cannot be read.
+    text: Option<String>,
+    /// A prompt names it by its `client_id`.
+    is_named: bool,
+}
+
+impl<'m> Record<'m> {
+    fn new(message: &'m T3Message) -> Self {
+        let text = message.text.as_deref();
+        Self {
+            message,
+            text: text.map(|text| solid(&strip_memory_blocks(text))),
+            is_named: false,
+        }
+    }
+
+    /// Only for records in a time window; those without a time are in none.
+    fn at(&self) -> i64 {
+        self.message.created_at.unwrap_or(i64::MIN)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Verdict {
+    Ambiguous,
+    Exact(Author),
+    Contained(Author, usize),
+}
+
+struct Matcher<'a, 'm> {
+    prompts: &'a [Prompt],
+    /// Sorted by time, those without one first.
+    records: &'a [Record<'m>],
+    /// The prompts that may belong to any record, sorted by time.
+    timed: &'a [usize],
+    timeless: &'a [usize],
+}
+
+fn match_named(pt: &str, record: &Record<'_>, ri: usize) -> Verdict {
+    let rt = record.text.as_deref().unwrap_or("");
+    let a = author_of(record.message);
+    if !rt.is_empty() && !pt.is_empty() && (pt == rt || rt.contains(pt)) {
+        Verdict::Exact(a)
+    } else if !rt.is_empty() && pt.contains(rt) && appears_once(pt, rt) {
+        Verdict::Contained(a, ri)
+    } else {
+        Verdict::Ambiguous
+    }
+}
+
+fn win_slice<T>(items: &[T], at: i64, ts: impl Fn(&T) -> i64) -> (usize, &[T]) {
+    let lo = items.partition_point(|x| ts(x) < at.saturating_sub(MAX_TIME_DIFF_MS));
+    let hi = items.partition_point(|x| ts(x) <= at.saturating_add(MAX_TIME_DIFF_MS));
+    (lo, &items[lo..hi])
+}
+
+impl Matcher<'_, '_> {
+    fn decide(&self, pi: usize) -> Option<Verdict> {
+        let has_undated = self
+            .records
+            .first()
+            .is_some_and(|record| record.message.created_at.is_none());
+        if has_undated {
+            return Some(Verdict::Ambiguous);
+        }
+        let p = &self.prompts[pi];
+        let at = p.at.filter(|_| !p.incomplete && !p.text.is_empty())?;
+        let (lo, slice) = win_slice(self.records, at, Record::at);
+        if slice.len() > MAX_WINDOW {
+            return Some(Verdict::Ambiguous);
+        }
+        let author = |i: usize| author_of(self.records[i].message);
+        let key = |i: usize| {
+            let record = &self.records[i];
+            (
+                at.abs_diff(record.at()),
+                record.at(),
+                &record.message.message_id,
+            )
+        };
+        let (mut exact, mut hit) = (None, None);
+        for (i, record) in (lo..).zip(slice) {
+            let Some(rt) = record.text.as_deref() else {
+                return Some(Verdict::Ambiguous);
+            };
+            if rt == p.text {
+                if exact.is_some_and(|best| author(best) != author(i)) {
+                    return Some(Verdict::Ambiguous);
+                }
+                if exact.is_none_or(|best| key(i) < key(best)) {
+                    exact = Some(i);
+                }
+            } else if exact.is_none()
+                && !rt.is_empty()
+                && rt.len() < p.text.len()
+                && p.text.contains(rt)
+            {
+                hit = Some(hit.is_none().then_some((i, rt)));
+            }
+        }
+        if let Some(ri) = exact {
+            let ok = self.recognizes(ri, &p.text, pi, true);
+            return Some(if ok {
+                Verdict::Exact(author(ri))
+            } else {
+                Verdict::Ambiguous
+            });
+        }
+        match hit? {
+            Some((ri, rt)) if appears_once(&p.text, rt) && self.recognizes(ri, rt, pi, false) => {
+                Some(Verdict::Contained(author(ri), ri))
+            }
+            _ => Some(Verdict::Ambiguous),
+        }
+    }
+
+    fn recognizes(&self, ri: usize, rt: &str, pi: usize, exact: bool) -> bool {
+        let record = &self.records[ri];
+        if record.is_named || self.timeless.len() > MAX_WINDOW {
+            return false;
+        }
+        let prompts = self.prompts;
+        let r_at = record.at();
+        let (_, win) = win_slice(self.timed, r_at, |&q| prompts[q].at.unwrap_or(r_at));
+        if win.len() > MAX_WINDOW + 1 || (win.len() == MAX_WINDOW + 1 && !win.contains(&pi)) {
+            return false;
+        }
+        let p_key = (
+            r_at.abs_diff(prompts[pi].at.unwrap_or(r_at)),
+            prompts[pi].indices[0],
+        );
+        !self.timeless.iter().any(|&q| related(&prompts[q].text, rt))
+            && !win.iter().any(|&qi| {
+                let q = &prompts[qi];
+                qi != pi
+                    && !q.text.is_empty()
+                    && if q.incomplete {
+                        related(&q.text, rt)
+                    } else if exact {
+                        q.text == rt && (r_at.abs_diff(q.at.unwrap_or(r_at)), q.indices[0]) < p_key
+                    } else {
+                        q.text.len() >= rt.len() && q.text.contains(rt)
+                    }
+            })
+    }
+}
+
+fn is_open(event: &NormalizedEvent) -> bool {
+    event.author_kind == AuthorKind::Unknown && is_author_pending(&event.author_basis)
+}
+
+/// The messages whose author T3 Code may tell. If the copies of one disagree, or if one of them
+/// needs no T3 Code to tell its author, there is no telling; but a record may still be theirs.
+fn collect_prompts(events: &[NormalizedEvent]) -> Vec<Prompt> {
+    let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if e.role == TranscriptRole::User {
+            let copies = by_key.entry(&e.dedupe_key).or_default();
+            let version = copies.first().map(|&first| events[first].parser_version);
+            if version.is_some_and(|version| version < e.parser_version) {
+                copies.clear();
+            }
+            if version.is_none_or(|version| version <= e.parser_version) {
+                copies.push(i);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(by_key.len());
+    for copies in by_key.into_values() {
+        let of_t3 =
+            |&i: &usize| is_open(&events[i]) || events[i].author_basis == CLIENT_ID_CONFLICT.basis;
+        if !copies.iter().any(of_t3) {
+            continue;
+        }
+        let first = &events[copies[0]];
+        let agree = copies.iter().all(|&i| {
+            is_open(&events[i])
+                && events[i].text == first.text
+                && events[i].occurred_at == first.occurred_at
+                && cid(&events[i]) == cid(first)
+        });
+        // Copies that say the same are complete if one of them is.
+        let is_cut = copies.iter().all(|&i| {
+            let meta = &events[i].vendor_meta;
+            meta["truncated"] == true || meta["text_truncated"] == true
+        });
+        let mut push = |indices: Vec<usize>| {
+            let e = &events[indices[0]];
+            out.push(Prompt {
+                indices,
+                text: solid(&strip_memory_blocks(&e.text)),
+                at: e.occurred_at,
+                incomplete: !agree || is_cut,
+                verdict: (!agree).then_some(Verdict::Ambiguous),
+            });
+        };
+        if agree {
+            push(copies);
+        } else {
+            for i in copies {
+                push(vec![i]);
+            }
+        }
+    }
+    out.sort_unstable_by_key(|p| p.indices[0]);
+    out
+}
+
+fn apply_verdict(events: &mut [NormalizedEvent], p: &Prompt, records: &[Record<'_>], v: Verdict) {
+    if !is_open(&events[p.indices[0]]) {
+        return;
+    }
+    let mut spans = Vec::new();
+    if p.indices.len() > 1 || matches!(v, Verdict::Contained(..)) {
+        for &i in &p.indices {
+            spans.extend_from_slice(&events[i].quoted_spans);
+        }
+    }
+    let author = match v {
+        Verdict::Exact(a) => a,
+        Verdict::Ambiguous => AMBIGUOUS,
+        Verdict::Contained(a, ri) => {
+            let text = &events[p.indices[0]].text;
+            if let Some(w) = find_solid(text, records[ri].text.as_deref().unwrap_or("")) {
+                spans.push(QuotedSpan::new(0, w.char_start));
+                spans.push(QuotedSpan::new(w.char_end, text.chars().count()));
+                a
+            } else {
+                AMBIGUOUS
+            }
+        }
+    };
+    let merged = (!spans.is_empty()).then(|| merge_quoted_spans(&spans));
+    for &ei in &p.indices {
+        let ev = &mut events[ei];
+        (ev.author_kind, ev.origin_kind, ev.author_basis) =
+            (author.kind, author.origin, author.basis.into());
+        if let Some(s) = &merged {
+            ev.quoted_spans.clone_from(s);
+        }
+    }
+}
+
+fn cid(e: &NormalizedEvent) -> &str {
+    e.vendor_meta["client_id"].as_str().unwrap_or("")
+}
+
+fn author_of(m: &T3Message) -> Author {
+    let (k, o, b) = match (m.created_by.as_str(), m.creation_source.as_str()) {
         ("user", "web" | "mobile") => (AuthorKind::Human, OriginKind::Direct, "t3_user_web"),
-        // Imported from a transcript, which again does not say who wrote it.
         ("user", "server") => (AuthorKind::Unknown, OriginKind::Unknown, "t3_import"),
-        ("agent", _) if message.is_notification => {
+        ("agent", _) if m.is_notification => {
             (AuthorKind::Harness, OriginKind::Unknown, "t3_notification")
         }
         ("agent", _) => (AuthorKind::Agent, OriginKind::Delegated, "t3_agent"),
         _ => (AuthorKind::Unknown, OriginKind::Unknown, "t3_unrecognized"),
     };
-    Author::new(kind, origin, basis)
+    Author::new(k, o, b)
 }
 
-/// A prompt in the transcript whose author is still to be found.
-struct Prompt<'e> {
-    event: &'e mut NormalizedEvent,
-    text: String,
+/// `text` without its whitespace. Where a message is made of several blocks, nothing tells whether
+/// there was any between them, so texts that differ in nothing else have to count as the same.
+fn solid(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// T3 Code's record of a prompt.
-struct Record<'m> {
-    message: &'m T3Message,
-    text: String,
-    author: Author,
+fn related(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.contains(b) || b.contains(a))
 }
 
-impl Prompt<'_> {
-    /// The records from around the time of this prompt. `records` are sorted by time.
-    fn nearby<'r, 'm>(&self, records: &'r [Record<'m>]) -> &'r [Record<'m>] {
-        let Some(at) = self.event.occurred_at else {
-            return &[];
-        };
-        let earliest = at.saturating_sub(MAX_TIME_DIFF_MS);
-        let latest = at.saturating_add(MAX_TIME_DIFF_MS);
-        let from = records.partition_point(|r| r.message.created_at < earliest);
-        let to = records.partition_point(|r| r.message.created_at <= latest);
-        &records[from..to]
-    }
-
-    fn take_author(&mut self, record: &Record) {
-        let event = &mut *self.event;
-        event.author_kind = record.author.kind;
-        event.origin_kind = record.author.origin;
-        event.author_basis = record.author.basis.to_string();
-        if !event.vendor_meta.is_object() {
-            event.vendor_meta = Value::Object(Map::new());
-        }
-        event.vendor_meta["t3_message_id"] = record.message.message_id.clone().into();
-
-        // Whatever surrounds the message is not by its author.
-        if self.text != record.text
-            && let Some(written) = find_collapsed(&event.text, &self.text, &record.text)
-        {
-            let end = event.text.chars().count();
-            event.quoted_spans.extend([
-                QuotedSpan::new(0, written.char_start),
-                QuotedSpan::new(written.char_end, end),
-            ]);
-            event.quoted_spans = merge_quoted_spans(&event.quoted_spans);
-        }
-    }
+fn appears_once(hay: &str, needle: &str) -> bool {
+    let Some(i) = (!needle.is_empty()).then(|| hay.find(needle)).flatten() else {
+        return false;
+    };
+    !hay[i + hay[i..].chars().next().map_or(1, char::len_utf8)..].contains(needle)
 }
 
-fn has_several_authors(records: &[Record], text: &str) -> bool {
-    let mut authors = records
-        .iter()
-        .filter(|record| record.text == text)
-        .map(|record| record.author);
-    let first = authors.next();
-    authors.any(|author| Some(author) != first)
-}
-
-/// Which event each message belongs to.
-struct Claims<'m> {
-    owners: HashMap<&'m str, String>,
-}
-
-impl<'m> Claims<'m> {
-    fn is_open(&self, record: &Record, prompt: &Prompt) -> bool {
-        self.owners
-            .get(record.message.message_id.as_str())
-            .is_none_or(|owner| *owner == prompt.event.dedupe_key)
-    }
-
-    /// Give each prompt the closest record in time out of those `find` returns for it, and drop
-    /// the prompts that got one.
-    fn assign<'r>(
-        &mut self,
-        prompts: &mut Vec<Prompt>,
-        find: impl Fn(&Prompt, &Self) -> Vec<&'r Record<'m>>,
-    ) where
-        'm: 'r,
-    {
-        let mut pairs = Vec::new();
-        for (index, prompt) in prompts.iter().enumerate() {
-            for record in find(prompt, self) {
-                let distance = prompt
-                    .event
-                    .occurred_at
-                    .map_or(u64::MAX, |at| at.abs_diff(record.message.created_at));
-                pairs.push((distance, record, index));
-            }
-        }
-        pairs.sort_by_key(|(distance, record, _)| (*distance, &record.message.message_id));
-
-        let mut is_done = vec![false; prompts.len()];
-        for (_, record, index) in pairs {
-            let prompt = &mut prompts[index];
-            if !is_done[index] && self.is_open(record, prompt) {
-                prompt.take_author(record);
-                let owner = prompt.event.dedupe_key.clone();
-                self.owners.insert(&record.message.message_id, owner);
-                is_done[index] = true;
-            }
-        }
-        let mut is_done = is_done.into_iter();
-        prompts.retain(|_| !is_done.next().unwrap_or(false));
-    }
-}
-
-/// `text` with each run of whitespace as one space, and none at either end.
-fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
-}
-
-/// Where in `text` the first occurrence of `part` is, given `collapsed`, the text without its
-/// extra whitespace. `part` has none either.
-fn find_collapsed(text: &str, collapsed: &str, part: &str) -> Option<QuotedSpan> {
-    // Collapsing leaves the other characters alone, so counting those leads to the same place.
-    let count = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
-    let before = count(&collapsed[..collapsed.find(part)?]);
+/// Where `part`, which has no whitespace, first is in `text`, whatever whitespace is in between.
+fn find_solid(text: &str, part: &str) -> Option<QuotedSpan> {
+    let all = solid(text);
+    let before = all[..all.find(part)?].chars().count();
     let mut inside = text
         .chars()
         .enumerate()
         .filter(|(_, c)| !c.is_whitespace())
-        .map(|(at, _)| at)
         .skip(before)
-        .take(count(part));
-    let first = inside.next()?;
-    Some(QuotedSpan::new(first, inside.last().unwrap_or(first) + 1))
+        .take(part.chars().count());
+    let first = inside.next()?.0;
+    let last = inside.last().map_or(first, |(at, _)| at);
+    Some(QuotedSpan::new(first, last + 1))
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::collections::btree_map::Entry;
+    use std::collections::{BTreeMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use siltbed_core::claims::{self, Claim, Versions};
+    use siltbed_core::ingest::{event_content_hash, is_t3_verdict};
     use siltbed_core::quote::slice_by_char_span;
 
     use super::*;
+    use crate::testkit::{read_all, source_at};
+    use crate::{AntigravityAdapter, ClaudeAdapter, TranscriptAdapter, VendorHomes};
 
     fn user_event(dedupe_key: &str, text: &str, occurred_at: Option<i64>) -> NormalizedEvent {
         NormalizedEvent {
@@ -310,9 +453,799 @@ mod tests {
             created_by: created_by.into(),
             creation_source: creation_source.into(),
             is_notification,
-            text: text.into(),
-            created_at,
+            text: Some(text.into()),
+            created_at: Some(created_at),
         }
+    }
+
+    /// What the store makes of the messages of one session, by their keys.
+    #[derive(Default, Debug, Clone, PartialEq, Eq)]
+    struct SimStore(BTreeMap<String, Claim>);
+
+    impl SimStore {
+        fn merge_batch(&mut self, events: &[NormalizedEvent]) {
+            for ev in events {
+                let claim = Claim {
+                    content_hash: event_content_hash(ev.role, &ev.text, &ev.actions),
+                    occurred_at: ev.occurred_at,
+                    author: claims::Author {
+                        kind: ev.author_kind,
+                        origin: ev.origin_kind,
+                        basis: ev.author_basis.clone(),
+                    },
+                    quoted_spans: merge_quoted_spans(&ev.quoted_spans),
+                    versions: Versions {
+                        parser: ev.parser_version,
+                        author_rule: ev.author_rule_version,
+                        redactor: 1,
+                    },
+                };
+                match self.0.entry(ev.dedupe_key.clone()) {
+                    Entry::Vacant(new) => {
+                        new.insert(claim);
+                    }
+                    Entry::Occupied(mut old) => {
+                        old.get_mut().merge(claim);
+                    }
+                }
+            }
+        }
+
+        fn author(&self, key: &str) -> &claims::Author {
+            &self.0[key].author
+        }
+    }
+
+    fn bare(text: &str) -> String {
+        strip_memory_blocks(text).split_whitespace().collect()
+    }
+
+    /// Literal translation of §3.12 without indexing or window-pointer optimizations.
+    #[allow(clippy::too_many_lines)]
+    fn reference_attribute(events: &mut [NormalizedEvent], messages: &[T3Message]) {
+        fn ev_cid(e: &NormalizedEvent) -> Option<&str> {
+            let s = cid(e);
+            (!s.is_empty()).then_some(s)
+        }
+        struct RefPrompt {
+            indices: Vec<usize>,
+            text: String,
+            at: Option<i64>,
+            cid: Option<String>,
+            incomplete: bool,
+            conflict: bool,
+        }
+        let is_user = |e: &NormalizedEvent| e.role == TranscriptRole::User;
+        let is_eligible = |e: &NormalizedEvent| {
+            is_user(e)
+                && e.author_kind == AuthorKind::Unknown
+                && matches!(
+                    e.author_basis.as_str(),
+                    "sdk_unattributed" | "t3_unattributed"
+                )
+        };
+        let ev_inc = |e: &NormalizedEvent| {
+            e.vendor_meta.get("truncated") == Some(&Value::Bool(true))
+                || e.vendor_meta.get("text_truncated") == Some(&Value::Bool(true))
+        };
+
+        // Step 0: group user events by dedupe_key, keeping only max parser_version.
+        let mut keys: Vec<String> = Vec::new();
+        for ev in events.iter().filter(|e| is_user(e)) {
+            if !keys.contains(&ev.dedupe_key) {
+                keys.push(ev.dedupe_key.clone());
+            }
+        }
+        let mut prompts: Vec<RefPrompt> = Vec::new();
+        for key in &keys {
+            let max_v = events
+                .iter()
+                .filter(|e| is_user(e) && &e.dedupe_key == key)
+                .map(|e| e.parser_version)
+                .max()
+                .unwrap();
+            let idxs: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| is_user(e) && &e.dedupe_key == key && e.parser_version == max_v)
+                .map(|(i, _)| i)
+                .collect();
+            if !idxs
+                .iter()
+                .any(|&i| is_eligible(&events[i]) || events[i].author_basis == "client_id_conflict")
+            {
+                continue;
+            }
+            let f = &events[idxs[0]];
+            let same = idxs.iter().all(|&i| {
+                is_eligible(&events[i])
+                    && events[i].text == f.text
+                    && events[i].occurred_at == f.occurred_at
+                    && ev_cid(&events[i]) == ev_cid(f)
+            });
+            if same {
+                prompts.push(RefPrompt {
+                    incomplete: idxs.iter().all(|&i| ev_inc(&events[i])),
+                    indices: idxs,
+                    text: bare(&f.text),
+                    at: f.occurred_at,
+                    cid: ev_cid(f).map(str::to_owned),
+                    conflict: false,
+                });
+            } else {
+                for i in idxs {
+                    prompts.push(RefPrompt {
+                        indices: vec![i],
+                        text: bare(&events[i].text),
+                        at: events[i].occurred_at,
+                        cid: ev_cid(&events[i]).map(str::to_owned),
+                        incomplete: true,
+                        conflict: true,
+                    });
+                }
+            }
+        }
+        prompts.sort_by_key(|p| p.indices[0]);
+
+        let mut recs: Vec<&T3Message> = messages.iter().collect();
+        recs.sort_by(|a, b| (a.created_at, &a.message_id).cmp(&(b.created_at, &b.message_id)));
+        let rec_norm: Vec<Option<String>> =
+            recs.iter().map(|m| m.text.as_deref().map(bare)).collect();
+
+        // Stage 1: direct client_id.
+        let mut rec_named = vec![false; recs.len()];
+        let mut direct_done = vec![false; prompts.len()];
+        let mut matched_by_name = vec![false; prompts.len()];
+        let mut results: Vec<Option<Verdict>> = vec![None; prompts.len()];
+        for (pi, p) in prompts.iter().enumerate() {
+            if p.conflict {
+                results[pi] = Some(Verdict::Ambiguous);
+            }
+            let Some(cid) = p.cid.as_deref() else {
+                continue;
+            };
+            let hits: Vec<usize> = recs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.message_id == cid)
+                .map(|(ri, _)| ri)
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            direct_done[pi] = true;
+            if hits.len() > 1 {
+                for ri in hits {
+                    rec_named[ri] = true;
+                }
+                results[pi] = Some(Verdict::Ambiguous);
+                continue;
+            }
+            let ri = hits[0];
+            if rec_named[ri] {
+                results[pi] = Some(Verdict::Ambiguous);
+                continue;
+            }
+            rec_named[ri] = true;
+            if p.conflict {
+                continue;
+            }
+            let Some(rt) = rec_norm[ri].as_deref().filter(|s| !s.is_empty()) else {
+                results[pi] = Some(Verdict::Ambiguous);
+                continue;
+            };
+            let pt = p.text.as_str();
+            if pt.is_empty() {
+                results[pi] = Some(Verdict::Ambiguous);
+            } else if pt == rt || rt.contains(pt) {
+                matched_by_name[pi] = true;
+                results[pi] = Some(Verdict::Exact(author_of(recs[ri])));
+            } else if pt.contains(rt) && appears_once(pt, rt) {
+                matched_by_name[pi] = true;
+                results[pi] = Some(Verdict::Contained(author_of(recs[ri]), ri));
+            } else {
+                results[pi] = Some(Verdict::Ambiguous);
+            }
+        }
+
+        let in_win = |a: i64, b: i64| a.abs_diff(b) <= MAX_TIME_DIFF_MS as u64;
+        let rec_recognizes = |ri: usize, pi: usize, exact: bool| -> bool {
+            if rec_named[ri] {
+                return false;
+            }
+            let Some(rt) = rec_norm[ri].as_deref().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let timeless_others: Vec<usize> = (0..prompts.len())
+                .filter(|&qi| !matched_by_name[qi] && prompts[qi].at.is_none())
+                .collect();
+            if timeless_others.len() > MAX_WINDOW {
+                return false;
+            }
+            if timeless_others
+                .iter()
+                .any(|&qi| related(&prompts[qi].text, rt))
+            {
+                return false;
+            }
+            let r_at = recs[ri].created_at.unwrap();
+            let timed_others: Vec<usize> = (0..prompts.len())
+                .filter(|&qi| {
+                    qi != pi
+                        && !matched_by_name[qi]
+                        && prompts[qi].at.is_some_and(|t| in_win(t, r_at))
+                })
+                .collect();
+            if timed_others.len() > MAX_WINDOW {
+                return false;
+            }
+            let p_key = (
+                r_at.abs_diff(prompts[pi].at.unwrap()),
+                prompts[pi].indices[0],
+            );
+            for qi in timed_others {
+                let q = &prompts[qi];
+                if q.text.is_empty() {
+                    continue;
+                }
+                if q.incomplete {
+                    if related(&q.text, rt) {
+                        return false;
+                    }
+                } else if exact {
+                    if q.text == rt && (r_at.abs_diff(q.at.unwrap()), q.indices[0]) < p_key {
+                        return false;
+                    }
+                } else if q.text.contains(rt) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Stage 2: text-based.
+        let has_undated = recs.iter().any(|m| m.created_at.is_none());
+        for (pi, p) in prompts.iter().enumerate() {
+            if p.conflict || direct_done[pi] {
+                continue;
+            }
+            if has_undated {
+                results[pi] = Some(Verdict::Ambiguous);
+                continue;
+            }
+            if p.incomplete || p.text.is_empty() {
+                continue;
+            }
+            let Some(at) = p.at else {
+                continue;
+            };
+            let nearby: Vec<usize> = (0..recs.len())
+                .filter(|&ri| in_win(recs[ri].created_at.unwrap(), at))
+                .collect();
+            if nearby.len() > MAX_WINDOW || nearby.iter().any(|&ri| rec_norm[ri].is_none()) {
+                results[pi] = Some(Verdict::Ambiguous);
+                continue;
+            }
+            let exact: Vec<usize> = nearby
+                .iter()
+                .copied()
+                .filter(|&ri| rec_norm[ri].as_deref() == Some(p.text.as_str()))
+                .collect();
+            if !exact.is_empty() {
+                let first_a = author_of(recs[exact[0]]);
+                if !exact.iter().all(|&ri| author_of(recs[ri]) == first_a) {
+                    results[pi] = Some(Verdict::Ambiguous);
+                    continue;
+                }
+                let best = *exact
+                    .iter()
+                    .min_by_key(|&&ri| {
+                        (
+                            at.abs_diff(recs[ri].created_at.unwrap()),
+                            recs[ri].created_at,
+                            &recs[ri].message_id,
+                        )
+                    })
+                    .unwrap();
+                results[pi] = Some(if rec_recognizes(best, pi, true) {
+                    Verdict::Exact(first_a)
+                } else {
+                    Verdict::Ambiguous
+                });
+                continue;
+            }
+            let contained: Vec<usize> = nearby
+                .iter()
+                .copied()
+                .filter(|&ri| {
+                    rec_norm[ri]
+                        .as_deref()
+                        .is_some_and(|rt| !rt.is_empty() && p.text.contains(rt))
+                })
+                .collect();
+            if contained.is_empty() {
+                continue;
+            }
+            if contained.len() > 1 {
+                results[pi] = Some(Verdict::Ambiguous);
+                continue;
+            }
+            let ri = contained[0];
+            let rt = rec_norm[ri].as_deref().unwrap();
+            results[pi] = Some(
+                if appears_once(&p.text, rt) && rec_recognizes(ri, pi, false) {
+                    Verdict::Contained(author_of(recs[ri]), ri)
+                } else {
+                    Verdict::Ambiguous
+                },
+            );
+        }
+
+        for (p, res) in prompts.iter().zip(results) {
+            let Some(v) = res else {
+                continue;
+            };
+            let mut spans = Vec::new();
+            if p.indices.len() > 1 || matches!(v, Verdict::Contained(..)) {
+                for &i in &p.indices {
+                    spans.extend_from_slice(&events[i].quoted_spans);
+                }
+            }
+            let author = match v {
+                Verdict::Exact(a) => a,
+                Verdict::Ambiguous => AMBIGUOUS,
+                Verdict::Contained(a, ri) => {
+                    let ev = &events[p.indices[0]];
+                    let rt = rec_norm[ri].as_deref().unwrap();
+                    if let Some(w) = find_solid(&ev.text, rt) {
+                        spans.push(QuotedSpan::new(0, w.char_start));
+                        spans.push(QuotedSpan::new(w.char_end, ev.text.chars().count()));
+                        a
+                    } else {
+                        AMBIGUOUS
+                    }
+                }
+            };
+            let merged = (!spans.is_empty()).then(|| merge_quoted_spans(&spans));
+            for &ei in &p.indices {
+                if !is_eligible(&events[ei]) {
+                    continue;
+                }
+                events[ei].author_kind = author.kind;
+                events[ei].origin_kind = author.origin;
+                events[ei].author_basis = author.basis.into();
+                if let Some(s) = &merged {
+                    events[ei].quoted_spans.clone_from(s);
+                }
+            }
+        }
+    }
+
+    fn attribute_and_verify_ref(events: &mut [NormalizedEvent], messages: &[T3Message]) {
+        let mut expected = events.to_vec();
+        reference_attribute(&mut expected, messages);
+        attribute(events, messages);
+        assert_eq!(events, expected.as_slice(), "diverged from reference spec");
+        for ev in events.iter() {
+            assert!(
+                ev.vendor_meta.get("t3_message_id").is_none(),
+                "unexpected t3_message_id in vendor_meta for {}",
+                ev.dedupe_key
+            );
+        }
+    }
+
+    fn bipartite_dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        visited: &mut [bool],
+        matched_msg: &mut [Option<usize>],
+    ) -> bool {
+        for &v in &adj[u] {
+            if visited[v] {
+                continue;
+            }
+            visited[v] = true;
+            if matched_msg[v].is_none()
+                || bipartite_dfs(matched_msg[v].unwrap(), adj, visited, matched_msg)
+            {
+                matched_msg[v] = Some(u);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Independent brute-force check: every `human` key currently in `store` (attributed by T3)
+    /// can be matched 1-to-1 to a distinct qualifying human T3 record in `messages`.
+    fn assert_store_one_to_one_human(
+        store: &SimStore,
+        arrived_events: &[NormalizedEvent],
+        messages: &[T3Message],
+    ) {
+        let human_keys: Vec<(&str, &claims::Author)> = store
+            .0
+            .iter()
+            .map(|(k, claim)| (k.as_str(), &claim.author))
+            .filter(|(_, st)| st.kind == AuthorKind::Human && is_t3_verdict(&st.basis))
+            .collect();
+        if human_keys.is_empty() {
+            return;
+        }
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(human_keys.len());
+        for &(key, st) in &human_keys {
+            let max_v = arrived_events
+                .iter()
+                .filter(|e| e.dedupe_key == key)
+                .map(|e| e.parser_version)
+                .max()
+                .expect("stored key must exist in arrived events");
+            let mut cands = Vec::new();
+            for ev in arrived_events
+                .iter()
+                .filter(|e| e.dedupe_key == key && e.parser_version == max_v)
+            {
+                let p_text = bare(&ev.text);
+                let cid = ev.vendor_meta["client_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                let incomplete =
+                    ev.vendor_meta["truncated"] == true || ev.vendor_meta["text_truncated"] == true;
+                for (mi, msg) in messages.iter().enumerate() {
+                    let Some(raw) = msg.text.as_deref() else {
+                        continue;
+                    };
+                    let r_text = bare(raw);
+                    if r_text.is_empty() {
+                        continue;
+                    }
+                    let author = author_of(msg);
+                    if author.kind != AuthorKind::Human
+                        || author.origin != st.origin
+                        || author.basis != st.basis
+                    {
+                        continue;
+                    }
+                    let direct_ok =
+                        cid == Some(msg.message_id.as_str()) && related(&p_text, &r_text);
+                    let window_ok = !incomplete
+                        && ev
+                            .occurred_at
+                            .zip(msg.created_at)
+                            .is_some_and(|(event, record)| {
+                                event.abs_diff(record) <= MAX_TIME_DIFF_MS as u64
+                            })
+                        && (p_text == r_text
+                            || (p_text.contains(&r_text) && appears_once(&p_text, &r_text)));
+                    if (direct_ok || window_ok) && !cands.contains(&mi) {
+                        cands.push(mi);
+                    }
+                }
+            }
+            assert!(
+                !cands.is_empty(),
+                "human key {key} has no qualifying human T3 record"
+            );
+            adj.push(cands);
+        }
+        let mut matched_msg = vec![None; messages.len()];
+        for (u, &(key, _)) in human_keys.iter().enumerate() {
+            let mut visited = vec![false; messages.len()];
+            assert!(
+                bipartite_dfs(u, &adj, &mut visited, &mut matched_msg),
+                "no 1-to-1 matching from stored human keys to T3 records (key={key})"
+            );
+        }
+    }
+
+    #[test]
+    fn late_named_record_resolves_gradual_and_one_shot_identically() {
+        let k1 = user_event("k1", "hello", Some(0));
+        let mut k2 = user_event("k2", "hello", Some(120_000));
+        k2.vendor_meta = json!({"client_id": "j"});
+        let h = t3_msg("h", "user", "web", false, "hello", 120_000);
+        let j = t3_msg("j", "user", "web", false, "hello", 241_000);
+
+        let mut gradual = SimStore::default();
+        let mut step1 = vec![k1.clone(), k2.clone()];
+        attribute_and_verify_ref(&mut step1, std::slice::from_ref(&h));
+        assert_eq!(step1[0].author_basis, "t3_ambiguous");
+        assert_eq!(step1[1].author_kind, AuthorKind::Human);
+        gradual.merge_batch(&step1);
+        assert_store_one_to_one_human(&gradual, &step1, std::slice::from_ref(&h));
+
+        let mut step2 = vec![k1.clone(), k2.clone()];
+        attribute_and_verify_ref(&mut step2, &[h.clone(), j.clone()]);
+        assert_eq!(step2[0].author_kind, AuthorKind::Human);
+        assert_eq!(step2[1].author_kind, AuthorKind::Human);
+        gradual.merge_batch(&step2);
+        assert_store_one_to_one_human(&gradual, &step2, &[h.clone(), j.clone()]);
+
+        let mut one_shot_ev = vec![k1, k2];
+        attribute_and_verify_ref(&mut one_shot_ev, &[h, j]);
+        let mut one_shot = SimStore::default();
+        one_shot.merge_batch(&one_shot_ev);
+        assert_eq!(gradual, one_shot);
+        assert_eq!(gradual.author("k1").kind, AuthorKind::Human);
+        assert_eq!(gradual.author("k2").kind, AuthorKind::Human);
+    }
+
+    #[test]
+    fn explicit_client_id_immediately_revokes_prior_human_verdict() {
+        let h = t3_msg("h", "user", "web", false, "hello", 1_000);
+        let k1 = user_event("k1", "hello", Some(0));
+        let mut k2 = user_event("k2", "hello", Some(1_000));
+        k2.vendor_meta = json!({"client_id": "h"});
+
+        let mut store = SimStore::default();
+        let mut step1 = vec![k1.clone()];
+        attribute_and_verify_ref(&mut step1, std::slice::from_ref(&h));
+        assert_eq!(step1[0].author_kind, AuthorKind::Human);
+        store.merge_batch(&step1);
+        assert_store_one_to_one_human(&store, &step1, std::slice::from_ref(&h));
+
+        let mut step2 = vec![k1, k2];
+        attribute_and_verify_ref(&mut step2, std::slice::from_ref(&h));
+        assert_eq!(step2[0].author_kind, AuthorKind::Unknown);
+        assert_eq!(step2[0].author_basis, "t3_ambiguous");
+        assert_eq!(step2[1].author_kind, AuthorKind::Human);
+        store.merge_batch(&step2);
+        assert_store_one_to_one_human(&store, &step2, std::slice::from_ref(&h));
+        assert_eq!(store.author("k1").kind, AuthorKind::Unknown);
+        assert_eq!(store.author("k1").basis, "t3_ambiguous");
+        assert_eq!(store.author("k2").kind, AuthorKind::Human);
+    }
+
+    #[test]
+    fn memory_blocks_in_t3_records_are_stripped_before_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("00000000-0000-0000-0000-000000000001.jsonl");
+        let body = "hello<siltbed_memory>prior</siltbed_memory>";
+        let line = json!({
+            "type": "user",
+            "uuid": "u1",
+            "timestamp": "1970-01-01T00:00:00.000Z",
+            "promptSource": "sdk",
+            "message": {"role": "user", "content": body}
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let tr = read_all(&ClaudeAdapter, &source_at("claude_code", &path));
+        assert_eq!(tr.events.len(), 1);
+        assert_eq!(tr.events[0].text, "hello");
+
+        let human = t3_msg("h", "user", "web", false, "hello", 0);
+        let agent = t3_msg("a", "agent", "server", false, body, 0);
+
+        // Both records normalize to "hello" with conflicting authors -> ambiguous, never human.
+        let mut both = tr.events.clone();
+        attribute_and_verify_ref(&mut both, &[human, agent.clone()]);
+        assert_eq!(both[0].author_kind, AuthorKind::Unknown);
+        assert_eq!(both[0].author_basis, "t3_ambiguous");
+
+        // Agent record alone matches the stripped transcript as agent.
+        let mut agent_only = tr.events.clone();
+        attribute_and_verify_ref(&mut agent_only, &[agent]);
+        assert_eq!(agent_only[0].author_kind, AuthorKind::Agent);
+        assert_eq!(agent_only[0].author_basis, "t3_agent");
+
+        // Human record carrying an injected memory block also matches the stripped transcript.
+        let human_with_mem = t3_msg("hm", "user", "web", false, body, 0);
+        let mut human_only = tr.events;
+        attribute_and_verify_ref(&mut human_only, &[human_with_mem]);
+        assert_eq!(human_only[0].author_kind, AuthorKind::Human);
+        assert_eq!(human_only[0].author_basis, "t3_user_web");
+    }
+
+    #[test]
+    fn multi_source_same_session_grants_single_record_to_at_most_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("t3_root");
+        for (instance, step) in [("inst-a", 1_i64), ("inst-b", 2_i64)] {
+            let logs = root.join(format!(
+                "userdata/providers/antigravity/{instance}/antigravity-acp/brain/shared-id/.system_generated/logs"
+            ));
+            std::fs::create_dir_all(&logs).unwrap();
+            let line = json!({
+                "step_index": step,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "1970-01-01T00:00:00.000Z",
+                "content": "hello"
+            });
+            std::fs::write(logs.join("transcript_full.jsonl"), format!("{line}\n")).unwrap();
+        }
+        let disc = AntigravityAdapter.discover(&VendorHomes {
+            t3: Some(root),
+            ..VendorHomes::default()
+        });
+        assert_eq!(disc.sources.len(), 2);
+
+        let mut all = Vec::new();
+        for src in &disc.sources {
+            all.extend(read_all(&AntigravityAdapter, src).events);
+        }
+        assert_eq!(all.len(), 2);
+        let msgs = [t3_msg("h", "user", "web", false, "hello", 0)];
+        attribute_and_verify_ref(&mut all, &msgs);
+        assert_eq!(all[0].dedupe_key, "shared-id:1");
+        assert_eq!(all[0].author_kind, AuthorKind::Human);
+        assert_eq!(all[1].dedupe_key, "shared-id:2");
+        assert_eq!(all[1].author_kind, AuthorKind::Unknown);
+        assert_eq!(all[1].author_basis, "t3_ambiguous");
+    }
+
+    #[test]
+    fn whitespace_between_the_blocks_of_a_message_proves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("00000000-0000-0000-0000-000000000001.jsonl");
+        let agent = |text| t3_msg("a", "agent", "server", false, text, 0);
+        let human = |text| t3_msg("h", "user", "web", false, text, 0);
+        for first in ["hello", "hello<siltbed_memory>prior</siltbed_memory>"] {
+            let line = json!({
+                "type": "user",
+                "uuid": "u1",
+                "timestamp": "1970-01-01T00:00:00.000Z",
+                "promptSource": "sdk",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": first},
+                    {"type": "text", "text": "world"},
+                ]}
+            });
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            let events = read_all(&ClaudeAdapter, &source_at("claude_code", &path)).events;
+            for (records, basis) in [
+                (
+                    vec![agent("helloworld"), human("hello world")],
+                    "t3_ambiguous",
+                ),
+                (
+                    vec![agent("hello\nworld"), human("helloworld")],
+                    "t3_ambiguous",
+                ),
+                (vec![agent("helloworld")], "t3_agent"),
+                (vec![human("hello \u{3000} world")], "t3_user_web"),
+            ] {
+                let mut events = events.clone();
+                attribute_and_verify_ref(&mut events, &records);
+                assert_eq!(events[0].author_basis, basis, "{first} {records:?}");
+            }
+        }
+    }
+
+    /// The expected authors and spans are written down here instead of being worked out by code
+    /// that has something in common with the code under test.
+    #[test]
+    fn what_a_record_tells_about_a_prompt() {
+        const MEMORY: &str = "<siltbed_memory>keep it</siltbed_memory>";
+        let with_memory = format!("run{MEMORY} tests");
+        for (prompt, record, basis, quoted) in [
+            // The same words, whatever the whitespace.
+            ("run tests", "run tests", "t3_user_web", vec![]),
+            (" run\n\ttests ", "run tests", "t3_user_web", vec![]),
+            ("运行 测试", "运行\u{3000}测试", "t3_user_web", vec![]),
+            ("run tests", &with_memory, "t3_user_web", vec![]),
+            // The words of the record are within the prompt, and the rest is not of its author.
+            ("ab run tests", "run tests", "t3_user_web", vec![(0, 3)]),
+            ("run  tests ab", "run tests", "t3_user_web", vec![(10, 13)]),
+            (
+                "甲 运行 测试 乙",
+                "运行测试",
+                "t3_user_web",
+                vec![(0, 2), (7, 9)],
+            ),
+            (
+                "é🙂 run\ntests\n",
+                "runtests",
+                "t3_user_web",
+                vec![(0, 3), (12, 13)],
+            ),
+            // Which of the two is of the author?
+            ("run tests, run tests", "run tests", "t3_ambiguous", vec![]),
+            ("aaa", "aa", "t3_ambiguous", vec![]),
+            // Other words.
+            ("run tests", "run test s.", "sdk_unattributed", vec![]),
+            ("run tests", "Run tests", "sdk_unattributed", vec![]),
+            ("run", "run tests", "sdk_unattributed", vec![]),
+            ("run tests", MEMORY, "sdk_unattributed", vec![]),
+            ("run tests", " \n", "sdk_unattributed", vec![]),
+        ] {
+            let mut events = [user_event("k", prompt, Some(1_000))];
+            attribute_and_verify_ref(
+                &mut events,
+                &[t3_msg("m", "user", "web", false, record, 1_000)],
+            );
+            let spans: Vec<_> = events[0]
+                .quoted_spans
+                .iter()
+                .map(|span| (span.char_start, span.char_end))
+                .collect();
+            assert_eq!(
+                (events[0].author_basis.as_str(), spans),
+                (basis, quoted),
+                "{prompt:?} {record:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_without_a_time_may_belong_to_any_prompt() {
+        let human = t3_msg("h", "user", "web", false, "hello", 1_000);
+        let mut undated = t3_msg("u", "agent", "server", false, "something else", 0);
+        undated.created_at = None;
+        for undated in [undated, T3Message::unreadable("u".into(), None)] {
+            let records = [human.clone(), undated];
+            let mut events = [
+                user_event("k1", "hello", Some(1_000)),
+                user_event("k2", "no record says so", Some(90_000_000)),
+                user_event("k3", "without a time", None),
+            ];
+            attribute_and_verify_ref(&mut events, &records);
+            assert_eq!(events[0].author_basis, "t3_ambiguous");
+            assert_eq!(events[1].author_basis, "t3_ambiguous");
+            assert_eq!(events[2].author_basis, "t3_ambiguous");
+
+            // The transcript names its record itself.
+            events[0] = user_event("k1", "hello", Some(1_000));
+            events[0].vendor_meta = json!({"client_id": "h"});
+            attribute_and_verify_ref(&mut events, &records);
+            assert_eq!(events[0].author_basis, "t3_user_web");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_names_two_records_speaks_against_the_others() {
+        let records = [
+            t3_msg("h", "user", "web", false, "hello", 1_000),
+            t3_msg("a", "agent", "server", false, "hello", 1_000),
+        ];
+        let mut named = user_event("k", "hello", Some(1_000));
+        named.author_basis = "t3_unattributed".into();
+        named.vendor_meta = json!({"client_id": "h"});
+        let mut conflict = user_event("k", "hello", Some(1_000));
+        conflict.author_basis = "client_id_conflict".into();
+
+        for copies in [
+            [named.clone(), conflict.clone()],
+            [conflict.clone(), named.clone()],
+        ] {
+            let mut told = copies.clone();
+            attribute_and_verify_ref(&mut told, &records);
+            for (before, after) in copies.iter().zip(&told) {
+                let is_conflict = before.author_basis == "client_id_conflict";
+                let basis = if is_conflict {
+                    "client_id_conflict"
+                } else {
+                    "t3_ambiguous"
+                };
+                assert_eq!(after.author_basis, basis);
+            }
+            let mut at_once = SimStore::default();
+            at_once.merge_batch(&copies);
+            at_once.merge_batch(&told);
+            let mut one_by_one = SimStore::default();
+            for copy in &copies {
+                let mut alone = [copy.clone()];
+                attribute_and_verify_ref(&mut alone, &records);
+                one_by_one.merge_batch(&alone);
+            }
+            one_by_one.merge_batch(&told);
+            assert_eq!(at_once.author("k").basis, "client_id_conflict");
+            assert_eq!(at_once, one_by_one);
+        }
+
+        // A message with a copy whose author needs no T3 Code to tell is not told by it either.
+        let mut meta = user_event("k", "hello", Some(1_000));
+        meta.author_kind = AuthorKind::Harness;
+        meta.author_basis = "is_meta".into();
+        let mut told = [named, meta.clone()];
+        attribute_and_verify_ref(&mut told, &records);
+        assert_eq!(told[0].author_basis, "t3_ambiguous");
+        assert_eq!(told[1], meta);
     }
 
     #[test]
@@ -382,10 +1315,7 @@ mod tests {
                 "t3_unrecognized",
             ),
         ];
-
-        for (idx, (id, by, src, notif, want_kind, want_origin, want_basis)) in
-            cases.into_iter().enumerate()
-        {
+        for (idx, (id, by, src, notif, kind, origin, basis)) in cases.into_iter().enumerate() {
             let ts = 1_000_000 + i64::try_from(idx).unwrap() * 500_000;
             let text = format!("unique prompt {id}");
             let mut ev = user_event(&format!("k-{id}"), &text, Some(ts));
@@ -396,16 +1326,21 @@ mod tests {
             };
             let msg = t3_msg(id, by, src, notif, &text, ts + 500);
             let mut events = [ev];
-            attribute(&mut events, &[msg], &HashMap::new());
-            assert_eq!(events[0].author_kind, want_kind, "{id}");
-            assert_eq!(events[0].origin_kind, want_origin, "{id}");
-            assert_eq!(events[0].author_basis, want_basis, "{id}");
-            assert_eq!(events[0].vendor_meta["t3_message_id"], json!(id), "{id}");
+            attribute_and_verify_ref(&mut events, &[msg]);
+            assert_eq!(
+                (
+                    events[0].author_kind,
+                    events[0].origin_kind,
+                    events[0].author_basis.as_str()
+                ),
+                (kind, origin, basis),
+                "{id}"
+            );
         }
     }
 
     #[test]
-    fn leaves_ineligible_events_untouched() {
+    fn leaves_ineligible_events_untouched_and_out_of_competition() {
         let mut assistant = user_event("k1", "same text", Some(10_000));
         assistant.role = TranscriptRole::Assistant;
         assistant.author_kind = AuthorKind::Agent;
@@ -416,484 +1351,762 @@ mod tests {
         already_human.origin_kind = OriginKind::Direct;
         already_human.author_basis = "origin_human".into();
 
-        let mut cli_unattributed = user_event("k3", "same text", Some(10_000));
-        cli_unattributed.author_basis = "unattributed".into();
+        let mut cli = user_event("k3", "same text", Some(10_000));
+        cli.author_basis = "unattributed".into();
 
-        let mut prev_ambiguous = user_event("k4", "same text", Some(10_000));
-        prev_ambiguous.author_basis = "t3_ambiguous".into();
+        let mut prev_ambig = user_event("k4", "same text", Some(10_000));
+        prev_ambig.author_basis = "t3_ambiguous".into();
 
-        // What counts is all of role, author and basis.
-        let mut other_role = user_event("k5", "same text", Some(10_000));
-        other_role.role = TranscriptRole::Assistant;
-        let mut known = user_event("k6", "same text", Some(10_000));
+        let mut known = user_event("k5", "same text", Some(10_000));
         known.author_kind = AuthorKind::Harness;
 
-        let before = vec![
-            other_role,
-            known,
-            assistant.clone(),
-            already_human.clone(),
-            cli_unattributed.clone(),
-            prev_ambiguous.clone(),
-        ];
+        let eligible = user_event("k_ok", "same text", Some(10_005));
+        let before = vec![assistant, already_human, cli, prev_ambig, known, eligible];
         let mut events = before.clone();
-        let msgs = [t3_msg("m1", "user", "web", false, "same text", 10_000)];
-        attribute(&mut events, &msgs, &HashMap::new());
-        assert_eq!(events, before);
+        attribute_and_verify_ref(
+            &mut events,
+            &[t3_msg("m1", "user", "web", false, "same text", 10_000)],
+        );
+        assert_eq!(events[..5], before[..5]);
+        assert_eq!(events[5].author_kind, AuthorKind::Human);
+        assert_eq!(events[5].author_basis, "t3_user_web");
     }
 
     #[test]
-    fn client_id_matches_directly_including_missing_timestamp_and_checks_text_relation() {
-        // Missing occurred_at: client_id succeeds, text-only does not.
-        let mut by_client = user_event("k1", "wrap:  run   tests  done", None);
-        by_client.provider = "codex".into();
-        by_client.author_basis = "t3_unattributed".into();
-        by_client.vendor_meta = json!({"client_id": "m1"});
-
-        let mut no_ts_no_client = user_event("k2", "run tests", None);
-        no_ts_no_client.author_basis = "t3_unattributed".into();
-
-        // Client_id matches a message whose text is shorter or longer (mutual containment).
-        let mut truncated_ev = user_event("k3", "short prefix", None);
-        truncated_ev.vendor_meta = json!({"client_id": "m2"});
-
-        // Client_id points to unrelated text -> rejected.
-        let mut unrelated_ev = user_event("k4", "completely unrelated", Some(10_000));
-        unrelated_ev.vendor_meta = json!({"client_id": "m3"});
-
+    fn window_exact_120s_and_120001ms_boundaries_on_both_sides() {
         let msgs = [
-            t3_msg("m1", "user", "web", false, "run tests", 50_000),
-            t3_msg(
-                "m2",
+            t3_msg("m_plus_in", "user", "web", false, "plus_in", 320_000),
+            t3_msg("m_plus_out", "user", "web", false, "plus_out", 320_001),
+            t3_msg("m_minus_in", "user", "web", false, "minus_in", 80_000),
+            t3_msg("m_minus_out", "user", "web", false, "minus_out", 79_999),
+            t3_msg("m_wrap_in", "user", "web", false, "wrap_in", 320_000),
+            t3_msg("m_wrap_out", "user", "web", false, "wrap_out", 320_001),
+            t3_msg("m_wrap_m_in", "user", "web", false, "wrap_m_in", 80_000),
+            t3_msg("m_wrap_m_out", "user", "web", false, "wrap_m_out", 79_999),
+        ];
+        let mut events = [
+            user_event("k1", "  plus_in  ", Some(200_000)),
+            user_event("k2", "plus_out", Some(200_000)),
+            user_event("k3", "minus_in", Some(200_000)),
+            user_event("k4", "minus_out", Some(200_000)),
+            user_event("k5", "[ctx] wrap_in [/ctx]", Some(200_000)),
+            user_event("k6", "[ctx] wrap_out [/ctx]", Some(200_000)),
+            user_event("k7", "[ctx] wrap_m_in [/ctx]", Some(200_000)),
+            user_event("k8", "[ctx] wrap_m_out [/ctx]", Some(200_000)),
+        ];
+        attribute_and_verify_ref(&mut events, &msgs);
+        for (i, want_human) in [true, false, true, false, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            if want_human {
+                assert_eq!(events[i].author_kind, AuthorKind::Human, "idx {i}");
+            } else {
+                assert_eq!(events[i].author_basis, "sdk_unattributed", "idx {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn window_caps_at_exact_200_and_201_for_records_prompts_and_timeless() {
+        // 1. Records in prompt window: 200 ok, 201 ambiguous.
+        for (count, want_human) in [(200_usize, true), (201, false)] {
+            let mut msgs: Vec<T3Message> = (0..count - 1)
+                .map(|i| {
+                    t3_msg(
+                        &format!("bg-{i}"),
+                        "agent",
+                        "server",
+                        false,
+                        &format!("other-{i}"),
+                        100_000,
+                    )
+                })
+                .collect();
+            msgs.push(t3_msg("target", "user", "web", false, "needle", 100_000));
+            let mut ev = [user_event("k", "needle", Some(100_000))];
+            attribute_and_verify_ref(&mut ev, &msgs);
+            if want_human {
+                assert_eq!(ev[0].author_kind, AuthorKind::Human, "records={count}");
+            } else {
+                assert_eq!(ev[0].author_basis, "t3_ambiguous", "records={count}");
+            }
+        }
+
+        // 2. Other timed prompts in record window: 200 ok, 201 ambiguous.
+        for (others, want_human) in [(200_usize, true), (201, false)] {
+            let msgs = [t3_msg("target", "user", "web", false, "needle", 100_000)];
+            let mut ev = vec![user_event("k-target", "needle", Some(100_000))];
+            for i in 0..others {
+                ev.push(user_event(
+                    &format!("k-bg-{i}"),
+                    &format!("other-{i}"),
+                    Some(100_000),
+                ));
+            }
+            attribute_and_verify_ref(&mut ev, &msgs);
+            if want_human {
+                assert_eq!(ev[0].author_kind, AuthorKind::Human, "others={others}");
+            } else {
+                assert_eq!(ev[0].author_basis, "t3_ambiguous", "others={others}");
+            }
+        }
+
+        // 3. Timeless prompts table: 200 ok, 201 ambiguous.
+        for (timeless_count, want_human) in [(200_usize, true), (201, false)] {
+            let msgs = [t3_msg("target", "user", "web", false, "needle", 100_000)];
+            let mut ev = vec![user_event("k-target", "needle", Some(100_000))];
+            for i in 0..timeless_count {
+                ev.push(user_event(
+                    &format!("k-tl-{i}"),
+                    &format!("unrelated-{i}"),
+                    None,
+                ));
+            }
+            attribute_and_verify_ref(&mut ev, &msgs);
+            if want_human {
+                assert_eq!(
+                    ev[0].author_kind,
+                    AuthorKind::Human,
+                    "timeless={timeless_count}"
+                );
+            } else {
+                assert_eq!(
+                    ev[0].author_basis, "t3_ambiguous",
+                    "timeless={timeless_count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timeless_and_incomplete_prompts_compete_unless_matched_by_name() {
+        let msgs = [t3_msg("m1", "user", "web", false, "hello world", 100_000)];
+        for candidate in [
+            user_event("k_exact", "hello world", Some(100_000)),
+            user_event("k_wrap", "<ctx>hello world</ctx>", Some(100_000)),
+        ] {
+            let timeless = user_event("k_no_ts", "hello", None);
+            let mut events = [candidate, timeless];
+            attribute_and_verify_ref(&mut events, &msgs);
+            assert_eq!(events[0].author_basis, "t3_ambiguous");
+            assert_eq!(events[1].author_basis, "sdk_unattributed");
+        }
+
+        // Incomplete prompt (both `truncated` and `text_truncated`) blocks inside +/-120 s only.
+        for flag in ["truncated", "text_truncated"] {
+            for (offset, blocked) in [(120_000_i64, true), (120_001, false)] {
+                let mut inc = user_event("k_inc", "hello", Some(100_000 + offset));
+                inc.vendor_meta = json!({flag: true});
+                let mut events = [user_event("k_exact", "hello world", Some(100_000)), inc];
+                attribute_and_verify_ref(&mut events, &msgs);
+                if blocked {
+                    assert_eq!(events[0].author_basis, "t3_ambiguous", "{flag} {offset}");
+                } else {
+                    assert_eq!(events[0].author_kind, AuthorKind::Human, "{flag} {offset}");
+                }
+                assert_eq!(
+                    events[1].author_basis, "sdk_unattributed",
+                    "{flag} {offset}"
+                );
+            }
+        }
+
+        // An incomplete or timeless prompt that already matched another record by `client_id`
+        // does not compete.
+        let m_other = t3_msg("m_other", "agent", "server", false, "hello", 100_000);
+        let mut named_inc = user_event("k_named", "hello", None);
+        named_inc.vendor_meta = json!({"client_id": "m_other", "truncated": true});
+        let mut events = [
+            user_event("k_exact", "hello world", Some(100_000)),
+            named_inc,
+        ];
+        attribute_and_verify_ref(&mut events, &[msgs[0].clone(), m_other]);
+        assert_eq!(events[0].author_kind, AuthorKind::Human);
+        assert_eq!(events[1].author_kind, AuthorKind::Agent);
+    }
+
+    #[test]
+    fn named_record_rules_ownership_conflict_duplicate_and_timestamps() {
+        // 1. Namer text conflict: namer is ambiguous AND record still belongs to namer.
+        let m1 = t3_msg("m1", "user", "web", false, "hello", 10_000);
+        let mut namer = user_event("k_namer", "completely different", Some(10_000));
+        namer.vendor_meta = json!({"client_id": "m1"});
+        let text_match = user_event("k_text", "hello", Some(10_000));
+        let wrap_match = user_event("k_wrap", "<ctx>hello</ctx>", Some(10_000));
+        let mut events = [namer, text_match, wrap_match];
+        attribute_and_verify_ref(&mut events, std::slice::from_ref(&m1));
+        assert!(events.iter().all(|e| e.author_basis == "t3_ambiguous"));
+
+        // 2. Duplicate client_id far apart: first wins (ignoring timestamp), second is ambiguous.
+        let mut x = user_event("x", "hello", Some(1_000_000));
+        x.vendor_meta = json!({"client_id": "m1"});
+        let mut y = user_event("y", "hello", Some(10_000));
+        y.vendor_meta = json!({"client_id": "m1"});
+        let mut dup_namers = [x, y];
+        attribute_and_verify_ref(&mut dup_namers, std::slice::from_ref(&m1));
+        assert_eq!(dup_namers[0].author_kind, AuthorKind::Human);
+        assert_eq!(dup_namers[1].author_basis, "t3_ambiguous");
+
+        // 3. Duplicate record IDs in `messages`: namer is ambiguous AND blocks text matches.
+        let dup_a = t3_msg("dup", "user", "web", false, "hello", 10_000);
+        let dup_b = t3_msg("dup", "user", "web", false, "hello", 10_000);
+        let mut n = user_event("kn", "hello", Some(10_000));
+        n.vendor_meta = json!({"client_id": "dup"});
+        let other = user_event("ko", "hello", Some(10_000));
+        let mut dup_rec = [n, other];
+        attribute_and_verify_ref(&mut dup_rec, &[dup_a, dup_b]);
+        assert_eq!(dup_rec[0].author_basis, "t3_ambiguous");
+        assert_eq!(dup_rec[1].author_basis, "t3_ambiguous");
+
+        // 4. Unreadable record named by client_id -> ambiguous.
+        let mut bad = user_event("kbad", "hello", Some(10_000));
+        bad.vendor_meta = json!({"client_id": "m_bad"});
+        let mut ev_bad = [bad];
+        attribute_and_verify_ref(
+            &mut ev_bad,
+            &[T3Message::unreadable("m_bad".into(), Some(10_000))],
+        );
+        assert_eq!(ev_bad[0].author_basis, "t3_ambiguous");
+
+        // 5. Record contains prompt (e.g. truncated prompt named by client_id) -> exact hit.
+        let long_rec = t3_msg("m_long", "user", "web", false, "hello full prompt", 10_000);
+        let mut short_p = user_event("k_short", "hello", Some(900_000));
+        short_p.vendor_meta = json!({"client_id": "m_long", "truncated": true});
+        let mut ev_short = [short_p];
+        attribute_and_verify_ref(&mut ev_short, &[long_rec]);
+        assert_eq!(ev_short[0].author_kind, AuthorKind::Human);
+        assert_eq!(ev_short[0].quoted_spans, Vec::new());
+
+        // 6. Absent client_id falls back to text matching.
+        let mut absent = user_event("k_abs", "hello", Some(10_000));
+        absent.vendor_meta = json!({"client_id": "does-not-exist"});
+        let mut ev_abs = [absent];
+        attribute_and_verify_ref(&mut ev_abs, &[m1]);
+        assert_eq!(ev_abs[0].author_kind, AuthorKind::Human);
+    }
+
+    #[test]
+    fn record_text_appearing_twice_and_unreadable_in_window() {
+        let msgs = [
+            t3_msg("m1", "user", "web", false, "run tests", 10_000),
+            t3_msg("m_ov", "user", "web", false, "aa", 500_000),
+        ];
+        // Disjoint double occurrence (containment & direct naming) + overlapping ("aa" in "aaa").
+        let mut ev_twice = [user_event(
+            "k1",
+            "<ctx>run tests</ctx> run tests",
+            Some(10_000),
+        )];
+        attribute_and_verify_ref(&mut ev_twice, &msgs);
+        assert_eq!(ev_twice[0].author_basis, "t3_ambiguous");
+
+        let mut ev_named = user_event("k2", "wrap run tests and run tests", Some(10_000));
+        ev_named.vendor_meta = json!({"client_id": "m1"});
+        let mut ev2 = [ev_named];
+        attribute_and_verify_ref(&mut ev2, &msgs);
+        assert_eq!(ev2[0].author_basis, "t3_ambiguous");
+
+        let mut ev3 = [user_event("k3", "aaa", Some(500_000))];
+        attribute_and_verify_ref(&mut ev3, &msgs);
+        assert_eq!(ev3[0].author_basis, "t3_ambiguous");
+
+        // Unreadable in window (+120_000) blocks text match, not outside (+120_001) or client_id.
+        let valid = t3_msg("ok", "user", "web", false, "hello", 200_000);
+        let bad_in = T3Message::unreadable("bi".into(), Some(320_000));
+        let bad_out = T3Message::unreadable("bo".into(), Some(320_001));
+        let mut e_in = [user_event("ki", "hello", Some(200_000))];
+        attribute_and_verify_ref(&mut e_in, &[valid.clone(), bad_in.clone()]);
+        assert_eq!(e_in[0].author_basis, "t3_ambiguous");
+
+        let mut e_out = [user_event("ko", "hello", Some(200_000))];
+        attribute_and_verify_ref(&mut e_out, &[valid.clone(), bad_out]);
+        assert_eq!(e_out[0].author_kind, AuthorKind::Human);
+
+        let mut e_cid = user_event("kc", "hello", Some(200_000));
+        e_cid.vendor_meta = json!({"client_id": "ok"});
+        let mut by_cid = [e_cid];
+        attribute_and_verify_ref(&mut by_cid, &[valid, bad_in]);
+        assert_eq!(by_cid[0].author_kind, AuthorKind::Human);
+    }
+
+    #[test]
+    fn duplicate_dedupe_key_same_different_and_version_precedence() {
+        let m1 = [t3_msg("m1", "user", "web", false, "hello", 10_000)];
+
+        // 1. Same key, same version, identical (text, time, client_id): union quoted_spans.
+        let mut a = user_event("dup", "<ctx>hello</ctx>", Some(10_000));
+        a.quoted_spans = vec![QuotedSpan::new(0, 3)];
+        let mut b = user_event("dup", "<ctx>hello</ctx>", Some(10_000));
+        b.quoted_spans = vec![QuotedSpan::new(12, 16)];
+        let mut same = [a, b];
+        attribute_and_verify_ref(&mut same, &m1);
+        assert_eq!(same[0].author_kind, AuthorKind::Human);
+        assert_eq!(same[1].author_kind, AuthorKind::Human);
+        assert_eq!(same[0].quoted_spans, same[1].quoted_spans);
+        assert_eq!(
+            same[0].quoted_spans,
+            vec![QuotedSpan::new(0, 5), QuotedSpan::new(10, 16)]
+        );
+
+        // 2. Same key, same version, differing text / time / client_id -> all ambiguous.
+        let base = user_event("k", "hello", Some(10_000));
+        let diff_text = user_event("k", "other", Some(10_000));
+        let diff_time = user_event("k", "hello", Some(10_001));
+        let mut diff_cid = user_event("k", "hello", Some(10_000));
+        diff_cid.vendor_meta = json!({"client_id": "m1"});
+        for variant in [diff_text, diff_time, diff_cid] {
+            let mut pair = [base.clone(), variant];
+            attribute_and_verify_ref(&mut pair, &m1);
+            assert_eq!(pair[0].author_basis, "t3_ambiguous");
+            assert_eq!(pair[1].author_basis, "t3_ambiguous");
+        }
+
+        // A second copy that may be cut off takes nothing away from one that is complete.
+        let whole = user_event("k", "hello", Some(10_000));
+        let mut cut = whole.clone();
+        cut.vendor_meta = json!({"truncated": true});
+        for mut pair in [[whole.clone(), cut.clone()], [cut.clone(), whole]] {
+            attribute_and_verify_ref(&mut pair, &m1);
+            assert!(pair.iter().all(|e| e.author_basis == "t3_user_web"));
+        }
+        let mut cut_only = [cut.clone(), cut];
+        attribute_and_verify_ref(&mut cut_only, &m1);
+        assert!(
+            cut_only
+                .iter()
+                .all(|e| e.author_basis == "sdk_unattributed")
+        );
+
+        // 3. Different parser_version: only highest version is judged; lower version is untouched
+        // even when its text/time/client_id differs.
+        let mut low = user_event("ver", "stale text", Some(5_000));
+        low.parser_version = 1;
+        low.vendor_meta = json!({"client_id": "m1"});
+        let mut high = user_event("ver", "hello", Some(10_000));
+        high.parser_version = 2;
+        let low_before = low.clone();
+        let mut mixed = [low, high];
+        attribute_and_verify_ref(&mut mixed, &m1);
+        assert_eq!(mixed[0], low_before);
+        assert_eq!(mixed[1].author_kind, AuthorKind::Human);
+    }
+
+    #[test]
+    fn exact_supersedes_containment_tiebreaks_spans_and_enrich() {
+        let human = t3_msg("h", "user", "web", false, "hello", 1_000);
+        let agent = t3_msg("a", "agent", "server", false, "wrap hello", 1_000);
+        let mut ev = [user_event("k1", "wrap hello", Some(1_000))];
+        attribute_and_verify_ref(&mut ev, &[human, agent]);
+        assert_eq!(ev[0].author_kind, AuthorKind::Agent);
+        assert_eq!(ev[0].quoted_spans, Vec::new());
+
+        // Distance tie breaks by earlier position in `events`.
+        let m_one = [t3_msg("m1", "user", "web", false, "go", 10_000)];
+        let mut tie = [
+            user_event("k_first", "go", Some(10_100)),
+            user_event("k_second", "go", Some(9_900)),
+        ];
+        attribute_and_verify_ref(&mut tie, &m_one);
+        assert_eq!(tie[0].author_kind, AuthorKind::Human);
+        assert_eq!(tie[1].author_basis, "t3_ambiguous");
+
+        // Record distance tie breaks by earlier created_at, then smaller message_id.
+        let msgs = [
+            t3_msg("m_late", "user", "web", false, "tie", 10_500),
+            t3_msg("m_early", "user", "web", false, "tie", 9_500),
+        ];
+        let mut rec_tie = [
+            user_event("k1", "tie", Some(10_000)),
+            user_event("k2", "tie", Some(10_500)),
+        ];
+        attribute_and_verify_ref(&mut rec_tie, &msgs);
+        assert_eq!(rec_tie[0].author_kind, AuthorKind::Human);
+        assert_eq!(rec_tie[1].author_kind, AuthorKind::Human);
+
+        // Multibyte containment span keeps user text unquoted.
+        let raw = "  <ctx>上下文</ctx>\n  记住，  必须\t先跑测试。  [end]";
+        let mut mb = user_event("k_mb", raw, Some(50_000));
+        mb.quoted_spans = vec![QuotedSpan::new(2, 16)];
+        let mut mb_ev = [mb];
+        attribute_and_verify_ref(
+            &mut mb_ev,
+            &[t3_msg(
+                "m_mb",
                 "user",
                 "web",
                 false,
-                "short prefix with extra suffix",
-                50_000,
-            ),
-            t3_msg("m3", "user", "web", false, "different body", 10_000),
-        ];
-        let mut events = [by_client, no_ts_no_client, truncated_ev, unrelated_ev];
-        attribute(&mut events, &msgs, &HashMap::new());
-
-        assert_eq!(events[0].author_kind, AuthorKind::Human);
-        assert_eq!(events[0].vendor_meta["t3_message_id"], json!("m1"));
-        assert_eq!(
-            events[0].quoted_spans,
-            vec![QuotedSpan::new(0, 7), QuotedSpan::new(18, 24)]
+                "记住， 必须 先跑测试。",
+                50_100,
+            )],
         );
-        assert_eq!(
-            slice_by_char_span(&events[0].text, QuotedSpan::new(7, 18)),
-            Some("run   tests")
+        assert_eq!(mb_ev[0].author_kind, AuthorKind::Human);
+        let unquoted = QuotedSpan::new(
+            mb_ev[0].quoted_spans[0].char_end,
+            mb_ev[0].quoted_spans[1].char_start,
         );
-
-        assert_eq!(events[1].author_kind, AuthorKind::Unknown);
-        assert_eq!(events[1].author_basis, "t3_unattributed");
-        assert!(events[1].vendor_meta.get("t3_message_id").is_none());
-
-        assert_eq!(events[2].author_kind, AuthorKind::Human);
-        assert_eq!(events[2].vendor_meta["t3_message_id"], json!("m2"));
-        assert_eq!(events[2].quoted_spans, Vec::new());
-
-        assert_eq!(events[3].author_kind, AuthorKind::Unknown);
-        assert_eq!(events[3].author_basis, "sdk_unattributed");
-        assert!(events[3].vendor_meta.get("t3_message_id").is_none());
-    }
-
-    #[test]
-    fn exact_match_respects_120s_window_whitespace_normalization_and_nearest_tiebreak() {
-        let mut ev_boundary_ok = user_event("k1", "  记住\n\t必须   写测试  ", Some(200_000));
-        let mut ev_boundary_out = user_event("k2", "超出时间窗", Some(200_000));
-        let mut ev_tie = user_event("k3", "平局测试", Some(500_000));
-        ev_boundary_ok.author_basis = "sdk_unattributed".into();
-        ev_boundary_out.author_basis = "sdk_unattributed".into();
-        ev_tie.author_basis = "sdk_unattributed".into();
-
-        let msgs = [
-            t3_msg("m_ok", "user", "web", false, "记住 必须 写测试", 320_000),
-            t3_msg("m_out", "user", "web", false, "超出时间窗", 320_001),
-            t3_msg("m_early", "user", "web", false, "刚好在窗内", 80_000),
-            t3_msg("m_too_early", "user", "web", false, "早了一点", 79_999),
-            t3_msg("m_1_far", "user", "web", false, "近的优先", 210_000),
-            t3_msg("m_2_near", "user", "web", false, "近的优先", 200_001),
-            t3_msg("m_b", "user", "web", false, "平局测试", 505_000),
-            t3_msg("m_a", "user", "web", false, "平局测试", 495_000),
-        ];
-
-        let mut events = [
-            ev_boundary_ok,
-            ev_boundary_out,
-            ev_tie,
-            user_event("k4", "刚好在窗内", Some(200_000)),
-            user_event("k5", "早了一点", Some(200_000)),
-            user_event("k6", "近的优先", Some(200_000)),
-        ];
-        attribute(&mut events, &msgs, &HashMap::new());
-
-        assert_eq!(events[0].author_kind, AuthorKind::Human);
-        assert_eq!(events[0].vendor_meta["t3_message_id"], json!("m_ok"));
-        assert_eq!(events[0].quoted_spans, Vec::new());
-
-        assert_eq!(events[1].author_kind, AuthorKind::Unknown);
-        assert!(events[1].vendor_meta.get("t3_message_id").is_none());
-
-        assert_eq!(events[2].author_kind, AuthorKind::Human);
-        assert_eq!(events[2].vendor_meta["t3_message_id"], json!("m_a"));
-
-        assert_eq!(events[3].vendor_meta["t3_message_id"], json!("m_early"));
-        assert_eq!(events[4].author_kind, AuthorKind::Unknown);
-        assert_eq!(events[5].vendor_meta["t3_message_id"], json!("m_2_near"));
-    }
-
-    #[test]
-    fn exact_match_same_text_different_authors_stays_unknown_ambiguous() {
-        // Security case 1: agent prompt has identical text to a human prompt within 120s.
-        let mut events = [
-            user_event("k1", "跑一下全量测试", Some(100_000)),
-            user_event("k2", "跑一下全量测试", Some(105_000)),
-        ];
-        let msgs = [
-            t3_msg("m_human", "user", "web", false, "跑一下全量测试", 100_001),
-            t3_msg(
-                "m_agent",
-                "agent",
-                "server",
-                false,
-                "跑一下全量测试",
-                104_999,
-            ),
-        ];
-        attribute(&mut events, &msgs, &HashMap::new());
-
-        for ev in &events {
-            assert_eq!(ev.author_kind, AuthorKind::Unknown);
-            assert_eq!(ev.origin_kind, OriginKind::Unknown);
-            assert_eq!(ev.author_basis, "t3_ambiguous");
-            assert!(ev.vendor_meta.get("t3_message_id").is_none());
-        }
-
-        // Even if the agent message was already claimed in a prior batch, a new event in the same
-        // window still sees both human & agent messages and refuses to become Human.
-        let mut claimed = HashMap::new();
-        claimed.insert("m_agent".to_string(), "k_prev".to_string());
-        let mut second_batch = [user_event("k3", "跑一下全量测试", Some(100_002))];
-        attribute(&mut second_batch, &msgs, &claimed);
-        assert_eq!(second_batch[0].author_kind, AuthorKind::Unknown);
-        assert_eq!(second_batch[0].author_basis, "t3_ambiguous");
-    }
-
-    #[test]
-    fn human_continue_does_not_leak_into_concurrent_harness_wrapper_containing_continue() {
-        // Security case 2: human says "继续" while a concurrent long injected message also
-        // contains "继续". Exact match takes the message first so containment sees nothing.
-        let mut events = [
-            user_event(
-                "k_harness",
-                "<system>任务中断，请继续完成剩余检查并汇报结果</system>",
-                Some(100_000),
-            ),
-            user_event("k_human", "继续", Some(100_500)),
-        ];
-        let msgs = [t3_msg("m_cont", "user", "web", false, "继续", 100_400)];
-        attribute(&mut events, &msgs, &HashMap::new());
-
-        assert_eq!(events[1].author_kind, AuthorKind::Human);
-        assert_eq!(events[1].vendor_meta["t3_message_id"], json!("m_cont"));
-        assert_eq!(events[0].author_kind, AuthorKind::Unknown);
-        assert_eq!(events[0].author_basis, "sdk_unattributed");
-        assert!(events[0].vendor_meta.get("t3_message_id").is_none());
-
-        // Across separate batches: once k_human claimed m_cont, k_harness cannot reuse it.
-        let mut claimed = HashMap::new();
-        claimed.insert("m_cont".to_string(), "k_human".to_string());
-        let mut late_harness = [user_event(
-            "k_harness_2",
-            "长文提示：请继续完成剩余任务",
-            Some(100_450),
-        )];
-        attribute(&mut late_harness, &msgs, &claimed);
-        assert_eq!(late_harness[0].author_kind, AuthorKind::Unknown);
-        assert!(late_harness[0].vendor_meta.get("t3_message_id").is_none());
-    }
-
-    #[test]
-    fn containment_maps_multibyte_offsets_merges_existing_spans_and_picks_first_occurrence() {
-        // Existing quoted span overlaps the leading wrapper; T3 text appears twice -> pick first.
-        let raw = "  <ctx>上下文</ctx>\n  记住，  必须\t先跑测试。\n重复：记住， 必须 先跑测试。  ";
-        let mut ev = user_event("k1", raw, Some(50_000));
-        ev.quoted_spans = vec![QuotedSpan::new(2, 16)];
-        let msgs = [t3_msg(
-            "m1",
-            "user",
-            "web",
-            false,
-            "记住， 必须 先跑测试。",
-            50_100,
-        )];
-
-        let mut events = [ev];
-        attribute(&mut events, &msgs, &HashMap::new());
-
-        assert_eq!(events[0].author_kind, AuthorKind::Human);
-        assert_eq!(events[0].vendor_meta["t3_message_id"], json!("m1"));
-
-        let total = raw.chars().count();
-        assert_eq!(events[0].quoted_spans.len(), 2);
-        let first_span = events[0].quoted_spans[0];
-        let second_span = events[0].quoted_spans[1];
-        assert_eq!(first_span.char_start, 0);
-        assert_eq!(second_span.char_end, total);
-        let unquoted = QuotedSpan::new(first_span.char_end, second_span.char_start);
         assert_eq!(
             slice_by_char_span(raw, unquoted),
             Some("记住，  必须\t先跑测试。")
         );
-        assert!(
-            slice_by_char_span(raw, second_span)
-                .unwrap()
-                .contains("重复：记住， 必须 先跑测试。")
-        );
-    }
 
-    #[test]
-    fn what_the_message_itself_quotes_stays_quoted() {
-        let text = "<ctx/>fix this: `rm -rf` please";
-        let quoted = QuotedSpan::new(16, 24);
-        assert_eq!(slice_by_char_span(text, quoted), Some("`rm -rf`"));
-        let mut events = [user_event("k1", text, Some(10_000))];
-        events[0].quoted_spans = vec![quoted];
-        let written = "fix this: `rm -rf` please";
-        let messages = [t3_msg("m1", "user", "web", false, written, 10_000)];
-        attribute(&mut events, &messages, &HashMap::new());
-        assert_eq!(events[0].author_kind, AuthorKind::Human);
-        assert_eq!(events[0].quoted_spans, [QuotedSpan::new(0, 6), quoted]);
-    }
-
-    #[test]
-    fn containment_requires_unique_candidate_and_ignores_blank_t3_messages() {
-        let mut ev = user_event("k1", "prefix alpha and beta suffix", Some(10_000));
-        ev.author_basis = "t3_unattributed".into();
-
-        // Two containment candidates -> stays unknown.
-        let msgs_ambiguous = [
-            t3_msg("m1", "user", "web", false, "alpha", 10_000),
-            t3_msg("m2", "user", "web", false, "beta", 10_000),
-        ];
-        let mut events = [ev.clone()];
-        attribute(&mut events, &msgs_ambiguous, &HashMap::new());
-        assert_eq!(events[0].author_kind, AuthorKind::Unknown);
-        assert!(events[0].vendor_meta.get("t3_message_id").is_none());
-
-        // One that belongs to another event does not count.
-        let claimed = HashMap::from([("m1".to_string(), "k_other".to_string())]);
-        attribute(&mut events, &msgs_ambiguous, &claimed);
-        assert_eq!(events[0].vendor_meta["t3_message_id"], json!("m2"));
-
-        // Whitespace-only T3 messages never participate.
-        let msgs_with_blank = [
-            t3_msg("m_blank", "user", "web", false, "   \n\t  ", 10_000),
-            t3_msg("m1", "user", "web", false, "alpha", 10_000),
-        ];
-        let mut events2 = [ev];
-        attribute(&mut events2, &msgs_with_blank, &HashMap::new());
-        assert_eq!(events2[0].author_kind, AuthorKind::Human);
-        assert_eq!(events2[0].vendor_meta["t3_message_id"], json!("m1"));
-    }
-
-    #[test]
-    fn one_to_one_assignment_reparsing_idempotency_and_forked_sessions() {
-        // Two identical human messages allocated by smallest |delta_t|.
-        let msgs = [
-            t3_msg("m1", "user", "web", false, "继续", 100_000),
-            t3_msg("m2", "user", "web", false, "继续", 105_000),
-        ];
-        let mut batch1 = [
-            user_event("k_late", "继续", Some(104_900)),
-            user_event("k_early", "继续", Some(100_200)),
-        ];
-        attribute(&mut batch1, &msgs, &HashMap::new());
-        assert_eq!(batch1[0].vendor_meta["t3_message_id"], json!("m2"));
-        assert_eq!(batch1[1].vendor_meta["t3_message_id"], json!("m1"));
-
-        // Re-parsing the same events with existing claims produces identical attribution.
-        let mut claimed = HashMap::new();
-        claimed.insert("m1".into(), "k_early".into());
-        claimed.insert("m2".into(), "k_late".into());
-        let mut reparse = [
-            user_event("k_late", "继续", Some(104_900)),
-            user_event("k_early", "继续", Some(100_200)),
-        ];
-        attribute(&mut reparse, &msgs, &claimed);
-        assert_eq!(reparse, batch1);
-
-        // A third distinct event in the same session cannot steal either claimed message.
-        let mut extra = [user_event("k_third", "继续", Some(100_000))];
-        attribute(&mut extra, &msgs, &claimed);
-        assert_eq!(extra[0].author_kind, AuthorKind::Unknown);
-        assert!(extra[0].vendor_meta.get("t3_message_id").is_none());
-
-        // Forked session sharing the same dedupe_key (Claude fork) still re-matches its own claim.
-        let mut fork_shared = [user_event("k_early", "继续", Some(100_200))];
-        fork_shared[0].native_session_id = "sess-fork".into();
-        attribute(&mut fork_shared, &msgs, &claimed);
-        assert_eq!(fork_shared[0].author_kind, AuthorKind::Human);
-        assert_eq!(fork_shared[0].vendor_meta["t3_message_id"], json!("m1"));
-
-        // Forked session with its own session claims map (Codex fork with distinct dedupe_key).
-        let mut fork_codex = [user_event("sess-fork:item-1", "继续", Some(100_200))];
-        fork_codex[0].native_session_id = "sess-fork".into();
-        attribute(&mut fork_codex, &msgs, &HashMap::new());
-        assert_eq!(fork_codex[0].author_kind, AuthorKind::Human);
-        assert_eq!(fork_codex[0].vendor_meta["t3_message_id"], json!("m1"));
-    }
-
-    #[test]
-    fn containment_rejects_when_same_text_has_conflicting_author_in_window() {
-        let msgs = [
-            t3_msg("m_human", "user", "web", false, "run all checks", 100_000),
-            t3_msg(
-                "m_agent",
-                "agent",
-                "server",
-                false,
-                "run all checks",
-                100_100,
-            ),
-        ];
-        // Even if m_agent was already claimed by another event, containment must not promote a
-        // wrapped prompt to Human when a conflicting-author message with the same text is in-window.
-        let mut claimed = HashMap::new();
-        claimed.insert("m_agent".into(), "k_prev".into());
-        let mut events = [user_event(
-            "k_wrap",
-            "<wrap>run all checks</wrap>",
-            Some(100_050),
-        )];
-        attribute(&mut events, &msgs, &claimed);
-        assert_eq!(events[0].author_kind, AuthorKind::Unknown);
-        assert!(events[0].vendor_meta.get("t3_message_id").is_none());
-    }
-
-    #[test]
-    fn client_id_beats_exact_match_handles_blank_t3_and_orders_by_delta_t() {
-        let msgs = [
-            t3_msg("m1", "user", "web", false, "deploy now", 100_000),
-            t3_msg("m_blank", "user", "web", false, " \t\n ", 100_000),
-        ];
-        // Event 0 has no client_id and is closer in time (delta_t = 0), while Event 1 has
-        // client_id = "m1" (delta_t = 50_000): stage 1 (client_id) MUST win over stage 2 (exact).
-        let mut exact_ev = user_event("k_exact", "deploy now", Some(100_000));
-        let mut cid_ev = user_event("k_cid", "deploy now", Some(150_000));
-        cid_ev.vendor_meta = json!({"client_id": "m1"});
-        let mut blank_cid = user_event("k_blank", "anything", Some(100_000));
-        blank_cid.vendor_meta = json!({"client_id": "m_blank"});
-
-        let mut events = [exact_ev.clone(), cid_ev, blank_cid];
-        attribute(&mut events, &msgs, &HashMap::new());
-        assert_eq!(events[1].author_kind, AuthorKind::Human);
-        assert_eq!(events[1].vendor_meta["t3_message_id"], json!("m1"));
-        assert_eq!(events[0].author_kind, AuthorKind::Unknown);
-        assert_eq!(events[2].author_kind, AuthorKind::Unknown);
-
-        // Two distinct events carrying the same client_id: timed event beats missing-timestamp one.
-        let mut cid_no_ts = user_event("k_cid_none", "deploy now", None);
-        cid_no_ts.vendor_meta = json!({"client_id": "m1"});
-        exact_ev.vendor_meta = json!({"client_id": "m1"});
-        let mut race = [cid_no_ts, exact_ev];
-        attribute(&mut race, &msgs, &HashMap::new());
-        assert_eq!(race[1].author_kind, AuthorKind::Human);
-        assert_eq!(race[1].vendor_meta["t3_message_id"], json!("m1"));
-        assert_eq!(race[0].author_kind, AuthorKind::Unknown);
-    }
-
-    #[test]
-    fn enrich_fills_only_missing_title_and_parent_without_touching_cwd_or_self_ref() {
+        // `enrich` only fills missing title and non-self parent.
         let session = T3Session {
             provider: "claude_code".into(),
             native_session_id: "sess-child".into(),
             thread_ids: vec!["t1".into()],
+            unplaced_thread_ids: Vec::new(),
             title: Some("T3 Title".into()),
             workspace_root: Some("/work/repo".into()),
             parent_native_session_id: Some("sess-parent".into()),
         };
-
-        let mut empty = SessionMeta {
+        let mut meta = SessionMeta {
             native_session_id: "sess-child".into(),
             ..SessionMeta::default()
         };
-        enrich(&mut empty, &session);
-        assert_eq!(empty.title.as_deref(), Some("T3 Title"));
+        enrich(&mut meta, &session);
+        assert_eq!(meta.title.as_deref(), Some("T3 Title"));
         assert_eq!(
-            empty.parent_native_session_id.as_deref(),
+            meta.parent_native_session_id.as_deref(),
             Some("sess-parent")
         );
-        assert_eq!(empty.cwd, None);
+        assert_eq!(meta.cwd, None);
+    }
 
-        // Existing values are never overwritten.
-        let mut preset = SessionMeta {
-            native_session_id: "sess-child".into(),
-            title: Some("Keep Title".into()),
-            parent_native_session_id: Some("keep-parent".into()),
-            ..SessionMeta::default()
-        };
-        enrich(&mut preset, &session);
-        assert_eq!(preset.title.as_deref(), Some("Keep Title"));
-        assert_eq!(
-            preset.parent_native_session_id.as_deref(),
-            Some("keep-parent")
-        );
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            if upper == 0 {
+                return 0;
+            }
+            usize::try_from(self.next() % u64::try_from(upper).unwrap()).unwrap()
+        }
+        fn shuffle<T>(&mut self, slice: &mut [T]) {
+            for i in (1..slice.len()).rev() {
+                let j = self.range(i + 1);
+                slice.swap(i, j);
+            }
+        }
+    }
 
-        // Blank title and self-referential parent are ignored.
-        let bad_session = T3Session {
-            title: Some("   ".into()),
-            parent_native_session_id: Some("sess-child".into()),
-            ..session
+    fn gen_random_msgs(
+        rng: &mut Rng,
+        seed: usize,
+        vocab: &[&str],
+        base_ts: i64,
+        span_ms: usize,
+    ) -> Vec<T3Message> {
+        let msg_count = 1 + rng.range(7);
+        let mut msgs: Vec<T3Message> = Vec::with_capacity(msg_count);
+        for m in 0..msg_count {
+            let ts = base_ts + i64::try_from(rng.range(span_ms)).unwrap();
+            let id = if m > 0 && rng.range(16) == 0 {
+                msgs[rng.range(m)].message_id.clone()
+            } else {
+                format!("m_{seed}_{m}")
+            };
+            if rng.range(10) == 0 {
+                let ts = (rng.range(8) != 0).then_some(ts);
+                msgs.push(T3Message::unreadable(id, ts));
+                continue;
+            }
+            if rng.range(20) == 0 {
+                msgs.push(t3_msg(&id, "user", "web", false, "   ", ts));
+                continue;
+            }
+            let base = vocab[rng.range(vocab.len())];
+            let text = if rng.range(5) == 0 {
+                format!("{base}<siltbed_memory>injected</siltbed_memory>")
+            } else {
+                base.to_string()
+            };
+            let (by, src, notif) = match rng.range(5) {
+                0 | 1 => ("user", "web", false),
+                2 => ("agent", "server", false),
+                3 => ("agent", "server", true),
+                _ => ("user", "server", false),
+            };
+            msgs.push(t3_msg(&id, by, src, notif, &text, ts));
+        }
+        msgs
+    }
+
+    fn gen_random_case(rng: &mut Rng, seed: usize) -> (Vec<T3Message>, Vec<NormalizedEvent>) {
+        let vocab: &[&str] = match rng.range(3) {
+            0 => &["hi", "hi there"],
+            1 => &["go", "go now", "please go now"],
+            _ => &["a", "a b", "a b c", "b c"],
         };
-        let mut target = SessionMeta {
-            native_session_id: "sess-child".into(),
-            ..SessionMeta::default()
+        let base_ts = 1_000_000_i64;
+        let span_ms = if seed.is_multiple_of(2) {
+            160_000
+        } else {
+            360_000
         };
-        enrich(&mut target, &bad_session);
-        assert_eq!(target.title, None);
-        assert_eq!(target.parent_native_session_id, None);
+        let msgs = gen_random_msgs(rng, seed, vocab, base_ts, span_ms);
+
+        // Generate events from 1-2 sources (concatenated in locator order), with occasional
+        // duplicate `dedupe_key`s that say the same or something else, under the same versions or
+        // newer ones.
+        let sources = 1 + rng.range(2);
+        let mut events: Vec<NormalizedEvent> = Vec::new();
+        for s in 0..sources {
+            let count = 1 + rng.range(5);
+            for e in 0..count {
+                if s == 1 && !events.is_empty() && rng.range(3) == 0 {
+                    let mut dup = events[rng.range(events.len())].clone();
+                    if dup.text.chars().count() >= 2 && rng.range(2) == 0 {
+                        dup.quoted_spans = vec![QuotedSpan::new(0, 1)];
+                    }
+                    match rng.range(14) {
+                        0 => dup.vendor_meta = json!({"client_id": "alt_cid"}),
+                        1 | 2 => {
+                            let flag = dup.vendor_meta["truncated"] == true;
+                            dup.vendor_meta["truncated"] = (!flag).into();
+                        }
+                        3 | 4 => dup.text = format!("{} too", dup.text),
+                        5 => dup.occurred_at = dup.occurred_at.map(|at| at + 1),
+                        6 => dup.author_basis = "is_meta".into(),
+                        7 => {
+                            dup.author_basis = "client_id_conflict".into();
+                            dup.vendor_meta = json!({});
+                        }
+                        8 => {
+                            dup.author_kind = AuthorKind::Human;
+                            dup.author_basis = "origin_human".into();
+                        }
+                        9 | 10 => {
+                            // A newer parser reads at least as much as an older one.
+                            dup.parser_version += 1;
+                            for flag in ["truncated", "text_truncated"] {
+                                dup.vendor_meta.as_object_mut().unwrap().remove(flag);
+                            }
+                            if rng.range(2) == 0 {
+                                dup.text = format!("{} too", dup.text);
+                            }
+                        }
+                        _ => {}
+                    }
+                    events.push(dup);
+                    continue;
+                }
+                let text = match rng.range(5) {
+                    0 => vocab[rng.range(vocab.len())].to_string(),
+                    1 => format!("wrap {} tail", vocab[rng.range(vocab.len())]),
+                    2 => format!(
+                        "{} {}",
+                        vocab[rng.range(vocab.len())],
+                        vocab[rng.range(vocab.len())]
+                    ),
+                    3 => format!("  {}  ", vocab[rng.range(vocab.len())]),
+                    _ => "   ".to_string(),
+                };
+                let ts = (rng.range(12) != 0)
+                    .then(|| base_ts + i64::try_from(rng.range(span_ms)).unwrap());
+                let mut ev = user_event(&format!("k_{seed}_{s}_{e}"), &text, ts);
+                ev.author_basis = if rng.range(2) == 0 {
+                    "sdk_unattributed".into()
+                } else {
+                    "t3_unattributed".into()
+                };
+                let mut meta = serde_json::Map::new();
+                match rng.range(5) {
+                    0 if !msgs.is_empty() => {
+                        let pick = &msgs[rng.range(msgs.len())];
+                        meta.insert("client_id".into(), pick.message_id.clone().into());
+                    }
+                    1 => {
+                        meta.insert("client_id".into(), "absent_id".into());
+                    }
+                    _ => {}
+                }
+                if rng.range(12) == 0 {
+                    let flag = if rng.range(2) == 0 {
+                        "truncated"
+                    } else {
+                        "text_truncated"
+                    };
+                    meta.insert(flag.into(), true.into());
+                }
+                ev.vendor_meta = Value::Object(meta);
+                events.push(ev);
+            }
+        }
+        (msgs, events)
+    }
+
+    fn only<T: Clone>(items: &[T], is_present: &[bool]) -> Vec<T> {
+        let present = items.iter().zip(is_present).filter(|(_, is)| **is);
+        present.map(|(item, _)| item.clone()).collect()
     }
 
     #[test]
-    fn large_batch_containment_is_fast_via_time_window_and_length_pruning() {
-        let mut msgs = Vec::with_capacity(4_000);
-        for i in 0..4_000_i64 {
+    fn randomized_3200_seeds_gradual_sim_store_equals_one_shot_and_one_to_one() {
+        let mut rng = Rng(0x5117_BED0_7304_2026);
+        let (mut human, mut ambig, mut down, mut up, mut dup_keys, mut mem_recs) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut in_conflict = 0;
+
+        for seed in 0..3_200 {
+            let (msgs, base_events) = gen_random_case(&mut rng, seed);
+            if msgs.iter().any(|m| {
+                m.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<siltbed_memory>"))
+            }) {
+                mem_recs += 1;
+            }
+            let unique_keys: HashSet<&str> =
+                base_events.iter().map(|e| e.dedupe_key.as_str()).collect();
+            if unique_keys.len() < base_events.len() {
+                dup_keys += 1;
+            }
+
+            // Feed events and records in random arrival order, recomputing on all arrived data
+            // at every step and merging into `sim_store` per §3.8.
+            let mut arrivals: Vec<(bool, usize)> = (0..base_events.len())
+                .map(|i| (false, i))
+                .chain((0..msgs.len()).map(|i| (true, i)))
+                .collect();
+            rng.shuffle(&mut arrivals);
+
+            // The same events arrive in the same order, but T3 Code is asked only in the end.
+            let mut one_shot_store = SimStore::default();
+            for &(is_msg, idx) in &arrivals {
+                if !is_msg {
+                    one_shot_store.merge_batch(&base_events[idx..=idx]);
+                }
+            }
+            let mut one_shot_ev = base_events.clone();
+            attribute_and_verify_ref(&mut one_shot_ev, &msgs);
+            one_shot_store.merge_batch(&one_shot_ev);
+            assert_store_one_to_one_human(&one_shot_store, &base_events, &msgs);
+
+            let mut ev_present = vec![false; base_events.len()];
+            let mut msg_present = vec![false; msgs.len()];
+            let mut sim_store = SimStore::default();
+            let mut step = 0usize;
+            while step < arrivals.len() {
+                let take = 1 + rng.range((arrivals.len() - step).min(3));
+                for &(is_msg, idx) in &arrivals[step..step + take] {
+                    if is_msg {
+                        msg_present[idx] = true;
+                    } else {
+                        ev_present[idx] = true;
+                        sim_store.merge_batch(&base_events[idx..=idx]);
+                    }
+                }
+                step += take;
+
+                let cur_raw = only(&base_events, &ev_present);
+                let cur_msgs = only(&msgs, &msg_present);
+                let mut cur_ev = cur_raw.clone();
+                attribute_and_verify_ref(&mut cur_ev, &cur_msgs);
+                let before = sim_store.clone();
+                sim_store.merge_batch(&cur_ev);
+                assert_store_one_to_one_human(&sim_store, &cur_raw, &cur_msgs);
+
+                for (key, Claim { author: old, .. }) in &before.0 {
+                    let is_human = sim_store.author(key).kind == AuthorKind::Human;
+                    if old.kind == AuthorKind::Human && !is_human {
+                        down += 1;
+                    }
+                    if old.basis == "t3_ambiguous" && is_human {
+                        up += 1;
+                    }
+                }
+            }
+
+            assert_eq!(
+                sim_store, one_shot_store,
+                "seed {seed}: gradual store diverged from one-shot"
+            );
+            for Claim { author: st, .. } in one_shot_store.0.values() {
+                if st.kind == AuthorKind::Human {
+                    human += 1;
+                } else if st.basis == "t3_ambiguous" {
+                    ambig += 1;
+                } else if st.basis == "content_conflict" {
+                    in_conflict += 1;
+                }
+            }
+        }
+
+        assert!(
+            human > 500
+                && ambig > 500
+                && down > 20
+                && up > 20
+                && dup_keys > 200
+                && mem_recs > 200
+                && in_conflict > 50,
+            "insufficient coverage: human={human} ambig={ambig} down={down} up={up} dup={dup_keys} mem={mem_recs} in conflict={in_conflict}"
+        );
+    }
+
+    #[test]
+    #[ignore = "30k x 30k distinct prompts over 30 days release benchmark"]
+    fn bench_30k_distinct_prompts_over_30_days_under_1s() {
+        let count = 30_000_i64;
+        let span_ms = 30_i64 * 86_400 * 1_000;
+        let step = span_ms / count;
+        let mut msgs = Vec::with_capacity(usize::try_from(count).unwrap());
+        let mut events = Vec::with_capacity(usize::try_from(count).unwrap());
+        for i in 0..count {
+            let ts = 1_700_000_000_000 + i * step;
+            let text = format!("distinct prompt payload number {i}");
             msgs.push(t3_msg(
-                &format!("m-{i}"),
+                &format!("m-{i:05}"),
                 "user",
                 "web",
                 false,
-                &format!("message body number {i} with distinct payload"),
-                i * 10_000,
+                &text,
+                ts,
             ));
-        }
-        let mut events = Vec::with_capacity(400);
-        for i in 0..400_i64 {
-            let idx = i * 10;
-            events.push(user_event(
-                &format!("k-{i}"),
-                &format!("[wrapper] message body number {idx} with distinct payload [/wrapper]"),
-                Some(idx * 10_000 + 500),
-            ));
+            events.push(user_event(&format!("k-{i:05}"), &text, Some(ts + 250)));
         }
 
-        let started = std::time::Instant::now();
-        attribute(&mut events, &msgs, &HashMap::new());
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
-            "containment took {:?}",
-            started.elapsed()
-        );
-        for (i, ev) in events.iter().enumerate() {
-            assert_eq!(ev.author_kind, AuthorKind::Human, "event {i}");
-            assert_eq!(
-                ev.vendor_meta["t3_message_id"],
-                json!(format!("m-{}", i * 10))
-            );
+        let started = Instant::now();
+        attribute(&mut events, &msgs);
+        let elapsed = started.elapsed();
+        eprintln!("t3 30k x 30k distinct over 30 days: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?} (>= 1s)");
+        assert!(events.iter().all(|e| e.author_kind == AuthorKind::Human));
+    }
+
+    #[test]
+    #[ignore = "30k x 30k distinct prompts crammed in 2 minutes release benchmark"]
+    fn bench_30k_distinct_prompts_in_two_minutes_under_1s() {
+        let count = 30_000_i64;
+        let base_ts = 1_700_000_000_000_i64;
+        let mut msgs = Vec::with_capacity(usize::try_from(count).unwrap());
+        let mut events = Vec::with_capacity(usize::try_from(count).unwrap());
+        for i in 0..count {
+            let ts = base_ts + i * 4; // 30,000 * 4 ms = 120,000 ms
+            let text = format!("distinct crowded prompt payload number {i}");
+            msgs.push(t3_msg(
+                &format!("m-{i:05}"),
+                "user",
+                "web",
+                false,
+                &text,
+                ts,
+            ));
+            events.push(user_event(&format!("k-{i:05}"), &text, Some(ts)));
         }
+
+        let started = Instant::now();
+        attribute(&mut events, &msgs);
+        let elapsed = started.elapsed();
+        eprintln!("t3 30k x 30k distinct in 2 minutes: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?} (>= 1s)");
+        assert!(events.iter().all(|e| e.author_basis == "t3_ambiguous"));
     }
 }

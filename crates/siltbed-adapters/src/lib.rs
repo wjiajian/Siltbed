@@ -36,6 +36,9 @@ pub struct DiscoveredSource {
     /// Stable identity stored in `sources.locator`. It is not always the path: a Codex rollout
     /// keeps its locator when it is archived and compressed.
     pub locator: String,
+    /// Vendor root directory that owns `path`. Opening rejects any symbolic link from `root`
+    /// down to `path` and any path outside `root`.
+    pub root: PathBuf,
     pub path: PathBuf,
     /// The file belongs to an agent hosted by T3 Code, so its prompts may not come from a human.
     pub t3_managed: bool,
@@ -75,7 +78,8 @@ pub struct SessionMeta {
 /// One unit of parsed output, small enough to be ingested in a single store transaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParseBatch {
-    /// `None` if there was nothing new to read; then there is nothing to store either.
+    /// `None` if there was nothing new to read. `next` may still have to be stored: a file that
+    /// lost all of its lines yields nothing, but the state from before must not be used again.
     pub session: Option<SessionMeta>,
     pub events: Vec<NormalizedEvent>,
     pub issues: Vec<IngestIssue>,
@@ -88,21 +92,29 @@ pub struct ParseBatch {
     pub at_end: bool,
 }
 
-/// Upper bounds for one [`ParseBatch`].
+/// Hard upper bounds for one [`ParseBatch`] (§3.12). Callers may tighten limits but never
+/// exceed these ceilings.
+pub const MAX_BATCH_EVENTS: usize = siltbed_core::ingest::MAX_INGEST_BATCH_EVENTS;
+pub const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Upper bounds for one [`ParseBatch`]. Values are clamped to `1..=200` events and
+/// `1..=32 MiB` raw bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseLimits {
     pub max_events: usize,
-    /// Raw (decompressed) bytes read per batch. Must exceed the longest span an unfinished action
-    /// group can hold the cursor back (24 MiB), or a reader opened anew for every batch would not
-    /// advance.
+    /// Raw (decompressed) byte budget per batch. Once a batch has advanced the cursor or produced
+    /// an event, reading stops before the next line that would exceed this limit. If stopping
+    /// would leave the cursor unchanged with no events to deliver, reading continues until it can
+    /// advance, so any `max_bytes >= 1` makes progress even when reopening each batch. Overlong
+    /// lines (> 16 MiB) are skipped in a streaming pass and may exceed this limit on their own.
     pub max_bytes: u64,
 }
 
 impl Default for ParseLimits {
     fn default() -> Self {
         Self {
-            max_events: siltbed_core::ingest::MAX_INGEST_BATCH_EVENTS,
-            max_bytes: 32 * 1024 * 1024,
+            max_events: MAX_BATCH_EVENTS,
+            max_bytes: MAX_BATCH_BYTES,
         }
     }
 }
