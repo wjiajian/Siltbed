@@ -2099,6 +2099,289 @@ fn m2b_search_looks_at_exactly_a_thousand_documents_of_a_layer() {
 }
 
 #[test]
+fn fts5vocab_matches_rust_tokenize_across_all_unicode() {
+    use siltbed_core::lexical::{FtsColumn, tokenize};
+    use std::collections::BTreeSet;
+
+    let mut state: u64 = 0x00C0_FFEE_2026_1224;
+    let mut next_u32 = || -> u32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        u32::try_from((state >> 16) & 0xFFFF_FFFF).unwrap()
+    };
+
+    let specials = [
+        'İ',
+        'ẞ',
+        'ß',
+        'ﬁ',
+        'Σ',
+        'σ',
+        'ς',
+        'Ο',
+        '\u{0301}',
+        '\u{0307}',
+        '\u{3099}',
+        '\u{30FB}',
+        '\u{30A0}',
+        '\u{1100}',
+        'あ',
+        'カ',
+        '한',
+        '𰀀',
+        '\u{323B0}',
+        '\u{E000}',
+        '\u{F8FF}',
+        '\u{10400}',
+        '\u{1F600}',
+        '_',
+        '-',
+        '.',
+        '/',
+        ':',
+        '@',
+        '#',
+        '+',
+        '$',
+        ' ',
+        '\n',
+    ];
+
+    let mut home = Home::new();
+    let mut expected: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for doc_idx in 0..80usize {
+        let mut text = String::new();
+        for _ in 0..40 {
+            let ch = match next_u32() % 6 {
+                0 => specials[usize::try_from(next_u32()).unwrap() % specials.len()],
+                1 => {
+                    // Valid non-ASCII scalar across the full Unicode range (including new scripts & PUA).
+                    loop {
+                        let cp = 0x0080 + (next_u32() % (0x10_FFFF - 0x0080));
+                        if let Some(c) = char::from_u32(cp) {
+                            break c;
+                        }
+                    }
+                }
+                2 => char::from_u32(0x0300 + (next_u32() % 0x70)).unwrap(), // Combining diacritics
+                3 => char::from_u32(0x4E00 + (next_u32() % 0x100)).unwrap(), // CJK
+                4 => char::from_u32(0x0370 + (next_u32() % 0x80)).unwrap(), // Greek
+                _ => {
+                    let ascii = b"abcABC012_-./:@#+$ !?;,";
+                    char::from(ascii[usize::try_from(next_u32()).unwrap() % ascii.len()])
+                }
+            };
+            text.push(ch);
+        }
+        // Keep the text short enough to stay in a single chunk so every token is indexed directly.
+        for token in tokenize(&text) {
+            let col = match token.column {
+                FtsColumn::Bi => "bi",
+                FtsColumn::Uni => "uni",
+                FtsColumn::Ident => "ident",
+            };
+            expected.insert((col.to_string(), token.term));
+        }
+        home.say(&format!("u-{doc_idx}"), &text);
+    }
+    home.catch_up();
+
+    home.index
+        .connection()
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.unicode_vocab USING fts5vocab(main, docs_fts, col);",
+        )
+        .unwrap();
+    let mut stmt = home
+        .index
+        .connection()
+        .prepare("SELECT col, term FROM temp.unicode_vocab")
+        .unwrap();
+    let actual: BTreeSet<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn greek_final_sigma_coverage_matches_spec_formula() {
+    let mut home = Home::new();
+    home.say("one", "ΟΣ");
+    home.say("two", "ΟΣ");
+    home.say("three", "rareword");
+    home.catch_up();
+
+    let req = RecallRequest {
+        queries: vec!["ΟΣ rareword".into()],
+        ..RecallRequest::default()
+    };
+    let res = found(&home.truth, &home.index, &req);
+    assert_eq!(res.hits.len(), 3);
+
+    // Independently compute expected IDF-weighted coverages per §3.6:
+    // idf(N, df) = ln(1 + (N - df + 0.5) / (df + 0.5)), with N = 3, df("οσ") = 2, df("rareword") = 1.
+    let n = 3.0_f64;
+    let idf_sigma = (1.0 + (n - 2.0 + 0.5) / (2.0 + 0.5)).ln();
+    let idf_rare = (1.0 + (n - 1.0 + 0.5) / (1.0 + 0.5)).ln();
+    let total = idf_sigma + idf_rare;
+    let expected_sigma_cov = idf_sigma / total;
+    let expected_rare_cov = idf_rare / total;
+
+    for hit in &res.hits {
+        let RecallHitItem::Event(ref ev) = hit.item else {
+            panic!("expected event hit");
+        };
+        if ev.snippet.text == "rareword" {
+            assert!(
+                (hit.coverage - expected_rare_cov).abs() < 1e-6,
+                "rareword coverage {}, expected {expected_rare_cov}",
+                hit.coverage
+            );
+        } else if ev.snippet.text == "ΟΣ" {
+            assert!(
+                (hit.coverage - expected_sigma_cov).abs() < 1e-6,
+                "ΟΣ coverage {}, expected {expected_sigma_cov}",
+                hit.coverage
+            );
+        } else {
+            panic!("unexpected snippet {:?}", ev.snippet.text);
+        }
+    }
+}
+
+#[test]
+fn long_dot_run_chunking_does_not_fabricate_whole_word_match() {
+    let text = format!("cat-dog{}bird", ".".repeat(3_000));
+    let mut home = Home::new();
+    home.say("dots", &text);
+    home.catch_up();
+
+    let req = RecallRequest {
+        queries: vec!["cat-dog".into()],
+        ..RecallRequest::default()
+    };
+    let res = found(&home.truth, &home.index, &req);
+    // Only the split parts "cat" and "dog" exist in the text; "cat-dog" itself is not a token,
+    // so coverage cannot reach 1.0.
+    let hit = res.hits.first().expect("expected split parts to match");
+    assert!(
+        hit.coverage < 0.99,
+        "fabricated whole-word 'cat-dog' gave coverage {}",
+        hit.coverage
+    );
+}
+
+#[test]
+fn overlong_version_is_not_searchable_by_numeric_fragment() {
+    let overlong = format!("v{}1", "1.".repeat(256));
+    assert_eq!(find_only_event(&overlong, "1"), None);
+    assert_eq!(find_only_event(&overlong, "v1"), None);
+
+    let bare_512 = format!("{}.5", "1".repeat(510));
+    let v_513 = format!("v{bare_512}");
+    let hit = find_only_event(&v_513, &bare_512);
+    assert!(
+        hit.is_some(),
+        "512-char bare version should remain searchable"
+    );
+}
+
+#[test]
+fn snippet_prefers_longer_term_by_char_count_not_bytes() {
+    let text = format!("中文 {}abcd", "other ".repeat(110));
+    let event = find_only_event(&text, "中文 abcd").unwrap();
+    assert!(
+        event.snippet.text.contains("abcd"),
+        "expected 4-char 'abcd' over 2-char '中文': {:?}",
+        event.snippet
+    );
+    assert!(
+        !event.snippet.text.contains("中文"),
+        "snippet should anchor on 'abcd', not '中文': {:?}",
+        event.snippet
+    );
+}
+
+#[test]
+fn snippet_prefers_longer_equally_rare_term_even_when_lexicographically_later() {
+    // "aaa" is shorter, earlier, and lexicographically smaller than "zzzzz"; both have df = 1.
+    // Removing the length comparison makes "aaa" win on tie-breakers and fails this test.
+    let text = format!("aaa {}zzzzz", "other ".repeat(110));
+    let event = find_only_event(&text, "aaa zzzzz").unwrap();
+    assert!(
+        event.snippet.text.contains("zzzzz"),
+        "expected longer term 'zzzzz' over 'aaa': {:?}",
+        event.snippet
+    );
+    assert!(
+        !event.snippet.text.contains("aaa"),
+        "snippet should anchor on 'zzzzz', not 'aaa': {:?}",
+        event.snippet
+    );
+}
+
+#[test]
+fn finish_purge_rebuilds_index_when_fts_secure_delete_disabled() {
+    let mut home = Home::new();
+    let id = home.say("remove", "zebrafishlist");
+    home.say("remains", "the other event");
+    home.catch_up();
+
+    home.index
+        .connection()
+        .execute_batch("INSERT INTO docs_fts(docs_fts, rank) VALUES('secure-delete', 0);")
+        .unwrap();
+
+    home.purge(id);
+    let report = home.finish(5_000);
+    assert!(report.complete, "{report:?}");
+    assert!(
+        files_with(home.paths.root(), "zebrafishlist").is_empty(),
+        "deleted text remained after finish_purge with disabled FTS secure-delete"
+    );
+    let secure_delete: i64 = home
+        .index
+        .connection()
+        .query_row(
+            "SELECT v FROM docs_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(secure_delete, 1);
+}
+
+/// Words without a row in `docs` belong to nobody, so neither catching up nor comparing `docs` with
+/// the store can find them. Only the full check of the index does.
+#[test]
+fn finish_purge_rebuilds_index_when_words_have_lost_their_docs_row() {
+    let mut home = Home::new();
+    let id = home.say("remove", "zebrafishlist");
+    home.say("remains", "the other event");
+    home.catch_up();
+
+    let removed = home
+        .index
+        .connection()
+        .execute("DELETE FROM docs WHERE entity_id = ?1", [id.as_str()])
+        .unwrap();
+    assert_eq!(removed, 1);
+
+    home.purge(id);
+    let report = home.finish(5_000);
+    assert!(report.complete, "{report:?}");
+    assert_eq!(
+        files_with(home.paths.root(), "zebrafishlist"),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
 fn undo_quarantine_finishes_when_root_store_has_single_link() {
     // 1. Interrupted undo after store.db link was already unlinked (root nlink == 1):
     //    must still rename `.undo-<uuid>-<orig>` back to `<orig>` preserving user files.
@@ -2349,6 +2632,90 @@ fn retry_after_kill_syncs_root_parent_and_backups_parent() {
         assert!(
             ops.contains(&FsOp::FsyncDir(paths.backups_dir())),
             "create_backup must sync backups/: {ops:?}"
+        );
+    }
+}
+
+#[test]
+fn retry_after_kill_syncs_cleanup_and_index_recreate_dirs() {
+    // 1. Previous `finish_purge` removed a restore temp file in `root` and was killed before
+    //    syncing `root`: retrying `finish_purge` must still sync `root` and `backups/` before
+    //    clearing `purge_cleanup_pending`.
+    {
+        let (mut home, id) = Home::with_secret();
+        let backup = home.back_up(1_000);
+        let tmp = home
+            .paths
+            .root()
+            .join(".store-restore-0123456789abcdef0123456789abcdef.db.tmp");
+        fs::copy(&backup.path, &tmp).unwrap();
+        home.purge(id);
+        // Simulate prior attempt unlinking the restore temp file and getting killed before fsync.
+        fs::remove_file(&tmp).unwrap();
+
+        start_fs_recording();
+        let report = home.finish(6_000);
+        let ops = take_fs_recording();
+        assert!(report.complete, "{report:?}");
+        assert_eq!(home.truth.purge_cleanup_pending().unwrap(), None);
+        assert!(
+            ops.contains(&FsOp::FsyncDir(home.paths.root().to_path_buf())),
+            "finish_purge retry must sync root even when restore temp file is already gone: {ops:?}"
+        );
+        assert!(
+            ops.contains(&FsOp::FsyncDir(home.paths.backups_dir())),
+            "finish_purge retry must sync backups/: {ops:?}"
+        );
+
+        // Also check `remove_all_backups_except` directly when nothing matches in either dir.
+        start_fs_recording();
+        let keep = report
+            .new_backup_path
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let removed = remove_all_backups_except(&home.paths, keep);
+        let ops = take_fs_recording();
+        assert_eq!(removed.failed, Vec::<String>::new());
+        assert_eq!(removed.deleted, Vec::<String>::new());
+        assert!(
+            ops.contains(&FsOp::FsyncDir(home.paths.root().to_path_buf())),
+            "remove_files must sync existing root even when 0 files removed: {ops:?}"
+        );
+        assert!(
+            ops.contains(&FsOp::FsyncDir(home.paths.backups_dir())),
+            "remove_files must sync existing backups/ even when 0 files removed: {ops:?}"
+        );
+    }
+
+    // 2. Recreating an index after a killed attempt already unlinked old index files still syncs
+    //    `root` before reporting ready.
+    {
+        let home = Home::new();
+        let identity = home.truth.identity().unwrap();
+        drop(home.index);
+        for p in [
+            home.paths.index_db(),
+            home.paths.index_db_wal(),
+            home.paths.index_db_shm(),
+        ] {
+            let _ = fs::remove_file(p);
+        }
+        start_fs_recording();
+        let (_recreated, outcome) = IndexStore::open(&home.paths, &identity).unwrap();
+        let ops = take_fs_recording();
+        assert_eq!(
+            outcome,
+            IndexOpenOutcome::Recreated {
+                reason: IndexMismatchReason::Missing
+            }
+        );
+        assert!(
+            ops.contains(&FsOp::FsyncDir(home.paths.root().to_path_buf())),
+            "recreating missing index must sync root: {ops:?}"
         );
     }
 }

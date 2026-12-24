@@ -8,7 +8,7 @@ use crate::recall::MAX_RECALL_QUERY_CHARS;
 
 /// Monotonic tokenizer version stored in `index_meta.tokenizer_version`.
 /// Bump whenever tokenization rules change so `index.db` triggers full rebuild.
-pub const INDEX_TOKENIZER_VERSION: u32 = 5;
+pub const INDEX_TOKENIZER_VERSION: u32 = 6;
 
 /// Longer tokens are left out, because no query can ask for them. This also limits how far around a
 /// part of a text one has to look to know its tokens.
@@ -82,7 +82,7 @@ pub struct FtsQuery {
     pub terms: Vec<QueryTerm>,
 }
 
-/// Tokenchars preserved by `docs_fts`'s `unicode61` tokenizer configuration.
+/// Tokenchars preserved by `docs_fts`'s `ascii` tokenizer configuration.
 fn is_ident_char(ch: char) -> bool {
     !is_cjk(ch)
         && (ch.is_alphanumeric()
@@ -113,7 +113,7 @@ pub fn tokenize_part(text: &str, part: Range<usize>) -> Vec<Token> {
     let mut terms_of_run = HashSet::new();
     for (script, run) in runs(text, widen(text, &part, 2 * MAX_TOKEN_CHARS)) {
         terms_of_run.clear();
-        for_each_token(text, script, run, |column, bytes| {
+        for_each_token(text, script, run, &part, |column, bytes| {
             if bytes.start < part.start || bytes.end > part.end {
                 return;
             }
@@ -206,10 +206,11 @@ fn for_each_token(
     text: &str,
     script: Script,
     run: Range<usize>,
+    part: &Range<usize>,
     mut add: impl FnMut(FtsColumn, Range<usize>),
 ) {
     match script {
-        Script::Ident => for_each_word(text, run, &mut |word| add(FtsColumn::Ident, word)),
+        Script::Ident => for_each_word(text, run, part, &mut |word| add(FtsColumn::Ident, word)),
         Script::Cjk => {
             let mut previous = None;
             for (at, ch) in text.get(run.clone()).unwrap_or("").char_indices() {
@@ -225,10 +226,35 @@ fn for_each_token(
 }
 
 /// What `docs_fts` knows `word` as, if a query can ask for it.
+///
+/// Lowercases per character without context and folds `ς` to `σ` so `docs_fts` (configured with
+/// the `ascii` tokenizer, which keeps non-ASCII bytes verbatim) stores the exact same terms.
 fn term_of(word: &str) -> Option<String> {
+    if word.is_ascii() {
+        if word.len() > MAX_TOKEN_CHARS || !word.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        return Some(word.to_ascii_lowercase());
+    }
     let is_too_long = word.len() > MAX_TOKEN_CHARS && word.chars().nth(MAX_TOKEN_CHARS).is_some();
     let is_wanted = !is_too_long && word.chars().any(char::is_alphanumeric);
-    is_wanted.then(|| word.to_lowercase())
+    if !is_wanted {
+        return None;
+    }
+    if word.chars().all(is_cjk) {
+        return Some(word.to_string());
+    }
+    let mut out = String::with_capacity(word.len());
+    for ch in word.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == 'ς' {
+            out.push('σ');
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    Some(out)
 }
 
 /// Escape an arbitrary string as a single quoted FTS5 term (`"..."`, doubling `"`).
@@ -257,11 +283,12 @@ pub fn escape_fts_term(term: &str) -> String {
 pub fn build_fts_query(query: &str) -> Option<FtsQuery> {
     let mut terms: Vec<QueryTerm> = Vec::new();
     let mut seen: HashSet<QueryTerm> = HashSet::new();
-    for (script, run) in runs(query, 0..query.len()) {
+    let whole = 0..query.len();
+    for (script, run) in runs(query, whole.clone()) {
         let has_pairs = query
             .get(run.clone())
             .is_some_and(|run| run.chars().nth(1).is_some());
-        for_each_token(query, script, run, |column, bytes| {
+        for_each_token(query, script, run, &whole, |column, bytes| {
             if column == FtsColumn::Uni && has_pairs {
                 return;
             }
@@ -292,23 +319,44 @@ pub fn match_any<'t>(terms: impl IntoIterator<Item = &'t QueryTerm>) -> String {
 
 /// Call `add` with each word in `run`: all of it, its version numbers, and what separators and
 /// capital letters divide the rest into.
-fn for_each_word(text: &str, run: Range<usize>, add: &mut impl FnMut(Range<usize>)) {
+fn for_each_word(
+    text: &str,
+    run: Range<usize>,
+    part: &Range<usize>,
+    add: &mut impl FnMut(Range<usize>),
+) {
     let word = text.get(run.clone()).unwrap_or("");
-    let word = word.trim_end_matches(['.', ':']);
-    let end = run.start + word.len();
-    add(run.start..end);
+    let trimmed = word.trim_end_matches(['.', ':']);
+    let end = run.start + trimmed.len();
+    // Only look past `run.end` when the trimmed whole word actually lies inside `part`, so long
+    // runs of dots or colons are not rescanned on every chunk.
+    if run.start < end
+        && run.start >= part.start
+        && end <= part.end
+        && !text
+            .get(run.end..)
+            .unwrap_or("")
+            .trim_start_matches(['.', ':'])
+            .chars()
+            .next()
+            .is_some_and(is_ident_char)
+    {
+        add(run.start..end);
+    }
 
     let (mut rest, mut at) = (0, 0);
-    while let Some(ch) = word.get(at..).and_then(|rest| rest.chars().next()) {
-        let Some((is_version, next)) = scan_version_candidate(word, at) else {
+    while let Some(ch) = trimmed.get(at..).and_then(|rest| rest.chars().next()) {
+        let abs_start = run.start + at;
+        let Some((is_version, abs_next)) = scan_version_candidate(text, abs_start, at == 0) else {
             at += ch.len_utf8();
             continue;
         };
+        let next = (abs_next - run.start).min(trimmed.len());
         if is_version {
-            for_each_part(text, run.start + rest..run.start + at, add);
-            add(run.start + at..run.start + next);
+            for_each_part(text, run.start + rest..abs_start, add);
+            add(abs_start..abs_next);
             if matches!(ch, 'v' | 'V') {
-                add(run.start + at + 1..run.start + next);
+                add(abs_start + 1..abs_next);
             }
             rest = next;
         }
@@ -317,8 +365,12 @@ fn for_each_word(text: &str, run: Range<usize>, add: &mut impl FnMut(Range<usize
     for_each_part(text, run.start + rest..end, add);
 }
 
-fn scan_version_candidate(s: &str, start: usize) -> Option<(bool, usize)> {
-    let bytes = s.as_bytes();
+fn is_non_cjk_alnum(ch: char) -> bool {
+    !is_cjk(ch) && ch.is_alphanumeric()
+}
+
+fn scan_version_candidate(text: &str, start: usize, at_run_start: bool) -> Option<(bool, usize)> {
+    let bytes = text.as_bytes();
     let &first = bytes.get(start)?;
     let num_start = if first.is_ascii_digit() {
         start
@@ -327,9 +379,19 @@ fn scan_version_candidate(s: &str, start: usize) -> Option<(bool, usize)> {
     } else {
         return None;
     };
-    if s.get(..start)
-        .and_then(|p| p.chars().next_back())
-        .is_some_and(char::is_alphanumeric)
+
+    // Fast path when not truncated inside a leading digit/v prefix by `widen`.
+    let needs_left_walk = at_run_start
+        && first.is_ascii_digit()
+        && start > 0
+        && bytes
+            .get(start - 1)
+            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'v' | b'V'));
+    if !needs_left_walk
+        && text
+            .get(..start)
+            .and_then(|p| p.chars().next_back())
+            .is_some_and(is_non_cjk_alnum)
     {
         return None;
     }
@@ -346,14 +408,34 @@ fn scan_version_candidate(s: &str, start: usize) -> Option<(bool, usize)> {
             p += 1;
         }
     }
-    let right_alnum = s
+    if dot_count == 0 {
+        return Some((false, p));
+    }
+
+    if needs_left_walk {
+        let mut left_pos = start;
+        while left_pos > 0 && bytes.get(left_pos - 1).is_some_and(u8::is_ascii_digit) {
+            left_pos -= 1;
+        }
+        if left_pos > 0 && matches!(bytes.get(left_pos - 1), Some(b'v' | b'V')) {
+            left_pos -= 1;
+        }
+        if text
+            .get(..left_pos)
+            .and_then(|p| p.chars().next_back())
+            .is_some_and(is_non_cjk_alnum)
+        {
+            return None;
+        }
+    }
+
+    let right_alnum = text
         .get(p..)
         .and_then(|t| t.chars().next())
-        .is_some_and(char::is_alphanumeric);
-    Some((
-        dot_count > 0 && !right_alnum && p - start <= MAX_TOKEN_CHARS,
-        p,
-    ))
+        .is_some_and(is_non_cjk_alnum);
+    // Version recognition is independent of token length so overlong versions never shatter into
+    // numeric fragments; `term_of` filters individual outputs exceeding `MAX_TOKEN_CHARS`.
+    Some((!right_alnum, p))
 }
 
 fn for_each_part(text: &str, range: Range<usize>, add: &mut impl FnMut(Range<usize>)) {
@@ -645,8 +727,9 @@ mod tests {
     /// Everything in the whole of `text` that may be a token.
     fn all_tokens(text: &str) -> Vec<(Range<usize>, Token)> {
         let mut tokens = Vec::new();
-        for (script, run) in runs(text, 0..text.len()) {
-            for_each_token(text, script, run.clone(), |column, bytes| {
+        let whole = 0..text.len();
+        for (script, run) in runs(text, whole.clone()) {
+            for_each_token(text, script, run.clone(), &whole, |column, bytes| {
                 if let Some(term) = term_of(&text[bytes.clone()]) {
                     let token = Token {
                         column,
@@ -767,5 +850,251 @@ mod tests {
             "256 KiB 1.a took {:?}",
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn final_sigma_folds_to_sigma_context_independently() {
+        assert_eq!(tokenize("ΟΣ").ident, vec!["οσ"]);
+        assert_eq!(tokenize("ος").ident, vec!["οσ"]);
+        assert_eq!(tokenize("οσ").ident, vec!["οσ"]);
+        assert_eq!(tokenize("Σ").ident, vec!["σ"]);
+        assert_eq!(tokenize("ς").ident, vec!["σ"]);
+        assert_eq!(tokenize("ΟΣ-foo").ident, vec!["οσ-foo", "οσ", "foo"]);
+        assert_eq!(tokenize("ος-foo").ident, vec!["οσ-foo", "οσ", "foo"]);
+        // Special casing characters keep per-character lowercasing without breaking tokenization.
+        assert_eq!(tokenize("İ").ident, vec!["i\u{0307}"]);
+        assert_eq!(tokenize("ẞ").ident, vec!["ß"]);
+        assert_eq!(tokenize("ﬁ").ident, vec!["ﬁ"]);
+    }
+
+    #[test]
+    fn long_punctuation_run_does_not_fabricate_whole_word_in_part() {
+        for punct in ['.', ':'] {
+            let text = format!("cat-dog{}bird", punct.to_string().repeat(3_000));
+            let whole = super::tokenize(&text);
+            let whole_terms: HashSet<(FtsColumn, String)> =
+                whole.iter().map(|t| (t.column, t.term.clone())).collect();
+            assert!(!whole_terms.contains(&(FtsColumn::Ident, "cat-dog".into())));
+
+            let chunk_terms: HashSet<(FtsColumn, String)> = crate::chunk::chunk_text(&text)
+                .into_iter()
+                .flat_map(|chunk| tokenize_part(&text, chunk.bytes))
+                .map(|t| (t.column, t.term))
+                .collect();
+            assert_eq!(chunk_terms, whole_terms, "punct={punct:?}");
+
+            // Without a following identifier, trimming the trailing punctuation IS valid in whole text.
+            let trailing = format!("cat-dog{}", punct.to_string().repeat(3_000));
+            let whole_trailing: HashSet<(FtsColumn, String)> = super::tokenize(&trailing)
+                .into_iter()
+                .map(|t| (t.column, t.term))
+                .collect();
+            assert!(whole_trailing.contains(&(FtsColumn::Ident, "cat-dog".into())));
+            let chunk_trailing: HashSet<(FtsColumn, String)> = crate::chunk::chunk_text(&trailing)
+                .into_iter()
+                .flat_map(|chunk| tokenize_part(&trailing, chunk.bytes))
+                .map(|t| (t.column, t.term))
+                .collect();
+            assert_eq!(chunk_trailing, whole_trailing, "trailing punct={punct:?}");
+        }
+
+        // Long digit and version runs cut by chunk windows must match whole-text tokenization.
+        for text in [
+            format!("a{}.2", "1".repeat(2_000)),
+            format!("a{}.2.3", "1".repeat(2_000)),
+            format!("v{}1a", "1.".repeat(1_500)),
+            format!("v{}1", "1.".repeat(1_500)),
+        ] {
+            let whole_terms: HashSet<(FtsColumn, String)> = super::tokenize(&text)
+                .into_iter()
+                .map(|t| (t.column, t.term))
+                .collect();
+            let chunk_terms: HashSet<(FtsColumn, String)> = crate::chunk::chunk_text(&text)
+                .into_iter()
+                .flat_map(|chunk| tokenize_part(&text, chunk.bytes))
+                .map(|t| (t.column, t.term))
+                .collect();
+            assert_eq!(chunk_terms, whole_terms);
+        }
+    }
+
+    #[test]
+    fn part_tokens_match_whole_text_with_long_runs_and_versions() {
+        let mut rng = xorshift(0x5117_BEEF_CAFE);
+        let repeat_units = [".", ":", "-", "1", "a", "B", "死"];
+        let small_pieces = [
+            "cat-dog", "v1.2.3", "3.51.3", "a", "B", "v", "1", ".", ":", "-", "/", " ", "死锁",
+            "\n",
+        ];
+
+        for _ in 0..120 {
+            let mut text = String::new();
+            for _ in 0..=rng(6) {
+                match rng(5) {
+                    0 => {
+                        let unit = repeat_units[rng(repeat_units.len())];
+                        let len = 1 + rng(3_000);
+                        text.push_str(&unit.repeat(len));
+                    }
+                    1 => {
+                        let segments = 1 + rng(300);
+                        if rng(2) == 0 {
+                            text.push('v');
+                        }
+                        text.push_str(&"1.".repeat(segments));
+                        text.push(if rng(3) == 0 { 'a' } else { '2' });
+                    }
+                    2 => {
+                        let digits = 1 + rng(2_500);
+                        if rng(2) == 0 {
+                            text.push('v');
+                        }
+                        text.push_str(&"9".repeat(digits));
+                        text.push_str(".5");
+                    }
+                    3 => {
+                        let sep = if rng(2) == 0 { "." } else { ":" };
+                        text.push_str(small_pieces[rng(3)]);
+                        text.push_str(&sep.repeat(1 + rng(3_000)));
+                        text.push_str(small_pieces[rng(3)]);
+                    }
+                    _ => {
+                        for _ in 0..=rng(8) {
+                            text.push_str(small_pieces[rng(small_pieces.len())]);
+                        }
+                    }
+                }
+            }
+
+            let all = all_tokens(&text);
+            let places: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            let mut parts: Vec<Range<usize>> = crate::chunk::chunk_text(&text)
+                .into_iter()
+                .map(|c| c.bytes)
+                .collect();
+            for _ in 0..6 {
+                let start = places.get(rng(places.len())).copied().unwrap_or(0);
+                let end = places.get(rng(places.len())).copied().unwrap_or(0);
+                parts.push(start.min(end)..start.max(end));
+            }
+            for part in parts {
+                let expected: HashSet<(FtsColumn, String)> = all
+                    .iter()
+                    .filter(|(_, token)| {
+                        token.bytes.start >= part.start && token.bytes.end <= part.end
+                    })
+                    .map(|(_, token)| (token.column, token.term.clone()))
+                    .collect();
+                let actual: HashSet<(FtsColumn, String)> = tokenize_part(&text, part.clone())
+                    .into_iter()
+                    .map(|token| (token.column, token.term))
+                    .collect();
+                assert_eq!(actual, expected, "part={part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_mib_of_dots_chunks_and_tokenizes_linearly() {
+        use std::time::{Duration, Instant};
+        let _perf_guard = crate::PERF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ceiling = Duration::from_secs(5);
+
+        let dots = ".".repeat(1_048_576);
+        let t0 = Instant::now();
+        let chunks = crate::chunk::chunk_text(&dots);
+        let count: usize = chunks
+            .iter()
+            .map(|chunk| tokenize_part(&dots, chunk.bytes.clone()).len())
+            .sum();
+        assert_eq!(count, 0);
+        assert!(
+            t0.elapsed() < ceiling,
+            "1 MiB dots chunk+tokenize took {:?}",
+            t0.elapsed()
+        );
+
+        let prefixed = format!("a{}", ".".repeat(1_048_576));
+        let t1 = Instant::now();
+        let chunks = crate::chunk::chunk_text(&prefixed);
+        let terms: HashSet<String> = chunks
+            .iter()
+            .flat_map(|chunk| tokenize_part(&prefixed, chunk.bytes.clone()))
+            .map(|t| t.term)
+            .collect();
+        assert_eq!(terms, HashSet::from(["a".to_string()]));
+        assert!(
+            t1.elapsed() < ceiling,
+            "1 MiB a+dots chunk+tokenize took {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[test]
+    fn overlong_versions_do_not_shatter_and_respect_512_char_boundary() {
+        let chunk_terms = |text: &str| -> HashSet<String> {
+            crate::chunk::chunk_text(text)
+                .into_iter()
+                .flat_map(|chunk| tokenize_part(text, chunk.bytes))
+                .map(|t| t.term)
+                .collect()
+        };
+        let whole_terms = |text: &str| -> HashSet<String> {
+            super::tokenize(text).into_iter().map(|t| t.term).collect()
+        };
+
+        // 514-char dotted version: dropped as a whole without shattering into "v1" or "1".
+        let dotted_514 = format!("v{}1", "1.".repeat(256));
+        assert_eq!(dotted_514.len(), 514);
+        assert!(whole_terms(&dotted_514).is_empty());
+        assert_eq!(chunk_terms(&dotted_514), whole_terms(&dotted_514));
+
+        // 513-char v-prefixed version whose bare numeric form is 512 chars: keeps bare form only.
+        let bare_512 = format!("{}.5", "1".repeat(510));
+        let v_513 = format!("v{bare_512}");
+        assert_eq!(bare_512.len(), 512);
+        assert_eq!(v_513.len(), 513);
+        assert_eq!(whole_terms(&v_513), HashSet::from([bare_512.clone()]));
+        assert_eq!(chunk_terms(&v_513), whole_terms(&v_513));
+
+        // Boundaries at 511, 512, 513, and 1025 chars (both bare and v-prefixed, plus surrounding text).
+        for total_len in [511usize, 512, 513, 1025] {
+            let bare = format!("{}.5", "1".repeat(total_len - 2));
+            assert_eq!(bare.len(), total_len);
+            let expected_bare: HashSet<String> = if total_len <= MAX_TOKEN_CHARS {
+                HashSet::from([bare.clone()])
+            } else {
+                HashSet::new()
+            };
+            assert_eq!(whole_terms(&bare), expected_bare, "bare len={total_len}");
+            assert_eq!(
+                chunk_terms(&bare),
+                expected_bare,
+                "bare chunk len={total_len}"
+            );
+
+            let v_bare = format!("{}.5", "1".repeat(total_len - 3));
+            let v_ver = format!("v{v_bare}");
+            assert_eq!(v_ver.len(), total_len);
+            let mut expected_v = HashSet::new();
+            if v_ver.len() <= MAX_TOKEN_CHARS {
+                expected_v.insert(v_ver.clone());
+            }
+            if v_bare.len() <= MAX_TOKEN_CHARS {
+                expected_v.insert(v_bare.clone());
+            }
+            assert_eq!(whole_terms(&v_ver), expected_v, "v len={total_len}");
+            assert_eq!(chunk_terms(&v_ver), expected_v, "v chunk len={total_len}");
+
+            // Embedded across a chunk boundary to confirm chunking matches whole-text tokenization.
+            let padded = format!("{}prefix-{v_ver}-suffix", "w ".repeat(550));
+            assert_eq!(
+                chunk_terms(&padded),
+                whole_terms(&padded),
+                "padded v len={total_len}"
+            );
+        }
     }
 }

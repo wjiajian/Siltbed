@@ -93,8 +93,8 @@ impl Frequencies {
     }
 
     /// Where a text first has the rarest of the terms that it shares with a query. Of two terms
-    /// equally rare, the longer one says more.
-    fn best_place(&self, tokens: &[Token], query: &FtsQuery) -> Option<Range<usize>> {
+    /// equally rare, the longer one (measured in characters of the matched source span) says more.
+    fn best_place(&self, source: &str, tokens: &[Token], query: &FtsQuery) -> Option<Range<usize>> {
         let shared = tokens.iter().filter_map(|token| {
             let is_same =
                 |term: &&QueryTerm| term.column == token.column && term.term == token.term;
@@ -103,8 +103,14 @@ impl Frequencies {
         });
         let best = shared.min_by_key(|(term, bytes)| {
             let QueryTerm { column, term: text } = *term;
-            let length = Reverse(text.len());
-            (self.of(term), length, text, column.as_str(), bytes.start)
+            let char_len = source.get(bytes.clone()).unwrap_or("").chars().count();
+            (
+                self.of(term),
+                Reverse(char_len),
+                text,
+                column.as_str(),
+                bytes.start,
+            )
         });
         best.map(|(_, bytes)| bytes)
     }
@@ -167,7 +173,7 @@ pub(super) fn best_matches(
         let query = &ranking.queries[m.query];
         let pick = |text: &str, part| {
             let tokens = tokenize_part(text, part);
-            ranking.frequencies.best_place(&tokens, query)
+            ranking.frequencies.best_place(text, &tokens, query)
         };
         Ok(RecallHit {
             item: search.read_again(&m.summary, &m.focus, &pick)?,

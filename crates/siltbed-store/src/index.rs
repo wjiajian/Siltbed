@@ -16,7 +16,8 @@ use rusqlite::{
 use siltbed_core::paths::SiltbedPaths;
 
 use crate::backup::{
-    create_private_empty_file, same_file_identity, set_file_mode_0600, validate_existing_dir,
+    create_private_empty_file, op_fsync_dir, same_file_identity, set_file_mode_0600,
+    validate_existing_dir,
 };
 use crate::index_render::{IndexEntity, RenderedDoc, render_entity};
 use crate::truth::{
@@ -66,7 +67,7 @@ CREATE VIRTUAL TABLE docs_fts USING fts5(
     bi,
     uni,
     ident,
-    tokenize = "unicode61 remove_diacritics 0 tokenchars '_-./:@#+$'"
+    tokenize = "ascii tokenchars '_-./:@#+$'"
 );
 INSERT INTO docs_fts(docs_fts, rank) VALUES('secure-delete', 1);
 "#;
@@ -303,7 +304,11 @@ impl IndexStore {
         let is_intact = match &self.conn {
             Some(conn) => {
                 forget_clean_pages(conn)?;
-                check_conn_integrity(conn)?
+                match check_index_conn(conn, true) {
+                    Ok(()) => true,
+                    Err(OpenError::Unusable(_)) => false,
+                    Err(OpenError::Failed(err)) => return Err(err),
+                }
             }
             None => false,
         };
@@ -837,6 +842,10 @@ fn remove_index_files_checked(paths: &SiltbedPaths) -> Result<(), StoreError> {
             }
         }
     }
+    if validate_existing_dir(paths.root(), "root_dir")? {
+        // Ensure prior or current deletions of stale index/WAL files are durable before recreating.
+        op_fsync_dir(paths.root())?;
+    }
     Ok(())
 }
 
@@ -854,6 +863,7 @@ fn create_fresh_file_index(
         ensure_wal_mode(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         initialize_fresh_index(&mut conn, store_id, store_epoch)?;
+        op_fsync_dir(paths.root())?;
         Ok(conn)
     })();
 
@@ -906,21 +916,46 @@ fn unusable(reason: IndexMismatchReason) -> impl Fn(rusqlite::Error) -> OpenErro
     }
 }
 
-/// Check `integrity_check(1)` and bidirectional `docs` <-> `docs_fts` parity on an open index.
-/// Propagates transient busy/locked errors; returns `Ok(false)` on any corruption or mismatch.
-fn check_conn_integrity(conn: &Connection) -> Result<bool, StoreError> {
-    match conn.query_row("PRAGMA integrity_check(1)", [], |row| {
-        row.get::<_, String>(0)
-    }) {
-        Ok(status) if status.eq_ignore_ascii_case("ok") => {}
-        Err(err) if is_busy_or_locked(&err) => return Err(StoreError::Sqlite(err)),
-        Ok(_) | Err(_) => return Ok(false),
+/// Verify required tables, FTS `secure-delete = 1`, and (when `check_full` is true)
+/// `PRAGMA integrity_check(1)` and bidirectional `docs` <-> `docs_fts` parity (§3.7, §3.11).
+/// Shared by writer/reader open and `finish_purge` so both enforce the exact same invariants.
+fn check_index_conn(conn: &Connection, check_full: bool) -> Result<(), OpenError> {
+    if check_full {
+        // Checks secondary indexes (which hard deletes rely on to find docs) as well as FTS tables.
+        let status: String = conn
+            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+            .map_err(unusable(IndexMismatchReason::IntegrityCheckFailed))?;
+        if !status.eq_ignore_ascii_case("ok") {
+            return Err(OpenError::Unusable(
+                IndexMismatchReason::IntegrityCheckFailed,
+            ));
+        }
     }
-    match docs_fts_differs(conn) {
-        Ok(false) => Ok(true),
-        Err(err) if is_busy_or_locked(&err) => Err(StoreError::Sqlite(err)),
-        Ok(true) | Err(_) => Ok(false),
+
+    let schema_missing = unusable(IndexMismatchReason::SchemaMissing);
+    // Fails if any required table is missing or the file is not a valid SQLite database.
+    conn.prepare("SELECT 1 FROM index_meta, docs, docs_fts")
+        .map_err(&schema_missing)?;
+    let deletes_securely: Option<i64> = conn
+        .query_row(
+            "SELECT v FROM docs_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(&schema_missing)?;
+    if deletes_securely != Some(1) {
+        return Err(OpenError::Unusable(IndexMismatchReason::SchemaMissing));
     }
+
+    if check_full {
+        // Nothing would ever delete words without a row in `docs`, because it says whose they are.
+        if docs_fts_differs(conn).map_err(&schema_missing)? {
+            return Err(OpenError::Unusable(IndexMismatchReason::DocsMismatch));
+        }
+    }
+
+    Ok(())
 }
 
 fn docs_fts_differs(conn: &Connection) -> rusqlite::Result<bool> {
@@ -949,42 +984,7 @@ fn open_existing(
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
     let conn = open_connection(path, access).map_err(unusable(IndexMismatchReason::OpenFailed))?;
-
-    if !read_only {
-        // Checks secondary indexes (which hard deletes rely on to find docs) as well as FTS tables.
-        let status: String = conn
-            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-            .map_err(unusable(IndexMismatchReason::IntegrityCheckFailed))?;
-        if !status.eq_ignore_ascii_case("ok") {
-            return Err(OpenError::Unusable(
-                IndexMismatchReason::IntegrityCheckFailed,
-            ));
-        }
-    }
-
-    let schema_missing = unusable(IndexMismatchReason::SchemaMissing);
-    // Fails if any required table is missing or the file is not a valid SQLite database.
-    conn.prepare("SELECT 1 FROM index_meta, docs, docs_fts")
-        .map_err(&schema_missing)?;
-    let deletes_securely: Option<i64> = conn
-        .query_row(
-            "SELECT v FROM docs_fts_config WHERE k = 'secure-delete'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(&schema_missing)?;
-    if deletes_securely != Some(1) {
-        return Err(OpenError::Unusable(IndexMismatchReason::SchemaMissing));
-    }
-
-    if !read_only {
-        // Nothing would ever delete words without a row in `docs`, because it says whose they are.
-        if docs_fts_differs(&conn).map_err(&schema_missing)? {
-            return Err(OpenError::Unusable(IndexMismatchReason::DocsMismatch));
-        }
-    }
-
+    check_index_conn(&conn, !read_only)?;
     check_meta(&conn, identity)?;
     Ok(conn)
 }

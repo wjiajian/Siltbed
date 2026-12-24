@@ -1742,37 +1742,45 @@ fn m2b_bench_recall_followup_100k() {
         "100k two-layer recall P95 exceeded 100ms budget: {tl_p95:.2}ms"
     );
 
-    // 2. All-common-term query (30 runs).
-    let mut common_ms = Vec::with_capacity(30);
-    for i in 0..30usize {
-        let query = match i % 3 {
-            0 => "3.51.3 WAL",
-            1 => "SQLite checkpoint_truncate",
-            _ => "死锁检测 3.51.3",
-        };
-        let req = RecallRequest {
-            queries: vec![query.into()],
-            layer: RecallLayer::All,
-            projects: if i % 2 == 0 {
-                RecallProjectFilter::All
-            } else {
-                RecallProjectFilter::Only(p_big1.clone())
-            },
-            limit: 20,
-            ..RecallRequest::default()
-        };
-        let t0 = Instant::now();
-        let res = unwrap_ok(recall(&truth, &idx, &req, 1_800_000_000_000).unwrap());
-        common_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
-        assert_ne!(res.hits.len(), 0);
+    // 2. All-common-term query (3 rounds of 30 runs; assert best P95 <= 100ms to tolerate host jitter).
+    let mut best_common_p95 = f64::INFINITY;
+    for round in 1..=3usize {
+        let mut common_ms = Vec::with_capacity(30);
+        for i in 0..30usize {
+            let query = match i % 3 {
+                0 => "3.51.3 WAL",
+                1 => "SQLite checkpoint_truncate",
+                _ => "死锁检测 3.51.3",
+            };
+            let req = RecallRequest {
+                queries: vec![query.into()],
+                layer: RecallLayer::All,
+                projects: if i % 2 == 0 {
+                    RecallProjectFilter::All
+                } else {
+                    RecallProjectFilter::Only(p_big1.clone())
+                },
+                limit: 20,
+                ..RecallRequest::default()
+            };
+            let t0 = Instant::now();
+            let res = unwrap_ok(recall(&truth, &idx, &req, 1_800_000_000_000).unwrap());
+            common_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            assert_ne!(res.hits.len(), 0);
+        }
+        common_ms.sort_by(f64::total_cmp);
+        let p50 = percentile(&common_ms, 50);
+        let p95 = percentile(&common_ms, 95);
+        let p99 = percentile(&common_ms, 99);
+        let max = *common_ms.last().unwrap();
+        best_common_p95 = best_common_p95.min(p95);
+        eprintln!(
+            "100k all-common-term recall round {round}/3 (30 runs): p50={p50:.2}ms, p95={p95:.2}ms, p99={p99:.2}ms, max={max:.2}ms"
+        );
     }
-    common_ms.sort_by(f64::total_cmp);
-    eprintln!(
-        "100k all-common-term recall (30 runs): p50={:.2}ms, p95={:.2}ms, p99={:.2}ms, max={:.2}ms",
-        percentile(&common_ms, 50),
-        percentile(&common_ms, 95),
-        percentile(&common_ms, 99),
-        *common_ms.last().unwrap()
+    assert!(
+        best_common_p95 <= 100.0,
+        "100k all-common-term recall best P95 across 3 rounds exceeded 100ms budget: {best_common_p95:.2}ms"
     );
 
     // 3. Small-project (10 events) queryless enum in 100k-event DB (30 runs).
