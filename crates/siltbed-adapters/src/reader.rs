@@ -17,7 +17,7 @@ use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, TranscriptRole};
 
 use crate::text::{
     MAX_ACTION_TARGET_CHARS, MAX_EVENT_TEXT_BYTES, clamp_spans, shape_of_json, strip_memory_blocks,
-    strip_memory_blocks_across, truncate_bytes,
+    strip_memory_blocks_across, strip_memory_blocks_in_place, truncate_bytes,
 };
 use crate::{
     AdapterError, DiscoveredSource, MAX_BATCH_BYTES, MAX_BATCH_EVENTS, ParseBatch, ParseLimits,
@@ -584,6 +584,12 @@ impl Sink {
         self.line_had_problem = false;
     }
 
+    fn has_unknown_type(&self) -> bool {
+        self.line_ops
+            .iter()
+            .any(|op| matches!(op, LineOp::UnknownType(_)))
+    }
+
     fn finish_line(&mut self, line: Option<&Line<'_>>, next: Position) {
         let mut ops = std::mem::take(&mut self.line_ops);
         let text_count = ops
@@ -593,7 +599,7 @@ impl Sink {
         if text_count == 1 {
             for op in &mut ops {
                 if let LineOp::Text(item) = op {
-                    item.text = strip_memory_blocks(&item.text);
+                    strip_memory_blocks_in_place(&mut item.text);
                 }
             }
         } else if text_count > 1 {
@@ -793,8 +799,11 @@ impl LineSource {
     }
 
     fn fetch(&mut self) -> Result<Fetched, AdapterError> {
+        self.fetch_into(Vec::new())
+    }
+
+    fn fetch_into(&mut self, mut bytes: Vec<u8>) -> Result<Fetched, AdapterError> {
         let offset = self.offset;
-        let mut bytes = Vec::new();
         let read = self.next_line(&mut bytes)?;
         Ok(Fetched {
             offset,
@@ -807,12 +816,35 @@ impl LineSource {
     fn next_line(&mut self, buf: &mut Vec<u8>) -> Result<LineRead, AdapterError> {
         let mut hasher = Sha256Stream::default();
         buf.clear();
-        let limit = self.bounds.line as u64 + 1;
-        let read = (&mut self.input).take(limit).read_until(b'\n', buf);
-        let len = match read {
-            Ok(len) => len as u64,
-            Err(err) => return self.broken(err),
-        };
+        let limit = self.bounds.line.saturating_add(1);
+        let mut len = 0usize;
+        while len < limit {
+            let chunk = match self.input.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return self.broken(err),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let max_take = (limit - len).min(chunk.len());
+            let slice = &chunk[..max_take];
+            let newline = slice.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(max_take, |at| at + 1);
+            let needed = buf.len() + take;
+            if needed > buf.capacity() {
+                let target = needed.next_power_of_two().min(limit);
+                buf.reserve_exact(target - buf.len());
+            }
+            buf.extend_from_slice(&slice[..take]);
+            self.input.consume(take);
+            len += take;
+            if newline.is_some() {
+                break;
+            }
+        }
+        let len = len as u64;
+        let limit = limit as u64;
         if self.compressed && self.offset.saturating_add(len) > self.bounds.decompressed {
             return Ok(self.end_read(len));
         }
@@ -894,6 +926,8 @@ pub(crate) struct JsonlReader<P> {
     restarted: bool,
     /// Lines read ahead of time.
     ahead: VecDeque<Fetched>,
+    /// Reusable line buffer to avoid repeated multi-MiB realloc churn across lines.
+    spare_buf: Vec<u8>,
     /// The first line not handed to the parser yet.
     read_to: Position,
 }
@@ -959,6 +993,7 @@ impl<P: LineParser> JsonlReader<P> {
             at: Position::default(),
             restarted: false,
             ahead: VecDeque::new(),
+            spare_buf: Vec::new(),
             read_to: Position::default(),
             parser,
         };
@@ -1000,6 +1035,8 @@ impl<P: LineParser> JsonlReader<P> {
             offset = head.offset;
             read = head.next_line(&mut line)?;
         }
+        line.clear();
+        reader.spare_buf = line;
 
         let resumed =
             LineSource::resume(file.try_clone()?, compressed, bounds, state, &first_mark)?;
@@ -1019,6 +1056,13 @@ impl<P: LineParser> JsonlReader<P> {
 }
 
 impl<P: LineParser> JsonlReader<P> {
+    fn recycle_buf(&mut self, mut bytes: Vec<u8>) {
+        bytes.clear();
+        if bytes.capacity() > self.spare_buf.capacity() {
+            self.spare_buf = bytes;
+        }
+    }
+
     fn fetch(&mut self) -> Result<Fetched, AdapterError> {
         if let Some(line) = self.ahead.pop_front() {
             return Ok(line);
@@ -1030,7 +1074,8 @@ impl<P: LineParser> JsonlReader<P> {
                 bytes: Vec::new(),
             });
         };
-        let line = source.fetch()?;
+        let buf = std::mem::take(&mut self.spare_buf);
+        let line = source.fetch_into(buf)?;
         if matches!(line.read, LineRead::End { .. }) {
             self.source = None;
         }
@@ -1106,6 +1151,8 @@ impl<P: LineParser> JsonlReader<P> {
                 let step = self.finish_eof(line.offset, problem, line.bytes.len(), batch_start);
                 if step.is_none() {
                     self.ahead.push_front(line);
+                } else {
+                    self.recycle_buf(line.bytes);
                 }
                 return Ok(step.unwrap_or(Step::BudgetStop));
             }
@@ -1147,12 +1194,23 @@ impl<P: LineParser> JsonlReader<P> {
         };
         let outcome = match &complete {
             None => Err(BadLine("line_too_long")),
-            Some(line) if line.bytes.trim_ascii().is_empty() => Ok(None),
-            Some(line) => self.parser.line(line, &mut self.sink).map(|()| Some(line)),
+            Some(line) if line.bytes.trim_ascii().is_empty() => Ok(false),
+            Some(line) => self
+                .parser
+                .line(line, &mut self.sink)
+                .map(|()| self.sink.has_unknown_type()),
         };
         match outcome {
-            Ok(line) => self.sink.finish_line(line, next),
+            Ok(true) => {
+                self.sink.finish_line(complete.as_ref(), next);
+                self.recycle_buf(line.bytes);
+            }
+            Ok(false) => {
+                self.recycle_buf(line.bytes);
+                self.sink.finish_line(None, next);
+            }
             Err(BadLine(reason)) => {
+                self.recycle_buf(line.bytes);
                 self.sink.line_ops.clear();
                 let byte_len = usize::try_from(mark.len - 1).unwrap_or(usize::MAX);
                 self.sink.unreadable(start.offset, reason, byte_len);

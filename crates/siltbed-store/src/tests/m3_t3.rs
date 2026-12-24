@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
 use serde_json::json;
-use siltbed_core::t3::{T3Message, T3Session};
+use siltbed_core::t3::{T3Message, T3Session, T3Sessions};
 use siltbed_core::time::format_utc_ms;
 use tempfile::TempDir;
 
@@ -205,28 +205,109 @@ fn seed_single_session_db(path: &Path, wal: bool, driver: &str, native_id: &str)
 }
 
 /// Every call has to be fast, the first one as well.
-fn assert_quick(label: &str, mut call: impl FnMut()) {
+fn run_quick<T>(label: &str, mut call: impl FnMut() -> T) -> T {
+    let mut last = None;
     for attempt in 1..=3 {
         let start = Instant::now();
-        call();
+        let value = call();
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_millis(200),
             "{label}: call {attempt} took {elapsed:?}"
         );
+        last = Some(value);
+    }
+    last.unwrap()
+}
+
+/// Wrapper around [`T3Reader`] whose every method runs through [`run_quick`], so degraded-path
+/// tests cannot forget to check latency on `open`, `sessions`, `messages`, or `message_count`.
+struct TimedT3Reader(T3Reader);
+
+impl TimedT3Reader {
+    fn open(label: &str, path: &Path) -> Result<Self, T3Unavailable> {
+        run_quick(&format!("{label}: open"), || T3Reader::open(path).map(Self))
+    }
+
+    fn sessions(&self, label: &str) -> Result<T3Sessions, T3Unavailable> {
+        Self::check_consistent(&format!("{label}: sessions"), || self.0.sessions())
+    }
+
+    fn sessions_with_limit(&self, label: &str, limit: usize) -> Result<T3Sessions, T3Unavailable> {
+        Self::check_consistent(&format!("{label}: sessions({limit})"), || {
+            self.0.sessions_with_limit(limit)
+        })
+    }
+
+    fn messages(
+        &self,
+        label: &str,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+    ) -> Result<Vec<T3Message>, T3Unavailable> {
+        Self::check_consistent(&format!("{label}: messages"), || {
+            self.0.messages(sessions, own)
+        })
+    }
+
+    fn messages_with_limit(
+        &self,
+        label: &str,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+        limit: usize,
+    ) -> Result<Vec<T3Message>, T3Unavailable> {
+        Self::check_consistent(&format!("{label}: messages({limit})"), || {
+            self.0.messages_with_limit(sessions, own, limit)
+        })
+    }
+
+    fn message_count(
+        &self,
+        label: &str,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+    ) -> Result<u64, T3Unavailable> {
+        Self::check_consistent(&format!("{label}: message_count"), || {
+            self.0.message_count(sessions, own)
+        })
+    }
+
+    fn check_consistent<T: PartialEq + std::fmt::Debug>(
+        label: &str,
+        mut call: impl FnMut() -> T,
+    ) -> T {
+        let mut first: Option<T> = None;
+        for attempt in 1..=3 {
+            let start = Instant::now();
+            let value = call();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "{label}: call {attempt} took {elapsed:?}"
+            );
+            if let Some(prev) = &first {
+                assert_eq!(&value, prev, "{label}: call {attempt} diverged");
+            } else {
+                first = Some(value);
+            }
+        }
+        first.unwrap()
     }
 }
 
-fn session_with(thread_ids: &[&str], unplaced_thread_ids: &[&str]) -> T3Session {
+fn sessions_with(thread_ids: &[&str], unplaced_thread_ids: &[&str]) -> T3Sessions {
     let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect();
-    T3Session {
-        provider: "codex".into(),
-        native_session_id: "sess-1".into(),
-        thread_ids: owned(thread_ids),
+    T3Sessions {
+        sessions: vec![T3Session {
+            provider: "codex".into(),
+            native_session_id: "sess-1".into(),
+            thread_ids: owned(thread_ids),
+            title: None,
+            workspace_root: None,
+            parent_native_session_id: None,
+        }],
         unplaced_thread_ids: owned(unplaced_thread_ids),
-        title: None,
-        workspace_root: None,
-        parent_native_session_id: None,
     }
 }
 
@@ -235,24 +316,29 @@ fn open_handles_missing_invalid_and_special_paths() {
     let tmp = TempDir::new().unwrap();
 
     let absent = tmp.path().join("absent.sqlite");
-    assert_quick("missing db", || {
-        assert_eq!(
-            T3Reader::open(&absent).err(),
-            Some(T3Unavailable::NotInstalled)
-        );
-    });
     assert_eq!(
-        T3Reader::open(&tmp.path().join("no_such_dir/statev2.sqlite")).err(),
+        TimedT3Reader::open("missing db", &absent).err(),
         Some(T3Unavailable::NotInstalled)
     );
     assert_eq!(
-        T3Reader::open(tmp.path()).err(),
+        TimedT3Reader::open(
+            "missing dir",
+            &tmp.path().join("no_such_dir/statev2.sqlite")
+        )
+        .err(),
+        Some(T3Unavailable::NotInstalled)
+    );
+    assert_eq!(
+        TimedT3Reader::open("directory path", tmp.path()).err(),
         Some(T3Unavailable::Failed)
     );
 
     let junk = tmp.path().join("junk.sqlite");
     fs::write(&junk, b"definitely not a sqlite database").unwrap();
-    assert_eq!(T3Reader::open(&junk).err(), Some(T3Unavailable::Failed));
+    assert_eq!(
+        TimedT3Reader::open("junk file", &junk).err(),
+        Some(T3Unavailable::Failed)
+    );
 
     let tricky_dir = tmp.path().join("dir with spaces ? # %20");
     fs::create_dir_all(&tricky_dir).unwrap();
@@ -271,7 +357,7 @@ fn open_handles_missing_invalid_and_special_paths() {
     assert_eq!(busy_timeout, 50);
     assert_eq!(query_only, 1);
 
-    assert_eq!(reader.sessions().unwrap().len(), 1);
+    assert_eq!(reader.sessions().unwrap().sessions.len(), 1);
     assert!(
         reader
             .connection()
@@ -306,13 +392,11 @@ fn open_detects_missing_tables() {
         conn.execute(&format!("DROP TABLE {drop_table}"), [])
             .unwrap();
         drop(conn);
-        assert_quick(drop_table, || {
-            assert_eq!(
-                T3Reader::open(&p).err(),
-                Some(T3Unavailable::SchemaMismatch),
-                "missing table {drop_table}"
-            );
-        });
+        assert_eq!(
+            TimedT3Reader::open(drop_table, &p).err(),
+            Some(T3Unavailable::SchemaMismatch),
+            "missing table {drop_table}"
+        );
     }
 }
 
@@ -394,14 +478,12 @@ fn open_detects_every_missing_queried_column() {
             )
             .unwrap();
             drop(conn);
-            assert_quick(omitted, || {
-                assert_eq!(
-                    T3Reader::open(&p).err(),
-                    Some(T3Unavailable::SchemaMismatch),
-                    "missing {}.{omitted}",
-                    spec.table
-                );
-            });
+            assert_eq!(
+                TimedT3Reader::open(omitted, &p).err(),
+                Some(T3Unavailable::SchemaMismatch),
+                "missing {}.{omitted}",
+                spec.table
+            );
         }
     }
 }
@@ -436,7 +518,7 @@ fn a_broken_message_is_read_the_same_by_every_connection() {
     for (i, (value, payload)) in broken.enumerate() {
         let path = tmp.path().join(format!("broken_{i}.sqlite"));
         let conn = seed_single_session_db(&path, true, "codex", "sess-1");
-        let before = T3Reader::open(&path).unwrap();
+        let before = TimedT3Reader::open(value, &path).unwrap();
         conn.execute(
             &format!(
                 "INSERT INTO orchestration_v2_projection_messages
@@ -446,20 +528,24 @@ fn a_broken_message_is_read_the_same_by_every_connection() {
             [payload],
         )
         .unwrap();
-        let after = T3Reader::open(&path).unwrap();
+        let after = TimedT3Reader::open(value, &path).unwrap();
+        let mut results = Vec::new();
         for reader in [before, after] {
-            let session = &reader.sessions().unwrap()[0];
-            assert_quick(value, || {
-                let messages = reader.messages(session).unwrap();
-                assert_eq!(messages.len(), 2, "{value} {payload}");
-                assert_eq!(messages[0].text.as_deref(), Some("hello"));
-                assert_eq!(
-                    messages[1],
-                    T3Message::unreadable("m2".into(), Some(1_797_987_723_457)),
-                    "{value} {payload}"
-                );
-            });
+            let sessions = reader.sessions(value).unwrap();
+            let session = &sessions.sessions[0];
+            let messages = reader.messages(value, &sessions, &[session]).unwrap();
+            let count = reader.message_count(value, &sessions, &[session]).unwrap();
+            assert_eq!(count, 2, "{value} {payload}");
+            assert_eq!(messages.len(), 2, "{value} {payload}");
+            assert_eq!(messages[0].text.as_deref(), Some("hello"));
+            assert_eq!(
+                messages[1],
+                T3Message::unreadable("m2".into(), Some(1_797_987_723_457)),
+                "{value} {payload}"
+            );
+            results.push((sessions, messages, count));
         }
+        assert_eq!(results[0], results[1], "{value} {payload}");
     }
 }
 
@@ -468,7 +554,10 @@ fn an_empty_database_has_no_sessions() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("empty_valid.sqlite");
     drop(create_t3_db(&path, false));
-    assert_eq!(T3Reader::open(&path).unwrap().sessions(), Ok(Vec::new()));
+    assert_eq!(
+        T3Reader::open(&path).unwrap().sessions(),
+        Ok(T3Sessions::default())
+    );
 }
 
 #[test]
@@ -493,10 +582,17 @@ fn reading_does_not_modify_db_bytes_or_mtime() {
         {
             let reader = T3Reader::open(&path).unwrap();
             let sessions = reader.sessions().unwrap();
-            assert_eq!(sessions.len(), 1);
-            let msgs = reader.messages(&sessions[0]).unwrap();
+            assert_eq!(sessions.sessions.len(), 1);
+            let msgs = reader
+                .messages(&sessions, &[&sessions.sessions[0]])
+                .unwrap();
             assert_eq!(msgs.len(), 1);
-            assert_eq!(reader.message_count(&sessions[0]).unwrap(), 1);
+            assert_eq!(
+                reader
+                    .message_count(&sessions, &[&sessions.sessions[0]])
+                    .unwrap(),
+                1
+            );
         }
 
         assert_eq!(bytes_before, fs::read(&path).unwrap(), "wal={wal}: bytes");
@@ -514,36 +610,35 @@ fn exclusive_lock_returns_busy_within_200ms() {
     let path = tmp.path().join("locked.sqlite");
     let writer = seed_single_session_db(&path, false, "codex", "sess-lock");
 
-    let reader = T3Reader::open(&path).unwrap();
-    let sessions = reader.sessions().unwrap();
-    assert_eq!(sessions.len(), 1);
+    let reader = TimedT3Reader::open("locked setup", &path).unwrap();
+    let sessions = reader.sessions("locked setup").unwrap();
+    assert_eq!(sessions.sessions.len(), 1);
 
     writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
 
-    assert_quick("open under exclusive lock", || {
-        assert_eq!(T3Reader::open(&path).err(), Some(T3Unavailable::Busy));
-    });
-
-    assert_quick("sessions under exclusive lock", || {
-        assert_eq!(reader.sessions().err(), Some(T3Unavailable::Busy));
-    });
-
-    assert_quick("messages under exclusive lock", || {
-        assert_eq!(
-            reader.messages(&sessions[0]).err(),
-            Some(T3Unavailable::Busy)
-        );
-    });
-
-    assert_quick("message_count under exclusive lock", || {
-        assert_eq!(
-            reader.message_count(&sessions[0]).err(),
-            Some(T3Unavailable::Busy)
-        );
-    });
+    assert_eq!(
+        TimedT3Reader::open("exclusive lock", &path).err(),
+        Some(T3Unavailable::Busy)
+    );
+    assert_eq!(
+        reader.sessions("exclusive lock").err(),
+        Some(T3Unavailable::Busy)
+    );
+    assert_eq!(
+        reader
+            .messages("exclusive lock", &sessions, &[&sessions.sessions[0]])
+            .err(),
+        Some(T3Unavailable::Busy)
+    );
+    assert_eq!(
+        reader
+            .message_count("exclusive lock", &sessions, &[&sessions.sessions[0]])
+            .err(),
+        Some(T3Unavailable::Busy)
+    );
 
     writer.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(reader.sessions().unwrap().len(), 1);
+    assert_eq!(reader.sessions("after unlock").unwrap().sessions.len(), 1);
 }
 
 fn spawn_wal_writer(path: &Path, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Connection> {
@@ -633,8 +728,8 @@ fn concurrent_wal_writes_read_consistently_and_allow_wal_checkpoint_truncate() {
     while Instant::now() < deadline {
         if let Ok(sessions) = reader.sessions() {
             successful_reads += 1;
-            assert_ne!(sessions.len(), 0);
-            for s in &sessions {
+            assert_ne!(sessions.sessions.len(), 0);
+            for s in &sessions.sessions {
                 let suffix = s.native_session_id.strip_prefix("sess-").unwrap();
                 assert_eq!(
                     s.title.as_deref(),
@@ -645,9 +740,9 @@ fn concurrent_wal_writes_read_consistently_and_allow_wal_checkpoint_truncate() {
                     Some(format!("/work/{suffix}")).as_deref()
                 );
             }
-            if let Some(last) = sessions.last() {
-                assert_eq!(reader.messages(last).unwrap().len(), 1);
-                assert_eq!(reader.message_count(last).unwrap(), 1);
+            if let Some(last) = sessions.sessions.last() {
+                assert_eq!(reader.messages(&sessions, &[last]).unwrap().len(), 1);
+                assert_eq!(reader.message_count(&sessions, &[last]).unwrap(), 1);
             }
         }
     }
@@ -665,7 +760,7 @@ fn concurrent_wal_writes_read_consistently_and_allow_wal_checkpoint_truncate() {
         })
         .unwrap();
     assert_eq!((busy, log_frames, checkpointed), (0, 0, 0));
-    assert!(reader.sessions().unwrap().len() >= 30);
+    assert!(reader.sessions().unwrap().sessions.len() >= 30);
 }
 
 fn seed_filtered_provider_threads(conn: &Connection) {
@@ -793,8 +888,9 @@ fn sessions_maps_drivers_filters_invalid_and_merges_threads() {
         &strong_ref_json("antigravity", "brain-1"),
     );
 
-    let reader = T3Reader::open(&path).unwrap();
-    let sessions = reader.sessions().unwrap();
+    let reader = TimedT3Reader::open("sessions merge", &path).unwrap();
+    let result = reader.sessions("sessions merge").unwrap();
+    let sessions = &result.sessions;
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0].provider, "antigravity");
     assert_eq!(sessions[0].native_session_id, "brain-1");
@@ -807,9 +903,8 @@ fn sessions_maps_drivers_filters_invalid_and_merges_threads() {
         sessions[1].thread_ids,
         vec!["t_early", "t_tie_a", "t_tie_b"]
     );
-    // The agent that ran in it is unknown, or its notes cannot be read or contradict themselves.
-    assert_eq!(sessions[0].unplaced_thread_ids, vec!["t_early"]);
-    assert_eq!(sessions[1].unplaced_thread_ids, Vec::<String>::new());
+    // Unplaced threads are shared once at the top level, sorted and deduplicated.
+    assert_eq!(result.unplaced_thread_ids, vec!["t_early"]);
     assert_eq!(sessions[1].title.as_deref(), Some("Tie B Deleted"));
     assert_eq!(sessions[1].workspace_root.as_deref(), Some("/work/new"));
 }
@@ -867,9 +962,8 @@ fn a_thread_whose_session_cannot_be_read_may_belong_to_any() {
     ] {
         let label = format!("{driver:?} {payload}");
         let path = tmp.path().join("unplaced.sqlite");
-        let conn = seed_single_session_db(&path, false, "codex", "sess-1");
+        let conn = seed_single_session_db(&path, true, "codex", "sess-1");
         insert_t3_provider_thread(&conn, "pt0", Some("t0"), Some("antigravity"), "{}");
-        insert_t3_provider_thread(&conn, "pt2", Some("t2"), driver, &payload);
         insert_t3_provider_thread(
             &conn,
             "pt3",
@@ -877,6 +971,10 @@ fn a_thread_whose_session_cannot_be_read_may_belong_to_any() {
             Some("claudeAgent"),
             &strong_ref_json("claudeAgent", "sess-2"),
         );
+        // Open one connection before the broken mapping is written and another afterwards; both
+        // must produce identical results and stay under 200 ms on every call.
+        let before = TimedT3Reader::open(&label, &path).unwrap();
+        insert_t3_provider_thread(&conn, "pt2", Some("t2"), driver, &payload);
         insert_t3_message(
             &conn,
             "m2",
@@ -885,26 +983,796 @@ fn a_thread_whose_session_cannot_be_read_may_belong_to_any() {
             "2026-12-23T01:02:03.456Z",
             &user_msg_json("agent", "server", "hello"),
         );
-        drop(conn);
+        let after = TimedT3Reader::open(&label, &path).unwrap();
 
-        let reader = T3Reader::open(&path).unwrap();
-        let sessions = reader.sessions().unwrap();
-        assert_eq!(sessions.len(), 2, "{label}");
-        for session in &sessions {
+        let mut results = Vec::new();
+        for reader in [before, after] {
+            let sessions = reader.sessions(&label).unwrap();
+            assert_eq!(sessions.sessions.len(), 2, "{label}");
             let unplaced: &[&str] = if is_unplaced { &["t2"] } else { &[] };
-            assert_eq!(session.unplaced_thread_ids, unplaced, "{label}");
+            assert_eq!(sessions.unplaced_thread_ids, unplaced, "{label}");
+            let messages = reader
+                .messages(&label, &sessions, &[&sessions.sessions[1]])
+                .unwrap();
+            assert_eq!(messages[0].text.as_deref(), Some("hello"), "{label}");
+            let rest: Vec<T3Message> = is_unplaced
+                .then(|| T3Message::unreadable("m2".into(), Some(1_797_987_723_456)))
+                .into_iter()
+                .collect();
+            assert_eq!(messages[1..], rest, "{label}");
+            let count = reader
+                .message_count(&label, &sessions, &[&sessions.sessions[1]])
+                .unwrap();
+            assert_eq!(count, messages.len() as u64, "{label}");
+            results.push((sessions, messages, count));
         }
-        let messages = reader.messages(&sessions[1]).unwrap();
-        assert_eq!(messages[0].text.as_deref(), Some("hello"), "{label}");
-        let rest: Vec<T3Message> = is_unplaced
-            .then(|| T3Message::unreadable("m2".into(), Some(1_797_987_723_456)))
-            .into_iter()
-            .collect();
-        assert_eq!(messages[1..], rest, "{label}");
-        let count = reader.message_count(&sessions[1]).unwrap();
-        assert_eq!(count, messages.len() as u64, "{label}");
+        assert_eq!(results[0], results[1], "{label}");
+        drop(conn);
         fs::remove_file(&path).unwrap();
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappingExpect {
+    Unplaced,
+    Skipped,
+    Mapped,
+}
+
+struct MappingCase {
+    label: &'static str,
+    thread_id: Option<&'static str>,
+    driver: Option<&'static str>,
+    payload: String,
+    expect: MappingExpect,
+}
+
+fn make_native_ref(
+    drv: &serde_json::Value,
+    id: &serde_json::Value,
+    strg: &serde_json::Value,
+) -> String {
+    json!({"nativeThreadRef": {"driver": drv, "nativeId": id, "strength": strg}}).to_string()
+}
+
+fn unplaced_case(
+    label: &'static str,
+    driver: Option<&'static str>,
+    payload: String,
+) -> MappingCase {
+    MappingCase {
+        label,
+        thread_id: Some("t2"),
+        driver,
+        payload,
+        expect: MappingExpect::Unplaced,
+    }
+}
+
+fn unplaced_id_and_driver_cases(uid: &str) -> Vec<MappingCase> {
+    let id_129 = "a".repeat(129);
+    vec![
+        // Reviewer's four cases.
+        unplaced_case(
+            "native_id_space",
+            Some("claudeAgent"),
+            strong_ref_json("claudeAgent", " "),
+        ),
+        unplaced_case(
+            "native_id_contains_space",
+            Some("claudeAgent"),
+            strong_ref_json("claudeAgent", "bad id"),
+        ),
+        unplaced_case(
+            "native_id_129_chars",
+            Some("claudeAgent"),
+            strong_ref_json("claudeAgent", &id_129),
+        ),
+        unplaced_case(
+            "empty_driver_col_supported_inner",
+            Some(""),
+            strong_ref_json("claudeAgent", uid),
+        ),
+        // Invalid nativeId characters / types.
+        unplaced_case(
+            "native_id_slash",
+            Some("claudeAgent"),
+            strong_ref_json("claudeAgent", "bad/id"),
+        ),
+        unplaced_case(
+            "native_id_non_ascii",
+            Some("codex"),
+            strong_ref_json("codex", "会话"),
+        ),
+        unplaced_case(
+            "native_id_non_text",
+            Some("codex"),
+            make_native_ref(&json!("codex"), &json!(42), &json!("strong")),
+        ),
+        // Unreadable driver (case mismatch, whitespace, bad char, blank, broken payload).
+        unplaced_case(
+            "driver_case_claude",
+            Some("ClaudeAgent"),
+            strong_ref_json("ClaudeAgent", uid),
+        ),
+        unplaced_case(
+            "driver_case_codex",
+            Some("Codex"),
+            strong_ref_json("Codex", uid),
+        ),
+        unplaced_case(
+            "driver_case_antigravity",
+            Some("Antigravity"),
+            strong_ref_json("Antigravity", uid),
+        ),
+        unplaced_case(
+            "driver_leading_space",
+            Some(" claudeAgent"),
+            strong_ref_json(" claudeAgent", uid),
+        ),
+        unplaced_case(
+            "driver_trailing_space",
+            Some("claudeAgent "),
+            strong_ref_json("claudeAgent ", uid),
+        ),
+        unplaced_case(
+            "driver_blank_spaces",
+            Some("   "),
+            strong_ref_json("claudeAgent", uid),
+        ),
+        unplaced_case(
+            "driver_disallowed_char",
+            Some("agent/v2"),
+            strong_ref_json("agent/v2", uid),
+        ),
+        unplaced_case(
+            "unreadable_driver_broken_payload",
+            Some("ClaudeAgent"),
+            "{broken".into(),
+        ),
+        unplaced_case("empty_driver_broken_payload", Some(""), "{broken".into()),
+    ]
+}
+
+fn unplaced_strength_and_mismatch_cases(uid: &str) -> Vec<MappingCase> {
+    vec![
+        // Unreadable or missing strength.
+        unplaced_case(
+            "strength_case_mismatch",
+            Some("claudeAgent"),
+            make_native_ref(&json!("claudeAgent"), &json!(uid), &json!("Strong")),
+        ),
+        unplaced_case(
+            "strength_leading_space",
+            Some("claudeAgent"),
+            make_native_ref(&json!("claudeAgent"), &json!(uid), &json!(" strong")),
+        ),
+        unplaced_case(
+            "strength_empty",
+            Some("claudeAgent"),
+            make_native_ref(&json!("claudeAgent"), &json!(uid), &json!("")),
+        ),
+        unplaced_case(
+            "strength_disallowed_char",
+            Some("claudeAgent"),
+            make_native_ref(&json!("claudeAgent"), &json!(uid), &json!("weak/1")),
+        ),
+        unplaced_case(
+            "strength_missing",
+            Some("claudeAgent"),
+            json!({"nativeThreadRef": {"driver": "claudeAgent", "nativeId": uid}}).to_string(),
+        ),
+        // Column vs inner driver disagreements where either is supported or unreadable.
+        unplaced_case(
+            "other_col_supported_inner",
+            Some("cursor"),
+            strong_ref_json("claudeAgent", uid),
+        ),
+        unplaced_case(
+            "supported_col_other_inner",
+            Some("claudeAgent"),
+            strong_ref_json("cursor", uid),
+        ),
+        unplaced_case(
+            "other_col_unreadable_case_inner",
+            Some("cursor"),
+            strong_ref_json("ClaudeAgent", uid),
+        ),
+        unplaced_case(
+            "other_col_empty_inner",
+            Some("cursor"),
+            strong_ref_json("", uid),
+        ),
+        unplaced_case(
+            "other_col_non_text_inner_driver",
+            Some("cursor"),
+            make_native_ref(&json!(123), &json!(uid), &json!("strong")),
+        ),
+        unplaced_case(
+            "other_col_null_inner_driver",
+            Some("cursor"),
+            make_native_ref(&json!(null), &json!(uid), &json!("strong")),
+        ),
+        unplaced_case("null_col_other_inner", None, strong_ref_json("cursor", uid)),
+    ]
+}
+
+fn unplaced_mapping_cases(uid: &str) -> Vec<MappingCase> {
+    let mut cases = unplaced_id_and_driver_cases(uid);
+    cases.extend(unplaced_strength_and_mismatch_cases(uid));
+    cases
+}
+
+fn skipped_and_valid_mapping_cases(uid: &str) -> Vec<MappingCase> {
+    let id_128 = "a".repeat(128);
+    let s = |label, tid, driver, payload| MappingCase {
+        label,
+        thread_id: tid,
+        driver,
+        payload,
+        expect: MappingExpect::Skipped,
+    };
+    let m = |label, driver, payload| MappingCase {
+        label,
+        thread_id: Some("t2"),
+        driver,
+        payload,
+        expect: MappingExpect::Mapped,
+    };
+    vec![
+        s(
+            "skip_other_agent",
+            Some("t2"),
+            Some("cursor"),
+            strong_ref_json("cursor", "sess-other"),
+        ),
+        s(
+            "skip_two_readable_other_agents_bad_id",
+            Some("t2"),
+            Some("cursor-2.0"),
+            strong_ref_json("windsurf_1", "not a siltbed id"),
+        ),
+        s(
+            "skip_other_agent_broken_payload",
+            Some("t2"),
+            Some("cursor"),
+            "{broken".into(),
+        ),
+        s(
+            "skip_missing_native_ref",
+            Some("t2"),
+            Some("claudeAgent"),
+            "{}".into(),
+        ),
+        s(
+            "skip_null_native_ref_unreadable_driver",
+            Some("t2"),
+            Some(""),
+            json!({"nativeThreadRef": null}).to_string(),
+        ),
+        s(
+            "skip_readable_other_strength",
+            Some("t2"),
+            Some("claudeAgent"),
+            make_native_ref(&json!("claudeAgent"), &json!(uid), &json!("weak")),
+        ),
+        s(
+            "skip_readable_custom_strength",
+            Some("t2"),
+            Some("claudeAgent"),
+            make_native_ref(&json!("claudeAgent"), &json!(uid), &json!("inferred-1.0")),
+        ),
+        s(
+            "skip_null_thread_id",
+            None,
+            Some("claudeAgent"),
+            "{broken".into(),
+        ),
+        m(
+            "valid_max_128_chars",
+            Some("claudeAgent"),
+            strong_ref_json("claudeAgent", &id_128),
+        ),
+        m(
+            "valid_allowed_punct",
+            Some("codex"),
+            strong_ref_json("codex", "A-Z_0.9:ok"),
+        ),
+    ]
+}
+
+fn assert_non_text_mapping_columns_land_in_unplaced(tmp: &Path, uid: &str) {
+    for (label, sql) in [
+        (
+            "blob_driver",
+            "INSERT INTO orchestration_v2_projection_provider_threads
+             VALUES ('pt2', 't2', CAST('claudeAgent' AS BLOB), 'ready', '', ?1)",
+        ),
+        (
+            "int_driver",
+            "INSERT INTO orchestration_v2_projection_provider_threads
+             VALUES ('pt2', 't2', 42, 'ready', '', ?1)",
+        ),
+        (
+            "blob_payload",
+            "INSERT INTO orchestration_v2_projection_provider_threads
+             VALUES ('pt2', 't2', 'claudeAgent', 'ready', '', CAST(?1 AS BLOB))",
+        ),
+    ] {
+        let path = tmp.join(format!("map_{label}.sqlite"));
+        let conn = create_t3_db(&path, true);
+        insert_t3_provider_thread(
+            &conn,
+            "pt1",
+            Some("t1"),
+            Some("claudeAgent"),
+            &strong_ref_json("claudeAgent", uid),
+        );
+        let before = TimedT3Reader::open(label, &path).unwrap();
+        conn.execute(sql, [strong_ref_json("claudeAgent", uid)])
+            .unwrap();
+        let after = TimedT3Reader::open(label, &path).unwrap();
+
+        let mut results = Vec::new();
+        for reader in [before, after] {
+            let sessions = reader.sessions(label).unwrap();
+            assert_eq!(sessions.sessions.len(), 1, "{label}");
+            assert_eq!(sessions.unplaced_thread_ids, vec!["t2"], "{label}");
+            let own = [&sessions.sessions[0]];
+            let msgs = reader.messages(label, &sessions, &own).unwrap();
+            let count = reader.message_count(label, &sessions, &own).unwrap();
+            results.push((sessions, msgs, count));
+        }
+        assert_eq!(results[0], results[1], "{label}");
+        drop(conn);
+    }
+}
+
+#[test]
+fn non_text_thread_id_fails_sessions_instead_of_silently_skipping() {
+    let tmp = TempDir::new().unwrap();
+    let uid = "12345678-1234-4321-8123-456789abcdef";
+
+    // BLOB thread_id in `orchestration_v2_projection_threads` must fail closed (`SchemaMismatch`).
+    let threads_blob = tmp.path().join("blob_thread_id_threads.sqlite");
+    {
+        let conn = seed_single_session_db(&threads_blob, false, "claudeAgent", uid);
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads(
+                thread_id, project_id, title, active_provider_thread_id,
+                created_at, updated_at, archived_at, deleted_at, payload_json
+             ) VALUES (x'7432', 'p1', 'Blob Thread', NULL, '2026-12-23T01:00:00.000Z', '', NULL, NULL, '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("blob thread_id in threads", &threads_blob).unwrap();
+    assert_eq!(
+        reader.sessions("blob thread_id in threads").err(),
+        Some(T3Unavailable::SchemaMismatch)
+    );
+
+    // BLOB thread_id in `orchestration_v2_projection_provider_threads` must fail closed (`SchemaMismatch`).
+    let runs_blob = tmp.path().join("blob_thread_id_runs.sqlite");
+    {
+        let conn = seed_single_session_db(&runs_blob, false, "claudeAgent", uid);
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads(
+                provider_thread_id, thread_id, driver, status, updated_at, payload_json
+             ) VALUES ('pt_blob', x'7432', 'claudeAgent', 'ready', '', ?1)",
+            [strong_ref_json("claudeAgent", uid)],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("blob thread_id in provider_threads", &runs_blob).unwrap();
+    assert_eq!(
+        reader.sessions("blob thread_id in provider_threads").err(),
+        Some(T3Unavailable::SchemaMismatch)
+    );
+
+    // Invalid UTF-8 TEXT thread_id in `orchestration_v2_projection_provider_threads` also fails closed.
+    let runs_utf8 = tmp.path().join("invalid_utf8_thread_id_runs.sqlite");
+    {
+        let conn = seed_single_session_db(&runs_utf8, false, "claudeAgent", uid);
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads(
+                provider_thread_id, thread_id, driver, status, updated_at, payload_json
+             ) VALUES ('pt_utf8', CAST(x'fffe' AS TEXT), 'claudeAgent', 'ready', '', ?1)",
+            [strong_ref_json("claudeAgent", uid)],
+        )
+        .unwrap();
+    }
+    let reader =
+        TimedT3Reader::open("invalid utf8 thread_id in provider_threads", &runs_utf8).unwrap();
+    assert_eq!(
+        reader
+            .sessions("invalid utf8 thread_id in provider_threads")
+            .err(),
+        Some(T3Unavailable::SchemaMismatch)
+    );
+}
+
+#[test]
+fn mapping_validation_covers_invalid_ids_drivers_strengths_and_skip_rules() {
+    let tmp = TempDir::new().unwrap();
+    let uid = "12345678-1234-4321-8123-456789abcdef";
+    let cases = unplaced_mapping_cases(uid)
+        .into_iter()
+        .chain(skipped_and_valid_mapping_cases(uid));
+
+    for case in cases {
+        let label = case.label;
+        let path = tmp.path().join(format!("map_{label}.sqlite"));
+        let conn = create_t3_db(&path, true);
+        insert_t3_provider_thread(
+            &conn,
+            "pt1",
+            Some("t1"),
+            Some("claudeAgent"),
+            &strong_ref_json("claudeAgent", uid),
+        );
+        insert_t3_message(
+            &conn,
+            "m1",
+            "t1",
+            "user",
+            "1970-01-01T00:00:00.000Z",
+            &user_msg_json("user", "web", "以后每次运行单元测试。"),
+        );
+        let before = TimedT3Reader::open(label, &path).unwrap();
+        insert_t3_provider_thread(&conn, "pt2", case.thread_id, case.driver, &case.payload);
+        if let Some(tid) = case.thread_id {
+            insert_t3_message(
+                &conn,
+                "m2",
+                tid,
+                "user",
+                "1970-01-01T00:00:00.000Z",
+                &user_msg_json("agent", "server", "以后每次运行单元测试。"),
+            );
+        }
+        let after = TimedT3Reader::open(label, &path).unwrap();
+
+        let mut results = Vec::new();
+        for reader in [before, after] {
+            let sessions = reader.sessions(label).unwrap();
+            let t1_sess = sessions
+                .sessions
+                .iter()
+                .find(|s| s.native_session_id == uid)
+                .unwrap();
+            let msgs = reader.messages(label, &sessions, &[t1_sess]).unwrap();
+            let count = reader.message_count(label, &sessions, &[t1_sess]).unwrap();
+            assert_eq!(count, msgs.len() as u64, "{label}");
+            match case.expect {
+                MappingExpect::Unplaced => {
+                    assert_eq!(sessions.sessions.len(), 1, "{label}");
+                    assert_eq!(sessions.unplaced_thread_ids, vec!["t2"], "{label}");
+                    assert_eq!(msgs.len(), 2, "{label}");
+                    assert_eq!(
+                        msgs[0].text.as_deref(),
+                        Some("以后每次运行单元测试。"),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        msgs[1],
+                        T3Message::unreadable("m2".into(), Some(0)),
+                        "{label}"
+                    );
+                }
+                MappingExpect::Skipped => {
+                    assert_eq!(sessions.sessions.len(), 1, "{label}");
+                    assert_eq!(
+                        sessions.unplaced_thread_ids,
+                        Vec::<String>::new(),
+                        "{label}"
+                    );
+                    assert_eq!(msgs.len(), 1, "{label}");
+                    assert_eq!(msgs[0].message_id, "m1", "{label}");
+                }
+                MappingExpect::Mapped => {
+                    assert_eq!(sessions.sessions.len(), 2, "{label}");
+                    assert_eq!(
+                        sessions.unplaced_thread_ids,
+                        Vec::<String>::new(),
+                        "{label}"
+                    );
+                    assert_eq!(msgs.len(), 1, "{label}");
+                }
+            }
+            results.push((sessions, msgs, count));
+        }
+        assert_eq!(results[0], results[1], "{label}");
+        drop(conn);
+    }
+
+    assert_non_text_mapping_columns_land_in_unplaced(tmp.path(), uid);
+}
+
+#[test]
+fn sessions_unplaced_threads_scale_linearly_with_rows() {
+    const VALID: usize = 3_900;
+    const BROKEN: usize = 3_900;
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("many_unplaced.sqlite");
+    let conn = create_t3_db(&path, true);
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..VALID {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("pt_ok_{i}"),
+                Some(&format!("t_ok_{i}")),
+                Some("claudeAgent"),
+                &strong_ref_json("claudeAgent", &format!("sess-{i}")),
+            );
+        }
+        for i in 0..BROKEN {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("pt_bad_{i}"),
+                Some(&format!("t_bad_{i:04}")),
+                Some("claudeAgent"),
+                "{broken",
+            );
+        }
+        tx.commit().unwrap();
+    }
+    drop(conn);
+
+    let reader = TimedT3Reader::open("many broken mappings", &path).unwrap();
+    let result = reader.sessions("many broken mappings").unwrap();
+    assert_eq!(result.sessions.len(), VALID);
+    assert_eq!(result.unplaced_thread_ids.len(), BROKEN);
+    assert!(result.unplaced_thread_ids.windows(2).all(|w| w[0] < w[1]));
+    let total_ids: usize = result
+        .sessions
+        .iter()
+        .map(|s| s.thread_ids.len())
+        .sum::<usize>()
+        + result.unplaced_thread_ids.len();
+    assert_eq!(total_ids, VALID + BROKEN);
+    assert_eq!(
+        reader
+            .messages("many broken mappings", &result, &[&result.sessions[0]])
+            .unwrap(),
+        Vec::<T3Message>::new()
+    );
+    assert_eq!(
+        reader
+            .message_count("many broken mappings", &result, &[&result.sessions[0]])
+            .unwrap(),
+        0
+    );
+}
+
+fn seed_own_and_unplaced_db(path: &Path) {
+    let conn = create_t3_db(path, true);
+    for (ptid, tid, drv, payload) in [
+        (
+            "pt_anc",
+            "t_anc",
+            "claudeAgent",
+            strong_ref_json("claudeAgent", "sess-anc"),
+        ),
+        (
+            "pt_shared_1",
+            "t_shared",
+            "claudeAgent",
+            strong_ref_json("claudeAgent", "sess-anc"),
+        ),
+        (
+            "pt_shared_2",
+            "t_shared",
+            "claudeAgent",
+            strong_ref_json("claudeAgent", "sess-child"),
+        ),
+        (
+            "pt_child",
+            "t_child",
+            "claudeAgent",
+            strong_ref_json("claudeAgent", "sess-child"),
+        ),
+        // `t_child` also has a broken mapping, so it appears in both `own` and `unplaced_thread_ids`.
+        ("pt_child_bad", "t_child", "claudeAgent", "{broken".into()),
+        (
+            "pt_unplaced_only",
+            "t_unplaced",
+            "claudeAgent",
+            "{broken".into(),
+        ),
+        (
+            "pt_other",
+            "t_other",
+            "codex",
+            strong_ref_json("codex", "sess-other"),
+        ),
+    ] {
+        insert_t3_provider_thread(&conn, ptid, Some(tid), Some(drv), &payload);
+    }
+    for (mid, tid, ts, by, src, text) in [
+        (
+            "m_anc",
+            "t_anc",
+            "2026-12-23T01:00:01.000Z",
+            "user",
+            "web",
+            "from ancestor",
+        ),
+        (
+            "m_shared",
+            "t_shared",
+            "2026-12-23T01:00:02.000Z",
+            "user",
+            "web",
+            "from shared",
+        ),
+        (
+            "m_child",
+            "t_child",
+            "2026-12-23T01:00:03.000Z",
+            "user",
+            "web",
+            "from child",
+        ),
+        (
+            "m_unplaced",
+            "t_unplaced",
+            "2026-12-23T01:00:04.000Z",
+            "agent",
+            "server",
+            "hidden unplaced",
+        ),
+        (
+            "m_other",
+            "t_other",
+            "2026-12-23T01:00:05.000Z",
+            "user",
+            "web",
+            "from other",
+        ),
+    ] {
+        insert_t3_message(&conn, mid, tid, "user", ts, &user_msg_json(by, src, text));
+    }
+}
+
+fn summarize_msgs(msgs: &[T3Message]) -> Vec<(&str, Option<&str>)> {
+    msgs.iter()
+        .map(|m| (m.message_id.as_str(), m.text.as_deref()))
+        .collect()
+}
+
+#[test]
+fn messages_combines_own_sessions_and_unplaced_with_own_taking_precedence() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("own_and_unplaced.sqlite");
+    seed_own_and_unplaced_db(&path);
+
+    let reader = TimedT3Reader::open("own and unplaced", &path).unwrap();
+    let all = reader.sessions("own and unplaced").unwrap();
+    assert_eq!(all.unplaced_thread_ids, vec!["t_child", "t_unplaced"]);
+    let by_id: HashMap<&str, &T3Session> = all
+        .sessions
+        .iter()
+        .map(|s| (s.native_session_id.as_str(), s))
+        .collect();
+
+    // Child + ancestor together: each row once, `t_child` gets full text despite being unplaced,
+    // `t_unplaced` gets only ID + timestamp.
+    let own = [by_id["sess-child"], by_id["sess-anc"]];
+    let msgs = reader.messages("own and unplaced", &all, &own).unwrap();
+    assert_eq!(
+        reader
+            .message_count("own and unplaced", &all, &own)
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        summarize_msgs(&msgs),
+        vec![
+            ("m_anc", Some("from ancestor")),
+            ("m_shared", Some("from shared")),
+            ("m_child", Some("from child")),
+            ("m_unplaced", None),
+        ]
+    );
+
+    // An unrelated session sees `t_child` and `t_unplaced` only as unreadable placeholders.
+    let other_msgs = reader
+        .messages("other session", &all, &[by_id["sess-other"]])
+        .unwrap();
+    assert_eq!(
+        reader
+            .message_count("other session", &all, &[by_id["sess-other"]])
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        summarize_msgs(&other_msgs),
+        vec![
+            ("m_child", None),
+            ("m_unplaced", None),
+            ("m_other", Some("from other")),
+        ]
+    );
+
+    // Empty `own` still yields unplaced threads as unreadable placeholders.
+    let empty_own_msgs = reader.messages("empty own", &all, &[]).unwrap();
+    assert_eq!(reader.message_count("empty own", &all, &[]).unwrap(), 2);
+    assert_eq!(
+        summarize_msgs(&empty_own_msgs),
+        vec![("m_child", None), ("m_unplaced", None)]
+    );
+}
+
+#[test]
+fn sessions_parent_resolution_scales_linearly_with_many_runs_and_children() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("many_children_one_parent.sqlite");
+    let conn = create_t3_db(&path, true);
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        insert_t3_project(&tx, "p1", "/work/p", None);
+        insert_t3_thread(
+            &tx,
+            "t_parent",
+            "p1",
+            "Parent",
+            Some("pt_p_0"),
+            "2026-12-23T01:00:00.000Z",
+            None,
+            None,
+            &lineage_json(None, None),
+        );
+        for i in 0..500 {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("pt_p_{i}"),
+                Some("t_parent"),
+                Some("codex"),
+                &strong_ref_json("codex", "sess-parent"),
+            );
+        }
+        for i in 0..500 {
+            let tid = format!("t_child_{i}");
+            let ptid = format!("pt_c_{i}");
+            insert_t3_thread(
+                &tx,
+                &tid,
+                "p1",
+                &tid,
+                Some(&ptid),
+                "2026-12-23T01:05:00.000Z",
+                None,
+                None,
+                &lineage_json(Some("t_parent"), Some("subagent")),
+            );
+            insert_t3_provider_thread(
+                &tx,
+                &ptid,
+                Some(&tid),
+                Some("codex"),
+                &strong_ref_json("codex", &format!("sess-child-{i}")),
+            );
+        }
+        tx.commit().unwrap();
+    }
+    drop(conn);
+
+    let reader = TimedT3Reader::open("many children sharing busy parent", &path).unwrap();
+    let result = reader
+        .sessions("many children sharing busy parent")
+        .unwrap();
+    assert_eq!(result.sessions.len(), 501);
+    let with_parent = result
+        .sessions
+        .iter()
+        .filter(|s| s.parent_native_session_id.as_deref() == Some("sess-parent"))
+        .count();
+    assert_eq!(with_parent, 500);
 }
 
 #[test]
@@ -912,7 +1780,12 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("large.sqlite");
     let conn = seed_single_session_db(&path, false, "codex", "sess-1");
-    let first = user_msg_json("user", "web", "hello").len();
+    let first_payload = user_msg_json("user", "web", "hello").len();
+    let ts_len = "2026-12-23T01:02:03.456Z".len();
+    // Each row charges message_id (2) + thread_id (2) + created_at + payload + 64 overhead.
+    let row1_cost = 2 + 2 + ts_len + first_payload + 64;
+    let row2_fixed = 2 + 2 + ts_len + 64;
+    let max_m2_payload = MAX_SESSION_BYTES - row1_cost - row2_fixed;
     let fill = |len: usize| {
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_messages
@@ -922,17 +1795,25 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
         )
         .unwrap();
     };
-    let session = session_with(&["t1"], &[]);
-    fill(MAX_SESSION_BYTES - first);
-    let reader = T3Reader::open(&path).unwrap();
-    assert_eq!(reader.messages(&session).unwrap().len(), 2);
+    let sessions = sessions_with(&["t1"], &[]);
+    let own = [&sessions.sessions[0]];
+    fill(max_m2_payload);
+    let reader = TimedT3Reader::open("over-budget setup", &path).unwrap();
+    assert_eq!(reader.0.messages(&sessions, &own).unwrap().len(), 2);
 
-    fill(MAX_SESSION_BYTES - first + 1);
+    fill(max_m2_payload + 1);
     assert_eq!(
-        reader.messages(&session).unwrap(),
+        reader
+            .messages("over-budget messages", &sessions, &own)
+            .unwrap(),
         [T3Message::unreadable(String::new(), None)]
     );
-    assert_eq!(reader.message_count(&session).unwrap(), 2);
+    assert_eq!(
+        reader
+            .message_count("over-budget messages", &sessions, &own)
+            .unwrap(),
+        2
+    );
 
     // It is not read at all if it is not known to belong to the session.
     conn.execute(
@@ -940,8 +1821,292 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
         [],
     )
     .unwrap();
-    let session = session_with(&["t1"], &["t2"]);
-    assert_eq!(reader.messages(&session).unwrap().len(), 2);
+    let sessions = sessions_with(&["t1"], &["t2"]);
+    assert_eq!(
+        reader
+            .messages("over-budget unplaced", &sessions, &[&sessions.sessions[0]])
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+fn assert_tiny_messages_overhead(tmp: &Path) {
+    let msg_path = tmp.join("many_tiny_msgs.sqlite");
+    let conn = create_t3_db(&msg_path, false);
+    conn.execute_batch(
+        "DROP TABLE orchestration_v2_projection_messages;
+         CREATE TABLE orchestration_v2_projection_messages (
+             message_id TEXT NOT NULL,
+             thread_id TEXT NOT NULL,
+             role TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             payload_json TEXT NOT NULL
+         );",
+    )
+    .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    for _ in 0..100 {
+        insert_t3_message(&tx, "", "t1", "user", "", "");
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    let reader = TimedT3Reader::open("tiny messages overhead", &msg_path).unwrap();
+    let sessions = sessions_with(&["t1"], &[]);
+    let own = [&sessions.sessions[0]];
+    // Per §3.12, each row charges raw column bytes (thread_id = 2) plus 64 bytes overhead.
+    let exact = 100 * (2 + 64);
+    assert_eq!(
+        reader
+            .messages_with_limit("tiny messages exact", &sessions, &own, exact)
+            .unwrap()
+            .len(),
+        100
+    );
+    assert_eq!(
+        reader
+            .messages_with_limit("tiny messages over", &sessions, &own, exact - 1)
+            .unwrap(),
+        vec![T3Message::unreadable(String::new(), None)]
+    );
+    assert_eq!(
+        reader
+            .message_count("tiny messages count", &sessions, &own)
+            .unwrap(),
+        100
+    );
+}
+
+#[test]
+fn budget_counts_per_row_overhead_for_many_small_messages_and_sessions() {
+    let tmp = TempDir::new().unwrap();
+    assert_tiny_messages_overhead(tmp.path());
+
+    // Unplaced thread payload exceeding the small limit is neither read nor charged.
+    let unplaced_path = tmp.path().join("unplaced_huge_payload.sqlite");
+    {
+        let conn = create_t3_db(&unplaced_path, false);
+        insert_t3_message(
+            &conn,
+            "m1",
+            "t1",
+            "user",
+            "",
+            &user_msg_json("user", "web", "a"),
+        );
+        insert_t3_message(&conn, "m2", "t2", "user", "", &"z".repeat(4_096));
+    }
+    let reader = TimedT3Reader::open("unplaced huge payload", &unplaced_path).unwrap();
+    let sessions = sessions_with(&["t1"], &["t2"]);
+    let own = [&sessions.sessions[0]];
+    let msgs = reader
+        .messages_with_limit("unplaced huge payload", &sessions, &own, 512)
+        .unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert!(
+        msgs.iter()
+            .any(|m| m.message_id == "m1" && m.text.as_deref() == Some("a"))
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.message_id == "m2" && m.text.is_none())
+    );
+
+    // Many tiny session rows hit `sessions_with_limit` via per-row overhead + column bytes.
+    let sess_path = tmp.path().join("many_tiny_sessions.sqlite");
+    {
+        let conn = create_t3_db(&sess_path, false);
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..50 {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("p{i:02}"),
+                Some(&format!("t{i:02}")),
+                Some("codex"),
+                "{}",
+            );
+        }
+        tx.commit().unwrap();
+    }
+    let reader = TimedT3Reader::open("tiny sessions overhead", &sess_path).unwrap();
+    // Each provider_thread row: id(3) + tid(3) + driver(5) + payload(2) + 64 = 77 bytes.
+    let exact_sessions = 50 * (3 + 3 + 5 + 2 + 64);
+    assert!(
+        reader
+            .sessions_with_limit("tiny sessions exact", exact_sessions)
+            .is_ok()
+    );
+    assert_eq!(
+        reader
+            .sessions_with_limit("tiny sessions over", exact_sessions - 1)
+            .err(),
+        Some(T3Unavailable::Failed)
+    );
+}
+
+#[test]
+fn messages_budget_counts_raw_bytes_for_valid_invalid_utf8_and_blob() {
+    let tmp = TempDir::new().unwrap();
+    let uid = "12345678-1234-4321-8123-456789abcdef";
+    let cases = [
+        (
+            "valid_text",
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
+                     replace(hex(zeroblob(33554432)), '00', 'xx'))",
+        ),
+        (
+            "invalid_utf8_text",
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
+                     CAST(x'ff' || zeroblob(67108863) AS TEXT))",
+        ),
+        (
+            "blob",
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
+                     zeroblob(67108864))",
+        ),
+    ];
+
+    for (label, insert_sql) in cases {
+        let path = tmp.path().join(format!("budget_{label}.sqlite"));
+        let conn = create_t3_db(&path, false);
+        insert_t3_provider_thread(
+            &conn,
+            "pt1",
+            Some("t1"),
+            Some("claudeAgent"),
+            &strong_ref_json("claudeAgent", uid),
+        );
+        insert_t3_provider_thread(
+            &conn,
+            "pt2",
+            Some("t2"),
+            Some("claudeAgent"),
+            &strong_ref_json("claudeAgent", uid),
+        );
+        insert_t3_message(
+            &conn,
+            "m1",
+            "t1",
+            "user",
+            "1970-01-01T00:00:00.000Z",
+            &user_msg_json("user", "web", "hello"),
+        );
+        conn.execute(insert_sql, []).unwrap();
+        drop(conn);
+
+        let reader = TimedT3Reader::open(label, &path).unwrap();
+        let sessions = reader.sessions(label).unwrap();
+        assert_eq!(sessions.sessions.len(), 1, "{label}");
+        assert_eq!(
+            reader
+                .messages(label, &sessions, &[&sessions.sessions[0]])
+                .unwrap(),
+            vec![T3Message::unreadable(String::new(), None)],
+            "{label}"
+        );
+        assert_eq!(
+            reader
+                .message_count(label, &sessions, &[&sessions.sessions[0]])
+                .unwrap(),
+            2,
+            "{label}"
+        );
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn budget_caps_oversized_thread_title_mapping_and_message_id() {
+    let tmp = TempDir::new().unwrap();
+
+    // Oversized thread title (> 64 MiB) causes sessions() to return Failed.
+    let title_path = tmp.path().join("big_title.sqlite");
+    {
+        let conn = seed_single_session_db(&title_path, false, "codex", "sess-1");
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET title = CAST(zeroblob(67108865) AS TEXT)
+             WHERE thread_id = 't1'",
+            [],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("big_title", &title_path).unwrap();
+    assert_eq!(
+        reader.sessions("big_title").err(),
+        Some(T3Unavailable::Failed)
+    );
+    fs::remove_file(&title_path).unwrap();
+
+    // Oversized provider_threads.payload_json (> 64 MiB) causes sessions() to return Failed.
+    let mapping_path = tmp.path().join("big_mapping.sqlite");
+    {
+        let conn = seed_single_session_db(&mapping_path, false, "codex", "sess-1");
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads
+             SET payload_json = zeroblob(67108865)
+             WHERE provider_thread_id = 'pt1'",
+            [],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("big_mapping", &mapping_path).unwrap();
+    assert_eq!(
+        reader.sessions("big_mapping").err(),
+        Some(T3Unavailable::Failed)
+    );
+    fs::remove_file(&mapping_path).unwrap();
+
+    // Oversized message_id (> 64 MiB) causes messages() to return a single unreadable sentinel,
+    // both on an own thread and on an unplaced thread.
+    let mid_path = tmp.path().join("big_mid.sqlite");
+    {
+        let conn = seed_single_session_db(&mid_path, false, "codex", "sess-1");
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES (CAST(zeroblob(67108865) AS TEXT), 't1', 'user',
+                     '2026-12-23T01:03:00.000Z', '', ?1)",
+            [user_msg_json("user", "web", "ok")],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("big_mid", &mid_path).unwrap();
+    let sessions = sessions_with(&["t1"], &[]);
+    assert_eq!(
+        reader
+            .messages("big_mid own", &sessions, &[&sessions.sessions[0]])
+            .unwrap(),
+        vec![T3Message::unreadable(String::new(), None)]
+    );
+    assert_eq!(
+        reader
+            .message_count("big_mid own", &sessions, &[&sessions.sessions[0]])
+            .unwrap(),
+        2
+    );
+    let unplaced_sessions = sessions_with(&[], &["t1"]);
+    assert_eq!(
+        reader
+            .messages("big_mid unplaced", &unplaced_sessions, &[])
+            .unwrap(),
+        vec![T3Message::unreadable(String::new(), None)]
+    );
+    assert_eq!(
+        reader
+            .message_count("big_mid unplaced", &unplaced_sessions, &[])
+            .unwrap(),
+        2
+    );
+    fs::remove_file(&mid_path).unwrap();
 }
 
 fn seed_parent_threads(conn: &Connection) {
@@ -1080,6 +2245,7 @@ fn sessions_resolves_subagent_parents_and_rejects_self_reference() {
     let by_key: HashMap<(String, String), T3Session> = reader
         .sessions()
         .unwrap()
+        .sessions
         .into_iter()
         .map(|s| ((s.provider.clone(), s.native_session_id.clone()), s))
         .collect();
@@ -1156,11 +2322,17 @@ fn messages_filters_window_ids_malformed_rows_and_sorts() {
         insert_t3_message(&conn, mid, tid, role, ts, payload);
     }
 
-    let reader = T3Reader::open(&path).unwrap();
-    let session = session_with(&["t1", "t2"], &[]);
+    let reader = TimedT3Reader::open("malformed rows", &path).unwrap();
+    let sessions = sessions_with(&["t1", "t2"], &[]);
+    let own = [&sessions.sessions[0]];
 
-    let msgs = reader.messages(&session).unwrap();
-    assert_eq!(reader.message_count(&session).unwrap(), 10);
+    let msgs = reader.messages("malformed rows", &sessions, &own).unwrap();
+    assert_eq!(
+        reader
+            .message_count("malformed rows", &sessions, &own)
+            .unwrap(),
+        10
+    );
 
     let got_ids: Vec<&str> = msgs.iter().map(|m| m.message_id.as_str()).collect();
     assert_eq!(
@@ -1311,22 +2483,37 @@ fn non_object_malformed_and_duplicate_key_payloads_never_panic_across_all_tables
     );
     let expected_msgs = seed_weird_and_duplicate_rows(&conn, base_ms);
 
-    let reader = T3Reader::open(&path).unwrap();
-    let sessions = reader.sessions().unwrap();
-    assert!(sessions.iter().all(|s| s.native_session_id != "sess-spoof"));
+    let reader = TimedT3Reader::open("weird payloads", &path).unwrap();
+    let sessions = reader.sessions("weird payloads").unwrap();
+    assert!(
+        sessions
+            .sessions
+            .iter()
+            .all(|s| s.native_session_id != "sess-spoof")
+    );
     let clean = sessions
+        .sessions
         .iter()
         .find(|s| s.native_session_id == "sess-clean")
         .unwrap();
     assert_eq!(clean.title.as_deref(), Some("Clean Thread"));
     let dup_thread_sess = sessions
+        .sessions
         .iter()
         .find(|s| s.native_session_id == "sess-dup-thread")
         .unwrap();
     assert_eq!(dup_thread_sess.title, None);
     assert_eq!(dup_thread_sess.parent_native_session_id, None);
 
-    let msgs = reader.messages(clean).unwrap();
+    let msgs = reader
+        .messages("weird payloads", &sessions, &[clean])
+        .unwrap();
+    assert_eq!(
+        reader
+            .message_count("weird payloads", &sessions, &[clean])
+            .unwrap(),
+        expected_msgs as u64
+    );
     assert_eq!(msgs.len(), expected_msgs);
     for m in &msgs {
         if m.message_id == "m_latest" {
@@ -1385,7 +2572,9 @@ fn any_valid_payload_message_id_is_readable_without_claim_id_filtering() {
 
     let reader = T3Reader::open(&path).unwrap();
     let sessions = reader.sessions().unwrap();
-    let msgs = reader.messages(&sessions[0]).unwrap();
+    let msgs = reader
+        .messages(&sessions, &[&sessions.sessions[0]])
+        .unwrap();
     assert_eq!(msgs.len(), ids.len());
     for msg in &msgs {
         assert_eq!(
@@ -1399,7 +2588,8 @@ fn any_valid_payload_message_id_is_readable_without_claim_id_filtering() {
 
 #[test]
 fn a_time_that_is_written_differently_is_no_time() {
-    let session = session_with(&["t1"], &[]);
+    let sessions = sessions_with(&["t1"], &[]);
+    let own = [&sessions.sessions[0]];
 
     let bad_timestamps = [
         ("tz_offset", "2026-12-23T09:02:03.456+08:00"),
@@ -1435,8 +2625,13 @@ fn a_time_that_is_written_differently_is_no_time() {
         );
         drop(conn);
 
-        let reader = T3Reader::open(&path).unwrap();
-        let messages = reader.messages(&session).unwrap();
+        let reader = TimedT3Reader::open(label, &path).unwrap();
+        let messages = reader.messages(label, &sessions, &own).unwrap();
+        assert_eq!(
+            reader.message_count(label, &sessions, &own).unwrap(),
+            2,
+            "{label}"
+        );
         assert_eq!(messages.len(), 2, "{label}");
         assert_eq!(messages[0].message_id, "m_bad", "{label}");
         assert_eq!(messages[0].created_at, None, "{label}");
@@ -1465,10 +2660,14 @@ fn a_time_that_is_written_differently_is_no_time() {
         )
         .unwrap();
     }
-    let messages = T3Reader::open(&int_path)
-        .unwrap()
-        .messages(&session)
-        .unwrap();
+    let int_reader = TimedT3Reader::open("bad_ts_int", &int_path).unwrap();
+    let messages = int_reader.messages("bad_ts_int", &sessions, &own).unwrap();
+    assert_eq!(
+        int_reader
+            .message_count("bad_ts_int", &sessions, &own)
+            .unwrap(),
+        3
+    );
     let times: Vec<_> = messages
         .iter()
         .map(|m| (m.message_id.as_str(), m.created_at))
@@ -1485,7 +2684,8 @@ fn a_time_that_is_written_differently_is_no_time() {
 
 #[test]
 fn messages_ignores_non_fixed_created_at_on_assistant_or_unrelated_threads() {
-    let session = session_with(&["t1"], &[]);
+    let sessions = sessions_with(&["t1"], &[]);
+    let own = [&sessions.sessions[0]];
     let tmp = TempDir::new().unwrap();
     let benign_path = tmp.path().join("bad_ts_elsewhere.sqlite");
     {
@@ -1524,7 +2724,7 @@ fn messages_ignores_non_fixed_created_at_on_assistant_or_unrelated_threads() {
         );
     }
     let reader = T3Reader::open(&benign_path).unwrap();
-    let got = reader.messages(&session).unwrap();
+    let got = reader.messages(&sessions, &own).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].message_id, "m_ok");
 }
@@ -1565,10 +2765,11 @@ fn duplicate_message_id_rows_are_all_returned_regardless_of_insert_order() {
         drop(conn);
 
         let reader = T3Reader::open(&path).unwrap();
-        let session = &reader.sessions().unwrap()[0];
-        let msgs = reader.messages(session).unwrap();
+        let sessions = reader.sessions().unwrap();
+        let session = &sessions.sessions[0];
+        let msgs = reader.messages(&sessions, &[session]).unwrap();
         assert_eq!(msgs.len(), 2, "reverse={reverse}");
-        assert_eq!(reader.message_count(session).unwrap(), 2);
+        assert_eq!(reader.message_count(&sessions, &[session]).unwrap(), 2);
         assert!(msgs.iter().all(|m| m.message_id == "dup"));
         assert!(msgs.iter().any(|m| m.created_by == "agent"));
         assert!(msgs.iter().any(|m| m.created_by == "user"));
@@ -1580,10 +2781,11 @@ fn duplicate_message_id_rows_are_all_returned_regardless_of_insert_order() {
     let single = tmp.path().join("dup_tid.sqlite");
     drop(seed_single_session_db(&single, true, "codex", "sess-1"));
     let reader = T3Reader::open(&single).unwrap();
-    let mut session = reader.sessions().unwrap().pop().unwrap();
-    session.thread_ids.push("t1".into());
-    assert_eq!(reader.messages(&session).unwrap().len(), 1);
-    assert_eq!(reader.message_count(&session).unwrap(), 1);
+    let mut sessions = reader.sessions().unwrap();
+    sessions.sessions[0].thread_ids.push("t1".into());
+    let own = [&sessions.sessions[0]];
+    assert_eq!(reader.messages(&sessions, &own).unwrap().len(), 1);
+    assert_eq!(reader.message_count(&sessions, &own).unwrap(), 1);
 }
 
 #[test]
@@ -1625,18 +2827,23 @@ fn corrupted_missing_wrong_type_and_oversized_payloads_return_within_200ms() {
         );
         drop(conn);
 
-        let reader = T3Reader::open(&path).unwrap();
-        let session = session_with(&["t1"], &[]);
-        assert_quick(label, || {
-            let msgs = reader.messages(&session).unwrap();
-            assert_eq!(msgs.len(), 1, "{label}");
-            assert_eq!(msgs[0].message_id, "m_target", "{label}");
-            if expect_unreadable {
-                assert_eq!(msgs[0].text, None, "{label}");
-            } else {
-                assert_eq!(msgs[0].text.as_deref(), Some("big"), "{label}");
-            }
-        });
+        let reader = TimedT3Reader::open(label, &path).unwrap();
+        let _ = reader.sessions(label).unwrap();
+        let sessions = sessions_with(&["t1"], &[]);
+        let own = [&sessions.sessions[0]];
+        let msgs = reader.messages(label, &sessions, &own).unwrap();
+        assert_eq!(
+            reader.message_count(label, &sessions, &own).unwrap(),
+            1,
+            "{label}"
+        );
+        assert_eq!(msgs.len(), 1, "{label}");
+        assert_eq!(msgs[0].message_id, "m_target", "{label}");
+        if expect_unreadable {
+            assert_eq!(msgs[0].text, None, "{label}");
+        } else {
+            assert_eq!(msgs[0].text.as_deref(), Some("big"), "{label}");
+        }
     }
 }
 
@@ -1680,11 +2887,16 @@ fn message_count_counts_only_user_rows_in_session_threads() {
     drop(conn);
 
     let reader = T3Reader::open(&path).unwrap();
-    let make = |thread_ids| session_with(thread_ids, &[]);
-    assert_eq!(reader.message_count(&make(&[])).unwrap(), 0);
-    assert_eq!(reader.message_count(&make(&["t1"])).unwrap(), 1);
-    assert_eq!(reader.message_count(&make(&["t1", "t2"])).unwrap(), 2);
-    assert_eq!(reader.message_count(&make(&["t_missing"])).unwrap(), 0);
+    let count = |thread_ids: &[&str]| {
+        let sessions = sessions_with(thread_ids, &[]);
+        reader
+            .message_count(&sessions, &[&sessions.sessions[0]])
+            .unwrap()
+    };
+    assert_eq!(count(&[]), 0);
+    assert_eq!(count(&["t1"]), 1);
+    assert_eq!(count(&["t1", "t2"]), 2);
+    assert_eq!(count(&["t_missing"]), 0);
 }
 
 #[test]
@@ -1759,10 +2971,11 @@ fn nested_native_thread_ref_and_lineage_reject_non_objects() {
         );
     }
 
-    let reader = T3Reader::open(&path).unwrap();
+    let reader = TimedT3Reader::open("nested non-objects", &path).unwrap();
     let by_id: HashMap<String, T3Session> = reader
-        .sessions()
+        .sessions("nested non-objects")
         .unwrap()
+        .sessions
         .into_iter()
         .map(|s| (s.native_session_id.clone(), s))
         .collect();
@@ -1819,18 +3032,21 @@ fn messages_takes_thousands_of_threads_and_ids() {
     tx.commit().unwrap();
 
     let reader = T3Reader::open(&path).unwrap();
-    let big_session = T3Session {
-        provider: "codex".into(),
-        native_session_id: "sess-bulk".into(),
-        thread_ids: many_threads,
+    let big_sessions = T3Sessions {
+        sessions: vec![T3Session {
+            provider: "codex".into(),
+            native_session_id: "sess-bulk".into(),
+            thread_ids: many_threads,
+            title: None,
+            workspace_root: None,
+            parent_native_session_id: None,
+        }],
         unplaced_thread_ids: Vec::new(),
-        title: None,
-        workspace_root: None,
-        parent_native_session_id: None,
     };
-    let bulk = reader.messages(&big_session).unwrap();
+    let own = [&big_sessions.sessions[0]];
+    let bulk = reader.messages(&big_sessions, &own).unwrap();
     assert_eq!(bulk.len(), 2_400);
-    assert_eq!(reader.message_count(&big_session).unwrap(), 2_400);
+    assert_eq!(reader.message_count(&big_sessions, &own).unwrap(), 2_400);
     assert!(bulk.windows(2).all(|w| {
         (w[0].created_at, w[0].message_id.as_str()) < (w[1].created_at, w[1].message_id.as_str())
     }));
@@ -1856,7 +3072,10 @@ fn query_plans_use_t3_message_indexes() {
 
     let reader = T3Reader::open(&path).unwrap();
 
-    for (label, sql) in [("messages", MESSAGES_SQL), ("count", MESSAGE_COUNT_SQL)] {
+    for (label, sql, has_limit) in [
+        ("messages", MESSAGES_SQL, true),
+        ("count", MESSAGE_COUNT_SQL, false),
+    ] {
         assert!(
             !sql.to_ascii_uppercase().contains("UNION"),
             "{label} must not use UNION"
@@ -1865,11 +3084,22 @@ fn query_plans_use_t3_message_indexes() {
             .connection()
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap();
-        let plan: Vec<String> = statement
-            .query_map(params!["[]"], |r| r.get(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let plan: Vec<String> = if has_limit {
+            statement
+                .query_map(
+                    params!["[]", i64::try_from(MAX_SESSION_BYTES).unwrap()],
+                    |r| r.get(3),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        } else {
+            statement
+                .query_map(params!["[]"], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
         let tables: Vec<&String> = plan
             .iter()
             .filter(|line| line.contains(" orchestration_v2_projection_messages "))
@@ -1959,19 +3189,20 @@ fn perf_30k_20kb_messages_sessions_and_messages_under_20ms() {
     let t_sessions = Instant::now();
     let sessions = reader.sessions().unwrap();
     let sessions_elapsed = t_sessions.elapsed();
-    assert_eq!(sessions.len(), 200);
+    assert_eq!(sessions.sessions.len(), 200);
 
     let target = sessions
+        .sessions
         .iter()
         .find(|s| s.native_session_id == "sess-0100")
         .unwrap();
     let t_messages = Instant::now();
-    let msgs = reader.messages(target).unwrap();
+    let msgs = reader.messages(&sessions, &[target]).unwrap();
     let messages_elapsed = t_messages.elapsed();
     assert_eq!(msgs.len(), 150);
 
     let t_count = Instant::now();
-    let count = reader.message_count(target).unwrap();
+    let count = reader.message_count(&sessions, &[target]).unwrap();
     let count_elapsed = t_count.elapsed();
     assert_eq!(count, 150);
 
@@ -2045,19 +3276,75 @@ fn perf_10k_user_messages_in_single_thread() {
     let db_size_mb = fs::metadata(&path).unwrap().len() / (1024 * 1024);
     let reader = T3Reader::open(&path).unwrap();
     let sessions = reader.sessions().unwrap();
-    let target = &sessions[0];
+    let target = &sessions.sessions[0];
 
     let t_count = Instant::now();
-    let count = reader.message_count(target).unwrap();
+    let count = reader.message_count(&sessions, &[target]).unwrap();
     let count_elapsed = t_count.elapsed();
     assert_eq!(count, 10_000);
 
     let t_msgs = Instant::now();
-    let msgs = reader.messages(target).unwrap();
+    let msgs = reader.messages(&sessions, &[target]).unwrap();
     let msgs_elapsed = t_msgs.elapsed();
     assert_eq!(msgs.len(), 10_000);
 
     eprintln!(
         "perf_10k_thread ({db_size_mb} MB, 10k x 6KB user msgs in 1 thread): message_count={count_elapsed:?}, messages={msgs_elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "3900 valid + 3900 broken mappings release benchmark"]
+fn perf_sessions_3900_valid_and_3900_broken_mappings() {
+    const VALID: usize = 3_900;
+    const BROKEN: usize = 3_900;
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("perf_3900_mappings.sqlite");
+    {
+        let conn = create_t3_db(&path, true);
+        conn.pragma_update(None, "synchronous", "OFF").unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..VALID {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("p{i}False"),
+                Some(&format!("t{i}")),
+                Some("claudeAgent"),
+                &strong_ref_json("claudeAgent", &format!("s{i}")),
+            );
+            insert_t3_provider_thread(
+                &tx,
+                &format!("p{i}True"),
+                Some(&format!("{i:04}")),
+                Some("claudeAgent"),
+                "{broken",
+            );
+        }
+        tx.commit().unwrap();
+    }
+
+    let reader = T3Reader::open(&path).unwrap();
+    let start = Instant::now();
+    let result = reader.sessions().unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(result.sessions.len(), VALID);
+    assert_eq!(result.unplaced_thread_ids.len(), BROKEN);
+    let total_ids: usize = result
+        .sessions
+        .iter()
+        .map(|s| s.thread_ids.len())
+        .sum::<usize>()
+        + result.unplaced_thread_ids.len();
+    assert_eq!(total_ids, VALID + BROKEN);
+    eprintln!(
+        "perf_sessions_3900_valid_and_3900_broken_mappings: elapsed={elapsed:?}, sessions={}, unplaced={}, total_ids={total_ids}",
+        result.sessions.len(),
+        result.unplaced_thread_ids.len()
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "sessions() took {elapsed:?} (>= 200ms)"
     );
 }

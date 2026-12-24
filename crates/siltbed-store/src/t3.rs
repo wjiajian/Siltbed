@@ -11,36 +11,68 @@ use std::path::Path;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, ffi, params};
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
-use siltbed_core::t3::{T3Message, T3Session};
+use siltbed_core::model::is_valid_native_session_id;
+use siltbed_core::t3::{T3Message, T3Session, T3Sessions};
 use siltbed_core::time::{format_utc_ms, parse_rfc3339_ms};
 use thiserror::Error;
 
 use crate::assert_sqlite_version;
 
 const BUSY_TIMEOUT_MS: i64 = 50;
-/// How much of the prompts of one session is held in memory.
+/// How much of the prompts of one session (or of all sessions) is held in memory.
 pub(crate) const MAX_SESSION_BYTES: usize = 64 << 20;
+/// Fixed per-row overhead charged against [`MAX_SESSION_BYTES`] so millions of tiny rows hit the
+/// budget even when their columns are empty.
+const ROW_OVERHEAD_BYTES: usize = 64;
 
 const THREADS_SQL: &str = "
-SELECT t.thread_id, t.title, p.workspace_root, t.created_at, t.active_provider_thread_id,
-       t.payload_json
+SELECT
+    CASE WHEN octet_length(t.thread_id) <= ?1 THEN t.thread_id END,
+    CASE WHEN octet_length(t.title) <= ?1 THEN t.title END,
+    CASE WHEN octet_length(p.workspace_root) <= ?1 THEN p.workspace_root END,
+    CASE WHEN octet_length(t.created_at) <= ?1 THEN t.created_at END,
+    CASE WHEN octet_length(t.active_provider_thread_id) <= ?1 THEN t.active_provider_thread_id END,
+    CASE WHEN octet_length(t.payload_json) <= ?1 THEN t.payload_json END,
+    COALESCE(octet_length(t.thread_id), 0)
+        + COALESCE(octet_length(t.title), 0)
+        + COALESCE(octet_length(p.workspace_root), 0)
+        + COALESCE(octet_length(t.created_at), 0)
+        + COALESCE(octet_length(t.active_provider_thread_id), 0)
+        + COALESCE(octet_length(t.payload_json), 0)
 FROM orchestration_v2_projection_threads t
 LEFT JOIN projection_projects p ON p.project_id = t.project_id
 ";
 
 const PROVIDER_THREADS_SQL: &str = "
-SELECT provider_thread_id, thread_id, driver, payload_json
+SELECT
+    CASE WHEN octet_length(provider_thread_id) <= ?1 THEN provider_thread_id END,
+    CASE WHEN octet_length(thread_id) <= ?1 THEN thread_id END,
+    CASE WHEN octet_length(driver) <= ?1 THEN driver END,
+    CASE WHEN octet_length(payload_json) <= ?1 THEN payload_json END,
+    COALESCE(octet_length(provider_thread_id), 0)
+        + COALESCE(octet_length(thread_id), 0)
+        + COALESCE(octet_length(driver), 0)
+        + COALESCE(octet_length(payload_json), 0)
 FROM orchestration_v2_projection_provider_threads
 WHERE thread_id IS NOT NULL
 ";
 
-/// `?1` holds the thread IDs as a JSON array. Every user row of those threads is returned once
+/// `?1` holds the thread IDs as a JSON array; `?2` caps any single materialized column in bytes so
+/// oversized fields are never loaded into memory. Every user row of those threads is returned once
 /// without SQL time filtering; timestamps are validated strictly in Rust.
 pub(crate) const MESSAGES_SQL: &str = "
-SELECT message_id, thread_id, created_at, payload_json
+SELECT
+    CASE WHEN octet_length(message_id) <= ?2 THEN message_id END,
+    CASE WHEN octet_length(thread_id) <= ?2 THEN thread_id END,
+    CASE WHEN octet_length(created_at) <= ?2 THEN created_at END,
+    CASE WHEN octet_length(payload_json) <= ?2 THEN payload_json END,
+    COALESCE(octet_length(message_id), 0)
+        + COALESCE(octet_length(thread_id), 0)
+        + COALESCE(octet_length(created_at), 0),
+    COALESCE(octet_length(payload_json), 0)
 FROM orchestration_v2_projection_messages
 WHERE role = 'user'
   AND thread_id IN (SELECT value FROM json_each(?1))
@@ -130,15 +162,91 @@ struct ProviderThreadPayload {
     native_thread_ref: Option<JsonObject<NativeThreadRef>>,
 }
 
+/// A JSON field that distinguishes absent, non-string, and string values without failing the
+/// enclosing object, so non-string fields on another agent's row can still be classified.
+#[derive(Default)]
+enum JsonText {
+    #[default]
+    Missing,
+    NonText,
+    Text(String),
+}
+
+impl JsonText {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Missing | Self::NonText => None,
+        }
+    }
+
+    fn into_text(self) -> Option<String> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Missing | Self::NonText => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextVisitor;
+
+        impl<'de> Visitor<'de> for TextVisitor {
+            type Value = JsonText;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(JsonText::Text(value.to_owned()))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(JsonText::NonText)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(JsonText::NonText)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(JsonText::NonText)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(JsonText::NonText)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(JsonText::NonText)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(JsonText::NonText)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(JsonText::NonText)
+            }
+        }
+
+        deserializer.deserialize_any(TextVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeThreadRef {
     #[serde(default)]
-    driver: Option<String>,
+    driver: JsonText,
     #[serde(default)]
-    native_id: Option<String>,
+    native_id: JsonText,
     #[serde(default)]
-    strength: Option<String>,
+    strength: JsonText,
 }
 
 #[derive(Deserialize)]
@@ -183,12 +291,18 @@ impl T3Reader {
         Ok(Self { conn })
     }
 
-    /// All sessions of supported agents that T3 Code runs, sorted by provider and ID.
-    pub fn sessions(&self) -> Result<Vec<T3Session>, T3Unavailable> {
+    /// All sessions of supported agents that T3 Code runs, sorted by provider and ID, together
+    /// with the shared list of threads whose session could not be determined.
+    pub fn sessions(&self) -> Result<T3Sessions, T3Unavailable> {
+        self.sessions_with_limit(MAX_SESSION_BYTES)
+    }
+
+    pub(crate) fn sessions_with_limit(&self, limit: usize) -> Result<T3Sessions, T3Unavailable> {
         let (raw_threads, raw_runs) = {
+            let mut budget = ByteBudget::new(limit);
             let snapshot = self.conn.unchecked_transaction()?;
-            let raw_threads = read_raw_threads(&snapshot)?;
-            let raw_runs = read_raw_runs(&snapshot)?;
+            let raw_threads = read_raw_threads(&snapshot, &mut budget)?;
+            let raw_runs = read_raw_runs(&snapshot, &mut budget)?;
             (raw_threads, raw_runs)
         };
         let threads = parse_threads(raw_threads);
@@ -207,66 +321,98 @@ impl T3Reader {
                 .push(run);
         }
 
-        let sessions = by_session.into_iter().map(|((provider, id), thread_ids)| {
-            let mut own: Vec<&Thread> = thread_ids
-                .iter()
-                .filter_map(|thread_id| threads.get(*thread_id))
-                .collect();
-            own.sort_by(|a, b| (&b.created_at, &b.id).cmp(&(&a.created_at, &a.id)));
-            let newest = own.first();
-            let parent = own
-                .iter()
-                .filter_map(|thread| threads.get(thread.parent_id.as_deref()?))
-                .filter_map(|parent| {
-                    session_of(parent, by_thread.get(&(provider, parent.id.as_str()))?)
-                })
-                .find(|parent| *parent != id);
-            T3Session {
-                provider: provider.to_string(),
-                native_session_id: id.to_string(),
-                title: newest.and_then(|thread| thread.title.clone()),
-                workspace_root: newest.and_then(|thread| thread.workspace_root.clone()),
-                parent_native_session_id: parent.map(str::to_string),
-                unplaced_thread_ids: unplaced
+        // Precompute each thread's resolved session once so many subagent sessions pointing to a
+        // parent thread with many runs never re-scan that parent's runs.
+        let session_by_thread: HashMap<(&str, &str), &str> = by_thread
+            .into_iter()
+            .filter_map(|((provider, thread_id), thread_runs)| {
+                let thread = threads.get(thread_id)?;
+                let session_id = session_of(thread, &thread_runs)?;
+                Some(((provider, thread_id), session_id))
+            })
+            .collect();
+
+        let sessions = by_session
+            .into_iter()
+            .map(|((provider, id), thread_ids)| {
+                let mut own: Vec<&Thread> = thread_ids
                     .iter()
-                    .filter(|thread_id| !thread_ids.contains(thread_id.as_str()))
-                    .cloned()
-                    .collect(),
-                thread_ids: thread_ids.into_iter().map(str::to_string).collect(),
-            }
-        });
-        Ok(sessions.collect())
+                    .filter_map(|thread_id| threads.get(*thread_id))
+                    .collect();
+                own.sort_by(|a, b| (&b.created_at, &b.id).cmp(&(&a.created_at, &a.id)));
+                let newest = own.first();
+                let parent = own
+                    .iter()
+                    .filter_map(|thread| {
+                        session_by_thread
+                            .get(&(provider, thread.parent_id.as_deref()?))
+                            .copied()
+                    })
+                    .find(|parent| *parent != id);
+                T3Session {
+                    provider: provider.to_string(),
+                    native_session_id: id.to_string(),
+                    title: newest.and_then(|thread| thread.title.clone()),
+                    workspace_root: newest.and_then(|thread| thread.workspace_root.clone()),
+                    parent_native_session_id: parent.map(str::to_string),
+                    thread_ids: thread_ids.into_iter().map(str::to_string).collect(),
+                }
+            })
+            .collect();
+        Ok(T3Sessions {
+            sessions,
+            unplaced_thread_ids: unplaced.into_iter().collect(),
+        })
     }
 
-    /// All user prompts recorded for `session`, sorted by time.
+    /// All user prompts recorded for the `own` sessions (e.g. a session and its fork ancestors),
+    /// plus any unplaced threads from `sessions`, sorted by time.
     ///
-    /// Every row is returned once, also if its ID is not the only one of its kind. What cannot be
-    /// read of a row is left out, but not the row: one that is missing would make another one look
-    /// like the only match. The prompts of a thread that is not known to belong to the session
-    /// have nothing but an ID and a time, and if there is more than [`MAX_SESSION_BYTES`] to read,
-    /// a single one without either stands for them all.
-    pub fn messages(&self, session: &T3Session) -> Result<Vec<T3Message>, T3Unavailable> {
-        let unplaced: HashSet<&str> = session
-            .unplaced_thread_ids
+    /// Every row is returned once, also if its ID is not the only one of its kind or if a thread
+    /// appears in multiple sessions or both `own` and `unplaced_thread_ids`. What cannot be read
+    /// of a row is left out, but not the row: one that is missing would make another one look like
+    /// the only match. Prompts that belong only to an unplaced thread have nothing but an ID and a
+    /// time (a thread in both `own` and unplaced counts as `own`), and if there is more than
+    /// [`MAX_SESSION_BYTES`] to read, a single one without either stands for them all.
+    pub fn messages(
+        &self,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+    ) -> Result<Vec<T3Message>, T3Unavailable> {
+        self.messages_with_limit(sessions, own, MAX_SESSION_BYTES)
+    }
+
+    pub(crate) fn messages_with_limit(
+        &self,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+        limit: usize,
+    ) -> Result<Vec<T3Message>, T3Unavailable> {
+        let own_threads: HashSet<&str> = own
             .iter()
-            .map(String::as_str)
+            .flat_map(|session| session.thread_ids.iter().map(String::as_str))
             .collect();
+        let all_threads = thread_list(&own_threads, &sessions.unplaced_thread_ids);
         let raw_rows = {
+            let mut budget = ByteBudget::new(limit);
             let mut statement = self.conn.prepare_cached(MESSAGES_SQL)?;
-            let mut rows = statement.query(params![thread_list(session)])?;
+            let mut rows = statement.query(params![all_threads, budget.max_field_bytes()])?;
             let mut out = Vec::new();
-            let mut budget = MAX_SESSION_BYTES;
             while let Some(row) = rows.next()? {
-                let is_unplaced = row
+                let is_own = row
                     .get_ref(1)?
                     .as_str()
-                    .is_ok_and(|thread_id| unplaced.contains(thread_id));
-                let payload = if is_unplaced { None } else { text(row, 3)? };
-                let size = payload.as_ref().map_or(0, String::len);
-                let Some(rest) = budget.checked_sub(size) else {
-                    return Ok(vec![T3Message::unreadable(String::new(), None)]);
+                    .is_ok_and(|thread_id| own_threads.contains(thread_id));
+                let meta_bytes = column_bytes(row, 4)?;
+                let row_bytes = if is_own {
+                    meta_bytes.saturating_add(column_bytes(row, 5)?)
+                } else {
+                    meta_bytes
                 };
-                budget = rest;
+                if !budget.charge_row(row_bytes) {
+                    return Ok(vec![T3Message::unreadable(String::new(), None)]);
+                }
+                let payload = if is_own { text(row, 3)? } else { None };
                 out.push((text(row, 0)?, text(row, 2)?, payload));
             }
             out
@@ -291,16 +437,55 @@ impl T3Reader {
         Ok(messages)
     }
 
-    /// How many user prompts are recorded for `session`.
-    pub fn message_count(&self, session: &T3Session) -> Result<u64, T3Unavailable> {
+    /// How many user prompts are recorded for `own` sessions plus unplaced threads.
+    pub fn message_count(
+        &self,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+    ) -> Result<u64, T3Unavailable> {
+        let own_threads: HashSet<&str> = own
+            .iter()
+            .flat_map(|session| session.thread_ids.iter().map(String::as_str))
+            .collect();
+        let all_threads = thread_list(&own_threads, &sessions.unplaced_thread_ids);
         let mut statement = self.conn.prepare_cached(MESSAGE_COUNT_SQL)?;
-        let count: i64 = statement.query_row(params![thread_list(session)], |row| row.get(0))?;
+        let count: i64 = statement.query_row(params![all_threads], |row| row.get(0))?;
         u64::try_from(count).map_err(|_| T3Unavailable::SchemaMismatch)
     }
 
     #[cfg(test)]
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
+    }
+}
+
+/// Tracks the byte budget of one `sessions()` or `messages()` read (§3.12).
+struct ByteBudget {
+    remaining: usize,
+}
+
+impl ByteBudget {
+    const fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    /// Maximum raw byte length a single column could have and still fit in the remaining budget
+    /// after charging [`ROW_OVERHEAD_BYTES`].
+    fn max_field_bytes(&self) -> i64 {
+        i64::try_from(self.remaining.saturating_sub(ROW_OVERHEAD_BYTES)).unwrap_or(i64::MAX)
+    }
+
+    /// Charge one row's raw column bytes plus [`ROW_OVERHEAD_BYTES`]. Returns `false` if over
+    /// budget.
+    fn charge_row(&mut self, column_bytes: usize) -> bool {
+        let Some(cost) = column_bytes.checked_add(ROW_OVERHEAD_BYTES) else {
+            return false;
+        };
+        let Some(rest) = self.remaining.checked_sub(cost) else {
+            return false;
+        };
+        self.remaining = rest;
+        true
     }
 }
 
@@ -344,21 +529,41 @@ fn text(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
     Ok(row.get_ref(column)?.as_str().ok().map(str::to_string))
 }
 
-/// The threads whose prompts matter to `session`, as a JSON array.
-fn thread_list(session: &T3Session) -> String {
-    let ids: Vec<&String> = session
-        .thread_ids
-        .iter()
-        .chain(&session.unplaced_thread_ids)
-        .collect();
+/// Raw byte length computed by SQLite `octet_length()`; any negative or out-of-range value fails
+/// closed by returning `usize::MAX`.
+fn column_bytes(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
+    let raw: i64 = row.get(column)?;
+    Ok(usize::try_from(raw).unwrap_or(usize::MAX))
+}
+
+/// The unique threads whose prompts matter to `own_threads` plus `unplaced`, as a JSON array.
+fn thread_list(own_threads: &HashSet<&str>, unplaced: &[String]) -> String {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(own_threads.len() + unplaced.len());
+    let mut ids: Vec<&str> = Vec::with_capacity(own_threads.len() + unplaced.len());
+    for &id in own_threads {
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    for id in unplaced {
+        if seen.insert(id.as_str()) {
+            ids.push(id.as_str());
+        }
+    }
     json!(ids).to_string()
 }
 
-fn read_raw_threads(conn: &Connection) -> Result<Vec<RawThread>, T3Unavailable> {
+fn read_raw_threads(
+    conn: &Connection,
+    budget: &mut ByteBudget,
+) -> Result<Vec<RawThread>, T3Unavailable> {
     let mut statement = conn.prepare_cached(THREADS_SQL)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params![budget.max_field_bytes()])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
+        if !budget.charge_row(column_bytes(row, 6)?) {
+            return Err(T3Unavailable::Failed);
+        }
         out.push(RawThread {
             id: row.get(0)?,
             title: text(row, 1)?,
@@ -371,11 +576,14 @@ fn read_raw_threads(conn: &Connection) -> Result<Vec<RawThread>, T3Unavailable> 
     Ok(out)
 }
 
-fn read_raw_runs(conn: &Connection) -> Result<Vec<RawRun>, T3Unavailable> {
+fn read_raw_runs(conn: &Connection, budget: &mut ByteBudget) -> Result<Vec<RawRun>, T3Unavailable> {
     let mut statement = conn.prepare_cached(PROVIDER_THREADS_SQL)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params![budget.max_field_bytes()])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
+        if !budget.charge_row(column_bytes(row, 4)?) {
+            return Err(T3Unavailable::Failed);
+        }
         out.push(RawRun {
             id: text(row, 0)?,
             thread_id: row.get(1)?,
@@ -415,42 +623,100 @@ fn parse_threads(raw: Vec<RawThread>) -> HashMap<String, Thread> {
     out
 }
 
+fn is_readable_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Driver {
+    Supported(&'static str),
+    Other,
+    Unreadable,
+}
+
+fn classify_driver(raw: Option<&str>) -> Driver {
+    let Some(raw) = raw.filter(|s| is_readable_token(s)) else {
+        return Driver::Unreadable;
+    };
+    match raw {
+        "claudeAgent" => Driver::Supported("claude_code"),
+        "codex" => Driver::Supported("codex"),
+        "antigravity" => Driver::Supported("antigravity"),
+        _ if raw.eq_ignore_ascii_case("claudeAgent")
+            || raw.eq_ignore_ascii_case("codex")
+            || raw.eq_ignore_ascii_case("antigravity") =>
+        {
+            Driver::Unreadable
+        }
+        _ => Driver::Other,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strength {
+    Strong,
+    Other,
+    Unreadable,
+}
+
+fn classify_strength(raw: Option<&str>) -> Strength {
+    let Some(raw) = raw.filter(|s| is_readable_token(s)) else {
+        return Strength::Unreadable;
+    };
+    if raw == "strong" {
+        Strength::Strong
+    } else if raw.eq_ignore_ascii_case("strong") {
+        Strength::Unreadable
+    } else {
+        Strength::Other
+    }
+}
+
 /// Every use of a session of a supported agent, and the threads that may have used one, too: what
 /// T3 Code notes about them cannot be read, or it contradicts itself.
 fn parse_runs(raw: Vec<RawRun>) -> (Vec<Run>, BTreeSet<String>) {
     let mut runs = Vec::new();
     let mut unplaced = BTreeSet::new();
     for row in raw {
-        let provider = match row.driver.as_deref() {
-            Some("claudeAgent") => Some("claude_code"),
-            Some("codex") => Some("codex"),
-            Some("antigravity") => Some("antigravity"),
-            Some(_) => continue,
-            None => None,
-        };
+        let col_driver = classify_driver(row.driver.as_deref());
         let payload = parse_object::<ProviderThreadPayload>(row.payload_json.as_deref());
         let native_ref = match payload.map(|payload| payload.native_thread_ref) {
             Some(Some(JsonObject(native_ref))) => native_ref,
             // It has not used any session.
             Some(None) => continue,
             None => {
-                unplaced.insert(row.thread_id);
+                if col_driver != Driver::Other {
+                    unplaced.insert(row.thread_id);
+                }
                 continue;
             }
         };
-        // Another strength means that the ID is a guess of T3 Code.
-        if native_ref.strength.as_ref().is_some_and(|s| s != "strong") {
+        let ref_driver = classify_driver(native_ref.driver.as_str());
+        if col_driver == Driver::Other && ref_driver == Driver::Other {
             continue;
         }
-        let native_id = native_ref.native_id.filter(|id| !id.is_empty());
-        match (provider, native_id) {
-            (Some(provider), Some(native_session_id))
-                if native_ref.strength.is_some() && native_ref.driver == row.driver =>
-            {
+        let strength = classify_strength(native_ref.strength.as_str());
+        // Another readable strength means that the ID is a guess of T3 Code.
+        if strength == Strength::Other {
+            continue;
+        }
+        let native_id = native_ref
+            .native_id
+            .into_text()
+            .filter(|id| is_valid_native_session_id(id));
+        match (col_driver, ref_driver, strength, native_id) {
+            (
+                Driver::Supported(col_provider),
+                Driver::Supported(ref_provider),
+                Strength::Strong,
+                Some(native_session_id),
+            ) if col_provider == ref_provider => {
                 runs.push(Run {
                     id: row.id,
                     thread_id: row.thread_id,
-                    provider,
+                    provider: col_provider,
                     native_session_id,
                 });
             }

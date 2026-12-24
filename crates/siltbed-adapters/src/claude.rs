@@ -7,11 +7,14 @@ use std::io;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::MapAccess;
 use serde_json::{Map, Value};
 use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole, is_valid_native_session_id};
 use siltbed_core::time::parse_rfc3339_ms;
 
-use crate::json::{Field, PathString, Record, SessionIdString, ShortString, TextOrList, parse};
+use crate::json::{
+    Field, FromJson, PathString, Record, SessionIdString, ShortString, TextOrList, parse,
+};
 use crate::reader::{
     Author, BadLine, ItemRef, JsonlReader, Line, LineParser, Sink, TextItem, Versions,
 };
@@ -244,9 +247,18 @@ struct Block {
     text: Field<String>,
     id: Field<String>,
     name: Field<String>,
-    input: Field<ToolInput>,
+    input: Field<BoxedToolInput>,
     tool_use_id: Field<String>,
     is_error: Field<bool>,
+}
+
+/// Heap-allocated [`ToolInput`] so non-tool blocks stay small inside `Vec<Block>`.
+struct BoxedToolInput(Box<ToolInput>);
+
+impl FromJson for BoxedToolInput {
+    fn from_map<'de, A: MapAccess<'de>>(map: A) -> Result<Option<Self>, A::Error> {
+        Ok(ToolInput::from_map(map)?.map(Box::new).map(Self))
+    }
 }
 
 /// The arguments that say what a tool was used on.
@@ -377,7 +389,7 @@ impl ClaudeParser {
                 if !results.is_empty() {
                     return Ok(());
                 }
-                join_blocks(&texts, QUOTED_TAGS)
+                join_blocks(texts, QUOTED_TAGS)
             }
         };
         let author = if role_conflict {
@@ -549,7 +561,10 @@ fn assistant(entry: Entry, line: &Line<'_>, sink: &mut Sink) -> Result<(), BadLi
             "text" => Said::Text(block.text.required()?),
             "tool_use" => {
                 let name = block.name.required_text()?;
-                let input = block.input.optional()?.unwrap_or_default();
+                let input = block
+                    .input
+                    .optional()?
+                    .map_or_else(ToolInput::default, |boxed| *boxed.0);
                 Said::Action(block.id.optional()?, tool_action(name, input))
             }
             "thinking" => continue,

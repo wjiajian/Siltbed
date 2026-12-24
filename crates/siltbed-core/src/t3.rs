@@ -1,6 +1,16 @@
 //! Plain records read from the T3 Code database (§3.12). Matching them to transcripts is the
 //! adapters' job; reading them is the store's.
 
+/// All sessions of supported agents and the threads whose session could not be determined.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct T3Sessions {
+    /// Sessions of supported agents, sorted by provider and native session ID.
+    pub sessions: Vec<T3Session>,
+    /// Threads that may have run in any session because T3 Code's mapping for them cannot be read
+    /// or contradicts itself, sorted and deduplicated.
+    pub unplaced_thread_ids: Vec<String>,
+}
+
 /// A native session hosted by T3 Code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct T3Session {
@@ -9,9 +19,6 @@ pub struct T3Session {
     pub native_session_id: String,
     /// Every T3 thread that ran in this session, sorted.
     pub thread_ids: Vec<String>,
-    /// The threads that may have run in this session as well, because T3 Code's note of the session
-    /// they ran in cannot be read, sorted.
-    pub unplaced_thread_ids: Vec<String>,
     pub title: Option<String>,
     pub workspace_root: Option<String>,
     /// Set if the session's thread is a subagent of a thread with the same provider.

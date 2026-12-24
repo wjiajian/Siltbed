@@ -194,7 +194,7 @@ pub(crate) fn assert_interruptions_change_nothing(
 }
 
 /// Whether `quote` can become a memory without the user approving it, as far as `event` decides.
-fn passes_for_words_of_the_user(event: &NormalizedEvent, quote: &str) -> bool {
+pub(crate) fn passes_for_words_of_the_user(event: &NormalizedEvent, quote: &str) -> bool {
     let quoted_spans = merge_quoted_spans(
         &[
             event.quoted_spans.as_slice(),
@@ -253,6 +253,97 @@ pub(crate) fn source_in(provider: &'static str, root: &Path, path: &Path) -> Dis
 
 pub(crate) fn source_at(provider: &'static str, path: &Path) -> DiscoveredSource {
     source_in(provider, path.parent().unwrap_or(path), path)
+}
+
+/// Stream a JSONL line containing `pattern` repeated `reps` times without allocating a multi-MiB
+/// string in the benchmark harness.
+pub(crate) fn write_repeated_line(
+    w: &mut impl std::io::Write,
+    prefix: &[u8],
+    pattern: &[u8],
+    reps: usize,
+    suffix: &[u8],
+) -> u64 {
+    w.write_all(prefix).unwrap();
+    let chunk_reps = (65_536 / pattern.len().max(1)).max(1);
+    let chunk = pattern.repeat(chunk_reps);
+    let mut left = reps;
+    while left >= chunk_reps {
+        w.write_all(&chunk).unwrap();
+        left -= chunk_reps;
+    }
+    for _ in 0..left {
+        w.write_all(pattern).unwrap();
+    }
+    w.write_all(suffix).unwrap();
+    (prefix.len() + pattern.len() * reps + suffix.len()) as u64
+}
+
+/// Stream a JSONL line containing a JSON array of `count` comma-separated `block` elements.
+pub(crate) fn write_blocks_line(
+    w: &mut impl std::io::Write,
+    prefix: &[u8],
+    block: &[u8],
+    count: usize,
+    suffix: &[u8],
+) -> u64 {
+    w.write_all(prefix).unwrap();
+    let mut written = prefix.len() as u64;
+    for i in 0..count {
+        if i > 0 {
+            w.write_all(b",").unwrap();
+            written += 1;
+        }
+        w.write_all(block).unwrap();
+        written += block.len() as u64;
+    }
+    w.write_all(suffix).unwrap();
+    written + suffix.len() as u64
+}
+
+/// Pad a benchmark file up to `target_bytes` with 1 MiB ignored sidecar lines using fixed chunks.
+pub(crate) fn pad_file_to_target(
+    w: &mut impl std::io::Write,
+    mut written: u64,
+    target_bytes: u64,
+    line_prefix: &[u8],
+    line_suffix: &[u8],
+) -> u64 {
+    let pad_chunk = [b'a'; 8192];
+    let body_len = 1_048_576 - line_prefix.len() - line_suffix.len();
+    let line_len = 1_048_576u64;
+    while written + line_len <= target_bytes {
+        w.write_all(line_prefix).unwrap();
+        let mut left = body_len;
+        while left > 0 {
+            let take = left.min(pad_chunk.len());
+            w.write_all(&pad_chunk[..take]).unwrap();
+            left -= take;
+        }
+        w.write_all(line_suffix).unwrap();
+        written += line_len;
+    }
+    if written < target_bytes {
+        let rem = usize::try_from(target_bytes - written).unwrap();
+        let spaces = [b' '; 4096];
+        let mut body = rem.saturating_sub(1);
+        while body > 0 {
+            let take = body.min(spaces.len());
+            w.write_all(&spaces[..take]).unwrap();
+            body -= take;
+        }
+        if rem > 0 {
+            w.write_all(b"\n").unwrap();
+        }
+        written = target_bytes;
+    }
+    written
+}
+
+/// Convert a byte count to MiB without lossy `u64 as f64` casts.
+#[cfg(unix)]
+pub(crate) fn bytes_to_mib(bytes: u64) -> f64 {
+    f64::from(u32::try_from(bytes / 1024).unwrap_or(u32::MAX)) / 1024.0
 }
 
 /// Process high-water-mark resident set size in bytes via `getrusage(RUSAGE_SELF)`.

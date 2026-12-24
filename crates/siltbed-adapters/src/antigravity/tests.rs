@@ -1494,8 +1494,9 @@ fn only_the_request_is_kept_and_context_is_not_the_users_word() {
         ("No wrapper.".into(), "No wrapper."),
         (format!("<USER_REQUEST>\n\n</USER_REQUEST>{context}"), ""),
     ] {
-        assert_eq!(user_request(&content), kept, "{content}");
-        assert_eq!(not_typed(user_request(&content)), [], "{content}");
+        let extracted = take_user_request(content.clone());
+        assert_eq!(extracted, kept, "{content}");
+        assert_eq!(not_typed(&extracted), [], "{content}");
     }
 
     // A tag that is left over could be the user's or the wrapper's.
@@ -1507,9 +1508,9 @@ fn only_the_request_is_kept_and_context_is_not_the_users_word() {
         "<SKILL>write <USER_REQUEST> first</SKILL><USER_REQUEST>Do it.</USER_REQUEST>".into(),
         "<USER_REQUEST>Do it.<service>x</service><USER_REQUEST>Cut".into(),
     ] {
-        let text = user_request(&content);
+        let text = take_user_request(content);
         assert!(text.contains("USER_REQUEST>"), "{text}");
-        assert_eq!(not_typed(text), [QuotedSpan::new(0, text.chars().count())]);
+        assert_eq!(not_typed(&text), [QuotedSpan::new(0, text.chars().count())]);
     }
 
     // Context that was not taken off, because the request around it was cut or is missing.
@@ -1552,6 +1553,42 @@ fn ambiguous_user_request_wrapper_after_1mib_still_quotes_entire_truncated_text(
     assert_eq!(
         ev.quoted_spans,
         vec![QuotedSpan::new(0, ev.text.chars().count())]
+    );
+
+    // A 1025th quoted tag occurring past the 1 MiB cut still caps the 1024th span through the
+    // end of the truncated text (pre-truncation full-text semantics).
+    let mut prefix = String::new();
+    for i in 0..1024 {
+        if i > 0 {
+            prefix.push(' ');
+        }
+        prefix.push_str("<SKILL/>");
+    }
+    let span_1024_start = 1023 * 9;
+    let pad_len = (1024 * 1024) - prefix.len() + 64;
+    let over_1mib = format!("{prefix}{} <SKILL/>", "z".repeat(pad_len));
+    let line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-23T06:00:00Z",
+        "content": over_1mib,
+    });
+    let (_, tr, _) = write_and_read(
+        "brain-trunc-1024",
+        FULL_TRANSCRIPT,
+        false,
+        format!("{line}\n").as_bytes(),
+    );
+    assert_eq!(tr.issues, []);
+    assert_eq!(tr.events.len(), 1);
+    let ev = &tr.events[0];
+    assert_eq!(ev.vendor_meta.get("text_truncated"), Some(&json!(true)));
+    assert_eq!(ev.quoted_spans.len(), 1024);
+    assert_eq!(
+        ev.quoted_spans[1023],
+        QuotedSpan::new(span_1024_start, ev.text.chars().count())
     );
 }
 
@@ -2213,5 +2250,115 @@ fn bench_throughput_and_1gb_peak_memory() {
     assert!(
         peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
         "peak RSS {peak_rss_mb:.1} MiB > 200 MiB"
+    );
+}
+
+fn write_antigravity_adversarial_1gb_file(path: &Path, target_bytes: u64) -> u64 {
+    use crate::testkit::{pad_file_to_target, write_blocks_line, write_repeated_line};
+
+    let file = fs::File::create(path).unwrap();
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
+    let mut written: u64 = 0;
+    let mut step: u64 = 0;
+
+    // 1-5. Large single-block adversarial lines (~15.5-16 MiB each), streamed without large heap buffers.
+    for (pattern, reps, copies) in [
+        (&b"<SKILL/>"[..], (1 << 21) - 64, 2usize),
+        (&b"<SKILL>a</SKILL>"[..], 950_000, 1),
+        (&b"<SKILL>a</SKILL> "[..], 900_000, 1),
+        (&b"<SKILL"[..], 2_600_000, 1),
+        (&b"<"[..], 15_800_000, 1),
+        (&b"<siltbed_memory>x</siltbed_memory>"[..], 450_000, 2),
+        (&b"</siltbed_memory>"[..], 920_000, 2),
+    ] {
+        for _ in 0..copies {
+            let prefix = format!(
+                "{{\"step_index\":{step},\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":[{{\"text\":\""
+            );
+            written += write_repeated_line(&mut w, prefix.as_bytes(), pattern, reps, b"\"}]}\n");
+            step += 1;
+        }
+    }
+
+    // 6. 300,000 valid text blocks across 30 lines (10,000/line) + 1 over-cap line (250,000).
+    for _ in 0..30 {
+        let prefix = format!(
+            "{{\"step_index\":{step},\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":["
+        );
+        written += write_blocks_line(
+            &mut w,
+            prefix.as_bytes(),
+            br#"{"text":"<SKILL/>"}"#,
+            10_000,
+            b"]}\n",
+        );
+        step += 1;
+    }
+    let over_prefix = format!(
+        "{{\"step_index\":{step},\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":["
+    );
+    written += write_blocks_line(
+        &mut w,
+        over_prefix.as_bytes(),
+        br#"{"text":"x"}"#,
+        250_000,
+        b"]}\n",
+    );
+
+    written = pad_file_to_target(
+        &mut w,
+        written,
+        target_bytes,
+        br#"{"type":"GENERIC","output":""#,
+        b"\"}\n",
+    );
+    w.flush().unwrap();
+    written
+}
+
+#[test]
+#[ignore = "release 1 GiB adversarial tag/block peak memory benchmark"]
+fn bench_antigravity_1gb_adversarial_tags_and_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = make_source(dir.path(), "brain-bench-adv", FULL_TRANSCRIPT, false);
+    let written = write_antigravity_adversarial_1gb_file(&source.path, 1024 * 1024 * 1024);
+
+    let limits = ParseLimits::default();
+    let start = Instant::now();
+    let mut reader = AntigravityAdapter
+        .open(&source, &SourceState::default())
+        .unwrap();
+    let mut events = 0usize;
+    let mut issues = 0usize;
+    let mut max_spans = 0usize;
+    loop {
+        let batch = reader.next_batch(&limits).unwrap();
+        for ev in &batch.events {
+            max_spans = max_spans.max(ev.quoted_spans.len());
+        }
+        events += batch.events.len();
+        issues += batch.issues.len();
+        if batch.at_end {
+            break;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
+    println!(
+        "antigravity_1gb_adversarial: {:.1} MiB, events={events}, issues={issues}, max_spans={max_spans}, elapsed={elapsed:?}, peak_rss={:.1} MiB",
+        crate::testkit::bytes_to_mib(written),
+        crate::testkit::bytes_to_mib(peak_bytes),
+    );
+    assert_eq!(events, 36);
+    assert_eq!(issues, 1);
+    assert!(max_spans <= 1024);
+    #[cfg(unix)]
+    assert!(
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
+        "peak RSS {:.1} MiB > 200 MiB",
+        crate::testkit::bytes_to_mib(peak_bytes)
     );
 }

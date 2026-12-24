@@ -1769,7 +1769,6 @@ mod tests {
             provider: "claude_code".into(),
             native_session_id: "sess-child".into(),
             thread_ids: vec!["t1".into()],
-            unplaced_thread_ids: Vec::new(),
             title: Some("T3 Title".into()),
             workspace_root: Some("/work/repo".into()),
             parent_native_session_id: Some("sess-parent".into()),

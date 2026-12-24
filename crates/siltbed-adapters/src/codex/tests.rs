@@ -2590,3 +2590,115 @@ fn bench_codex_1gb_throughput_and_peak_memory() {
         "peak RSS {rss_mib:.1} MiB > 200 MiB"
     );
 }
+
+fn write_codex_adversarial_1gb_file(path: &Path, target_bytes: u64) -> u64 {
+    use crate::testkit::{pad_file_to_target, write_blocks_line, write_repeated_line};
+
+    let file = File::create(path).unwrap();
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
+    let mut written: u64 = 0;
+    let mut ord: i64 = 0;
+
+    let head = format!(
+        "{{\"timestamp\":\"2026-12-22T09:00:00.000Z\",\"type\":\"session_meta\",\"ordinal\":{ord},\"payload\":{{\"id\":\"{UUID_1}\",\"cwd\":\"/work/demo/adv\",\"originator\":\"Codex Desktop\",\"thread_source\":\"user\",\"cli_version\":\"0.179.0\"}}}}\n"
+    );
+    w.write_all(head.as_bytes()).unwrap();
+    written += head.len() as u64;
+    ord += 1;
+
+    // 1-5. Large single-block adversarial lines (~15.5 MiB each), streamed without large heap buffers.
+    for (pattern, reps, copies) in [
+        (&b"<SKILL/>"[..], 2_000_000, 2usize),
+        (&b"<SKILL>a</SKILL> "[..], 900_000, 2),
+        (&b"<SKILL"[..], 2_600_000, 1),
+        (&b"<"[..], 15_800_000, 1),
+        (&b"<siltbed_memory>x</siltbed_memory>"[..], 450_000, 2),
+        (&b"</siltbed_memory>"[..], 920_000, 2),
+    ] {
+        for _ in 0..copies {
+            let prefix = format!(
+                "{{\"timestamp\":\"2026-12-22T09:00:01.000Z\",\"type\":\"event_msg\",\"ordinal\":{ord},\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"UserMessage\",\"id\":\"u-{ord}\",\"content\":[{{\"type\":\"text\",\"text\":\""
+            );
+            written += write_repeated_line(&mut w, prefix.as_bytes(), pattern, reps, b"\"}]}}}\n");
+            ord += 1;
+        }
+    }
+
+    // 6. 300,000 valid text blocks across 30 lines (10,000/line) + 1 over-cap line (250,000).
+    for _ in 0..30 {
+        let prefix = format!(
+            "{{\"timestamp\":\"2026-12-22T09:00:01.000Z\",\"type\":\"event_msg\",\"ordinal\":{ord},\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"UserMessage\",\"id\":\"u-{ord}\",\"content\":["
+        );
+        written += write_blocks_line(
+            &mut w,
+            prefix.as_bytes(),
+            br#"{"type":"text","text":"<SKILL/>"}"#,
+            10_000,
+            b"]}}}\n",
+        );
+        ord += 1;
+    }
+    let over_prefix = format!(
+        "{{\"timestamp\":\"2026-12-22T09:00:01.000Z\",\"type\":\"event_msg\",\"ordinal\":{ord},\"payload\":{{\"type\":\"item_completed\",\"item\":{{\"type\":\"UserMessage\",\"id\":\"u-{ord}\",\"content\":["
+    );
+    written += write_blocks_line(
+        &mut w,
+        over_prefix.as_bytes(),
+        br#"{"type":"text","text":"x"}"#,
+        250_000,
+        b"]}}}\n",
+    );
+
+    written = pad_file_to_target(
+        &mut w,
+        written,
+        target_bytes,
+        br#"{"timestamp":"2026-12-22T09:00:01.000Z","type":"response_item","ordinal":999,"payload":{"output":""#,
+        b"\"}}\n",
+    );
+    w.flush().unwrap();
+    written
+}
+
+#[test]
+#[ignore = "release 1 GiB adversarial tag/block peak memory benchmark"]
+fn bench_codex_1gb_adversarial_tags_and_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join(format!("rollout-2026-12-22T00-00-00-{UUID_1}.jsonl"));
+    let written = write_codex_adversarial_1gb_file(&path, 1024 * 1024 * 1024);
+
+    let source = codex_source(UUID_1, &path);
+    let limits = ParseLimits::default();
+    let start = Instant::now();
+    let mut reader = CodexAdapter.open(&source, &SourceState::default()).unwrap();
+    let mut events = 0usize;
+    let mut issues = 0usize;
+    loop {
+        let batch = reader.next_batch(&limits).unwrap();
+        events += batch.events.len();
+        issues += batch.issues.len();
+        if batch.at_end {
+            break;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
+    eprintln!(
+        "codex_1gb_adversarial: {:.1} MiB, events={events}, issues={issues}, elapsed={elapsed:?}, peak_rss={:.1} MiB",
+        crate::testkit::bytes_to_mib(written),
+        crate::testkit::bytes_to_mib(peak_bytes),
+    );
+    assert_eq!(events, 36);
+    assert_eq!(issues, 1);
+    #[cfg(unix)]
+    assert!(
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
+        "peak RSS {:.1} MiB > 200 MiB",
+        crate::testkit::bytes_to_mib(peak_bytes)
+    );
+}

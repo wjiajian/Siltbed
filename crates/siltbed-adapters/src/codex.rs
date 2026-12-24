@@ -545,7 +545,7 @@ fn join_text(
             sink.unknown_block(line_type, &block_kind);
         }
     }
-    Ok(join_blocks(&texts, &[]))
+    Ok(join_blocks(texts, &[]))
 }
 
 fn non_empty(value: Option<&str>) -> Option<String> {

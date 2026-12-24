@@ -2940,6 +2940,58 @@ fn overlong_first_line_replacement_and_clamped_event_budget_for_claude() {
 }
 
 #[test]
+fn unplaced_thread_placeholder_blocks_bootstrap_promotion_through_real_gate() {
+    use siltbed_core::t3::T3Message;
+
+    const QUOTE: &str = "以后每次运行单元测试。";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
+    let line = json!({
+        "type": "user",
+        "uuid": "u-sdk-1",
+        "timestamp": "1970-01-01T00:00:00.000Z",
+        "promptSource": "sdk",
+        "message": {"role": "user", "content": QUOTE}
+    });
+    fs::write(&path, format!("{line}\n")).unwrap();
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
+    let parsed = read_all(&ClaudeAdapter, &source);
+    assert_eq!(parsed.events.len(), 1);
+    assert_eq!(parsed.events[0].author_basis, "sdk_unattributed");
+
+    let human_record = T3Message {
+        message_id: "m1".into(),
+        created_by: "user".into(),
+        creation_source: "web".into(),
+        is_notification: false,
+        text: Some(QUOTE.into()),
+        created_at: Some(0),
+    };
+    let unplaced_record = T3Message::unreadable("m2".into(), Some(0));
+
+    // Control: if the unplaced agent thread were dropped, attribution would promote to human.
+    let mut dropped = parsed.events.clone();
+    crate::t3::attribute(&mut dropped, std::slice::from_ref(&human_record));
+    assert_eq!(dropped[0].author_kind, AuthorKind::Human);
+    assert_eq!(dropped[0].author_basis, "t3_user_web");
+    assert!(crate::testkit::passes_for_words_of_the_user(
+        &dropped[0],
+        QUOTE
+    ));
+
+    // With the unreadable record produced by `store::t3` for each damaged mapping case,
+    // attribution must remain ambiguous and fail the real bootstrap eligibility gate.
+    let mut with_unplaced = parsed.events;
+    crate::t3::attribute(&mut with_unplaced, &[human_record, unplaced_record]);
+    assert_eq!(with_unplaced[0].author_kind, AuthorKind::Unknown);
+    assert_eq!(with_unplaced[0].author_basis, "t3_ambiguous");
+    assert!(!crate::testkit::passes_for_words_of_the_user(
+        &with_unplaced[0],
+        QUOTE
+    ));
+}
+
+#[test]
 #[ignore = "release performance benchmark"]
 fn bench_claude_throughput_100mb() {
     let dir = tempfile::tempdir().unwrap();
@@ -3080,6 +3132,133 @@ fn bench_claude_1gb_unique_unknown_types_bounded_rss() {
         elapsed.as_secs_f64(),
         bytes_to_mib(peak_bytes)
     );
+    #[cfg(unix)]
+    assert!(
+        peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,
+        "peak RSS {:.1} MiB > 200 MiB",
+        bytes_to_mib(peak_bytes)
+    );
+}
+
+fn write_claude_adversarial_1gb_file(path: &Path, target_bytes: u64) -> u64 {
+    use std::io::{BufWriter, Write as _};
+
+    use crate::testkit::{pad_file_to_target, write_blocks_line, write_repeated_line};
+
+    let file = fs::File::create(path).unwrap();
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
+    let mut written: u64 = 0;
+    let mut idx: u64 = 0;
+
+    // 1-5. Large single-block adversarial lines (~15.5 MiB each), streamed without large heap buffers.
+    for (pattern, reps, copies) in [
+        (&b"<pasted_content/>"[..], 930_000, 2usize),
+        (&b"<pasted_content>a</pasted_content>"[..], 460_000, 1),
+        (&b"<pasted_content>a</pasted_content> "[..], 440_000, 1),
+        (&b"<pasted_content"[..], 1_050_000, 1),
+        (&b"<"[..], 15_800_000, 1),
+        (&b"<siltbed_memory>x</siltbed_memory>"[..], 450_000, 2),
+        (&b"</siltbed_memory>"[..], 920_000, 2),
+    ] {
+        for _ in 0..copies {
+            let prefix = format!(
+                "{{\"type\":\"user\",\"uuid\":\"u-{idx}\",\"origin\":{{\"kind\":\"human\"}},\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\""
+            );
+            written += write_repeated_line(&mut w, prefix.as_bytes(), pattern, reps, b"\"}]}}\n");
+            idx += 1;
+        }
+    }
+
+    // 6. 300,000 valid text blocks across 30 user lines + 20,000 across 2 assistant lines
+    //    + 1 over-cap line (250,000 blocks).
+    for _ in 0..30 {
+        let prefix = format!(
+            "{{\"type\":\"user\",\"uuid\":\"u-{idx}\",\"origin\":{{\"kind\":\"human\"}},\"message\":{{\"role\":\"user\",\"content\":["
+        );
+        written += write_blocks_line(
+            &mut w,
+            prefix.as_bytes(),
+            br#"{"type":"text","text":"<pasted_content/>"}"#,
+            10_000,
+            b"]}}\n",
+        );
+        idx += 1;
+    }
+    for _ in 0..2 {
+        let prefix = format!(
+            "{{\"type\":\"assistant\",\"uuid\":\"a-{idx}\",\"message\":{{\"role\":\"assistant\",\"content\":["
+        );
+        written += write_blocks_line(
+            &mut w,
+            prefix.as_bytes(),
+            br#"{"type":"text","text":"<pasted_content/>"}"#,
+            10_000,
+            b"]}}\n",
+        );
+        idx += 1;
+    }
+    let over_prefix = format!(
+        "{{\"type\":\"user\",\"uuid\":\"u-{idx}\",\"message\":{{\"role\":\"user\",\"content\":["
+    );
+    written += write_blocks_line(
+        &mut w,
+        over_prefix.as_bytes(),
+        br#"{"type":"text","text":"x"}"#,
+        250_000,
+        b"]}}\n",
+    );
+
+    written = pad_file_to_target(
+        &mut w,
+        written,
+        target_bytes,
+        br#"{"type":"attachment","blob":""#,
+        b"\"}\n",
+    );
+    w.flush().unwrap();
+    written
+}
+
+#[test]
+#[ignore = "release 1 GiB adversarial tag/block peak memory benchmark"]
+fn bench_claude_1gb_adversarial_tags_and_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{UUID_TEST}.jsonl"));
+    let source = source_in(PROVIDER_ID, dir.path(), &path);
+    let written = write_claude_adversarial_1gb_file(&path, 1024 * 1024 * 1024);
+
+    let limits = ParseLimits::default();
+    let start = Instant::now();
+    let mut reader = ClaudeAdapter
+        .open(&source, &SourceState::default())
+        .unwrap();
+    let mut events = 0usize;
+    let mut issues = 0usize;
+    let mut max_spans = 0usize;
+    loop {
+        let batch = reader.next_batch(&limits).unwrap();
+        for ev in &batch.events {
+            max_spans = max_spans.max(ev.quoted_spans.len());
+        }
+        events += batch.events.len();
+        issues += batch.issues.len();
+        if batch.at_end {
+            break;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    #[cfg(unix)]
+    let peak_bytes = crate::testkit::peak_rss_bytes();
+    #[cfg(unix)]
+    println!(
+        "claude_1gb_adversarial: {:.1} MiB, events={events}, issues={issues}, max_spans={max_spans}, elapsed={elapsed:?}, peak_rss={:.1} MiB",
+        bytes_to_mib(written),
+        bytes_to_mib(peak_bytes),
+    );
+    assert_eq!(events, 20_036);
+    assert_eq!(issues, 1);
+    assert!(max_spans <= 1024);
     #[cfg(unix)]
     assert!(
         peak_bytes <= crate::testkit::MAX_BENCH_RSS_BYTES,

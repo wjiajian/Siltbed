@@ -4,6 +4,7 @@
 mod tests;
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -312,7 +313,7 @@ impl AntigravityParser {
             at,
             role: TranscriptRole::User,
             author,
-            text: user_request(&joined).to_owned(),
+            text: take_user_request(joined),
             quoted: not_typed,
             vendor_meta: Map::new(),
         });
@@ -395,19 +396,40 @@ fn join_text(
             Some(other) => sink.unknown_block(line_type, other),
         }
     }
-    Ok(join_blocks(&texts, ADDED_TAGS))
+    Ok(join_blocks(texts, ADDED_TAGS))
+}
+
+fn user_request_range(content: &str) -> Range<usize> {
+    let trimmed_start = content.len() - content.trim_start().len();
+    let Some(after_open) = content[trimmed_start..].strip_prefix(REQUEST_OPEN) else {
+        return 0..content.len();
+    };
+    let open_end = trimmed_start + REQUEST_OPEN.len();
+    let body = after_open
+        .rsplit_once(REQUEST_CLOSE)
+        .map_or(after_open, |(request, _)| request);
+    let body_end = open_end + body.len();
+    let slice = &content[open_end..body_end];
+    let trimmed = slice.trim_matches(['\r', '\n']);
+    let lead = slice.len() - slice.trim_start_matches(['\r', '\n']).len();
+    let start = open_end + lead;
+    start..(start + trimmed.len())
 }
 
 /// What the user typed: the content without the wrapper that Antigravity puts around it. The user
-/// may have typed the closing tag as well, so the last one counts; see [`not_typed`].
-fn user_request(content: &str) -> &str {
-    let Some(request) = content.trim_start().strip_prefix(REQUEST_OPEN) else {
+/// may have typed the closing tag as well, so the last one counts; see [`not_typed`]. Trims in
+/// place to avoid allocating a second copy of multi-MiB content.
+fn take_user_request(mut content: String) -> String {
+    let range = user_request_range(&content);
+    if range.start == 0 && range.end == content.len() {
         return content;
-    };
-    let request = request
-        .rsplit_once(REQUEST_CLOSE)
-        .map_or(request, |(request, _)| request);
-    request.trim_matches(['\r', '\n'])
+    }
+    content.truncate(range.end);
+    content.drain(..range.start);
+    if content.capacity() > content.len().saturating_mul(2).max(4096) {
+        content.shrink_to_fit();
+    }
+    content
 }
 
 /// The parts of a user message that may not be from the user. If a tag of the wrapper is left in
