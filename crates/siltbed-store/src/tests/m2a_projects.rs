@@ -2,14 +2,16 @@
 //! segment-aware longest-prefix matching, session backfilling, and merge-chain tests.
 
 use rusqlite::params;
-use siltbed_core::ingest::{ProjectAliasKind, derive_event_id, derive_session_id};
+use siltbed_core::ingest::{ProjectAliasKind, derive_session_id};
 use siltbed_core::model::ProjectKind;
 
-use super::m2a_ingest::{full_snapshot, make_cursor, make_event, make_session, unwrap_resolved};
+use super::m2a_ingest::{
+    full_snapshot, ingest_by_session, make_cursor, make_event, make_session, unwrap_resolved,
+};
 use super::total_changes;
 use crate::{
-    EnsureProjectOutcome, IngestBatch, IngestOutcome, MAX_MERGE_CHAIN_DEPTH, ProjectIdentity,
-    StoreError, TruthStore,
+    EnsureProjectOutcome, IngestBatch, MAX_MERGE_CHAIN_DEPTH, ProjectIdentity, StoreError,
+    TruthStore,
 };
 
 #[test]
@@ -173,10 +175,7 @@ fn m2a_projects_longest_segment_prefix_matching_and_backfill_only_unassigned_ses
         ],
         issues: Vec::new(),
     };
-    assert!(matches!(
-        store.ingest_batch(&batch, 2_000).unwrap(),
-        IngestOutcome::Applied(r) if r.events_inserted == 4
-    ));
+    ingest_by_session(&mut store, &batch, 2_000);
 
     let cl_before: i64 = store
         .connection()
@@ -197,8 +196,8 @@ fn m2a_projects_longest_segment_prefix_matching_and_backfill_only_unassigned_ses
     );
     assert_eq!(p_ab.backfilled_sessions, 1);
     let mut expected_eids = vec![
-        derive_event_id("claude_code", "dk-m1"),
-        derive_event_id("claude_code", "dk-m2"),
+        super::event_id(&store, "dk-m1"),
+        super::event_id(&store, "dk-m2"),
     ];
     expected_eids.sort();
     assert_eq!(p_ab.backfilled_event_ids, expected_eids);

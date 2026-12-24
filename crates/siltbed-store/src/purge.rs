@@ -6,18 +6,22 @@
 //! multi-pattern search in both directions. Live binding verification
 //! reuses `memory::is_evidence_binding_live_valid` (M2A-05).
 
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use aho_corasick::AhoCorasick;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Rows, Transaction, params};
 use siltbed_core::hash::{
-    tombstone_event_hmac, tombstone_memory_dedupe_hmac, tombstone_memory_id_hmac,
+    sha256, tombstone_event_hmac, tombstone_memory_dedupe_hmac, tombstone_memory_id_hmac,
     tombstone_session_hmac,
 };
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId};
 use siltbed_core::quote::normalize_quote;
 
 use crate::StoreError;
+use crate::maintenance::mark_purge_cleanup_pending;
 use crate::memory::{
     ReviewInsert, append_change_log, blob_to_hash32, insert_review, is_evidence_binding_live_valid,
     revoke_effective_for_purged_evidence,
@@ -152,8 +156,11 @@ struct InternalPurgePlan {
     event_ids_to_delete: Vec<String>,
     memories_to_delete: Vec<DeletedMemoryNotice>,
     projects_to_scrub: BTreeSet<String>,
-    /// Surviving sessions that were linked to deleted events (`title` and `vendor_meta` cleared, `text_purged_at` set).
-    surviving_sessions_to_scrub: BTreeSet<String>,
+    /// Sessions that were linked to deleted events and stay, but lose their title, metadata and
+    /// issues for good.
+    surviving_sessions: BTreeSet<String>,
+    /// How many of them have any of that now.
+    sessions_with_text: usize,
     /// Evidence rows `(version_id, ord, memory_id)` on retained memories to transition to `purged`.
     evidence_to_purge: BTreeSet<(String, i64, String)>,
     /// Retained `HumanConfirmedCopy` memories whose active `human_verbatim` effective version lost its evidence.
@@ -172,7 +179,7 @@ impl InternalPurgePlan {
             events_to_delete: self.event_ids_to_delete.len(),
             memories_to_delete: self.memories_to_delete.len(),
             projects_to_scrub: self.projects_to_scrub.len(),
-            sessions_to_scrub_text: self.surviving_sessions_to_scrub.len(),
+            sessions_to_scrub_text: self.sessions_with_text,
             deleted_memories: self.memories_to_delete.clone(),
             superseded_to_archive: self
                 .superseded_to_archive
@@ -295,12 +302,11 @@ impl TruthStore {
 
         // 7. Scrub `title` and `vendor_meta` and set `text_purged_at` on surviving sessions
         //    that were linked to any deleted event (§3.8 & §3.10, M2A-02).
-        let sessions_text_purged =
-            scrub_surviving_sessions(&tx, &plan.surviving_sessions_to_scrub, now_ms)?;
+        scrub_sessions(&tx, &plan.surviving_sessions, now_ms)?;
 
         // 8. Hard-delete sessions (`ON DELETE SET NULL` clears `parent_session_id` on children)
         //    and delete `ingest_issues` belonging to deleted sessions (§3.10).
-        let issues_deleted = delete_issues_of_sessions(&tx, &plan.surviving_sessions_to_scrub)?
+        let issues_deleted = delete_issues_of_sessions(&tx, &plan.surviving_sessions)?
             + delete_sessions_and_their_issues(&tx, &plan.sessions_to_delete)?;
 
         // 9. Scrub purged project shells (clear name & aliases, force `no_egress=1, allow_l1_sync=0`).
@@ -318,10 +324,7 @@ impl TruthStore {
         }
 
         // Persist pending cleanup marker atomically with the purge (§3.11).
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('purge_cleanup_pending', ?1)",
-            params![now_ms],
-        )?;
+        mark_purge_cleanup_pending(&tx, now_ms)?;
 
         tx.commit()?;
 
@@ -334,7 +337,7 @@ impl TruthStore {
             events_deleted: plan.event_ids_to_delete.len(),
             memories_deleted: plan.memories_to_delete.len(),
             projects_scrubbed: plan.projects_to_scrub.len(),
-            sessions_text_purged,
+            sessions_text_purged: plan.sessions_with_text,
             tombstones_written,
             issues_deleted,
             evidence_rows_purged,
@@ -418,42 +421,49 @@ fn apply_retained_evidence_purges(
     Ok((evidence_rows_purged, verbatim_memories_revoked, commit_seq))
 }
 
-fn scrub_surviving_sessions(
+fn scrub_sessions(
     tx: &Transaction<'_>,
-    surviving_sessions: &BTreeSet<String>,
+    session_ids: &BTreeSet<String>,
     now_ms: i64,
-) -> Result<usize, StoreError> {
-    let mut scrubbed = 0usize;
+) -> Result<(), StoreError> {
     let mut stmt = tx.prepare_cached(
         "UPDATE sessions
          SET title = NULL,
              vendor_meta = '{}',
              text_purged_at = COALESCE(text_purged_at, ?1)
-         WHERE id = ?2
-           AND (text_purged_at IS NULL OR title IS NOT NULL OR vendor_meta <> '{}')",
+         WHERE id = ?2",
     )?;
-    for sid in surviving_sessions {
-        scrubbed += stmt.execute(params![now_ms, sid])?;
+    for sid in session_ids {
+        stmt.execute(params![now_ms, sid])?;
     }
-    Ok(scrubbed)
+    Ok(())
 }
 
-/// Issues are structure only, but a field name may still repeat a word of the deleted text.
 fn delete_issues_of_sessions(
     tx: &Transaction<'_>,
     session_ids: &BTreeSet<String>,
 ) -> Result<usize, StoreError> {
     let mut deleted = 0;
-    let mut stmt = tx.prepare_cached(
-        "DELETE FROM ingest_issues
-         WHERE native_session_id = (SELECT native_session_id FROM sessions WHERE id = ?1)
-           AND source_id IN (
-             SELECT id FROM sources WHERE provider = (SELECT provider FROM sessions WHERE id = ?1)
-           )",
-    )?;
-    for sid in session_ids {
-        deleted += stmt.execute(params![sid])?;
+    for session in load_session_purge_metas(tx, session_ids)? {
+        deleted += delete_issues_of_session(tx, &session.provider, &session.native_session_id)?;
     }
+    Ok(deleted)
+}
+
+/// Delete the issues of a session from all its sources, and return how many there were. They
+/// describe structure only, but a field name may still repeat a word of a deleted text.
+pub(crate) fn delete_issues_of_session(
+    tx: &Transaction<'_>,
+    provider: &str,
+    native_session_id: &str,
+) -> Result<usize, StoreError> {
+    let deleted = tx
+        .prepare_cached(
+            "DELETE FROM ingest_issues
+             WHERE native_session_id = ?2
+               AND source_id IN (SELECT id FROM sources WHERE provider = ?1)",
+        )?
+        .execute(params![provider, native_session_id])?;
     Ok(deleted)
 }
 
@@ -463,14 +473,9 @@ fn delete_sessions_and_their_issues(
 ) -> Result<usize, StoreError> {
     let mut issues_deleted = 0usize;
     let mut del_sess_stmt = tx.prepare_cached("DELETE FROM sessions WHERE id = ?1")?;
-    let mut del_issue_stmt = tx.prepare_cached(
-        "DELETE FROM ingest_issues
-         WHERE native_session_id = ?2
-           AND source_id IN (SELECT id FROM sources WHERE provider = ?1)",
-    )?;
     for sess in sessions {
         del_sess_stmt.execute(params![sess.id])?;
-        issues_deleted += del_issue_stmt.execute(params![sess.provider, sess.native_session_id])?;
+        issues_deleted += delete_issues_of_session(tx, &sess.provider, &sess.native_session_id)?;
     }
     Ok(issues_deleted)
 }
@@ -484,18 +489,33 @@ struct PurgeSeedSets {
     retained_memories: BTreeMap<String, RetainedMemoryReason>,
 }
 
-#[derive(Default)]
-struct EventOrigins {
-    sessions: Vec<(String, String)>,
-    canonical_projects: Vec<String>,
+/// Where a text came from. A memory and an event only belong together if they share one.
+#[derive(PartialEq, Eq, Hash)]
+enum Origin {
+    Session {
+        provider: String,
+        native_session_id: String,
+    },
+    /// The project that others were merged into.
+    Project(String),
 }
 
+/// A set of origins by their number in [`DeletedEvents::origin_ids`].
+type Origins = HashSet<u32>;
+
 #[derive(Default)]
-struct CollectedEventContext {
-    per_event: HashMap<String, EventOrigins>,
-    all_sessions: BTreeSet<(String, String)>,
-    all_canonical_projects: BTreeSet<String>,
-    surviving_sessions_to_scrub: BTreeSet<String>,
+struct DeletedEvents {
+    origin_ids: HashMap<Origin, u32>,
+    /// Events of the same sessions share one set, since a session may have very many of them.
+    origins_of: Vec<(String, Rc<Origins>)>,
+    surviving_sessions: BTreeSet<String>,
+}
+
+impl DeletedEvents {
+    fn origin_id(&mut self, origin: Origin) -> u32 {
+        let next = u32::try_from(self.origin_ids.len()).unwrap_or(u32::MAX);
+        *self.origin_ids.entry(origin).or_insert(next)
+    }
 }
 
 struct CanonicalProjectCache {
@@ -530,15 +550,17 @@ fn build_purge_plan(
     }
 
     expand_session_events(conn, &mut seeds)?;
+    seeds.event_ids = with_other_readings(conn, &seeds.event_ids, usize::MAX)?;
     let sessions_to_delete = load_session_purge_metas(conn, &seeds.session_ids)?;
 
     let mut proj_cache = CanonicalProjectCache::new();
-    let event_ctx = collect_event_origins_and_surviving_sessions(conn, &seeds, &mut proj_cache)?;
+    let events = collect_deleted_events(conn, &seeds, &mut proj_cache)?;
+    let sessions_with_text = count_sessions_with_text(conn, &events.surviving_sessions)?;
 
     let mut impacts = EventMemoryImpactAccum::default();
 
     if !seeds.event_ids.is_empty() {
-        plan_event_memory_impacts(conn, &event_ctx, &mut proj_cache, &mut seeds, &mut impacts)?;
+        plan_event_memory_impacts(conn, &events, &mut proj_cache, &mut seeds, &mut impacts)?;
     }
 
     // Any memory promoted to `memories_to_delete` is removed from `retained_memories`.
@@ -557,7 +579,8 @@ fn build_purge_plan(
         event_ids_to_delete: seeds.event_ids.into_iter().collect(),
         memories_to_delete: deleted_notices,
         projects_to_scrub: seeds.projects_to_scrub,
-        surviving_sessions_to_scrub: event_ctx.surviving_sessions_to_scrub,
+        surviving_sessions: events.surviving_sessions,
+        sessions_with_text,
         evidence_to_purge: impacts.evidence_to_purge,
         verbatim_memories_to_revoke: impacts.verbatim_memories_to_revoke,
         superseded_to_archive,
@@ -666,57 +689,111 @@ fn expand_session_events(conn: &Connection, seeds: &mut PurgeSeedSets) -> Result
     Ok(())
 }
 
-fn collect_event_origins_and_surviving_sessions(
+/// The given events and all others that are the same message as a session read it differently:
+/// whoever deletes a message means what was said, not one way to read it. Reading stops when there
+/// are more than `enough`.
+pub(crate) fn with_other_readings(
+    conn: &Connection,
+    event_ids: &BTreeSet<String>,
+    enough: usize,
+) -> Result<BTreeSet<String>, StoreError> {
+    let mut stmt = conn.prepare_cached(OTHER_READINGS_SQL)?;
+    let mut readings = BTreeSet::new();
+    for event_id in event_ids {
+        if readings.contains(event_id) {
+            continue;
+        }
+        for reading in stmt.query_map([event_id], |r| r.get(0))? {
+            readings.insert(reading?);
+            if readings.len() > enough {
+                return Ok(readings);
+            }
+        }
+    }
+    Ok(readings)
+}
+
+pub(crate) const OTHER_READINGS_SQL: &str = "
+SELECT reading.id
+FROM events e
+JOIN events reading ON reading.provider = e.provider AND reading.dedupe_key = e.dedupe_key
+WHERE e.id = ?1
+";
+
+pub(crate) const SESSIONS_OF_EVENT_SQL: &str = "
+SELECT session_id FROM session_events WHERE event_id = ?1 ORDER BY session_id
+";
+
+pub(crate) const SESSION_HAS_TEXT_SQL: &str = "
+SELECT s.title IS NOT NULL
+    OR s.vendor_meta <> '{}'
+    OR EXISTS (
+        SELECT 1 FROM ingest_issues i
+        WHERE i.native_session_id = s.native_session_id
+          AND i.source_id IN (SELECT id FROM sources WHERE provider = s.provider)
+    )
+FROM sessions s
+WHERE s.id = ?1
+";
+
+fn collect_deleted_events(
     conn: &Connection,
     seeds: &PurgeSeedSets,
     proj_cache: &mut CanonicalProjectCache,
-) -> Result<CollectedEventContext, StoreError> {
-    let mut ctx = CollectedEventContext::default();
-    let mut stmt = conn.prepare_cached(
-        "SELECT s.id, s.provider, s.native_session_id, s.project_id
-         FROM session_events se
-         JOIN sessions s ON s.id = se.session_id
-         WHERE se.event_id = ?1",
+) -> Result<DeletedEvents, StoreError> {
+    let mut events = DeletedEvents::default();
+    let mut origins_of_sessions: HashMap<Vec<String>, Rc<Origins>> = HashMap::new();
+    let mut linked = conn.prepare_cached(SESSIONS_OF_EVENT_SQL)?;
+    let mut details = conn.prepare_cached(
+        "SELECT provider, native_session_id, project_id FROM sessions WHERE id = ?1",
     )?;
 
-    for eid in &seeds.event_ids {
-        let mut origins = EventOrigins::default();
-        let rows = stmt.query_map(params![eid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (sid, provider, nsid, pid_opt) = row?;
-            if !seeds.session_ids.contains(&sid) {
-                ctx.surviving_sessions_to_scrub.insert(sid);
-            }
-            let sess_key = (provider, nsid);
-            if !origins.sessions.contains(&sess_key) {
-                origins.sessions.push(sess_key.clone());
-            }
-            ctx.all_sessions.insert(sess_key);
-
-            if let Some(pid) = pid_opt {
-                let canon = proj_cache.resolve(conn, &pid)?;
-                if !origins.canonical_projects.contains(&canon) {
-                    origins.canonical_projects.push(canon.clone());
+    for event_id in &seeds.event_ids {
+        let sessions: Vec<String> = linked
+            .query_map([event_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let origins = if let Some(known) = origins_of_sessions.get(&sessions) {
+            Rc::clone(known)
+        } else {
+            let mut origins = Origins::new();
+            for session_id in &sessions {
+                let (session, project): (_, Option<String>) =
+                    details.query_row([session_id], |r| {
+                        let session = Origin::Session {
+                            provider: r.get(0)?,
+                            native_session_id: r.get(1)?,
+                        };
+                        Ok((session, r.get(2)?))
+                    })?;
+                origins.insert(events.origin_id(session));
+                if let Some(project) = project {
+                    let project = Origin::Project(proj_cache.resolve(conn, &project)?);
+                    origins.insert(events.origin_id(project));
                 }
-                ctx.all_canonical_projects.insert(canon);
+                if !seeds.session_ids.contains(session_id) {
+                    events.surviving_sessions.insert(session_id.clone());
+                }
             }
-        }
-        ctx.per_event.insert(eid.clone(), origins);
+            let origins = Rc::new(origins);
+            origins_of_sessions.insert(sessions, Rc::clone(&origins));
+            origins
+        };
+        events.origins_of.push((event_id.clone(), origins));
     }
-    Ok(ctx)
+    Ok(events)
 }
 
-#[derive(Default)]
-struct MemoryOriginInfo {
-    canonical_projects: HashSet<String>,
-    sessions: HashSet<(String, String)>,
+fn count_sessions_with_text(
+    conn: &Connection,
+    session_ids: &BTreeSet<String>,
+) -> Result<usize, StoreError> {
+    let mut stmt = conn.prepare_cached(SESSION_HAS_TEXT_SQL)?;
+    let mut count = 0;
+    for session_id in session_ids {
+        let has_text: bool = stmt.query_row([session_id], |r| r.get(0))?;
+        count += usize::from(has_text);
+    }
+    Ok(count)
 }
 
 /// Which memory text a pattern came from; decides how it may match a deleted event (§3.10).
@@ -731,25 +808,15 @@ enum FieldKind {
 }
 
 struct FieldOwner {
-    memory_id: String,
+    /// Position in [`MemoryFields::memories`].
+    memory: usize,
     kind: FieldKind,
 }
 
-/// How a memory field and a deleted event's text overlap.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TextOverlap {
-    Identical,
-    FieldInsideEvent,
-    EventInsideField,
-}
-
-/// Classify one automaton hit, or `None` when the shared text is too short to mean a copy.
-fn overlap_of(matched: &str, haystack_len: usize, inside: TextOverlap) -> Option<TextOverlap> {
-    if matched.len() == haystack_len {
-        return Some(TextOverlap::Identical);
-    }
-    let weight: usize = matched.chars().map(|c| 2 - usize::from(c.is_ascii())).sum();
-    (weight >= MIN_PARTIAL_MATCH_WEIGHT).then_some(inside)
+/// Whether a text says enough to tell that it was copied into a longer one.
+fn is_telling_part(text: &str) -> bool {
+    let weight: usize = text.chars().map(|c| 2 - usize::from(c.is_ascii())).sum();
+    weight >= MIN_PARTIAL_MATCH_WEIGHT
 }
 
 #[derive(Default)]
@@ -760,7 +827,7 @@ struct EventMemoryImpactAccum {
 
 fn plan_event_memory_impacts(
     conn: &Connection,
-    event_ctx: &CollectedEventContext,
+    events: &DeletedEvents,
     proj_cache: &mut CanonicalProjectCache,
     seeds: &mut PurgeSeedSets,
     impacts: &mut EventMemoryImpactAccum,
@@ -771,23 +838,12 @@ fn plan_event_memory_impacts(
 
     // Clue 2: origin-compatible candidate memories NOT already in `memories_to_delete`.
     let mut candidate_mem_ids =
-        collect_origin_candidate_memories(conn, event_ctx, &seeds.memories_to_delete)?;
+        collect_origin_candidate_memories(conn, events, &seeds.memories_to_delete)?;
     for mid in bound_evidence_by_mem.keys() {
         candidate_mem_ids.insert(mid.clone());
     }
 
-    let mut copies = TextCopies::default();
-
-    if !candidate_mem_ids.is_empty() {
-        run_streaming_mutual_containment(
-            conn,
-            &seeds.event_ids,
-            event_ctx,
-            &candidate_mem_ids,
-            proj_cache,
-            &mut copies,
-        )?;
-    }
+    let mut copies = find_text_copies(conn, events, &candidate_mem_ids, proj_cache)?;
 
     // Union of Clue 1 and Clue 2 related memories.
     let mut related: BTreeSet<String> = BTreeSet::new();
@@ -844,57 +900,41 @@ fn collect_bound_evidence_by_memory(
 
 fn collect_origin_candidate_memories(
     conn: &Connection,
-    event_ctx: &CollectedEventContext,
+    events: &DeletedEvents,
     already_deleting: &BTreeMap<String, DeletedMemoryReason>,
 ) -> Result<BTreeSet<String>, StoreError> {
     let mut candidates: BTreeSet<String> = BTreeSet::new();
-
-    // Expand every canonical project into its full merge group so `merged_into` equivalence works
-    // in both directions without full table scans.
-    let mut expanded_projects: BTreeSet<String> = BTreeSet::new();
-    for canon in &event_ctx.all_canonical_projects {
-        for member in collect_project_merge_group(conn, canon)? {
-            expanded_projects.insert(member);
+    let mut by_project = conn.prepare_cached("SELECT id FROM memories WHERE project_id = ?1")?;
+    let mut by_origin_project = conn.prepare_cached(
+        "SELECT DISTINCT memory_id FROM memory_versions WHERE origin_project_id = ?1",
+    )?;
+    let mut by_session = conn.prepare_cached(
+        "SELECT DISTINCT memory_id
+         FROM memory_versions
+         WHERE provider = ?1 AND native_session_id = ?2",
+    )?;
+    let mut add_all = |rows: Rows<'_>| -> Result<(), StoreError> {
+        for id in rows.mapped(|r| r.get::<_, String>(0)) {
+            candidates.insert(id?);
         }
-    }
-
-    if !expanded_projects.is_empty() {
-        let mut by_proj = conn.prepare_cached("SELECT id FROM memories WHERE project_id = ?1")?;
-        let mut by_origin = conn.prepare_cached(
-            "SELECT DISTINCT memory_id FROM memory_versions WHERE origin_project_id = ?1",
-        )?;
-        for pid in &expanded_projects {
-            for row in by_proj.query_map(params![pid], |r| r.get::<_, String>(0))? {
-                let mid = row?;
-                if !already_deleting.contains_key(&mid) {
-                    candidates.insert(mid);
-                }
-            }
-            for row in by_origin.query_map(params![pid], |r| r.get::<_, String>(0))? {
-                let mid = row?;
-                if !already_deleting.contains_key(&mid) {
-                    candidates.insert(mid);
-                }
-            }
-        }
-    }
-
-    if !event_ctx.all_sessions.is_empty() {
-        let mut by_sess = conn.prepare_cached(
-            "SELECT DISTINCT memory_id
-             FROM memory_versions
-             WHERE provider = ?1 AND native_session_id = ?2",
-        )?;
-        for (prov, nsid) in &event_ctx.all_sessions {
-            for row in by_sess.query_map(params![prov, nsid], |r| r.get::<_, String>(0))? {
-                let mid = row?;
-                if !already_deleting.contains_key(&mid) {
-                    candidates.insert(mid);
+        Ok(())
+    };
+    for origin in events.origin_ids.keys() {
+        match origin {
+            Origin::Session {
+                provider,
+                native_session_id,
+            } => add_all(by_session.query([provider, native_session_id])?)?,
+            // A memory may still name any of the projects that were merged into this one.
+            Origin::Project(project) => {
+                for member in collect_project_merge_group(conn, project)? {
+                    add_all(by_project.query([&member])?)?;
+                    add_all(by_origin_project.query([&member])?)?;
                 }
             }
         }
     }
-
+    candidates.retain(|id| !already_deleting.contains_key(id));
     Ok(candidates)
 }
 
@@ -915,123 +955,133 @@ struct TextCopies {
     quotes: HashMap<String, BTreeSet<(String, i64)>>,
 }
 
-/// Where the deleted events that share some text came from.
+struct CandidateMemory {
+    id: String,
+    /// Of its origins, those that a deleted event has too.
+    origins: Origins,
+}
+
+/// The distinct texts in the fields of all candidate memories, and which fields those are.
 #[derive(Default)]
-struct OriginSet<'a> {
-    sessions: HashSet<&'a (String, String)>,
-    canonical_projects: HashSet<&'a str>,
-}
-
-impl<'a> OriginSet<'a> {
-    fn add(&mut self, event: &'a EventOrigins) {
-        self.sessions.extend(&event.sessions);
-        self.canonical_projects
-            .extend(event.canonical_projects.iter().map(String::as_str));
-    }
-
-    fn merge(&mut self, other: &OriginSet<'a>) {
-        self.sessions.extend(&other.sessions);
-        self.canonical_projects.extend(&other.canonical_projects);
-    }
-
-    fn matches(&self, memory: &MemoryOriginInfo) -> bool {
-        memory
-            .canonical_projects
-            .iter()
-            .any(|p| self.canonical_projects.contains(p.as_str()))
-            || memory.sessions.iter().any(|s| self.sessions.contains(s))
-    }
-}
-
-/// Matches collected per distinct field text. Owners are only looked at once at the end, so many
-/// events and many memories sharing one text do not multiply.
-struct FieldMatches<'a> {
-    /// The field is only a part of the event.
-    mentioned: Vec<OriginSet<'a>>,
-    /// The field equals the event or contains all of it.
-    copied: Vec<OriginSet<'a>>,
-}
-
-impl<'a> FieldMatches<'a> {
-    fn new(fields: usize) -> Self {
-        Self {
-            mentioned: (0..fields).map(|_| OriginSet::default()).collect(),
-            copied: (0..fields).map(|_| OriginSet::default()).collect(),
-        }
-    }
-
-    fn slot(&mut self, field_idx: usize, overlap: TextOverlap) -> Option<&mut OriginSet<'a>> {
-        match overlap {
-            TextOverlap::FieldInsideEvent => self.mentioned.get_mut(field_idx),
-            TextOverlap::Identical | TextOverlap::EventInsideField => {
-                self.copied.get_mut(field_idx)
-            }
-        }
-    }
-}
-
-struct CandidatePatternBank {
-    mem_origins: HashMap<String, MemoryOriginInfo>,
-    patterns: Vec<String>,
+struct MemoryFields {
+    memories: Vec<CandidateMemory>,
+    texts: Vec<String>,
+    /// By text, in the order of `memories`.
     owners: Vec<Vec<FieldOwner>>,
+    known: HashMap<String, usize>,
 }
 
-impl CandidatePatternBank {
-    fn collect(&self, matches: &FieldMatches<'_>, copies: &mut TextCopies) {
-        for ((owners, mentioned), copied) in self
-            .owners
-            .iter()
-            .zip(&matches.mentioned)
-            .zip(&matches.copied)
-        {
-            for owner in owners {
-                let Some(origin) = self.mem_origins.get(&owner.memory_id) else {
-                    continue;
-                };
-                let is_copy = copied.matches(origin)
-                    || (!matches!(owner.kind, FieldKind::Ref) && mentioned.matches(origin));
-                if !is_copy {
-                    continue;
-                }
-                copies.memories.insert(owner.memory_id.clone());
-                if let FieldKind::Quote { version_id, ord } = &owner.kind {
-                    copies
-                        .quotes
-                        .entry(owner.memory_id.clone())
-                        .or_default()
-                        .insert((version_id.clone(), *ord));
-                }
-            }
-        }
-    }
-
-    fn add_field(
-        pat_index: &mut HashMap<String, usize>,
-        patterns: &mut Vec<String>,
-        owners: &mut Vec<Vec<FieldOwner>>,
-        raw: &str,
-        memory_id: &str,
-        kind: FieldKind,
-    ) {
-        let norm = normalize_quote(raw);
-        if norm.chars().count() < MIN_TEXT_MATCH_CHARS {
+impl MemoryFields {
+    /// Add a field of the memory that is added next.
+    fn add(&mut self, raw: &str, kind: FieldKind) {
+        let text = normalize_quote(raw);
+        if text.chars().count() < MIN_TEXT_MATCH_CHARS {
             return;
         }
-        let idx = if let Some(&existing) = pat_index.get(&norm) {
-            existing
-        } else {
-            let next_idx = patterns.len();
-            pat_index.insert(norm.clone(), next_idx);
-            patterns.push(norm);
-            owners.push(Vec::new());
-            next_idx
+        let owner = FieldOwner {
+            memory: self.memories.len(),
+            kind,
         };
-        if let Some(slot) = owners.get_mut(idx) {
-            slot.push(FieldOwner {
-                memory_id: memory_id.to_string(),
-                kind,
-            });
+        let known = self.known.get(&text).copied();
+        if let Some(owners) = known.and_then(|known| self.owners.get_mut(known)) {
+            owners.push(owner);
+            return;
         }
+        self.known.insert(text.clone(), self.texts.len());
+        self.texts.push(text);
+        self.owners.push(vec![owner]);
+    }
+
+    /// The memories that share an origin with a deleted event that one of their fields overlaps.
+    fn copies(&self, overlaps: &[Overlaps], deleted: &DeletedTexts) -> TextCopies {
+        let mut copies = TextCopies::default();
+        for (owners, overlaps) in self.owners.iter().zip(overlaps) {
+            if overlaps.copied.is_empty() && overlaps.mentioned.is_empty() {
+                continue;
+            }
+            let by_memory: Vec<(&CandidateMemory, &[FieldOwner])> = owners
+                .chunk_by(|a, b| a.memory == b.memory)
+                .filter_map(|owners| Some((self.memories.get(owners.first()?.memory)?, owners)))
+                .collect();
+            let wanted: Cow<'_, Origins> = match by_memory.as_slice() {
+                [(memory, _)] => Cow::Borrowed(&memory.origins),
+                several => {
+                    let origins = several.iter().flat_map(|(memory, _)| &memory.origins);
+                    Cow::Owned(origins.copied().collect())
+                }
+            };
+            let holding_it = deleted.origins_among(&overlaps.copied, &wanted);
+            let mentioning_it = deleted.origins_among(&overlaps.mentioned, &wanted);
+            for (memory, owners) in by_memory {
+                let is_copied = !memory.origins.is_disjoint(&holding_it);
+                let is_mentioned = !memory.origins.is_disjoint(&mentioning_it);
+                for owner in owners {
+                    let is_ref = matches!(owner.kind, FieldKind::Ref);
+                    if is_copied || (is_mentioned && !is_ref) {
+                        copies.add(memory, &owner.kind);
+                    }
+                }
+            }
+        }
+        copies
+    }
+}
+
+impl TextCopies {
+    fn add(&mut self, memory: &CandidateMemory, kind: &FieldKind) {
+        self.memories.insert(memory.id.clone());
+        if let FieldKind::Quote { version_id, ord } = kind {
+            self.quotes
+                .entry(memory.id.clone())
+                .or_default()
+                .insert((version_id.clone(), *ord));
+        }
+    }
+}
+
+/// The deleted texts, by number, that overlap one field. Which of them matter depends on their
+/// origins, which are only known in the end, as more events may repeat a text.
+#[derive(Clone, Default)]
+struct Overlaps {
+    /// The field equals the text or contains all of it.
+    copied: Vec<usize>,
+    /// The field is only a part of the text.
+    mentioned: Vec<usize>,
+}
+
+/// The distinct texts of the deleted events and where each came from, without the texts.
+#[derive(Default)]
+struct DeletedTexts {
+    numbers: HashMap<[u8; 32], usize>,
+    origins: Vec<Rc<Origins>>,
+}
+
+impl DeletedTexts {
+    /// Returns the number of the text if it is new.
+    fn add(&mut self, text: &str, origins: &Rc<Origins>) -> Option<usize> {
+        let next = self.origins.len();
+        match self.numbers.entry(sha256(text.as_bytes())) {
+            Entry::Vacant(number) => {
+                number.insert(next);
+                self.origins.push(Rc::clone(origins));
+                Some(next)
+            }
+            Entry::Occupied(number) => {
+                let known = self.origins.get_mut(*number.get())?;
+                if !Rc::ptr_eq(known, origins) {
+                    Rc::make_mut(known).extend(origins.iter());
+                }
+                None
+            }
+        }
+    }
+
+    /// The `wanted` origins that any of the texts has.
+    fn origins_among(&self, texts: &[usize], wanted: &Origins) -> Origins {
+        let origins = texts.iter().filter_map(|text| self.origins.get(*text));
+        origins
+            .flat_map(|origins| wanted.intersection(origins).copied())
+            .collect()
     }
 }
 
@@ -1062,17 +1112,13 @@ fn load_candidate_version_rows(
     Ok(out)
 }
 
-fn load_candidate_pattern_bank(
+fn load_memory_fields(
     conn: &Connection,
     candidate_mem_ids: &BTreeSet<String>,
+    events: &DeletedEvents,
     proj_cache: &mut CanonicalProjectCache,
-) -> Result<CandidatePatternBank, StoreError> {
-    let mut mem_origins: HashMap<String, MemoryOriginInfo> =
-        HashMap::with_capacity(candidate_mem_ids.len());
-    let mut pat_index: HashMap<String, usize> = HashMap::new();
-    let mut patterns: Vec<String> = Vec::new();
-    let mut owners: Vec<Vec<FieldOwner>> = Vec::new();
-
+) -> Result<MemoryFields, StoreError> {
+    let mut fields = MemoryFields::default();
     let mut mem_proj_stmt = conn.prepare_cached("SELECT project_id FROM memories WHERE id = ?1")?;
     let mut refs_stmt =
         conn.prepare_cached("SELECT value FROM memory_refs WHERE version_id = ?1")?;
@@ -1087,212 +1133,155 @@ fn load_candidate_pattern_bank(
     )?;
 
     for mid in candidate_mem_ids {
-        let mut origin = MemoryOriginInfo::default();
-        let mem_pid: Option<String> = mem_proj_stmt
-            .query_row(params![mid], |r| r.get(0))
-            .optional()?
-            .flatten();
-        if let Some(pid) = mem_pid {
-            origin
-                .canonical_projects
-                .insert(proj_cache.resolve(conn, &pid)?);
-        }
+        let mut origins = Origins::new();
+        let mut projects: Vec<String> = Vec::new();
+        projects.extend(
+            mem_proj_stmt
+                .query_row(params![mid], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten(),
+        );
 
         for ver in load_candidate_version_rows(conn, mid)? {
-            if let Some(opid) = ver.origin_project_id {
-                origin
-                    .canonical_projects
-                    .insert(proj_cache.resolve(conn, &opid)?);
-            }
-            if let (Some(p), Some(s)) = (ver.provider, ver.native_session_id) {
-                origin.sessions.insert((p, s));
+            projects.extend(ver.origin_project_id);
+            if let (Some(provider), Some(native_session_id)) = (ver.provider, ver.native_session_id)
+            {
+                origins.extend(events.origin_ids.get(&Origin::Session {
+                    provider,
+                    native_session_id,
+                }));
             }
             for raw in [&ver.title, &ver.body, &ver.reason] {
-                CandidatePatternBank::add_field(
-                    &mut pat_index,
-                    &mut patterns,
-                    &mut owners,
-                    raw,
-                    mid,
-                    FieldKind::Text,
-                );
+                fields.add(raw, FieldKind::Text);
             }
-            for r_row in refs_stmt.query_map(params![ver.id], |r| r.get::<_, String>(0))? {
-                CandidatePatternBank::add_field(
-                    &mut pat_index,
-                    &mut patterns,
-                    &mut owners,
-                    &r_row?,
-                    mid,
-                    FieldKind::Ref,
-                );
+            for value in refs_stmt.query_map(params![ver.id], |r| r.get::<_, String>(0))? {
+                fields.add(&value?, FieldKind::Ref);
             }
-            for e_row in ev_stmt.query_map(params![ver.id], |r| {
+            for row in ev_stmt.query_map(params![ver.id], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })? {
-                let (ord, quote) = e_row?;
-                CandidatePatternBank::add_field(
-                    &mut pat_index,
-                    &mut patterns,
-                    &mut owners,
-                    &quote,
-                    mid,
-                    FieldKind::Quote {
-                        version_id: ver.id.clone(),
-                        ord,
-                    },
-                );
+                let (ord, quote) = row?;
+                let version_id = ver.id.clone();
+                fields.add(&quote, FieldKind::Quote { version_id, ord });
             }
         }
-
-        for rev_row in rev_stmt.query_map(params![mid], |r| r.get::<_, String>(0))? {
-            CandidatePatternBank::add_field(
-                &mut pat_index,
-                &mut patterns,
-                &mut owners,
-                &rev_row?,
-                mid,
-                FieldKind::Text,
-            );
+        for reason in rev_stmt.query_map(params![mid], |r| r.get::<_, String>(0))? {
+            fields.add(&reason?, FieldKind::Text);
         }
 
-        mem_origins.insert(mid.clone(), origin);
-    }
-
-    Ok(CandidatePatternBank {
-        mem_origins,
-        patterns,
-        owners,
-    })
-}
-
-/// Distinct deleted event texts collected for one `EventInsideField` pass.
-#[derive(Default)]
-struct EventTextBatch<'a> {
-    patterns: Vec<String>,
-    origins: Vec<OriginSet<'a>>,
-    index: HashMap<String, usize>,
-    bytes: usize,
-}
-
-impl<'a> EventTextBatch<'a> {
-    fn push(&mut self, event: &'a EventOrigins, normalized: String) {
-        if let Some(known) = self
-            .index
-            .get(&normalized)
-            .and_then(|&slot| self.origins.get_mut(slot))
-        {
-            known.add(event);
-            return;
+        for project in projects {
+            let project = Origin::Project(proj_cache.resolve(conn, &project)?);
+            origins.extend(events.origin_ids.get(&project));
         }
-        let mut origins = OriginSet::default();
-        origins.add(event);
-        self.bytes += normalized.len();
-        self.index.insert(normalized.clone(), self.patterns.len());
-        self.patterns.push(normalized);
-        self.origins.push(origins);
+        fields.memories.push(CandidateMemory {
+            id: mid.clone(),
+            origins,
+        });
     }
-
-    fn is_full(&self) -> bool {
-        self.patterns.len() >= PURGE_EVENT_BATCH_MAX_TEXTS
-            || self.bytes >= PURGE_EVENT_BATCH_MAX_BYTES
-    }
+    Ok(fields)
 }
 
 /// Find memories holding a copy of a deleted event's text, in both directions, with multi-pattern
 /// matching instead of pairwise comparison and without keeping all deleted texts in memory (§3.10).
-fn run_streaming_mutual_containment(
+fn find_text_copies(
     conn: &Connection,
-    event_ids: &BTreeSet<String>,
-    event_ctx: &CollectedEventContext,
+    events: &DeletedEvents,
     candidate_mem_ids: &BTreeSet<String>,
     proj_cache: &mut CanonicalProjectCache,
-    copies: &mut TextCopies,
-) -> Result<(), StoreError> {
-    let bank = load_candidate_pattern_bank(conn, candidate_mem_ids, proj_cache)?;
-    let Some(longest_field) = bank.patterns.iter().map(String::len).max() else {
-        return Ok(());
+) -> Result<TextCopies, StoreError> {
+    let fields = load_memory_fields(conn, candidate_mem_ids, events, proj_cache)?;
+    let Some(longest_field) = fields.texts.iter().map(String::len).max() else {
+        return Ok(TextCopies::default());
     };
-    let fields = AhoCorasick::new(&bank.patterns).map_err(|_| StoreError::CorruptData {
+    let automaton = AhoCorasick::new(&fields.texts).map_err(|_| StoreError::CorruptData {
         context: "purge.aho_corasick_fields",
     })?;
 
     let mut text_stmt = conn.prepare_cached("SELECT text FROM events WHERE id = ?1")?;
+    let mut deleted = DeletedTexts::default();
+    let mut overlaps = vec![Overlaps::default(); fields.texts.len()];
     let mut batch = EventTextBatch::default();
-    let mut matches = FieldMatches::new(bank.patterns.len());
 
-    for (eid, event) in event_ids
-        .iter()
-        .filter_map(|eid| Some((eid, event_ctx.per_event.get(eid)?)))
-    {
-        let Some(raw_text) = text_stmt
-            .query_row(params![eid], |r| r.get::<_, String>(0))
-            .optional()?
-        else {
-            continue;
-        };
-        let text = normalize_quote(&raw_text);
-        drop(raw_text);
+    for (event_id, origins) in &events.origins_of {
+        let raw: String = text_stmt.query_row([event_id], |r| r.get(0))?;
+        let text = normalize_quote(&raw);
+        drop(raw);
         if text.chars().count() < MIN_TEXT_MATCH_CHARS {
             continue;
         }
+        let Some(number) = deleted.add(&text, origins) else {
+            continue;
+        };
 
-        let mut seen: HashSet<usize> = HashSet::new();
-        for hit in fields.find_overlapping_iter(&text) {
-            let field_idx = hit.pattern().as_usize();
-            if !seen.insert(field_idx) {
-                continue;
-            }
-            let Some(field) = bank.patterns.get(field_idx) else {
+        let hits: HashSet<usize> = automaton
+            .find_overlapping_iter(&text)
+            .map(|hit| hit.pattern().as_usize())
+            .collect();
+        for hit in hits {
+            let (Some(field), Some(overlaps)) = (fields.texts.get(hit), overlaps.get_mut(hit))
+            else {
                 continue;
             };
-            if let Some(overlap) = overlap_of(field, text.len(), TextOverlap::FieldInsideEvent)
-                && let Some(origins) = matches.slot(field_idx, overlap)
-            {
-                origins.add(event);
+            if field.len() == text.len() {
+                overlaps.copied.push(number);
+            } else if is_telling_part(field) {
+                overlaps.mentioned.push(number);
             }
         }
 
-        // An event longer than every field cannot be contained in one.
-        if text.len() <= longest_field {
-            batch.push(event, text);
+        // Only a longer field can contain more than the text.
+        if text.len() < longest_field && is_telling_part(&text) {
+            batch.push(number, text);
             if batch.is_full() {
-                match_events_inside_fields(&std::mem::take(&mut batch), &bank, &mut matches)?;
+                std::mem::take(&mut batch).find_in(&fields.texts, &mut overlaps)?;
             }
         }
     }
-    match_events_inside_fields(&batch, &bank, &mut matches)?;
-    bank.collect(&matches, copies);
-    Ok(())
+    batch.find_in(&fields.texts, &mut overlaps)?;
+    Ok(fields.copies(&overlaps, &deleted))
 }
 
-fn match_events_inside_fields<'a>(
-    batch: &EventTextBatch<'a>,
-    bank: &CandidatePatternBank,
-    matches: &mut FieldMatches<'a>,
-) -> Result<(), StoreError> {
-    if batch.patterns.is_empty() {
-        return Ok(());
+/// Deleted texts to look for in all memory fields at once.
+#[derive(Default)]
+struct EventTextBatch {
+    texts: Vec<String>,
+    numbers: Vec<usize>,
+    bytes: usize,
+}
+
+impl EventTextBatch {
+    fn push(&mut self, number: usize, text: String) {
+        self.bytes += text.len();
+        self.texts.push(text);
+        self.numbers.push(number);
     }
-    let events = AhoCorasick::new(&batch.patterns).map_err(|_| StoreError::CorruptData {
-        context: "purge.aho_corasick_events",
-    })?;
-    for (field_idx, field) in bank.patterns.iter().enumerate() {
-        let mut seen: HashSet<usize> = HashSet::new();
-        for hit in events.find_overlapping_iter(field) {
-            let slot = hit.pattern().as_usize();
-            if !seen.insert(slot) {
-                continue;
-            }
-            if let (Some(text), Some(origins)) = (batch.patterns.get(slot), batch.origins.get(slot))
-                && let Some(overlap) = overlap_of(text, field.len(), TextOverlap::EventInsideField)
-                && let Some(known) = matches.slot(field_idx, overlap)
-            {
-                known.merge(origins);
+
+    fn is_full(&self) -> bool {
+        self.texts.len() >= PURGE_EVENT_BATCH_MAX_TEXTS || self.bytes >= PURGE_EVENT_BATCH_MAX_BYTES
+    }
+
+    fn find_in(self, fields: &[String], overlaps: &mut [Overlaps]) -> Result<(), StoreError> {
+        if self.texts.is_empty() {
+            return Ok(());
+        }
+        let automaton = AhoCorasick::new(&self.texts).map_err(|_| StoreError::CorruptData {
+            context: "purge.aho_corasick_events",
+        })?;
+        for (field, overlaps) in fields.iter().zip(overlaps) {
+            let hits: BTreeSet<usize> = automaton
+                .find_overlapping_iter(field)
+                .map(|hit| hit.pattern().as_usize())
+                .collect();
+            for hit in hits {
+                // An equal text was found when the fields were looked for in it.
+                let is_longer = |text: &String| field.len() > text.len();
+                if self.texts.get(hit).is_some_and(is_longer) {
+                    overlaps.copied.extend(self.numbers.get(hit));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn classify_related_memory(

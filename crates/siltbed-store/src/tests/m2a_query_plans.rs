@@ -1,19 +1,31 @@
-//! `EXPLAIN QUERY PLAN` assertions for all critical M2a queries (§4 M2a):
-//! guarantees zero full-table scans on `events`, `session_events`, and `sessions`
-//! (and indexed access on `project_aliases`, `projects`, `memory_versions`, `memory_evidence`, `ingest_issues`).
+//! No operation on a few rows may read whole tables (§4 M2a). Verification queries are checked by
+//! their plans; everything that ingestion, verification, and deletion run is checked by counting
+//! the rows that SQLite stepped over in full scans.
 
-use rusqlite::params;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::types::Value;
+use rusqlite::{StatementStatus, params};
+use siltbed_core::ids::{MemoryId, ProjectId, VersionId};
+use siltbed_core::ingest::{IngestIssue, SourceCursor};
 use siltbed_core::model::AuthorKind;
 
-use super::m2a_ingest::unwrap_resolved;
-use super::{base_project_req, insert_event, insert_project, unwrap_written};
-use crate::projects::UNASSIGNED_SESSIONS_BY_CWD_SQL;
-use crate::verify::{
-    CANDIDATE_EVENTS_BY_PROJECT_SQL, CANDIDATE_EVENTS_WITH_SESSION_SQL,
-    RETRY_EVIDENCE_IN_WINDOW_SQL, SWEEP_PENDING_SQL,
+use super::m2a_boundaries::{batch, ingest, session_id, store_with_projects};
+use super::m2a_ingest::{make_cursor, unwrap_resolved};
+use super::{base_project_req, event_id, insert_event, insert_project, unwrap_written};
+use crate::evidence::{
+    BOUND_EVIDENCE_SQL, CANDIDATE_EVENTS_BY_PROJECT_SQL, CANDIDATE_EVENTS_WITH_SESSION_SQL,
+    READINGS_SQL, RETRY_EVIDENCE_SQL,
 };
-use crate::{ProjectIdentity, TruthStore};
+use crate::projects::UNASSIGNED_SESSIONS_BY_CWD_SQL;
+use crate::verify::SWEEP_PENDING_SQL;
+use crate::{
+    ExcludeSession, IndexStore, IngestBatch, ProjectIdentity, PurgeOutcome, PurgeTarget,
+    RecallOutcome, RecallProjectFilter, RecallRequest, TruthStore, VerifyScope,
+    count_events_sharing_text, recall,
+};
 
 fn explain_plan(store: &TruthStore, sql: &str, bind_values: &[Value]) -> Vec<String> {
     let conn = store.connection();
@@ -93,7 +105,17 @@ fn verify_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
                 Value::Text("claude_code".into()),
                 Value::Integer(0),
                 Value::Integer(10_000),
+                Value::Text("p1".into()),
                 Value::Text("sess-1".into()),
+            ],
+        ),
+        (
+            "verify_readings_of_message",
+            READINGS_SQL,
+            vec![
+                Value::Text("claude_code".into()),
+                Value::Text("dk-0".into()),
+                Value::Null,
                 Value::Text("p1".into()),
             ],
         ),
@@ -109,15 +131,25 @@ fn verify_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
         ),
         (
             "verify_events_bound_evidence",
-            "SELECT version_id, ord FROM memory_evidence WHERE event_id = ?1 AND source_state <> 'purged'",
-            vec![Value::Text("ev-0".into())],
+            BOUND_EVIDENCE_SQL,
+            vec![
+                Value::Text("claude_code".into()),
+                Value::Text("dk-0".into()),
+                Value::Text(String::new()),
+                Value::Integer(0),
+                Value::Integer(100),
+            ],
         ),
         (
             "verify_events_time_window_retry",
-            RETRY_EVIDENCE_IN_WINDOW_SQL,
+            RETRY_EVIDENCE_SQL,
             vec![
                 Value::Text("claude_code".into()),
+                Value::Text("dk-0".into()),
+                Value::Text(String::new()),
                 Value::Integer(0),
+                Value::Integer(100),
+                Value::Integer(10_000),
                 Value::Integer(10_000),
             ],
         ),
@@ -133,110 +165,10 @@ fn verify_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
     ]
 }
 
-fn ingest_and_purge_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
-    vec![
-        (
-            "projects_backfill_unassigned",
-            UNASSIGNED_SESSIONS_BY_CWD_SQL,
-            vec![
-                Value::Text("/work/qp/".into()),
-                Value::Text("/work/qp0".into()),
-            ],
-        ),
-        (
-            "purge_memory_delete",
-            "DELETE FROM memories WHERE id = ?1",
-            vec![Value::Text("m1".into())],
-        ),
-        (
-            "projects_merge_children",
-            "SELECT id FROM projects WHERE merged_into = ?1 AND merged_into IS NOT NULL",
-            vec![Value::Text("p1".into())],
-        ),
-        (
-            "projects_aliases_by_project",
-            "DELETE FROM project_aliases WHERE project_id = ?1",
-            vec![Value::Text("p1".into())],
-        ),
-        (
-            "ingest_prune_expired_issues",
-            "SELECT id FROM ingest_issues WHERE expires_at <= ?1 ORDER BY expires_at ASC LIMIT 100",
-            vec![Value::Integer(10_000)],
-        ),
-        (
-            "purge_project_sessions",
-            "SELECT id FROM sessions WHERE project_id = ?1",
-            vec![Value::Text("p1".into())],
-        ),
-        (
-            "purge_project_memories",
-            "SELECT id FROM memories WHERE project_id = ?1 AND scope = 'project'",
-            vec![Value::Text("p1".into())],
-        ),
-        (
-            "purge_project_global_origins",
-            "SELECT DISTINCT m.id
-             FROM memory_versions mv
-             JOIN memories m ON m.id = mv.memory_id
-             WHERE mv.origin_project_id = ?1 AND m.scope = 'global'",
-            vec![Value::Text("p1".into())],
-        ),
-        (
-            "purge_event_origin_sessions",
-            "SELECT s.id, s.provider, s.native_session_id, s.project_id
-             FROM session_events se
-             JOIN sessions s ON s.id = se.session_id
-             WHERE se.event_id = ?1",
-            vec![Value::Text("ev-0".into())],
-        ),
-        (
-            "purge_session_issues",
-            "DELETE FROM ingest_issues
-             WHERE native_session_id = ?2
-               AND source_id IN (SELECT id FROM sources WHERE provider = ?1)",
-            vec![
-                Value::Text("claude_code".into()),
-                Value::Text("sess-1".into()),
-            ],
-        ),
-        (
-            "purge_event_delete",
-            "DELETE FROM events WHERE id = ?1",
-            vec![Value::Text("ev-0".into())],
-        ),
-        (
-            "purge_session_delete",
-            "DELETE FROM sessions WHERE id = ?1",
-            vec![Value::Text("sess-claude_code-sess-1".into())],
-        ),
-        (
-            "purge_session_children",
-            "SELECT id FROM sessions WHERE parent_session_id = ?1 AND parent_session_id IS NOT NULL",
-            vec![Value::Text("sess-1".into())],
-        ),
-        (
-            "ingest_event_tombstone_lookup",
-            "SELECT 1 FROM tombstones WHERE target = 'event' AND provider = ?1 AND key_hmac = ?2",
-            vec![
-                Value::Text("claude_code".into()),
-                Value::Blob(vec![0u8; 32]),
-            ],
-        ),
-        (
-            "session_events_by_session",
-            "SELECT event_id, source_id FROM session_events WHERE session_id = ?1",
-            vec![Value::Text("sess-claude_code-sess-1".into())],
-        ),
-    ]
-}
-
 #[test]
 fn m2a_explain_query_plan_zero_full_table_scans_on_critical_queries() {
     let store = seed_m2a_plan_store();
-    for (name, sql, binds) in verify_queries()
-        .into_iter()
-        .chain(ingest_and_purge_queries())
-    {
+    for (name, sql, binds) in verify_queries() {
         // `verify_sweep_pending` intentionally scans ONLY the small partial index `ix_evidence_pending`.
         // Every other query must use indexed SEARCH (never full index SCAN or full table SCAN).
         let allow_index_scan = name == "verify_sweep_pending";
@@ -262,4 +194,320 @@ fn m2a_explain_query_plan_zero_full_table_scans_on_critical_queries() {
         )
         .unwrap();
     assert_eq!(cnt, 20);
+}
+
+/// The steps that each run of a statement took, by its SQL.
+type Steps = Arc<Mutex<HashMap<String, Vec<i32>>>>;
+
+fn count_steps(store: &mut TruthStore, what: StatementStatus) -> Steps {
+    let steps = Steps::default();
+    let seen = Arc::clone(&steps);
+    let mut totals: HashMap<String, i32> = HashMap::new();
+    let on_statement = move |event: TraceEvent<'_>| {
+        let TraceEvent::Profile(statement, _) = event else {
+            return;
+        };
+        // The counter of a cached statement keeps growing. A new statement starts from zero.
+        let sql = statement.sql().into_owned();
+        let total = statement.get_status(what);
+        let before = totals.insert(sql.clone(), total).unwrap_or(0);
+        let steps = if total < before {
+            total
+        } else {
+            total - before
+        };
+        seen.lock().unwrap().entry(sql).or_default().push(steps);
+    };
+    store
+        .connection_mut()
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(on_statement))
+        .unwrap();
+    steps
+}
+
+fn remember_words(store: &mut TruthStore, project: &str, session: &str, words: &str) -> VersionId {
+    let mut request = base_project_req(project, words, words);
+    request.native_session_id = Some(session.into());
+    request.quote = Some(words.into());
+    unwrap_written(store.remember(&request, 2_000).unwrap()).1
+}
+
+/// A session of its own source, with two messages, an unreadable line, and a memory of each message.
+fn add_session(store: &mut TruthStore, project: &str, session: &str) -> (IngestBatch, VersionId) {
+    let keys = [format!("{session}-1"), format!("{session}-2")];
+    let texts = keys
+        .each_ref()
+        .map(|key| format!("Always name {key} here."));
+    let mut source = batch(
+        &format!("/logs/{session}"),
+        session,
+        project,
+        &[(&keys[0], &texts[0]), (&keys[1], &texts[1])],
+    );
+    source.issues.push(IngestIssue {
+        native_session_id: session.into(),
+        position: "5".into(),
+        reason: "bad_line".into(),
+        line_type: None,
+        shape: None,
+        byte_len: 3,
+    });
+    ingest(store, &source, 1_900);
+    remember_words(store, project, session, &texts[0]);
+    let version = remember_words(store, project, session, &texts[1]);
+    (source, version)
+}
+
+#[test]
+fn work_on_one_session_does_not_read_the_others() {
+    const OTHERS: usize = 60;
+    let mut store = store_with_projects(&["p1", "p2", "p3"]);
+    for number in 0..OTHERS {
+        add_session(&mut store, "p2", &format!("other-{number}"));
+    }
+    let scans = count_steps(&mut store, StatementStatus::FullscanStep);
+
+    let (source, version) = add_session(&mut store, "p1", "s1");
+    let (_, other_version) = add_session(&mut store, "p1", "s2");
+    add_session(&mut store, "p3", "s3");
+    for scope in [
+        VerifyScope::Version(version.clone()),
+        VerifyScope::Events(vec![event_id(&store, "s2-2")]),
+    ] {
+        let report = store.verify_evidence(&scope, None, 2_100, 10).unwrap();
+        assert!(report.processed > 0, "{scope:?}");
+    }
+
+    // The session reads a message differently, and then again; another one repeats it.
+    let mut cursor: SourceCursor = source.next_cursor.clone();
+    for (parser_version, text) in [(2, "Always name s1-1 there."), (3, "Never name it.")] {
+        let mut again = source.clone();
+        again.parser_version = parser_version;
+        for event in &mut again.events {
+            event.parser_version = parser_version;
+        }
+        again.events[0].text = text.into();
+        again.expected_cursor = Some(cursor);
+        again.next_cursor = make_cursor(10 + u64::try_from(parser_version).unwrap());
+        cursor = again.next_cursor.clone();
+        assert_eq!(ingest(&mut store, &again, 2_200).events_updated, 1);
+    }
+    let mut fork = batch("/logs/fork", "fork", "p1", &[("s1-1", "Never name it.")]);
+    fork.sessions[0].parent_native_session_id = Some("s1".into());
+    ingest(&mut store, &fork, 2_300);
+
+    let memory = store
+        .connection()
+        .query_row(
+            "SELECT memory_id FROM memory_versions WHERE id = ?1",
+            [other_version.as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    for target in [
+        PurgeTarget::Memory(MemoryId::from_raw(memory)),
+        PurgeTarget::Event(event_id(&store, "s1-2")),
+        PurgeTarget::Session(session_id("s2")),
+        PurgeTarget::Project(ProjectId::from_raw("p1")),
+    ] {
+        store.plan_purge(&target).unwrap();
+        let outcome = store.purge(&target, 3_000).unwrap();
+        assert!(matches!(outcome, PurgeOutcome::Purged(_)), "{target:?}");
+    }
+
+    let scans = scans.lock().unwrap();
+    assert!(scans.len() > 60, "only {} statements ran", scans.len());
+    let too_many = i32::try_from(OTHERS / 2).unwrap();
+    let read_too_much: Vec<_> = scans
+        .iter()
+        .filter(|(_, runs)| runs.iter().any(|rows| *rows > too_many))
+        .collect();
+    assert!(read_too_much.is_empty(), "{read_too_much:#?}");
+}
+
+/// Requests with and without words, and how many results each has if a message that is read in many
+/// ways by sessions of two projects is all there is besides the message `other`.
+fn requests_for_a_message_read_in_many_ways() -> Vec<(RecallRequest, usize)> {
+    let only_first_project = RecallRequest {
+        projects: RecallProjectFilter::Only(ProjectId::from_raw("p1")),
+        ..RecallRequest::default()
+    };
+    let without_session = |session: &str| RecallRequest {
+        exclude_session: Some(ExcludeSession {
+            provider: "claude_code".into(),
+            native_session_id: session.into(),
+        }),
+        ..RecallRequest::default()
+    };
+    let requests = [
+        (RecallRequest::default(), 2),
+        (only_first_project, 2),
+        (without_session("s0"), 1),
+        (without_session("other"), 1),
+    ];
+    let with_words = requests.clone().map(|(request, results)| {
+        let queries = vec!["read".into()];
+        (RecallRequest { queries, ..request }, results)
+    });
+    requests.into_iter().chain(with_words).collect()
+}
+
+/// A message that `ways` sessions of two projects read differently, and all at the same time or
+/// one after the other, besides another message.
+fn store_with_ways_to_read_a_message(ways: usize, at_once: bool) -> TruthStore {
+    let mut store = store_with_projects(&["p1", "p2"]);
+    let other = batch("/logs/other", "other", "p1", &[("other", "not read as")]);
+    ingest(&mut store, &other, 1_900);
+    for number in 0..ways {
+        let session = format!("s{number}");
+        let text = format!("read as {number}");
+        let project = if number < ways / 2 { "p1" } else { "p2" };
+        let mut source = batch(
+            &format!("/logs/{session}"),
+            &session,
+            project,
+            &[("k", &text)],
+        );
+        source.events[0].occurred_at = None;
+        let later = if at_once { 0 } else { number };
+        ingest(&mut store, &source, 2_000 + i64::try_from(later).unwrap());
+    }
+    store
+}
+
+/// All steps since this was last asked.
+fn take_total(steps: &Steps) -> i64 {
+    let runs = std::mem::take(&mut *steps.lock().unwrap());
+    runs.values().flatten().copied().map(i64::from).sum()
+}
+
+/// All steps that it takes to find and to delete a message, by the ways to read it.
+fn steps_for_ways_to_read_a_message(ways: usize, at_once: bool) -> Vec<i64> {
+    let mut store = store_with_ways_to_read_a_message(ways, at_once);
+    let mut index = IndexStore::open_in_memory(&store.identity().unwrap()).unwrap();
+    index.rebuild(&store).unwrap();
+    let steps = count_steps(&mut store, StatementStatus::VmStep);
+
+    let mut taken = Vec::new();
+    for (request, results) in requests_for_a_message_read_in_many_ways() {
+        let RecallOutcome::Ok(found) = recall(&store, &index, &request, 9_000).unwrap() else {
+            panic!("{request:?}");
+        };
+        assert_eq!(found.hits.len(), results, "{request:?}");
+        taken.push(take_total(&steps));
+    }
+    for (project, deleted) in [("p1", ways + 1), ("p2", 0)] {
+        let outcome = store.purge(&PurgeTarget::Project(ProjectId::from_raw(project)), 9_000);
+        let Ok(PurgeOutcome::Purged(report)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(report.events_deleted, deleted);
+    }
+    taken.push(take_total(&steps));
+    taken
+}
+
+#[test]
+fn work_on_a_message_grows_no_faster_than_the_ways_to_read_it() {
+    for at_once in [false, true] {
+        let few = steps_for_ways_to_read_a_message(50, at_once);
+        let many = steps_for_ways_to_read_a_message(200, at_once);
+        let grew_faster = few.iter().zip(&many).any(|(few, many)| *many >= few * 6);
+        assert!(!grew_faster, "at once: {at_once}, {few:?} became {many:?}");
+    }
+}
+
+/// All steps that it takes to find the messages of one session of a project with `sessions` others.
+fn steps_among_sessions(sessions: usize) -> [i64; 2] {
+    let mut store = store_with_projects(&["p1"]);
+    let texts = [0; 40].map(|_| "read this");
+    let keys: Vec<String> = (0..texts.len()).map(|n| format!("k{n}")).collect();
+    let messages: Vec<(&str, &str)> = keys.iter().map(String::as_str).zip(texts).collect();
+    ingest(&mut store, &batch("/logs/s", "s", "p1", &messages), 2_000);
+    for number in 0..sessions {
+        let session = format!("empty-{number}");
+        let source = batch(&format!("/logs/{session}"), &session, "p1", &[]);
+        ingest(&mut store, &source, 2_000);
+    }
+    let mut index = IndexStore::open_in_memory(&store.identity().unwrap()).unwrap();
+    index.rebuild(&store).unwrap();
+    let steps = count_steps(&mut store, StatementStatus::VmStep);
+    [vec![], vec!["read".to_string()]].map(|queries| {
+        let request = RecallRequest {
+            queries,
+            projects: RecallProjectFilter::Only(ProjectId::from_raw("p1")),
+            ..RecallRequest::default()
+        };
+        let found = recall(&store, &index, &request, 9_000).unwrap();
+        assert!(matches!(found, RecallOutcome::Ok(found) if found.hits.len() == 20));
+        take_total(&steps)
+    })
+}
+
+#[test]
+fn finding_a_message_does_not_read_the_other_sessions_of_its_project() {
+    let few = steps_among_sessions(10);
+    let many = steps_among_sessions(100);
+    assert_eq!(few, many);
+}
+
+/// How many statements and steps it takes to list the latest messages, if all but 40 are in one
+/// session, which is `hundreds` of messages long and either older or newer than the others.
+fn work_to_list(hundreds: usize, is_newer: bool, is_left_out: bool) -> (usize, i64) {
+    let mut store = store_with_projects(&["p1"]);
+    let short = (0, "short", 40, 1_800);
+    let long = (0..hundreds).map(|n| (n, "long", 100, if is_newer { 1_900 } else { 1_700 }));
+    for (part, session, messages, occurred_at) in std::iter::once(short).chain(long) {
+        let keys: Vec<String> = (0..messages)
+            .map(|n| format!("{session}-{part}-{n}"))
+            .collect();
+        let messages: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), "x")).collect();
+        let locator = format!("/logs/{session}-{part}");
+        let mut source = batch(&locator, session, "p1", &messages);
+        for event in &mut source.events {
+            event.occurred_at = Some(occurred_at);
+        }
+        ingest(&mut store, &source, 2_000);
+    }
+    let index = IndexStore::open_in_memory(&store.identity().unwrap()).unwrap();
+    let steps = count_steps(&mut store, StatementStatus::VmStep);
+    let request = RecallRequest {
+        exclude_session: is_left_out.then(|| ExcludeSession {
+            provider: "claude_code".into(),
+            native_session_id: "long".into(),
+        }),
+        ..RecallRequest::default()
+    };
+    let found = recall(&store, &index, &request, 9_000).unwrap();
+    assert!(matches!(found, RecallOutcome::Ok(found) if found.hits.len() == request.limit));
+    let statements = steps.lock().unwrap().values().map(Vec::len).sum();
+    (statements, take_total(&steps))
+}
+
+#[test]
+fn listing_the_latest_messages_does_not_read_what_comes_after_them() {
+    for is_left_out in [false, true] {
+        let few = work_to_list(1, false, is_left_out);
+        let many = work_to_list(4, false, is_left_out);
+        assert_eq!(few, many, "left out: {is_left_out}");
+    }
+}
+
+#[test]
+fn a_message_that_is_left_out_is_only_looked_up_in_its_session() {
+    let (few, _) = work_to_list(1, true, true);
+    let (many, _) = work_to_list(4, true, true);
+    assert_eq!(many - few, 300);
+}
+
+#[test]
+fn a_message_read_in_too_many_ways_is_not_read_to_count_what_repeats_it() {
+    let steps = [250, 500].map(|ways| {
+        let mut store = store_with_ways_to_read_a_message(ways, true);
+        let steps = count_steps(&mut store, StatementStatus::VmStep);
+        let target = PurgeTarget::Session(session_id("s0"));
+        assert_eq!(count_events_sharing_text(&store, &target).unwrap(), None);
+        take_total(&steps)
+    });
+    assert_eq!(steps[0], steps[1]);
 }

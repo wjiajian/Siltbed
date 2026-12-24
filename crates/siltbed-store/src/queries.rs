@@ -3,23 +3,18 @@
 //! version-aggregated `no_egress` checks (M1-14).
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use siltbed_core::bootstrap::BootstrapEntry;
-use siltbed_core::hash::evidence_stamp;
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, ReviewId, VersionId};
 use siltbed_core::model::{
-    AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, QuotedSpan, Scope, SourceState,
-    Stance, TranscriptRole,
+    Category, EffectiveBasis, HeadState, Lifecycle, QuotedSpan, Scope, SourceState, Stance,
 };
 use siltbed_core::quote::{normalize_quote, slice_by_char_span};
 use siltbed_core::trust::PromotionDenialReason;
 
-use crate::memory::{
-    EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS, VersionSupersedeStatus, blob_to_hash32,
-    compute_version_supersede_status,
-};
+use crate::evidence::{QuoteOrigin, examine_message};
+use crate::memory::{VersionSupersedeStatus, blob_to_hash32, compute_version_supersede_status};
 use crate::truth::TruthStore;
 use crate::types::{
     BootstrapQuery, EffectiveVersionReviewInfo, EvidenceSummary, PendingArchiveProposal,
@@ -703,18 +698,12 @@ fn load_version_evidence(
 
 struct LiveVerbatimEvidenceRow {
     event_id: String,
+    provider: String,
+    dedupe_key: String,
     stored_quote: Option<String>,
     stored_stamp: Vec<u8>,
     span_start: i64,
     span_end: i64,
-    dedupe_key: String,
-    provider: String,
-    role: String,
-    author_kind: String,
-    event_text: String,
-    quoted_spans_json: String,
-    event_content_hash: Vec<u8>,
-    occurred_at: Option<i64>,
 }
 
 /// Re-verify live L1 event fingerprint, author, role, provider, session, project, time window,
@@ -727,9 +716,8 @@ fn load_reverified_verbatim_excerpt(
 ) -> Result<Option<String>, StoreError> {
     let row = conn
         .query_row(
-            "SELECT e.event_id, e.quote, e.evidence_stamp, e.span_start, e.span_end,
-                    ev.dedupe_key, ev.provider, ev.role, ev.author_kind, ev.text,
-                    ev.quoted_spans, ev.content_hash, ev.occurred_at
+            "SELECT e.event_id, ev.provider, ev.dedupe_key,
+                    e.quote, e.evidence_stamp, e.span_start, e.span_end
              FROM memory_evidence e
              JOIN events ev ON ev.id = e.event_id
              WHERE e.version_id = ?1
@@ -743,18 +731,12 @@ fn load_reverified_verbatim_excerpt(
             |r| {
                 Ok(LiveVerbatimEvidenceRow {
                     event_id: r.get(0)?,
-                    stored_quote: r.get(1)?,
-                    stored_stamp: r.get(2)?,
-                    span_start: r.get(3)?,
-                    span_end: r.get(4)?,
-                    dedupe_key: r.get(5)?,
-                    provider: r.get(6)?,
-                    role: r.get(7)?,
-                    author_kind: r.get(8)?,
-                    event_text: r.get(9)?,
-                    quoted_spans_json: r.get(10)?,
-                    event_content_hash: r.get(11)?,
-                    occurred_at: r.get(12)?,
+                    provider: r.get(1)?,
+                    dedupe_key: r.get(2)?,
+                    stored_quote: r.get(3)?,
+                    stored_stamp: r.get(4)?,
+                    span_start: r.get(5)?,
+                    span_end: r.get(6)?,
                 })
             },
         )
@@ -763,22 +745,27 @@ fn load_reverified_verbatim_excerpt(
     let Some(raw) = row else {
         return Ok(None);
     };
-    if !live_verbatim_source_valid(conn, scope, ver, &raw)? {
+    let origin = QuoteOrigin {
+        scope,
+        project_id: ver.project_id.as_deref(),
+        origin_project_id: ver.origin_project_id.as_deref(),
+        provider: ver.provider.as_deref(),
+        native_session_id: ver.native_session_id.as_deref(),
+        recorded_at: ver.recorded_at,
+    };
+    let message = (raw.provider.as_str(), raw.dedupe_key.as_str());
+    let testimony = match examine_message(conn, &origin, message, raw.stored_quote.as_deref()) {
+        Ok(Ok(testimony)) => testimony,
+        // Only this memory is left out if what it relies on cannot be read.
+        Ok(Err(_)) | Err(StoreError::CorruptData { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if testimony.stamp.as_slice() != raw.stored_stamp.as_slice() {
         return Ok(None);
     }
-
-    let Ok(quoted_spans) = serde_json::from_str::<Vec<QuotedSpan>>(&raw.quoted_spans_json) else {
+    let Some(event) = testimony.reading(&raw.event_id) else {
         return Ok(None);
     };
-    let live_stamp = evidence_stamp(
-        &raw.dedupe_key,
-        &raw.event_content_hash,
-        AuthorKind::Human,
-        &quoted_spans,
-    );
-    if live_stamp.as_slice() != raw.stored_stamp.as_slice() {
-        return Ok(None);
-    }
 
     let (Ok(start), Ok(end)) = (
         usize::try_from(raw.span_start),
@@ -787,11 +774,11 @@ fn load_reverified_verbatim_excerpt(
         return Ok(None);
     };
     let span = QuotedSpan::new(start, end);
-    if span.is_empty() || quoted_spans.iter().any(|qs| qs.overlaps(span)) {
+    if span.is_empty() || event.quoted_spans.iter().any(|qs| qs.overlaps(span)) {
         return Ok(None);
     }
 
-    let Some(slice) = slice_by_char_span(&raw.event_text, span) else {
+    let Some(slice) = slice_by_char_span(&event.text, span) else {
         return Ok(None);
     };
     let Some(stored_quote) = raw.stored_quote.as_deref() else {
@@ -802,75 +789,4 @@ fn load_reverified_verbatim_excerpt(
     }
 
     Ok(Some(slice.to_string()))
-}
-
-fn live_verbatim_source_valid(
-    conn: &Connection,
-    scope: Scope,
-    ver: &RawBootstrapRow,
-    ev: &LiveVerbatimEvidenceRow,
-) -> Result<bool, StoreError> {
-    let Ok(role) = TranscriptRole::from_str(&ev.role) else {
-        return Ok(false);
-    };
-    let Ok(author_kind) = AuthorKind::from_str(&ev.author_kind) else {
-        return Ok(false);
-    };
-    if role != TranscriptRole::User || author_kind != AuthorKind::Human {
-        return Ok(false);
-    }
-    let Some(occ) = ev.occurred_at else {
-        return Ok(false);
-    };
-    let lower = ver.recorded_at.saturating_sub(EVIDENCE_WINDOW_BEFORE_MS);
-    let upper = ver.recorded_at.saturating_add(EVIDENCE_WINDOW_AFTER_MS);
-    if occ < lower || occ > upper {
-        return Ok(false);
-    }
-    let Some(ver_provider) = ver.provider.as_deref() else {
-        return Ok(false);
-    };
-    if ev.provider != ver_provider {
-        return Ok(false);
-    }
-    let expected_project_id = match scope {
-        Scope::Project => {
-            let Some(pid) = ver.project_id.as_deref() else {
-                return Ok(false);
-            };
-            Some(pid)
-        }
-        Scope::Global => ver.origin_project_id.as_deref(),
-    };
-    if let Some(ver_session_id) = ver.native_session_id.as_deref() {
-        let sess_proj: Option<Option<String>> = conn
-            .query_row(
-                "SELECT s.project_id
-                 FROM session_events se
-                 JOIN sessions s ON s.id = se.session_id
-                 WHERE se.event_id = ?1
-                   AND s.provider = ?2
-                   AND s.native_session_id = ?3
-                 LIMIT 1",
-                params![ev.event_id, ver_provider, ver_session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(sess_proj.is_some_and(|p| p.as_deref() == expected_project_id))
-    } else {
-        let linked: Option<i64> = conn
-            .query_row(
-                "SELECT 1
-                 FROM session_events se
-                 JOIN sessions s ON s.id = se.session_id
-                 WHERE se.event_id = ?1
-                   AND s.provider = ?2
-                   AND s.project_id IS ?3
-                 LIMIT 1",
-                params![ev.event_id, ver_provider, expected_project_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(linked.is_some())
-    }
 }

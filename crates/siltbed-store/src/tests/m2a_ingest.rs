@@ -11,7 +11,7 @@ use serde_json::json;
 use siltbed_core::ids::ProjectId;
 use siltbed_core::ingest::{
     INGEST_ISSUE_TTL_MS, IngestIssue, MAX_INGEST_BATCH_EVENTS, NormalizedEvent, SourceCursor,
-    ToolAction, derive_event_id, derive_session_id,
+    ToolAction, derive_session_id,
 };
 use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, TranscriptRole};
 use siltbed_core::redact::{REDACTOR_VERSION, RedactorConfig};
@@ -38,6 +38,7 @@ pub(crate) struct FullStoreSnapshot {
     pub memory_reviews: Vec<String>,
     pub memory_evidence: Vec<String>,
     pub change_log: Vec<String>,
+    pub meta: Vec<String>,
 }
 
 pub(crate) fn full_snapshot(store: &TruthStore) -> FullStoreSnapshot {
@@ -57,14 +58,14 @@ pub(crate) fn full_snapshot(store: &TruthStore) -> FullStoreSnapshot {
         events: dump_rows(
             c,
             "SELECT id, provider, dedupe_key, native_event_id, role, author_kind,
-                    author_basis, author_rule_version, origin_kind, text, quoted_spans,
-                    actions, vendor_meta, hex(content_hash), parser_version, redactor_version,
-                    occurred_at, recorded_at
+                    author_basis, origin_kind, text, quoted_spans,
+                    actions, vendor_meta, hex(content_hash), occurred_at, recorded_at
              FROM events ORDER BY id",
         ),
         session_events: dump_rows(
             c,
-            "SELECT session_id, event_id, ordinal, inherited, source_id
+            "SELECT session_id, event_id, ordinal, inherited, source_id,
+                    parser_version, author_rule_version, redactor_version
              FROM session_events ORDER BY session_id, event_id",
         ),
         tombstones: dump_rows(
@@ -113,6 +114,7 @@ pub(crate) fn full_snapshot(store: &TruthStore) -> FullStoreSnapshot {
             c,
             "SELECT seq, entity, entity_id, op FROM change_log ORDER BY seq",
         ),
+        meta: dump_rows(c, "SELECT key, hex(value) FROM meta ORDER BY key"),
     }
 }
 
@@ -154,6 +156,32 @@ pub(crate) fn make_event(
         vendor_meta: json!({"origin": "human"}),
         parser_version: 1,
         occurred_at: Some(1_500),
+    }
+}
+
+/// Ingest each session of `batch` from a source of its own, as transcripts are.
+pub(crate) fn ingest_by_session(store: &mut TruthStore, batch: &IngestBatch, now_ms: i64) {
+    for session in &batch.sessions {
+        let id = &session.native_session_id;
+        let part = IngestBatch {
+            locator: format!("{}#{id}", batch.locator),
+            sessions: vec![session.clone()],
+            events: batch
+                .events
+                .iter()
+                .filter(|event| event.native_session_id == *id)
+                .cloned()
+                .collect(),
+            issues: batch
+                .issues
+                .iter()
+                .filter(|issue| issue.native_session_id == *id)
+                .cloned()
+                .collect(),
+            ..batch.clone()
+        };
+        let outcome = store.ingest_batch(&part, now_ms).unwrap();
+        assert!(matches!(outcome, IngestOutcome::Applied(_)), "{outcome:?}");
     }
 }
 
@@ -307,11 +335,11 @@ fn m2a_ingest_invalid_batch_is_zero_writes() {
         (
             IngestBatch {
                 expected_cursor: Some(make_cursor(20)),
-                sessions: vec![make_session("s1"), make_session("s1")],
+                sessions: vec![make_session("s1"), make_session("s2")],
                 events: Vec::new(),
                 ..batch.clone()
             },
-            InvalidBatchReason::DuplicateSessionDeclaration,
+            InvalidBatchReason::SeveralSessions,
         ),
         (
             IngestBatch {
@@ -414,11 +442,10 @@ fn m2a_ingest_exact_replay_is_zero_writes_and_cursor_advance_replay_emits_no_cha
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
     let mut store = TruthStore::open_in_memory().unwrap();
     let shared_dk = "shared-uuid-1";
-    let expected_eid = derive_event_id("claude_code", shared_dk);
-
     let b1 = IngestBatch {
         provider: "claude_code".into(),
         locator: "/logs/parent.jsonl".into(),
@@ -440,6 +467,7 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
         IngestOutcome::Applied(r) => r,
         other => panic!("{other:?}"),
     };
+    let expected_eid = super::event_id(&store, shared_dk);
     assert_eq!(r1.affected_event_ids, vec![expected_eid.clone()]);
 
     // Forked session references the same event with inherited=true and a different ordinal/source.
@@ -485,10 +513,22 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
     assert_eq!(ev_count, 1);
     assert_eq!(link_count, 2);
 
-    // Updating existing link ordinal/inherited updates row and writes change_log.
+    // Where the message is only changes with the parser, so that repeating a batch changes nothing.
     let mut upd_ev = make_event("claude_code", "fork-sess", shared_dk, 7, "shared prompt");
     upd_ev.inherited = false;
+    let same_parser = IngestBatch {
+        expected_cursor: Some(make_cursor(10)),
+        next_cursor: make_cursor(10),
+        events: vec![upd_ev.clone()],
+        ..b2.clone()
+    };
+    assert!(matches!(
+        store.ingest_batch(&same_parser, 2_500).unwrap(),
+        IngestOutcome::Applied(r) if r.links_upserted == 0 && r.commit_seq.is_none()
+    ));
+    upd_ev.parser_version = 2;
     let b3 = IngestBatch {
+        parser_version: 2,
         expected_cursor: Some(make_cursor(10)),
         next_cursor: make_cursor(20),
         events: vec![upd_ev],
@@ -515,6 +555,7 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn m2a_ingest_late_author_and_same_version_conflicts() {
     let mut store = TruthStore::open_in_memory().unwrap();
     let mut ev = make_event(
@@ -575,31 +616,33 @@ fn m2a_ingest_late_author_and_same_version_conflicts() {
     );
     assert!(spans.contains("char_start"));
 
-    // 2. Same versions + same content + different concrete author -> preserved + author_conflict issue.
-    let mut ev_author_conflict = ev_late.clone();
-    ev_author_conflict.author_kind = AuthorKind::Agent;
-    ev_author_conflict.author_basis = "t3_agent".into();
+    // 2. Same versions + same content: the user may turn out not to be the author, but does not
+    // become it again.
+    let mut ev_agent = ev_late.clone();
+    ev_agent.author_kind = AuthorKind::Agent;
+    ev_agent.author_basis = "is_sidechain".into();
     batch.expected_cursor = Some(make_cursor(2));
     batch.next_cursor = make_cursor(3);
-    batch.events = vec![ev_author_conflict];
-    let author_conflict_rep = match store.ingest_batch(&batch, 3_000).unwrap() {
-        IngestOutcome::Applied(r) => r,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(author_conflict_rep.events_updated, 0);
-    assert_eq!(author_conflict_rep.issues_recorded, 1);
-    let (ak2, issue_reason): (String, String) = store
+    for (events, updated) in [(vec![ev_agent], 1), (vec![ev_late.clone()], 0)] {
+        batch.events = events;
+        let IngestOutcome::Applied(report) = store.ingest_batch(&batch, 3_000).unwrap() else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            (report.events_updated, report.issues_recorded),
+            (updated, 0)
+        );
+        batch.expected_cursor = Some(make_cursor(3));
+    }
+    let author: String = store
         .connection()
         .query_row(
-            "SELECT e.author_kind, i.reason
-             FROM events e JOIN ingest_issues i ON i.reason = 'author_conflict'
-             WHERE e.dedupe_key = 'dk-v'",
+            "SELECT author_kind FROM events WHERE dedupe_key = 'dk-v'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(ak2, "human");
-    assert_eq!(issue_reason, "author_conflict");
+    assert_eq!(author, "agent");
 
     // 3. Same versions + different content_hash -> preserved + dedupe_content_conflict issue.
     let mut ev_content_conflict = ev_late;
@@ -653,6 +696,7 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
     ev_mixed_lower.text = "Should NOT overwrite".into();
     batch.expected_cursor = Some(make_cursor(1));
     batch.next_cursor = make_cursor(2);
+    batch.parser_version = 1;
     batch.events = vec![ev_mixed_lower];
     assert!(matches!(
         store.ingest_batch(&batch, 2_000).unwrap(),
@@ -674,6 +718,7 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
     ev_up.text = "Upgraded parser output".into();
     batch.expected_cursor = Some(make_cursor(2));
     batch.next_cursor = make_cursor(3);
+    batch.parser_version = 3;
     batch.events = vec![ev_up];
     assert!(matches!(
         store.ingest_batch(&batch, 3_000).unwrap(),
@@ -693,7 +738,7 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
     store
         .connection()
         .execute(
-            "UPDATE events SET redactor_version = ?1 WHERE dedupe_key = 'dk-ver'",
+            "UPDATE session_events SET redactor_version = ?1",
             params![i64::from(REDACTOR_VERSION) - 1],
         )
         .unwrap();
@@ -702,6 +747,7 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
     ev_rv.text = "Redactor upgraded output".into();
     batch.expected_cursor = Some(make_cursor(3));
     batch.next_cursor = make_cursor(4);
+    batch.parser_version = 3;
     batch.events = vec![ev_rv];
     assert!(matches!(
         store.ingest_batch(&batch, 4_000).unwrap(),
@@ -760,14 +806,13 @@ fn m2a_ingest_single_record_failures_do_not_abort_batch() {
         next_cursor: make_cursor(50),
         fingerprint: None,
         parser_version: 1,
-        sessions: vec![make_session("s-ok"), make_session("bad session id!")],
+        sessions: vec![make_session("s-ok")],
         events: vec![
             ev_good,
             ev_bad_id,
             ev_secret_id,
             ev_bad_span,
             ev_redact_fail,
-            ev_bad_sess,
         ],
         issues: Vec::new(),
     };
@@ -777,9 +822,22 @@ fn m2a_ingest_single_record_failures_do_not_abort_batch() {
         other => panic!("{other:?}"),
     };
     assert_eq!(rep.events_inserted, 1);
-    assert_eq!(rep.skipped_invalid_events, 4);
+    assert_eq!(rep.skipped_invalid_events, 3);
     assert_eq!(rep.skipped_redaction_failed_events, 1);
-    assert_eq!(rep.issues_recorded, 5);
+    assert_eq!(rep.issues_recorded, 4);
+
+    let batch = IngestBatch {
+        locator: "/logs/bad-session.jsonl".into(),
+        sessions: vec![make_session("bad session id!")],
+        events: vec![ev_bad_sess],
+        ..batch
+    };
+    let rep = match store.ingest_batch(&batch, 10_000).unwrap() {
+        IngestOutcome::Applied(r) => r,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((rep.events_inserted, rep.skipped_invalid_events), (0, 1));
+    assert_eq!(rep.issues_recorded, 1);
 
     let joined = dump_rows(
         store.connection(),
@@ -923,15 +981,11 @@ fn m2a_ingest_sessions_merge_parents_tombstones_and_cycle_guard() {
         last_event_at: Some(4_000), // max -> keeps 6000
     };
     let b2 = IngestBatch {
-        expected_cursor: Some(make_cursor(1)),
-        next_cursor: make_cursor(2),
+        locator: "/logs/p2.jsonl".into(),
         sessions: vec![ghost, child_upd],
         ..b1.clone()
     };
-    assert!(matches!(
-        store.ingest_batch(&b2, 2_000).unwrap(),
-        IngestOutcome::Applied(_)
-    ));
+    ingest_by_session(&mut store, &b2, 2_000);
 
     let ghost_parent: Option<String> = store
         .connection()
@@ -966,7 +1020,7 @@ fn m2a_ingest_sessions_merge_parents_tombstones_and_cycle_guard() {
     let mut new_child = make_session("child-2");
     new_child.parent_native_session_id = Some("ghost-parent".into());
     let b3 = IngestBatch {
-        expected_cursor: Some(make_cursor(2)),
+        expected_cursor: Some(make_cursor(1)),
         next_cursor: make_cursor(3),
         sessions: vec![new_child],
         ..b1
@@ -1082,49 +1136,75 @@ fn m2a_ingest_redacts_all_credentials_with_zero_bytes_in_db_and_maps_quoted_span
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn m2a_ingest_crash_injection_after_every_write_step_rolls_back_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("crash.db");
 
-    // Batch 1 committed cleanly.
-    let snap_after_batch1 = {
-        let mut store = TruthStore::open(&db_path).unwrap();
-        let b1 = IngestBatch {
+    let source = |locator: &str, session: &str, events: &[(&str, &str)]| {
+        let mut declared = make_session(session);
+        declared.title = Some("a title".into());
+        IngestBatch {
             provider: "claude_code".into(),
-            locator: "/logs/crash.jsonl".into(),
+            locator: locator.into(),
             expected_cursor: None,
             next_cursor: make_cursor(10),
             fingerprint: Some("1111111111111111".into()),
             parser_version: 1,
-            sessions: vec![make_session("s1")],
-            events: vec![make_event("claude_code", "s1", "dk-1", 0, "batch one")],
-            issues: Vec::new(),
-        };
-        assert!(matches!(
-            store.ingest_batch(&b1, 1_000).unwrap(),
-            IngestOutcome::Applied(_)
-        ));
+            sessions: vec![declared],
+            events: (0..)
+                .zip(events)
+                .map(|(n, (key, text))| make_event("claude_code", session, key, n, text))
+                .collect(),
+            issues: vec![IngestIssue {
+                native_session_id: session.into(),
+                position: format!("line:{}", events.len()),
+                reason: "warn".into(),
+                line_type: None,
+                shape: None,
+                byte_len: 5,
+            }],
+        }
+    };
+
+    // Batch 1 committed cleanly, and an event of another session deleted.
+    let snap_after_batch1 = {
+        let mut store = TruthStore::open(&db_path).unwrap();
+        for batch in [
+            source("/logs/other.jsonl", "s0", &[("dk-gone", "deleted")]),
+            source("/logs/crash.jsonl", "s1", &[("dk-1", "batch one")]),
+        ] {
+            let outcome = store.ingest_batch(&batch, 1_000).unwrap();
+            assert!(matches!(outcome, IngestOutcome::Applied(_)));
+        }
+        let gone = super::event_id(&store, "dk-gone");
+        store.purge(&PurgeTarget::Event(gone), 1_100).unwrap();
+        store
+            .connection()
+            .execute("DELETE FROM meta WHERE key = 'purge_cleanup_pending'", [])
+            .unwrap();
         full_snapshot(&store)
     };
 
-    let b2 = IngestBatch {
-        provider: "claude_code".into(),
-        locator: "/logs/crash.jsonl".into(),
-        expected_cursor: Some(make_cursor(10)),
-        next_cursor: make_cursor(20),
-        fingerprint: Some("2222222222222222".into()),
-        parser_version: 1,
-        sessions: vec![make_session("s1"), make_session("s2")],
-        events: vec![make_event("claude_code", "s2", "dk-2", 0, "batch two")],
-        issues: vec![IngestIssue {
-            native_session_id: "s2".into(),
-            position: "line:2".into(),
-            reason: "warn".into(),
-            line_type: None,
-            shape: None,
-            byte_len: 5,
-        }],
-    };
+    // Batch 2 reads the first event differently, adds one, has one that cannot be used, and comes
+    // to the deleted one.
+    let mut b2 = source(
+        "/logs/crash.jsonl",
+        "s1",
+        &[
+            ("dk-1", "batch one, read anew"),
+            ("dk-2", "batch two"),
+            ("dk-3", "broken"),
+            ("dk-gone", "deleted"),
+        ],
+    );
+    b2.expected_cursor = Some(make_cursor(10));
+    b2.next_cursor = make_cursor(20);
+    b2.parser_version = 2;
+    for event in &mut b2.events {
+        event.parser_version = 2;
+    }
+    b2.events[2].quoted_spans = vec![QuotedSpan::new(0, 99)];
 
     // Also test InsertSource crash on a fresh second source.
     let b_new_src = IngestBatch {
@@ -1153,11 +1233,13 @@ fn m2a_ingest_crash_injection_after_every_write_step_rolls_back_atomically() {
 
     let steps = [
         CrashAfterStep::UpsertSessions,
-        CrashAfterStep::UpsertEvents,
+        CrashAfterStep::InsertEvents,
         CrashAfterStep::UpsertLinks,
+        CrashAfterStep::DropEvents,
         CrashAfterStep::UpsertIssues,
         CrashAfterStep::AdvanceCursor,
         CrashAfterStep::AppendChangeLog,
+        CrashAfterStep::MarkCleanup,
     ];
     for step in steps {
         {
@@ -1175,10 +1257,12 @@ fn m2a_ingest_crash_injection_after_every_write_step_rolls_back_atomically() {
     // Now commit batch 2 cleanly and verify reopened DB equals post-batch-2 snapshot.
     let snap_after_batch2 = {
         let mut store = TruthStore::open(&db_path).unwrap();
-        assert!(matches!(
-            store.ingest_batch(&b2, 2_000).unwrap(),
-            IngestOutcome::Applied(r) if r.events_inserted == 1
-        ));
+        let IngestOutcome::Applied(report) = store.ingest_batch(&b2, 2_000).unwrap() else {
+            panic!("expected Applied");
+        };
+        assert_eq!((report.events_inserted, report.events_updated), (1, 1));
+        assert_eq!(report.issues_recorded, 1);
+        assert!(report.cleanup_needed);
         full_snapshot(&store)
     };
     assert_ne!(snap_after_batch2, snap_after_batch1);

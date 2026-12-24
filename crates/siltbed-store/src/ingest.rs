@@ -2,29 +2,36 @@
 //!
 //! Enforces cursor CAS, mandatory in-store redaction, tombstone
 //! filtering on raw vendor keys (including `sessions.text_purged_at`), deterministic
-//! `UUIDv8` IDs, version-gated event upsert with late-author updates, content-conflict
-//! link isolation (M2A-01), per-record fault isolation via structure-only `ingest_issues`,
-//! and replay idempotency.
+//! `UUIDv8` IDs, per-record fault isolation via structure-only `ingest_issues`, and replay
+//! idempotency.
+//!
+//! An event is what a transcript says about one message, and never changes. A session is linked to
+//! the one event per message that it says itself; sessions that say the same share it. So whatever
+//! one session comes to say, nothing changes about what another has said.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{OptionalExtension, Transaction, params};
+use siltbed_core::claims::{Author, Claim, Merged, Versions};
 use siltbed_core::hash::{sha256_hex_prefixed, tombstone_event_hmac, tombstone_session_hmac};
 use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::ingest::{
-    INGEST_ISSUE_TTL_MS, IngestIssue, MAX_ALIAS_PATH_BYTES, MAX_INGEST_BATCH_EVENTS,
+    EventReading, INGEST_ISSUE_TTL_MS, IngestIssue, MAX_ALIAS_PATH_BYTES, MAX_INGEST_BATCH_EVENTS,
     MAX_VENDOR_META_STR_CHARS, NormalizedEvent, SourceCursor, ToolAction, derive_event_id,
     derive_session_id, event_content_hash, is_valid_event_key, is_valid_fingerprint,
     is_valid_issue_line_type, is_valid_issue_shape, is_valid_snake_code, is_valid_vendor_meta_key,
     normalize_alias_path,
 };
 use siltbed_core::model::{
-    AuthorKind, OriginKind, QuotedSpan, is_valid_native_session_id, is_valid_provider,
+    AuthorKind, OriginKind, TranscriptRole, is_valid_native_session_id, is_valid_provider,
+    merge_quoted_spans,
 };
 use siltbed_core::redact::REDACTOR_VERSION;
 
+use crate::maintenance::mark_purge_cleanup_pending;
 use crate::memory::append_change_log;
 use crate::projects::{resolve_merged_project, resolve_project_by_normalized_path};
+use crate::purge::delete_issues_of_session;
 use crate::truth::{TOMBSTONE_HMAC_KEY_BYTES, TruthStore, load_tombstone_hmac_key};
 use crate::{StoreError, parse_json, parse_stored};
 
@@ -64,14 +71,23 @@ pub struct IngestBatch {
 /// Caller-side batch contract violation (returned as business outcome with zero writes, §3.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidBatchReason {
-    TooManyEvents { actual: usize, limit: usize },
+    TooManyEvents {
+        actual: usize,
+        limit: usize,
+    },
     InvalidProvider,
     EmptyLocator,
     InvalidFingerprint,
-    ContainsNul { field: &'static str },
+    ContainsNul {
+        field: &'static str,
+    },
     ProviderMismatch,
+    /// Events of one batch come from one parser. Otherwise what a batch does would depend on
+    /// whether part of it was stored before.
+    MixedVersions,
+    /// A batch comes from one transcript, and so from one session.
+    SeveralSessions,
     UndeclaredSession,
-    DuplicateSessionDeclaration,
     ProjectNotFound,
 }
 
@@ -93,6 +109,9 @@ pub struct IngestReport {
     pub skipped_tombstoned_issues: usize,
     pub skipped_invalid_events: usize,
     pub skipped_redaction_failed_events: usize,
+    /// Text stored earlier was removed because it belongs to a deleted event. Like after a purge,
+    /// [`crate::finish_purge`] has to remove the remaining traces of it.
+    pub cleanup_needed: bool,
     pub affected_event_ids: Vec<EventId>,
     pub commit_seq: Option<i64>,
 }
@@ -115,11 +134,13 @@ pub enum IngestOutcome {
 pub(crate) enum CrashAfterStep {
     InsertSource,
     UpsertSessions,
-    UpsertEvents,
+    InsertEvents,
     UpsertLinks,
+    DropEvents,
     UpsertIssues,
     AdvanceCursor,
     AppendChangeLog,
+    MarkCleanup,
 }
 
 #[derive(Debug, Clone)]
@@ -131,12 +152,6 @@ enum SessionResolution {
     },
     Tombstoned,
     Invalid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventUpsertLinkAction {
-    AllowLink,
-    SkipLink,
 }
 
 struct StoredSourceRow {
@@ -158,15 +173,26 @@ struct StoredSessionRow {
     text_purged_at: Option<i64>,
 }
 
-struct StoredEventRow {
-    parser_version: i64,
-    author_rule_version: i64,
-    redactor_version: i64,
-    content_hash: Vec<u8>,
-    author_kind: AuthorKind,
-    author_basis: String,
-    origin_kind: OriginKind,
-    quoted_spans: Vec<QuotedSpan>,
+/// How a session reads a message: its event, and what its link to it says.
+struct Reading<'a> {
+    claim: Claim,
+    /// Role, text and actions. `None` if they are those of the stored event.
+    content: Option<&'a PreparedEvent>,
+    native_event_id: Option<String>,
+    vendor_meta: String,
+    ordinal: i64,
+    inherited: bool,
+    /// `None` if the source was deleted.
+    source_id: Option<i64>,
+}
+
+/// A message that a batch says something about.
+struct ReadMessage<'a> {
+    dedupe_key: &'a str,
+    session_id: &'a str,
+    /// The event that the session is linked to so far.
+    stored_as: Option<String>,
+    reading: Reading<'a>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,21 +206,12 @@ struct SafeIssueRecord {
 }
 
 struct PreparedEvent {
-    event_id: String,
+    claim: Claim,
     native_event_id: Option<String>,
-    role: siltbed_core::model::TranscriptRole,
-    author_kind: AuthorKind,
-    author_basis: String,
-    author_rule_version: i64,
-    origin_kind: OriginKind,
+    role: TranscriptRole,
     redacted_text: String,
-    mapped_spans: Vec<QuotedSpan>,
-    mapped_spans_json: String,
     actions_json: String,
     vendor_meta_json: String,
-    content_hash: [u8; 32],
-    parser_version: i64,
-    occurred_at: Option<i64>,
 }
 
 #[derive(Default)]
@@ -211,7 +228,11 @@ struct BatchAccum {
     skipped_tombstoned_issues: usize,
     skipped_invalid_events: usize,
     skipped_redaction_failed_events: usize,
+    cleanup_needed: bool,
     changed_event_ids: BTreeSet<String>,
+    dropped_event_ids: BTreeSet<String>,
+    /// Memories with evidence that now points to another event.
+    changed_memory_ids: BTreeSet<String>,
     internal_issues: Vec<SafeIssueRecord>,
 }
 
@@ -238,6 +259,7 @@ impl BatchAccum {
             skipped_tombstoned_issues: self.skipped_tombstoned_issues,
             skipped_invalid_events: self.skipped_invalid_events,
             skipped_redaction_failed_events: self.skipped_redaction_failed_events,
+            cleanup_needed: self.cleanup_needed,
             affected_event_ids,
             commit_seq,
         }
@@ -361,17 +383,21 @@ impl TruthStore {
             }
         }
 
-        let mut declared_sessions: HashSet<&str> = HashSet::with_capacity(batch.sessions.len());
-        for sess in &batch.sessions {
-            if !declared_sessions.insert(sess.native_session_id.as_str()) {
-                return Ok(Some(InvalidBatchReason::DuplicateSessionDeclaration));
-            }
+        if batch.sessions.len() > 1 {
+            return Ok(Some(InvalidBatchReason::SeveralSessions));
         }
+        let declared = batch.sessions.first();
+        let first = batch.events.first();
         for ev in &batch.events {
             if ev.provider != batch.provider {
                 return Ok(Some(InvalidBatchReason::ProviderMismatch));
             }
-            if !declared_sessions.contains(ev.native_session_id.as_str()) {
+            if ev.parser_version != batch.parser_version
+                || first.is_some_and(|first| first.author_rule_version != ev.author_rule_version)
+            {
+                return Ok(Some(InvalidBatchReason::MixedVersions));
+            }
+            if declared.is_none_or(|session| session.native_session_id != ev.native_session_id) {
                 return Ok(Some(InvalidBatchReason::UndeclaredSession));
             }
         }
@@ -606,9 +632,11 @@ impl TruthStore {
         let Ok(redacted_text_res) = self.redact_text(&ev.text) else {
             return PreparedEventOutcome::RedactionFailed;
         };
-        let mapped_spans = redacted_text_res
-            .offset_map
-            .map_quoted_spans(&ev.quoted_spans);
+        let quoted_spans = merge_quoted_spans(
+            &redacted_text_res
+                .offset_map
+                .map_quoted_spans(&ev.quoted_spans),
+        );
 
         let mut redacted_actions = Vec::with_capacity(ev.actions.len());
         for action in &ev.actions {
@@ -633,36 +661,36 @@ impl TruthStore {
             });
         }
 
-        let sanitized_meta = self.sanitize_vendor_meta(&ev.vendor_meta);
-        let (Ok(mapped_spans_json), Ok(actions_json), Ok(vendor_meta_json)) = (
-            serde_json::to_string(&mapped_spans),
+        let vendor_meta = self.sanitize_vendor_meta(&ev.vendor_meta);
+        let (Ok(actions_json), Ok(vendor_meta_json)) = (
             serde_json::to_string(&redacted_actions),
-            serde_json::to_string(&sanitized_meta),
+            serde_json::to_string(&vendor_meta),
         ) else {
             return PreparedEventOutcome::RedactionFailed;
         };
 
         let content_hash = event_content_hash(ev.role, &redacted_text_res.text, &redacted_actions);
-        let event_id = derive_event_id(&ev.provider, &ev.dedupe_key)
-            .as_str()
-            .to_string();
-
         PreparedEventOutcome::Ready(Box::new(PreparedEvent {
-            event_id,
+            claim: Claim {
+                content_hash,
+                occurred_at: ev.occurred_at,
+                author: Author {
+                    kind: ev.author_kind,
+                    origin: ev.origin_kind,
+                    basis: ev.author_basis.clone(),
+                },
+                quoted_spans,
+                versions: Versions {
+                    parser: ev.parser_version,
+                    author_rule: ev.author_rule_version,
+                    redactor: i64::from(REDACTOR_VERSION),
+                },
+            },
             native_event_id: ev.native_event_id.clone(),
             role: ev.role,
-            author_kind: ev.author_kind,
-            author_basis: ev.author_basis.clone(),
-            author_rule_version: ev.author_rule_version,
-            origin_kind: ev.origin_kind,
             redacted_text: redacted_text_res.text,
-            mapped_spans,
-            mapped_spans_json,
             actions_json,
             vendor_meta_json,
-            content_hash,
-            parser_version: ev.parser_version,
-            occurred_at: ev.occurred_at,
         }))
     }
 
@@ -764,21 +792,20 @@ struct PreparedCallerIssue {
     record: SafeIssueRecord,
 }
 
+/// A link that a session gets, in place of the one to `replaces`.
 struct DeferredLink {
     session_id: String,
     event_id: String,
+    replaces: Option<String>,
     ordinal: i64,
     inherited: bool,
-    source_id: i64,
+    source_id: Option<i64>,
+    versions: Versions,
 }
 
 /// Stable event issue position independent of batch framing or cursor (§3.8, M2A-09).
-fn event_position(valid_session: bool, ev: &NormalizedEvent) -> String {
-    if valid_session {
-        format!("event:{}#{}", ev.native_session_id, ev.ordinal)
-    } else {
-        format!("event:?#{}", ev.ordinal)
-    }
+fn event_position(native_session_id: Option<&str>, ordinal: i64) -> String {
+    format!("event:{}#{ordinal}", native_session_id.unwrap_or("?"))
 }
 
 fn internal_issue(
@@ -847,19 +874,27 @@ fn execute_ingest_tx(
         return simulate_abrupt_crash(tx);
     }
 
-    let deferred_links = upsert_events_in_tx(&tx, &ctx, &session_resolutions, &mut acc)?;
+    let deferred_links = insert_events_in_tx(&tx, &ctx, &session_resolutions, &mut acc)?;
     #[cfg(test)]
-    if crash_after == Some(CrashAfterStep::UpsertEvents) {
+    if crash_after == Some(CrashAfterStep::InsertEvents) {
         return simulate_abrupt_crash(tx);
     }
 
-    // §3.8 / M2A-09: coalesce multiple declarations for the same `(session, event)` in a batch
-    // (taking the last occurrence) before comparing against `session_events`.
-    for link in coalesce_deferred_links(deferred_links) {
-        upsert_session_event_link(&tx, &link, &mut acc)?;
+    for link in &deferred_links {
+        upsert_session_event_link(&tx, link, &mut acc)?;
     }
     #[cfg(test)]
     if crash_after == Some(CrashAfterStep::UpsertLinks) {
+        return simulate_abrupt_crash(tx);
+    }
+
+    for link in &deferred_links {
+        if let Some(old) = link.replaces.as_deref() {
+            leave_event(&tx, link, old, &mut acc)?;
+        }
+    }
+    #[cfg(test)]
+    if crash_after == Some(CrashAfterStep::DropEvents) {
         return simulate_abrupt_crash(tx);
     }
 
@@ -875,9 +910,17 @@ fn execute_ingest_tx(
         return simulate_abrupt_crash(tx);
     }
 
-    let (affected_event_ids, commit_seq) = flush_event_change_log(&tx, &acc.changed_event_ids)?;
+    let (affected_event_ids, commit_seq) = flush_change_log(&tx, &acc)?;
     #[cfg(test)]
     if crash_after == Some(CrashAfterStep::AppendChangeLog) {
+        return simulate_abrupt_crash(tx);
+    }
+
+    if acc.cleanup_needed {
+        mark_purge_cleanup_pending(&tx, now_ms)?;
+    }
+    #[cfg(test)]
+    if crash_after == Some(CrashAfterStep::MarkCleanup) {
         return simulate_abrupt_crash(tx);
     }
 
@@ -937,24 +980,6 @@ fn collect_sessions_hitting_event_tombstone(
         }
     }
     Ok(hit)
-}
-
-fn coalesce_deferred_links(links: Vec<DeferredLink>) -> Vec<DeferredLink> {
-    let mut coalesced: Vec<DeferredLink> = Vec::with_capacity(links.len());
-    let mut positions: HashMap<(String, String), usize> = HashMap::with_capacity(links.len());
-    for link in links {
-        let key = (link.session_id.clone(), link.event_id.clone());
-        if let Some(&slot) = positions.get(&key) {
-            if let Some(target) = coalesced.get_mut(slot) {
-                *target = link;
-            }
-        } else {
-            let slot = coalesced.len();
-            positions.insert(key, slot);
-            coalesced.push(link);
-        }
-    }
-    coalesced
 }
 
 #[cfg(test)]
@@ -1110,15 +1135,21 @@ fn maybe_advance_source_cursor(
     Ok(true)
 }
 
-fn flush_event_change_log(
+fn flush_change_log(
     tx: &Transaction<'_>,
-    changed_event_ids: &BTreeSet<String>,
+    acc: &BatchAccum,
 ) -> Result<(Vec<EventId>, Option<i64>), StoreError> {
     let mut commit_seq = None;
-    let mut affected = Vec::with_capacity(changed_event_ids.len());
-    for eid in changed_event_ids {
-        commit_seq = Some(append_change_log(tx, "event", eid, "upsert")?);
-        affected.push(EventId::from_raw(eid.clone()));
+    for event_id in &acc.dropped_event_ids {
+        commit_seq = Some(append_change_log(tx, "event", event_id, "delete")?);
+    }
+    let mut affected = Vec::with_capacity(acc.changed_event_ids.len());
+    for event_id in &acc.changed_event_ids {
+        commit_seq = Some(append_change_log(tx, "event", event_id, "upsert")?);
+        affected.push(EventId::from_raw(event_id.clone()));
+    }
+    for memory_id in &acc.changed_memory_ids {
+        commit_seq = Some(append_change_log(tx, "memory", memory_id, "upsert")?);
     }
     Ok((affected, commit_seq))
 }
@@ -1183,9 +1214,7 @@ fn upsert_sessions_in_tx(
     let now_ms = ctx.now_ms;
     let mut resolutions: HashMap<String, SessionResolution> =
         HashMap::with_capacity(batch.sessions.len());
-    let mut pending_parents: Vec<(String, String)> = Vec::new();
 
-    // Pass 1: validate, check session tombstones, upsert core fields (without parent link yet).
     for (idx, sess) in batch.sessions.iter().enumerate() {
         let Some(prep) = prepared.get(idx) else {
             continue;
@@ -1253,7 +1282,14 @@ fn upsert_sessions_in_tx(
         )?;
 
         if let Some(parent_native) = parent_native_session_id.as_ref() {
-            pending_parents.push((session_id.clone(), parent_native.clone()));
+            link_parent_session(
+                tx,
+                &batch.provider,
+                &session_id,
+                parent_native,
+                hmac_key,
+                acc,
+            )?;
         }
         resolutions.insert(
             sess.native_session_id.clone(),
@@ -1263,8 +1299,6 @@ fn upsert_sessions_in_tx(
             },
         );
     }
-
-    link_parent_sessions_in_tx(tx, &batch.provider, pending_parents, hmac_key, acc)?;
 
     Ok(resolutions)
 }
@@ -1288,7 +1322,16 @@ fn upsert_single_session_core(
     args: &SessionCoreUpsert<'_>,
     acc: &mut BatchAccum,
 ) -> Result<bool, StoreError> {
-    let Some(old) = load_session(tx, args.session_id)? else {
+    let old = load_session(tx, args.session_id)?;
+    if args.hit_event_tombstone && old.as_ref().is_none_or(|row| row.text_purged_at.is_none()) {
+        // An earlier batch may have stored text before one of them got to the deleted event.
+        let issues = delete_issues_of_session(tx, args.provider, args.native_session_id)?;
+        let had_text = old
+            .as_ref()
+            .is_some_and(|row| row.title.is_some() || row.vendor_meta != "{}");
+        acc.cleanup_needed |= issues > 0 || had_text;
+    }
+    let Some(old) = old else {
         insert_new_session_row(tx, args, acc)?;
         return Ok(args.hit_event_tombstone);
     };
@@ -1418,445 +1461,350 @@ fn insert_new_session_row(
     Ok(())
 }
 
-struct ParentClaim {
-    child: String,
-    parent: String,
-    old_parent: Option<String>,
-}
-
-/// Apply the parents declared by this batch.
-///
-/// The declarations are judged against each other and against sessions outside the batch, never
-/// against the links they replace, so replaying the batch reaches the same decisions.
-fn link_parent_sessions_in_tx(
+/// Make a session the child of the one it names, unless that was deleted or descends from it.
+fn link_parent_session(
     tx: &Transaction<'_>,
     provider: &str,
-    pending: Vec<(String, String)>,
+    child: &str,
+    parent_native: &str,
     hmac_key: &[u8; TOMBSTONE_HMAC_KEY_BYTES],
     acc: &mut BatchAccum,
 ) -> Result<(), StoreError> {
-    let mut claims: Vec<ParentClaim> = Vec::with_capacity(pending.len());
-    for (child, parent_native) in pending {
-        if is_session_tombstoned(tx, hmac_key, provider, &parent_native)? {
-            continue;
-        }
-        let parent = derive_session_id(provider, &parent_native)
-            .as_str()
-            .to_string();
-        if parent == child {
-            continue;
-        }
-        if load_session(tx, &parent)?.is_none() {
-            tx.execute(
-                "INSERT INTO sessions(
-                    id, provider, native_session_id, project_id, parent_session_id,
-                    title, cwd, vendor_meta, started_at, last_event_at, text_purged_at
-                 ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, '{}', NULL, NULL, NULL)",
-                params![parent, provider, parent_native],
-            )?;
-            acc.sessions_inserted += 1;
-        }
-        let old_parent = load_session(tx, &child)?.and_then(|row| row.parent_session_id);
-        claims.push(ParentClaim {
-            child,
-            parent,
-            old_parent,
-        });
-    }
-    if claims
-        .iter()
-        .all(|c| c.old_parent.as_ref() == Some(&c.parent))
-    {
+    if is_session_tombstoned(tx, hmac_key, provider, parent_native)? {
         return Ok(());
     }
-
-    let mut decided: HashMap<&str, Option<&str>> =
-        claims.iter().map(|c| (c.child.as_str(), None)).collect();
-    for claim in &claims {
-        if !leads_to(tx, &decided, &claim.parent, &claim.child)? {
-            decided.insert(&claim.child, Some(&claim.parent));
-        }
+    let parent = derive_session_id(provider, parent_native);
+    let parent = parent.as_str();
+    if load_session(tx, parent)?.is_none() {
+        tx.execute(
+            "INSERT INTO sessions(
+                id, provider, native_session_id, project_id, parent_session_id,
+                title, cwd, vendor_meta, started_at, last_event_at, text_purged_at
+             ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, '{}', NULL, NULL, NULL)",
+            params![parent, provider, parent_native],
+        )?;
+        acc.sessions_inserted += 1;
     }
-    for claim in &claims {
-        if decided.get(claim.child.as_str()) == Some(&None)
-            && let Some(old) = claim.old_parent.as_deref()
-            && !leads_to(tx, &decided, old, &claim.child)?
-        {
-            decided.insert(&claim.child, Some(old));
-        }
+    if leads_to(tx, parent, child)? {
+        return Ok(());
     }
-
-    for claim in &claims {
-        let next = decided.get(claim.child.as_str()).copied().flatten();
-        if next != claim.old_parent.as_deref() {
-            tx.execute(
-                "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2",
-                params![next, claim.child],
-            )?;
-            acc.sessions_updated += 1;
-        }
-    }
+    acc.sessions_updated += tx.execute(
+        "UPDATE sessions SET parent_session_id = ?1
+         WHERE id = ?2 AND parent_session_id IS NOT ?1",
+        params![parent, child],
+    )?;
     Ok(())
 }
 
-/// Whether following parents from `start` arrives at `target`; `decided` overrides stored links.
-fn leads_to(
-    tx: &Transaction<'_>,
-    decided: &HashMap<&str, Option<&str>>,
-    start: &str,
-    target: &str,
-) -> Result<bool, StoreError> {
+/// Whether following parents from `start` arrives at `target`.
+fn leads_to(tx: &Transaction<'_>, start: &str, target: &str) -> Result<bool, StoreError> {
     let mut visited: HashSet<String> = HashSet::new();
-    let mut current = start.to_string();
-    loop {
+    let mut current = Some(start.to_string());
+    while let Some(id) = current {
         // A loop that is already stored must not be extended either.
-        if current == target || !visited.insert(current.clone()) {
+        if id == target || visited.contains(&id) {
             return Ok(true);
         }
-        let next = match decided.get(current.as_str()) {
-            Some(parent) => parent.map(ToString::to_string),
-            None => load_session(tx, &current)?.and_then(|row| row.parent_session_id),
-        };
-        match next {
-            Some(parent) => current = parent,
-            None => return Ok(false),
-        }
+        current = load_session(tx, &id)?.and_then(|row| row.parent_session_id);
+        visited.insert(id);
     }
+    Ok(false)
 }
 
-fn upsert_events_in_tx(
+/// Store the events that the session does not have yet, and return the links it should have.
+fn insert_events_in_tx(
     tx: &Transaction<'_>,
     ctx: &IngestTxCtx<'_>,
     session_resolutions: &HashMap<String, SessionResolution>,
     acc: &mut BatchAccum,
 ) -> Result<Vec<DeferredLink>, StoreError> {
-    let batch = ctx.batch;
-    let prepared = &ctx.prep.events;
-    let hmac_key = ctx.hmac_key;
-    let source_id = ctx.source_id;
-    let now_ms = ctx.now_ms;
-    let mut deferred_links = Vec::with_capacity(batch.events.len());
-
-    for (idx, ev) in batch.events.iter().enumerate() {
-        let session_id = match session_resolutions.get(&ev.native_session_id) {
-            Some(SessionResolution::Tombstoned) => {
-                acc.skipped_tombstoned_events += 1;
-                continue;
-            }
-            Some(SessionResolution::Invalid) | None => {
-                acc.skipped_invalid_events += 1;
-                acc.internal_issues.push(internal_issue(
-                    None,
-                    &event_position(false, ev),
-                    "invalid_identity",
-                    ev.text.len(),
-                ));
-                continue;
-            }
-            Some(SessionResolution::Active { session_id, .. }) => session_id.as_str(),
-        };
-
-        let Some(prep_outcome) = prepared.get(idx) else {
-            continue;
-        };
-        if matches!(prep_outcome, PreparedEventOutcome::InvalidKey) {
-            acc.skipped_invalid_events += 1;
-            acc.internal_issues.push(internal_issue(
-                Some(&ev.native_session_id),
-                &event_position(true, ev),
-                "invalid_identity",
-                ev.text.len(),
-            ));
-            continue;
+    let messages = read_messages(tx, ctx, session_resolutions, acc)?;
+    let mut deferred_links = Vec::with_capacity(messages.len());
+    for message in messages {
+        let (event_id, is_new) = insert_event_if_missing(tx, ctx, &message)?;
+        let replaces = message.stored_as.filter(|old| *old != event_id);
+        if replaces.is_some() {
+            acc.events_updated += 1;
+        } else if is_new {
+            acc.events_inserted += 1;
+        } else {
+            acc.events_unchanged += 1;
         }
-
-        // The vendor key alone decides, before any other check: an event that is malformed now may
-        // still be one the user deleted.
-        if is_event_tombstoned(tx, hmac_key, &batch.provider, &ev.dedupe_key)? {
-            acc.skipped_tombstoned_events += 1;
-            continue;
-        }
-
-        let prep = match prep_outcome {
-            PreparedEventOutcome::InvalidKey => continue,
-            PreparedEventOutcome::InvalidIdentity | PreparedEventOutcome::InvalidSpan => {
-                let reason = if matches!(prep_outcome, PreparedEventOutcome::InvalidSpan) {
-                    "invalid_span"
-                } else {
-                    "invalid_identity"
-                };
-                acc.skipped_invalid_events += 1;
-                acc.internal_issues.push(internal_issue(
-                    Some(&ev.native_session_id),
-                    &event_position(true, ev),
-                    reason,
-                    ev.text.len(),
-                ));
-                continue;
-            }
-            PreparedEventOutcome::RedactionFailed => {
-                acc.skipped_redaction_failed_events += 1;
-                acc.internal_issues.push(internal_issue(
-                    Some(&ev.native_session_id),
-                    &event_position(true, ev),
-                    "redaction_failed",
-                    ev.text.len(),
-                ));
-                continue;
-            }
-            PreparedEventOutcome::Ready(p) => p,
-        };
-
-        let link_action = upsert_single_event_row(tx, session_id, ev, prep, now_ms, acc)?;
-
-        if link_action == EventUpsertLinkAction::AllowLink {
-            deferred_links.push(DeferredLink {
-                session_id: session_id.to_string(),
-                event_id: prep.event_id.clone(),
-                ordinal: ev.ordinal,
-                inherited: ev.inherited,
-                source_id,
-            });
-        }
+        deferred_links.push(DeferredLink {
+            session_id: message.session_id.to_string(),
+            event_id,
+            replaces,
+            ordinal: message.reading.ordinal,
+            inherited: message.reading.inherited,
+            source_id: message.reading.source_id,
+            versions: message.reading.claim.versions,
+        });
     }
-
     Ok(deferred_links)
 }
 
-fn upsert_single_event_row(
+/// How the session reads each message of the batch in the end, starting from what is stored.
+///
+/// What is stored takes no part in between, so a batch ends the same if it is repeated or split.
+fn read_messages<'a>(
     tx: &Transaction<'_>,
-    session_id: &str,
-    ev: &NormalizedEvent,
-    prep: &PreparedEvent,
-    now_ms: i64,
+    ctx: &IngestTxCtx<'a>,
+    session_resolutions: &'a HashMap<String, SessionResolution>,
     acc: &mut BatchAccum,
-) -> Result<EventUpsertLinkAction, StoreError> {
-    let new_rv = i64::from(REDACTOR_VERSION);
-    let Some(existing) = load_event_for_upsert(tx, &prep.event_id)? else {
-        insert_new_event_row(tx, ev, prep, new_rv, now_ms)?;
-        acc.events_inserted += 1;
-        acc.changed_event_ids.insert(prep.event_id.clone());
-        return Ok(EventUpsertLinkAction::AllowLink);
-    };
-
-    // §3.8 version comparison over `(parser_version, author_rule_version, redactor_version)`.
-    let any_higher = prep.parser_version > existing.parser_version
-        || prep.author_rule_version > existing.author_rule_version
-        || new_rv > existing.redactor_version;
-    let any_lower = prep.parser_version < existing.parser_version
-        || prep.author_rule_version < existing.author_rule_version
-        || new_rv < existing.redactor_version;
-
-    let same_content = prep.content_hash.as_slice() == existing.content_hash.as_slice();
-
-    if any_higher && !any_lower {
-        // Not knowing the author is no reason to forget one the same rules established, unless what
-        // that author is taken to have written themselves changed too.
-        let keep_author = same_content
-            && prep.mapped_spans == existing.quoted_spans
-            && prep.author_kind == AuthorKind::Unknown
-            && existing.author_kind != AuthorKind::Unknown
-            && prep.author_rule_version == existing.author_rule_version;
-        if keep_author {
-            tx.execute(
-                "UPDATE events
-                 SET native_event_id = ?1, parser_version = ?2, redactor_version = ?3,
-                     occurred_at = ?4
-                 WHERE id = ?5",
-                params![
-                    prep.native_event_id.as_deref(),
-                    prep.parser_version,
-                    new_rv,
-                    prep.occurred_at,
-                    prep.event_id,
-                ],
-            )?;
+) -> Result<Vec<ReadMessage<'a>>, StoreError> {
+    let mut messages: Vec<ReadMessage<'a>> = Vec::with_capacity(ctx.batch.events.len());
+    let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(ctx.batch.events.len());
+    for (ev, outcome) in ctx.batch.events.iter().zip(&ctx.prep.events) {
+        let resolution = session_resolutions.get(&ev.native_session_id);
+        let Some((session_id, prep)) = accept_event(tx, ctx, resolution, ev, outcome, acc)? else {
+            continue;
+        };
+        let index = if let Some(&index) = index_of.get(ev.dedupe_key.as_str()) {
+            acc.events_unchanged += 1;
+            Some(index)
         } else {
-            replace_existing_event_row(tx, prep, new_rv)?;
+            index_of.insert(&ev.dedupe_key, messages.len());
+            load_reading(tx, session_id, &ev.provider, &ev.dedupe_key)?.map(
+                |(event_id, reading)| {
+                    messages.push(ReadMessage {
+                        dedupe_key: &ev.dedupe_key,
+                        session_id,
+                        stored_as: Some(event_id),
+                        reading,
+                    });
+                    messages.len() - 1
+                },
+            )
+        };
+        let new = Reading::new(ev, prep, ctx.source_id);
+        let Some(message) = index.and_then(|index| messages.get_mut(index)) else {
+            messages.push(ReadMessage {
+                dedupe_key: &ev.dedupe_key,
+                session_id,
+                stored_as: None,
+                reading: new,
+            });
+            continue;
+        };
+        if message.reading.read_again(new) {
+            // Where it was first, for the issue to be the same one when the batch is repeated.
+            acc.internal_issues.push(internal_issue(
+                Some(&ev.native_session_id),
+                &event_position(Some(&ev.native_session_id), message.reading.ordinal),
+                "dedupe_content_conflict",
+                prep.redacted_text.len(),
+            ));
         }
-        acc.events_updated += 1;
-        acc.changed_event_ids.insert(prep.event_id.clone());
-        return Ok(EventUpsertLinkAction::AllowLink);
     }
-    if any_lower {
-        acc.events_unchanged += 1;
-        if same_content {
-            return Ok(EventUpsertLinkAction::AllowLink);
-        }
-        // An older parser may read the same line differently, but it must not give a session that
-        // never had this event a claim to it.
-        if !is_event_linked(tx, session_id, &prep.event_id)? {
-            acc.internal_issues.push(content_conflict_issue(ev, prep));
-        }
-        return Ok(EventUpsertLinkAction::SkipLink);
-    }
-    if !same_content {
-        acc.events_unchanged += 1;
-        acc.internal_issues.push(content_conflict_issue(ev, prep));
-        return Ok(EventUpsertLinkAction::SkipLink);
-    }
-
-    reconcile_same_version_event(tx, ev, prep, &existing, acc)
+    Ok(messages)
 }
 
-fn content_conflict_issue(ev: &NormalizedEvent, prep: &PreparedEvent) -> SafeIssueRecord {
-    internal_issue(
-        Some(&ev.native_session_id),
-        &event_position(true, ev),
-        "dedupe_content_conflict",
-        prep.redacted_text.len(),
-    )
-}
-
-fn is_event_linked(
+/// The session of an event that can be stored and its prepared content. Anything else is counted,
+/// and recorded as an issue unless it was deleted.
+fn accept_event<'a>(
     tx: &Transaction<'_>,
-    session_id: &str,
-    event_id: &str,
-) -> Result<bool, StoreError> {
-    let found: Option<i64> = tx
-        .query_row(
-            "SELECT 1 FROM session_events WHERE session_id = ?1 AND event_id = ?2",
-            params![session_id, event_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
-}
-
-fn insert_new_event_row(
-    tx: &Transaction<'_>,
+    ctx: &IngestTxCtx<'_>,
+    resolution: Option<&'a SessionResolution>,
     ev: &NormalizedEvent,
-    prep: &PreparedEvent,
-    new_rv: i64,
-    now_ms: i64,
-) -> Result<(), StoreError> {
-    tx.execute(
+    outcome: &'a PreparedEventOutcome,
+    acc: &mut BatchAccum,
+) -> Result<Option<(&'a str, &'a PreparedEvent)>, StoreError> {
+    let session_id = match resolution {
+        Some(SessionResolution::Tombstoned) => {
+            acc.skipped_tombstoned_events += 1;
+            return Ok(None);
+        }
+        Some(SessionResolution::Invalid) | None => {
+            acc.skipped_invalid_events += 1;
+            acc.internal_issues.push(internal_issue(
+                None,
+                &event_position(None, ev.ordinal),
+                "invalid_identity",
+                ev.text.len(),
+            ));
+            return Ok(None);
+        }
+        Some(SessionResolution::Active { session_id, .. }) => session_id.as_str(),
+    };
+    let mut skip = |reason: &'static str| {
+        acc.internal_issues.push(internal_issue(
+            Some(&ev.native_session_id),
+            &event_position(Some(&ev.native_session_id), ev.ordinal),
+            reason,
+            ev.text.len(),
+        ));
+    };
+    if matches!(outcome, PreparedEventOutcome::InvalidKey) {
+        skip("invalid_identity");
+        acc.skipped_invalid_events += 1;
+        return Ok(None);
+    }
+
+    // The vendor key alone decides, before any other check: an event that is malformed now may
+    // still be one the user deleted.
+    if is_event_tombstoned(tx, ctx.hmac_key, &ctx.batch.provider, &ev.dedupe_key)? {
+        acc.skipped_tombstoned_events += 1;
+        return Ok(None);
+    }
+
+    let prep = match outcome {
+        PreparedEventOutcome::InvalidKey => return Ok(None),
+        PreparedEventOutcome::InvalidIdentity => {
+            skip("invalid_identity");
+            acc.skipped_invalid_events += 1;
+            return Ok(None);
+        }
+        PreparedEventOutcome::InvalidSpan => {
+            skip("invalid_span");
+            acc.skipped_invalid_events += 1;
+            return Ok(None);
+        }
+        PreparedEventOutcome::RedactionFailed => {
+            skip("redaction_failed");
+            acc.skipped_redaction_failed_events += 1;
+            return Ok(None);
+        }
+        PreparedEventOutcome::Ready(prep) => prep,
+    };
+    Ok(Some((session_id, prep)))
+}
+
+impl<'a> Reading<'a> {
+    fn new(ev: &NormalizedEvent, prep: &'a PreparedEvent, source_id: i64) -> Self {
+        Self {
+            claim: prep.claim.clone(),
+            content: Some(prep),
+            native_event_id: prep.native_event_id.clone(),
+            vendor_meta: prep.vendor_meta_json.clone(),
+            ordinal: ev.ordinal,
+            inherited: ev.inherited,
+            source_id: Some(source_id),
+        }
+    }
+
+    /// The session says the message once more. Returns whether it contradicts itself.
+    fn read_again(&mut self, new: Self) -> bool {
+        match self.claim.merge(new.claim) {
+            Merged::Replaced => {
+                let claim = self.claim.clone();
+                *self = Self { claim, ..new };
+            }
+            Merged::Agreed => self.source_id = self.source_id.or(new.source_id),
+            Merged::Outdated => {}
+            Merged::Contradicted => return true,
+        }
+        false
+    }
+}
+
+/// Returns the ID of the event, and whether it was missing.
+fn insert_event_if_missing(
+    tx: &Transaction<'_>,
+    ctx: &IngestTxCtx<'_>,
+    message: &ReadMessage<'_>,
+) -> Result<(String, bool), StoreError> {
+    let reading = &message.reading;
+    let claim = &reading.claim;
+    let author = &claim.author;
+    let quoted_spans =
+        serde_json::to_string(&claim.quoted_spans).map_err(|_| StoreError::CorruptData {
+            context: "events.quoted_spans",
+        })?;
+    let id = derive_event_id(&EventReading {
+        provider: &ctx.batch.provider,
+        dedupe_key: message.dedupe_key,
+        native_event_id: reading.native_event_id.as_deref(),
+        content_hash: &claim.content_hash,
+        author_kind: author.kind,
+        origin_kind: author.origin,
+        author_basis: &author.basis,
+        quoted_spans: &quoted_spans,
+        vendor_meta: &reading.vendor_meta,
+        occurred_at: claim.occurred_at,
+    });
+    let content = reading.content;
+    // What was read before and is kept is copied, for only the event has it.
+    let inserted = tx.execute(
         "INSERT INTO events(
             id, provider, dedupe_key, native_event_id, role,
-            author_kind, author_basis, author_rule_version, origin_kind,
+            author_kind, author_basis, origin_kind,
             text, quoted_spans, actions, vendor_meta, content_hash,
-            parser_version, redactor_version, occurred_at, recorded_at
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5,
-            ?6, ?7, ?8, ?9,
-            ?10, ?11, ?12, ?13, ?14,
-            ?15, ?16, ?17, ?18
-         )",
+            occurred_at, recorded_at
+         )
+         SELECT ?1, ?2, ?3, ?4, COALESCE(?5, old.role),
+                ?6, ?7, ?8,
+                COALESCE(?9, old.text), ?10, COALESCE(?11, old.actions), ?12, ?13,
+                ?14, ?15
+         FROM (SELECT 1) LEFT JOIN events old ON old.id = ?16
+         WHERE true
+         ON CONFLICT(id) DO NOTHING",
         params![
-            prep.event_id,
-            ev.provider,
-            ev.dedupe_key,
-            prep.native_event_id.as_deref(),
-            prep.role.as_str(),
-            prep.author_kind.as_str(),
-            prep.author_basis,
-            prep.author_rule_version,
-            prep.origin_kind.as_str(),
-            prep.redacted_text,
-            prep.mapped_spans_json,
-            prep.actions_json,
-            prep.vendor_meta_json,
-            prep.content_hash.as_slice(),
-            prep.parser_version,
-            new_rv,
-            prep.occurred_at,
-            now_ms,
+            id.as_str(),
+            ctx.batch.provider,
+            message.dedupe_key,
+            reading.native_event_id.as_deref(),
+            content.map(|content| content.role.as_str()),
+            author.kind.as_str(),
+            author.basis,
+            author.origin.as_str(),
+            content.map(|content| content.redacted_text.as_str()),
+            quoted_spans,
+            content.map(|content| content.actions_json.as_str()),
+            reading.vendor_meta,
+            claim.content_hash.as_slice(),
+            claim.occurred_at,
+            ctx.now_ms,
+            message.stored_as.as_deref(),
         ],
     )?;
-    Ok(())
+    Ok((id.as_str().to_string(), inserted > 0))
 }
 
-fn replace_existing_event_row(
+/// A session is no longer linked to `old` but to `new`. Drop `old` if that was the last one.
+fn leave_event(
     tx: &Transaction<'_>,
-    prep: &PreparedEvent,
-    new_rv: i64,
-) -> Result<(), StoreError> {
-    tx.execute(
-        "UPDATE events
-         SET native_event_id = ?1,
-             role = ?2,
-             author_kind = ?3,
-             author_basis = ?4,
-             author_rule_version = ?5,
-             origin_kind = ?6,
-             text = ?7,
-             quoted_spans = ?8,
-             actions = ?9,
-             vendor_meta = ?10,
-             content_hash = ?11,
-             parser_version = ?12,
-             redactor_version = ?13,
-             occurred_at = ?14
-         WHERE id = ?15",
-        params![
-            prep.native_event_id.as_deref(),
-            prep.role.as_str(),
-            prep.author_kind.as_str(),
-            prep.author_basis,
-            prep.author_rule_version,
-            prep.origin_kind.as_str(),
-            prep.redacted_text,
-            prep.mapped_spans_json,
-            prep.actions_json,
-            prep.vendor_meta_json,
-            prep.content_hash.as_slice(),
-            prep.parser_version,
-            new_rv,
-            prep.occurred_at,
-            prep.event_id,
-        ],
-    )?;
-    Ok(())
-}
-
-fn reconcile_same_version_event(
-    tx: &Transaction<'_>,
-    ev: &NormalizedEvent,
-    prep: &PreparedEvent,
-    existing: &StoredEventRow,
+    link: &DeferredLink,
+    old: &str,
     acc: &mut BatchAccum,
-) -> Result<EventUpsertLinkAction, StoreError> {
-    let author_identical = prep.author_kind == existing.author_kind
-        && prep.author_basis == existing.author_basis
-        && prep.origin_kind == existing.origin_kind
-        && prep.mapped_spans == existing.quoted_spans;
-    if author_identical || prep.author_kind == AuthorKind::Unknown {
-        acc.events_unchanged += 1;
-        return Ok(EventUpsertLinkAction::AllowLink);
-    }
-
-    // Late author attribution (e.g. T3 enrichment arriving after initial ingest): unknown -> concrete.
-    if existing.author_kind == AuthorKind::Unknown {
+) -> Result<(), StoreError> {
+    let is_linked: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session_events WHERE event_id = ?1)",
+        params![old],
+        |r| r.get(0),
+    )?;
+    // What this session proved is still about the message as this session says it. The rest is
+    // about the message too, so it moves as well before it points to nothing. Whether it proves
+    // anything as the message is read now is checked like for any other change.
+    let mut moved = tx.prepare_cached(
+        "SELECT e.version_id, e.ord, v.memory_id
+         FROM memory_evidence e
+         JOIN memory_versions v ON v.id = e.version_id
+         WHERE e.event_id = ?1
+           AND (NOT ?2 OR EXISTS (
+                SELECT 1 FROM sessions s
+                WHERE s.id = ?3 AND s.provider = v.provider
+                  AND s.native_session_id = v.native_session_id))",
+    )?;
+    let moved: Vec<(String, i64, String)> = moved
+        .query_map(params![old, is_linked, link.session_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (version_id, ord, memory_id) in moved {
         tx.execute(
-            "UPDATE events
-             SET author_kind = ?1,
-                 author_basis = ?2,
-                 origin_kind = ?3,
-                 quoted_spans = ?4,
-                 vendor_meta = ?5
-             WHERE id = ?6",
-            params![
-                prep.author_kind.as_str(),
-                prep.author_basis,
-                prep.origin_kind.as_str(),
-                prep.mapped_spans_json,
-                prep.vendor_meta_json,
-                prep.event_id,
-            ],
+            "UPDATE memory_evidence SET event_id = ?1 WHERE version_id = ?2 AND ord = ?3",
+            params![link.event_id, version_id, ord],
         )?;
-        acc.events_updated += 1;
-        acc.changed_event_ids.insert(prep.event_id.clone());
-        return Ok(EventUpsertLinkAction::AllowLink);
+        acc.changed_memory_ids.insert(memory_id);
     }
-
-    acc.events_unchanged += 1;
-    acc.internal_issues.push(internal_issue(
-        Some(&ev.native_session_id),
-        &event_position(true, ev),
-        "author_conflict",
-        prep.redacted_text.len(),
-    ));
-    Ok(EventUpsertLinkAction::AllowLink)
+    if is_linked {
+        acc.changed_event_ids.insert(old.to_string());
+        return Ok(());
+    }
+    tx.execute("DELETE FROM events WHERE id = ?1", params![old])?;
+    acc.changed_event_ids.remove(old);
+    acc.dropped_event_ids.insert(old.to_string());
+    Ok(())
 }
 
 fn upsert_session_event_link(
@@ -1864,55 +1812,44 @@ fn upsert_session_event_link(
     link: &DeferredLink,
     acc: &mut BatchAccum,
 ) -> Result<(), StoreError> {
-    let inherited_i = i64::from(link.inherited);
-    let existing: Option<(i64, i64, Option<i64>)> = tx
-        .query_row(
-            "SELECT ordinal, inherited, source_id
-             FROM session_events
-             WHERE session_id = ?1 AND event_id = ?2",
-            params![link.session_id, link.event_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-
-    match existing {
-        None => {
-            tx.execute(
-                "INSERT INTO session_events(session_id, event_id, ordinal, inherited, source_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    link.session_id,
-                    link.event_id,
-                    link.ordinal,
-                    inherited_i,
-                    link.source_id,
-                ],
-            )?;
-            acc.links_upserted += 1;
-            acc.changed_event_ids.insert(link.event_id.clone());
-        }
-        Some((old_ord, old_inh, old_src))
-            if old_ord == link.ordinal
-                && old_inh == inherited_i
-                && old_src == Some(link.source_id) => {}
-        Some(_) => {
-            tx.execute(
-                "UPDATE session_events
-                 SET ordinal = ?1, inherited = ?2, source_id = ?3
-                 WHERE session_id = ?4 AND event_id = ?5",
-                params![
-                    link.ordinal,
-                    inherited_i,
-                    link.source_id,
-                    link.session_id,
-                    link.event_id,
-                ],
-            )?;
-            acc.links_upserted += 1;
-            acc.changed_event_ids.insert(link.event_id.clone());
-        }
+    if let Some(old) = link.replaces.as_deref() {
+        tx.execute(
+            "DELETE FROM session_events WHERE session_id = ?1 AND event_id = ?2",
+            params![link.session_id, old],
+        )?;
     }
-
+    let changed = tx.execute(
+        "INSERT INTO session_events(
+            session_id, event_id, ordinal, inherited, source_id,
+            parser_version, author_rule_version, redactor_version
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(session_id, event_id) DO UPDATE SET
+            ordinal = excluded.ordinal,
+            inherited = excluded.inherited,
+            source_id = excluded.source_id,
+            parser_version = excluded.parser_version,
+            author_rule_version = excluded.author_rule_version,
+            redactor_version = excluded.redactor_version
+         WHERE (ordinal, inherited, source_id,
+                parser_version, author_rule_version, redactor_version)
+            IS NOT (excluded.ordinal, excluded.inherited, excluded.source_id,
+                    excluded.parser_version, excluded.author_rule_version,
+                    excluded.redactor_version)",
+        params![
+            link.session_id,
+            link.event_id,
+            link.ordinal,
+            i64::from(link.inherited),
+            link.source_id,
+            link.versions.parser,
+            link.versions.author_rule,
+            link.versions.redactor,
+        ],
+    )?;
+    if changed > 0 {
+        acc.links_upserted += 1;
+        acc.changed_event_ids.insert(link.event_id.clone());
+    }
     Ok(())
 }
 
@@ -2105,50 +2042,59 @@ fn load_session(
     .map_err(StoreError::from)
 }
 
-fn load_event_for_upsert(
+/// The event that a session is linked to for a message, and how it reads the message so far.
+fn load_reading(
     tx: &Transaction<'_>,
-    event_id: &str,
-) -> Result<Option<StoredEventRow>, StoreError> {
-    let raw = tx
-        .query_row(
-            "SELECT parser_version, author_rule_version, redactor_version, content_hash,
-                    author_kind, author_basis, origin_kind, quoted_spans
-             FROM events
-             WHERE id = ?1",
-            params![event_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            },
-        )
+    session_id: &str,
+    provider: &str,
+    dedupe_key: &str,
+) -> Result<Option<(String, Reading<'static>)>, StoreError> {
+    let row = tx
+        .prepare_cached(
+            "SELECT e.id, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
+                    e.author_basis, se.ordinal, se.inherited, se.source_id,
+                    se.parser_version, se.author_rule_version, se.redactor_version,
+                    e.author_kind, e.origin_kind, e.quoted_spans
+             FROM events e
+             JOIN session_events se ON se.event_id = e.id AND se.session_id = ?1
+             WHERE e.provider = ?2 AND e.dedupe_key = ?3",
+        )?
+        .query_row(params![session_id, provider, dedupe_key], |r| {
+            let reading = Reading {
+                claim: Claim {
+                    content_hash: r.get(1)?,
+                    occurred_at: r.get(2)?,
+                    author: Author {
+                        kind: AuthorKind::Unknown,
+                        origin: OriginKind::Unknown,
+                        basis: r.get(5)?,
+                    },
+                    quoted_spans: Vec::new(),
+                    versions: Versions {
+                        parser: r.get(9)?,
+                        author_rule: r.get(10)?,
+                        redactor: r.get(11)?,
+                    },
+                },
+                content: None,
+                native_event_id: r.get(3)?,
+                vendor_meta: r.get(4)?,
+                ordinal: r.get(6)?,
+                inherited: r.get(7)?,
+                source_id: r.get(8)?,
+            };
+            let texts: [String; 3] = [r.get(12)?, r.get(13)?, r.get(14)?];
+            Ok((r.get(0)?, reading, texts))
+        })
         .optional()?;
-
-    let Some((pv, arv, rv, c_hash, ak_s, basis, ok_s, spans_json)) = raw else {
+    let Some((event_id, mut reading, [kind, origin, quoted_spans])) = row else {
         return Ok(None);
     };
-
-    let author_kind = parse_stored::<AuthorKind>(&ak_s, "events.author_kind")?;
-    let origin_kind = parse_stored::<OriginKind>(&ok_s, "events.origin_kind")?;
-    let quoted_spans: Vec<QuotedSpan> = parse_json(&spans_json, "events.quoted_spans")?;
-
-    Ok(Some(StoredEventRow {
-        parser_version: pv,
-        author_rule_version: arv,
-        redactor_version: rv,
-        content_hash: c_hash,
-        author_kind,
-        author_basis: basis,
-        origin_kind,
-        quoted_spans,
-    }))
+    let claim = &mut reading.claim;
+    claim.author.kind = parse_stored(&kind, "events.author_kind")?;
+    claim.author.origin = parse_stored(&origin, "events.origin_kind")?;
+    claim.quoted_spans = parse_json(&quoted_spans, "events.quoted_spans")?;
+    Ok(Some((event_id, reading)))
 }
 
 const fn merge_min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {

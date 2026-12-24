@@ -5,7 +5,7 @@ use rusqlite::params;
 use serde_json::json;
 use siltbed_core::ids::{EventId, MemoryId, ProjectId};
 use siltbed_core::ingest::{
-    IngestIssue, MAX_ALIAS_PATH_BYTES, SourceCursor, derive_event_id, derive_session_id,
+    IngestIssue, MAX_ALIAS_PATH_BYTES, SourceCursor, derive_session_id,
     iter_path_ancestor_prefixes, normalize_alias_path,
 };
 use siltbed_core::model::{Lifecycle, RefKind, Scope};
@@ -48,7 +48,7 @@ fn one_event_batch(locator: &str, nsid: &str, dk: &str, text: &str) -> IngestBat
 }
 
 #[test]
-fn m2a_01_content_conflict_never_creates_or_updates_link_or_enables_cross_project_promotion() {
+fn m2a_01_a_session_with_other_words_never_gets_evidence_in_its_project() {
     let mut store = TruthStore::open_in_memory().unwrap();
     insert_project(&store, "p1");
     insert_project(&store, "p2");
@@ -58,13 +58,12 @@ fn m2a_01_content_conflict_never_creates_or_updates_link_or_enables_cross_projec
     let r1 = unwrap_applied(store.ingest_batch(&b1, 1_800).unwrap());
     assert_eq!((r1.events_inserted, r1.links_upserted), (1, 1));
 
-    // Project B writes same (provider, dedupe_key, versions) with DIFFERENT content -> conflict, NO link!
+    // Project B writes same (provider, dedupe_key, versions) with DIFFERENT content -> its own event.
     let mut b2 = one_event_batch("/logs/b.jsonl", "sess-2", "shared-dk", "Totally different.");
     b2.sessions[0].project_id = Some(ProjectId::from_raw("p2"));
     let r2 = unwrap_applied(store.ingest_batch(&b2, 1_900).unwrap());
-    assert_eq!(r2.issues_recorded, 1);
-    assert_eq!(r2.links_upserted, 0);
-    assert_eq!(r2.events_updated, 0);
+    assert_eq!((r2.events_inserted, r2.links_upserted), (1, 1));
+    assert_eq!((r2.events_updated, r2.issues_recorded), (0, 0));
 
     // P2 cannot promote using P1's event.
     let mut req = base_project_req("p2", "Policy", SENTINEL_QU);
@@ -76,7 +75,8 @@ fn m2a_01_content_conflict_never_creates_or_updates_link_or_enables_cross_projec
         .unwrap();
     assert_eq!((ver.promoted, ver.pending), (0, 1));
 
-    // Purging sess-2 in P2 MUST NOT delete P1's event!
+    // The key is the message: whoever deletes the one session deletes it in the other as well, as
+    // the tombstone would keep it from being read there again.
     let PurgeOutcome::Purged(pr) = store
         .purge(
             &PurgeTarget::Session(derive_session_id("claude_code", "sess-2")),
@@ -86,16 +86,8 @@ fn m2a_01_content_conflict_never_creates_or_updates_link_or_enables_cross_projec
     else {
         panic!("expected Purged");
     };
-    assert_eq!(pr.events_deleted, 0);
-    let p1_ev_exists: i64 = store
-        .connection()
-        .query_row(
-            "SELECT count(*) FROM events WHERE dedupe_key = 'shared-dk'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(p1_ev_exists, 1);
+    assert_eq!((pr.sessions_deleted, pr.events_deleted), (1, 2));
+    assert_eq!(pr.sessions_text_purged, 1);
 }
 
 fn seed_m2a_02_world(store: &mut TruthStore) -> (EventId, Vec<MemoryId>) {
@@ -107,7 +99,7 @@ fn seed_m2a_02_world(store: &mut TruthStore) -> (EventId, Vec<MemoryId>) {
     b.sessions[0].title = Some(SENTINEL_QU.into());
     b.sessions[0].vendor_meta = Some(json!({"summary": SENTINEL_QU}));
     unwrap_applied(store.ingest_batch(&b, 1_800).unwrap());
-    let eid = derive_event_id("claude_code", "dk-02");
+    let eid = super::event_id(store, "dk-02");
 
     // 1. Unconfirmed proposed memory (body copy) -> deleted.
     let mut r_prop = base_project_req("p1", "Proposed", SENTINEL_QU);
@@ -300,7 +292,7 @@ fn m2a_03_event_tombstone_blocks_title_meta_rescan_and_issue_revival() {
     b1.sessions[0].vendor_meta = Some(json!({"summary": SENTINEL_QU}));
     unwrap_applied(store.ingest_batch(&b1, 1_800).unwrap());
 
-    let eid = derive_event_id("claude_code", "dk-03");
+    let eid = super::event_id(&store, "dk-03");
     assert!(matches!(
         store.purge(&PurgeTarget::Event(eid), 2_000).unwrap(),
         PurgeOutcome::Purged(r) if r.wal_truncated && r.sessions_text_purged == 1
@@ -445,6 +437,7 @@ fn m2a_05_purge_verifies_elsewhere_binding_live_not_stale_db_state() {
     ev_a_gone.text = "gone".into();
     ev_a_gone.parser_version = 2;
     let mut ev_b = make_event("claude_code", "sess-1", "ev-b", 1, SENTINEL_QU);
+    ev_b.parser_version = 2;
     ev_b.occurred_at = Some(1_850);
     let b2 = IngestBatch {
         expected_cursor: Some(r1.cursor),
@@ -456,7 +449,7 @@ fn m2a_05_purge_verifies_elsewhere_binding_live_not_stale_db_state() {
     unwrap_applied(store.ingest_batch(&b2, 2_200).unwrap());
 
     // Purge ev-b: live binding check on ev-a MUST discover ev-a is invalidated!
-    let ev_b_id = derive_event_id("claude_code", "ev-b");
+    let ev_b_id = super::event_id(&store, "ev-b");
     let PurgeOutcome::Purged(rep) = store.purge(&PurgeTarget::Event(ev_b_id), 2_300).unwrap()
     else {
         panic!("expected purged");
@@ -796,17 +789,14 @@ fn m2a_11_borrowed_prefix_iteration_is_linear_and_rejects_overlong_paths() {
 #[test]
 fn m2a_12_long_acyclic_session_parent_chain_preserved_while_real_cycles_ignored() {
     let mut store = TruthStore::open_in_memory().unwrap();
-    let mut batch = one_event_batch("/logs/chain.jsonl", "s0", "dk-0", "root");
-    batch.sessions = (0..=66)
-        .map(|i| {
-            let mut s = make_session(&format!("s{i}"));
-            if i > 0 {
-                s.parent_native_session_id = Some(format!("s{}", i - 1));
-            }
-            s
-        })
-        .collect();
-    let r1 = unwrap_applied(store.ingest_batch(&batch, 10).unwrap());
+    for i in 0..=66 {
+        let session = format!("s{i}");
+        let mut batch = one_event_batch(&format!("/logs/{session}"), &session, &session, "text");
+        if i > 0 {
+            batch.sessions[0].parent_native_session_id = Some(format!("s{}", i - 1));
+        }
+        unwrap_applied(store.ingest_batch(&batch, 10).unwrap());
+    }
 
     let roots: Vec<String> = store
         .connection()
@@ -824,11 +814,9 @@ fn m2a_12_long_acyclic_session_parent_chain_preserved_while_real_cycles_ignored(
     let mut s0_loop = make_session("s0");
     s0_loop.parent_native_session_id = Some("s66".into());
     let b_cycle = IngestBatch {
-        expected_cursor: Some(r1.cursor),
-        next_cursor: make_cursor(20),
         sessions: vec![s0_loop],
         events: Vec::new(),
-        ..batch
+        ..one_event_batch("/logs/loop", "s0", "unused", "unused")
     };
     unwrap_applied(store.ingest_batch(&b_cycle, 20).unwrap());
     let roots_after: Vec<String> = store
@@ -931,7 +919,7 @@ fn m2a_14_version_three_dimensions_up_down_and_mixed() {
     store
         .connection()
         .execute(
-            "UPDATE events SET redactor_version = ?1 WHERE dedupe_key = 'dk-3d'",
+            "UPDATE session_events SET redactor_version = ?1",
             [cur_rv - 1],
         )
         .unwrap();
@@ -943,7 +931,7 @@ fn m2a_14_version_three_dimensions_up_down_and_mixed() {
     store
         .connection()
         .execute(
-            "UPDATE events SET redactor_version = ?1 WHERE dedupe_key = 'dk-3d'",
+            "UPDATE session_events SET redactor_version = ?1",
             [cur_rv + 1],
         )
         .unwrap();
@@ -1195,8 +1183,8 @@ fn m2a_14_events_scope_covers_all_reachable_outcomes() {
         issues: Vec::new(),
     };
     let rep = unwrap_applied(store.ingest_batch(&b, 10_050).unwrap());
-    let e_p = derive_event_id("claude_code", "dk-ep");
-    let e_h = derive_event_id("claude_code", "dk-eh");
+    let e_p = super::event_id(&store, "dk-ep");
+    let e_h = super::event_id(&store, "dk-eh");
     assert_eq!(rep.affected_event_ids.len(), 2);
 
     // Paged Events scope (`limit = 2`) returns `next = Some(...)`, then second page completes.
@@ -1213,7 +1201,7 @@ fn m2a_14_events_scope_covers_all_reachable_outcomes() {
 
     let p2 = store
         .verify_evidence(
-            &VerifyScope::Events(vec![e_p.clone(), derive_event_id("claude_code", "dk-eh")]),
+            &VerifyScope::Events(vec![e_p.clone(), super::event_id(&store, "dk-eh")]),
             p1.next.as_ref(),
             10_100,
             10,

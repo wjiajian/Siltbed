@@ -1089,7 +1089,7 @@ fn m1_51_concurrent_first_open_and_immediate_write_transactions_succeed() {
             (
                 store.schema_version().unwrap(),
                 store.store_id().unwrap(),
-                store.quick_check().unwrap(),
+                store.integrity_check().unwrap(),
             )
         }));
     }

@@ -7,24 +7,25 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use siltbed_core::hash::{
     ContentHashInput, DedupeHashInput, IdempotencyRequestInput, content_hash, dedupe_hash,
-    evidence_stamp, idempotency_key_hash, idempotency_request_hash, tombstone_memory_dedupe_hmac,
+    idempotency_key_hash, idempotency_request_hash, tombstone_memory_dedupe_hmac,
     tombstone_memory_id_hmac,
 };
 use siltbed_core::ids::{MemoryId, ProjectId, ReviewId, VersionId};
 use siltbed_core::model::{
-    AuthorKind, DomainError, EffectiveBasis, HANDOFF_DEFAULT_TTL_MS, HeadState, IDEMPOTENCY_TTL_MS,
-    Lifecycle, QuotedSpan, RefKind, Scope, SourceState, Stance, TranscriptRole, ValidInterval,
-    is_valid_git_branch, is_valid_native_session_id, is_valid_provider, validate_memory_envelope,
-    validate_no_nul, validate_reason_limit, validate_remember_limits,
+    DomainError, EffectiveBasis, HANDOFF_DEFAULT_TTL_MS, HeadState, IDEMPOTENCY_TTL_MS, Lifecycle,
+    QuotedSpan, RefKind, Scope, SourceState, Stance, ValidInterval, is_valid_git_branch,
+    is_valid_native_session_id, is_valid_provider, validate_memory_envelope, validate_no_nul,
+    validate_reason_limit, validate_remember_limits,
 };
 use siltbed_core::quote::locate_quote;
 use siltbed_core::redact::REDACTOR_VERSION;
 use siltbed_core::trust::{
-    ArchivePolicyOutcome, BootstrapCandidate, BootstrapEligibility, MemoryGuardState,
-    PromotionDenialReason, TRUST_GATE_VERSION, WriteActor, evaluate_archive_policy,
-    evaluate_bootstrap_eligibility,
+    ArchivePolicyOutcome, BootstrapCandidate, BootstrapDecision, BootstrapEligibility,
+    MemoryGuardState, PromotionDenialReason, TRUST_GATE_VERSION, WriteActor,
+    evaluate_archive_policy, evaluate_bootstrap_eligibility,
 };
 
+use crate::evidence::{QuoteOrigin, Testimony, examine_message, message_of_event};
 use crate::truth::{TruthStore, load_tombstone_hmac_key};
 use crate::types::{
     ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
@@ -33,13 +34,7 @@ use crate::types::{
     RevokeOutcome, SourceMismatchReason, SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome,
     ValidationFailure, VerifyEvidenceOutcome,
 };
-use crate::{StoreError, parse_json, parse_stored};
-
-/// Candidate L1 event lookback window before `memory_versions.recorded_at` (24 hours, §3.9).
-pub(crate) const EVIDENCE_WINDOW_BEFORE_MS: i64 = 24 * 60 * 60 * 1_000;
-
-/// Candidate L1 event lookahead tolerance after `memory_versions.recorded_at` (2 minutes, §3.9).
-pub(crate) const EVIDENCE_WINDOW_AFTER_MS: i64 = 2 * 60 * 1_000;
+use crate::{StoreError, parse_stored};
 
 /// Maximum expired `idempotency_keys` rows pruned opportunistically per write (§3.3).
 const IDEMPOTENCY_PRUNE_LIMIT: i64 = 100;
@@ -247,17 +242,17 @@ struct VersionRow {
     content_hash: [u8; 32],
 }
 
-#[derive(Debug, Clone)]
-struct EventRow {
-    id: String,
-    provider: String,
-    dedupe_key: String,
-    role: TranscriptRole,
-    author_kind: AuthorKind,
-    text: String,
-    quoted_spans: Vec<QuotedSpan>,
-    content_hash: Vec<u8>,
-    occurred_at: Option<i64>,
+impl VersionRow {
+    fn quote_origin<'a>(&'a self, mem: &'a MemoryRow) -> QuoteOrigin<'a> {
+        QuoteOrigin {
+            scope: mem.scope,
+            project_id: mem.project_id.as_deref(),
+            origin_project_id: self.origin_project_id.as_deref(),
+            provider: self.provider.as_deref(),
+            native_session_id: self.native_session_id.as_deref(),
+            recorded_at: self.recorded_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -460,21 +455,21 @@ impl TruthStore {
                     version_id: req.version_id.clone(),
                 });
             }
-            CurrentBindingStatus::StampChangedStillValid {
-                event,
-                stamp,
-                decision,
-                recorded_span,
-            } => {
+            CurrentBindingStatus::StampChangedStillValid { stamp, verdict } => {
+                let Verdict {
+                    event_id,
+                    span,
+                    decision,
+                } = verdict;
                 let denial_json = serialize_denial_reasons(&decision.reasons)?;
                 update_matched_evidence(
                     &tx,
                     &MatchedEvidenceUpdate {
                         version_id: &ver.id,
                         ord: req.ord,
-                        event_id: &event.id,
+                        event_id: &event_id,
                         stamp: &stamp,
-                        span: recorded_span,
+                        span,
                         denial_reasons_json: &denial_json,
                         gate_version: decision.gate_version,
                         checked_at: now_ms,
@@ -574,25 +569,20 @@ impl TruthStore {
                     source_state: ev_row.source_state,
                 })
             }
-            CurrentBindingStatus::StampChangedStillValid {
-                event,
-                stamp,
-                decision,
-                recorded_span,
-            } => commit_recheck_refresh_tx(
-                tx,
-                &RecheckRefreshArgs {
-                    mem: &mem,
-                    ver: &ver,
-                    ord,
-                    event: &event,
-                    stamp: &stamp,
-                    recorded_span,
-                    is_effective,
-                    now_ms,
-                },
-                &decision,
-            ),
+            CurrentBindingStatus::StampChangedStillValid { stamp, verdict } => {
+                commit_recheck_refresh_tx(
+                    tx,
+                    &RecheckRefreshArgs {
+                        mem: &mem,
+                        ver: &ver,
+                        ord,
+                        stamp: &stamp,
+                        verdict: &verdict,
+                        is_effective,
+                        now_ms,
+                    },
+                )
+            }
             CurrentBindingStatus::Invalidated { denial_reasons, .. } => {
                 commit_recheck_invalidation_tx(
                     tx,
@@ -1469,7 +1459,8 @@ fn has_memory_tombstone(tx: &Transaction<'_>, mac: &[u8; 32]) -> Result<bool, St
 }
 
 /// Whether the request would bring back a deleted memory (§3.10): by its ID when it names one,
-/// otherwise by its content. Applies to both Agent and Human writes.
+/// otherwise by its content. New words for an existing memory are a new decision, whichever way
+/// that memory is named. Applies to both Agent and Human writes.
 fn is_remember_tombstoned(
     tx: &Transaction<'_>,
     req: &RememberRequest,
@@ -1478,6 +1469,11 @@ fn is_remember_tombstoned(
     let hmac_key = load_tombstone_hmac_key(tx)?;
     let mac = if let Some(memory_id) = &req.memory_id {
         tombstone_memory_id_hmac(&hmac_key, memory_id.as_str())
+    } else if let (Some(topic), Some(_)) = (&req.topic_key, &req.expected_version)
+        && let project_id = req.project_id.as_ref().map(ProjectId::as_str)
+        && let Some(existing) = find_active_by_topic(tx, req.scope, project_id, topic)?
+    {
+        tombstone_memory_id_hmac(&hmac_key, &existing.id)
     } else {
         let dedupe = compute_dedupe(req, redacted, req.topic_key.as_deref(), None, None);
         tombstone_memory_dedupe_hmac(&hmac_key, &dedupe)
@@ -2472,7 +2468,7 @@ fn apply_matched_evidence_tx(
     let is_effective_approved =
         is_effective && mem.effective_basis == Some(EffectiveBasis::HumanApproved);
 
-    let Some(event) = load_event(&tx, ctx.event_id)? else {
+    let Some((provider, dedupe_key)) = message_of_event(&tx, ctx.event_id)? else {
         if prior_binding_invalidated {
             return handle_drifted_binding_mismatch_tx(
                 tx,
@@ -2488,44 +2484,49 @@ fn apply_matched_evidence_tx(
     // §3.9 / M1-07, M1-27, M1-45 & M1-121: independently validate ALL source constraints
     // and locate the quote span BEFORE invoking the promotion gate so evidence binding
     // never depends on whether the gate early-returns or promotes (e.g. `handoff`).
-    let located_span =
-        match verify_candidate_event_source(&tx, mem, ver, &event, ctx.ev_row.quote.as_deref())? {
-            Ok(span) => span,
-            Err(mismatch) => {
-                if prior_binding_invalidated {
-                    return handle_drifted_binding_mismatch_tx(
-                        tx,
-                        ctx,
-                        is_effective_verbatim,
-                        is_effective_approved,
-                        mismatch,
-                    );
+    let origin = ver.quote_origin(mem);
+    let quote = ctx.ev_row.quote.as_deref();
+    let testimony =
+        examine_message(&tx, &origin, (&provider, &dedupe_key), quote)?.and_then(|testimony| {
+            match testimony.reading(ctx.event_id) {
+                Some(_) => Ok(testimony),
+                // Only other sessions read the message like this.
+                None if ver.native_session_id.is_some() => {
+                    Err(SourceMismatchReason::SessionMismatch)
                 }
-                return Ok(VerifyEvidenceOutcome::SourceMismatch(mismatch));
+                None => Err(SourceMismatchReason::ProjectMismatch),
             }
-        };
+        });
+    let testimony = match testimony {
+        Ok(testimony) => testimony,
+        Err(mismatch) => {
+            if prior_binding_invalidated {
+                return handle_drifted_binding_mismatch_tx(
+                    tx,
+                    ctx,
+                    is_effective_verbatim,
+                    is_effective_approved,
+                    mismatch,
+                );
+            }
+            return Ok(VerifyEvidenceOutcome::SourceMismatch(mismatch));
+        }
+    };
 
-    let decision = evaluate_matched_gate(&tx, mem, ver, ctx.ev_row, &event, is_effective_verbatim)?;
-    let recorded_span = decision
-        .verified_span
-        .or(decision.located_span)
-        .unwrap_or(located_span);
-
-    let stamp = evidence_stamp(
-        &event.dedupe_key,
-        &event.content_hash,
-        event.author_kind,
-        &event.quoted_spans,
-    );
+    let Verdict {
+        event_id,
+        span,
+        decision,
+    } = put_to_gate(&tx, mem, ver, ctx.ev_row, &testimony, is_effective_verbatim)?;
     let denial_json = serialize_denial_reasons(&decision.reasons)?;
     update_matched_evidence(
         &tx,
         &MatchedEvidenceUpdate {
             version_id: &ver.id,
             ord: ctx.ord,
-            event_id: &event.id,
-            stamp: &stamp,
-            span: recorded_span,
+            event_id: &event_id,
+            stamp: &testimony.stamp,
+            span,
             denial_reasons_json: &denial_json,
             gate_version: decision.gate_version,
             checked_at: ctx.now_ms,
@@ -2546,14 +2547,9 @@ enum CurrentBindingStatus {
     NeverBound,
     /// `matched`, live event exists, stamp unchanged, and all §3.9 source constraints hold.
     StillValid,
-    /// `matched`, live event exists, stamp changed, BUT §3.9 source constraints + quote still
-    /// hold (and §3.1 text gate still passes if active `human_verbatim`).
-    StampChangedStillValid {
-        event: Box<EventRow>,
-        stamp: [u8; 32],
-        decision: siltbed_core::trust::BootstrapDecision,
-        recorded_span: QuotedSpan,
-    },
+    /// `matched`, live event exists, stamp or event changed, BUT §3.9 source constraints + quote
+    /// still hold (and §3.1 text gate still passes if active `human_verbatim`).
+    StampChangedStillValid { stamp: [u8; 32], verdict: Verdict },
     /// Current binding is genuinely broken (deleted/source-drifted/quote-removed/verbatim-gate-failed).
     Invalidated {
         denial_reasons: Vec<PromotionDenialReason>,
@@ -2597,55 +2593,37 @@ fn classify_current_binding(
                     denial_reasons: vec![PromotionDenialReason::EvidenceNotMatched],
                 });
             };
-            let Some(bound_event) = load_event(conn, bound_eid)? else {
-                return Ok(CurrentBindingStatus::Invalidated {
-                    denial_reasons: vec![PromotionDenialReason::EvidenceNotMatched],
-                });
+            let broken = || CurrentBindingStatus::Invalidated {
+                denial_reasons: vec![PromotionDenialReason::EvidenceNotMatched],
             };
-            let Ok(located_span) = verify_candidate_event_source(
+            let Some((provider, dedupe_key)) = message_of_event(conn, bound_eid)? else {
+                return Ok(broken());
+            };
+            let Ok(testimony) = examine_message(
                 conn,
-                mem,
-                ver,
-                &bound_event,
+                &ver.quote_origin(mem),
+                (&provider, &dedupe_key),
                 ev_row.quote.as_deref(),
             )?
             else {
-                return Ok(CurrentBindingStatus::Invalidated {
-                    denial_reasons: vec![PromotionDenialReason::EvidenceNotMatched],
-                });
+                return Ok(broken());
             };
-
-            let live_stamp = evidence_stamp(
-                &bound_event.dedupe_key,
-                &bound_event.content_hash,
-                bound_event.author_kind,
-                &bound_event.quoted_spans,
-            );
-            if live_stamp.as_slice() == stored_stamp {
+            if testimony.stamp.as_slice() == stored_stamp && testimony.reading(bound_eid).is_some()
+            {
                 return Ok(CurrentBindingStatus::StillValid);
             }
 
             // Fingerprint changed while source constraints + quote still hold (§3.9, M1-121).
-            let decision =
-                evaluate_matched_gate(conn, mem, ver, ev_row, &bound_event, is_effective_verbatim)?;
-            let recorded_span = decision
-                .verified_span
-                .or(decision.located_span)
-                .unwrap_or(located_span);
-            if is_effective_verbatim
-                && decision.eligibility
-                    != BootstrapEligibility::Eligible(EffectiveBasis::HumanVerbatim)
-            {
+            let verdict = put_to_gate(conn, mem, ver, ev_row, &testimony, is_effective_verbatim)?;
+            if is_effective_verbatim && !verdict.is_verbatim() {
                 return Ok(CurrentBindingStatus::Invalidated {
-                    denial_reasons: decision.reasons,
+                    denial_reasons: verdict.decision.reasons,
                 });
             }
 
             Ok(CurrentBindingStatus::StampChangedStillValid {
-                event: Box::new(bound_event),
-                stamp: live_stamp,
-                decision,
-                recorded_span,
+                stamp: testimony.stamp,
+                verdict,
             })
         }
     }
@@ -2655,9 +2633,8 @@ struct RecheckRefreshArgs<'a> {
     mem: &'a MemoryRow,
     ver: &'a VersionRow,
     ord: i64,
-    event: &'a EventRow,
     stamp: &'a [u8; 32],
-    recorded_span: QuotedSpan,
+    verdict: &'a Verdict,
     is_effective: bool,
     now_ms: i64,
 }
@@ -2675,19 +2652,19 @@ struct RecheckInvalidationArgs<'a> {
 fn commit_recheck_refresh_tx(
     tx: Transaction<'_>,
     args: &RecheckRefreshArgs<'_>,
-    decision: &siltbed_core::trust::BootstrapDecision,
 ) -> Result<RecheckEvidenceOutcome, StoreError> {
     let mem = args.mem;
     let ver = args.ver;
+    let decision = &args.verdict.decision;
     let denial_json = serialize_denial_reasons(&decision.reasons)?;
     update_matched_evidence(
         &tx,
         &MatchedEvidenceUpdate {
             version_id: &ver.id,
             ord: args.ord,
-            event_id: &args.event.id,
+            event_id: &args.verdict.event_id,
             stamp: args.stamp,
-            span: args.recorded_span,
+            span: args.verdict.span,
             denial_reasons_json: &denial_json,
             gate_version: decision.gate_version,
             checked_at: args.now_ms,
@@ -2699,7 +2676,7 @@ fn commit_recheck_refresh_tx(
         && mem.superseded_by.is_none()
         && mem.head_version_id == ver.id
         && mem.head_state == HeadState::Proposed
-        && decision.eligibility == BootstrapEligibility::Eligible(EffectiveBasis::HumanVerbatim);
+        && args.verdict.is_verbatim();
 
     if can_promote {
         tx.execute(
@@ -2864,14 +2841,28 @@ fn handle_drifted_binding_mismatch_tx(
     }
 }
 
-fn evaluate_matched_gate(
+/// What the trust gate makes of a message, going by the reading of it that has the most against it.
+struct Verdict {
+    event_id: String,
+    span: QuotedSpan,
+    decision: BootstrapDecision,
+}
+
+impl Verdict {
+    fn is_verbatim(&self) -> bool {
+        self.decision.eligibility == BootstrapEligibility::Eligible(EffectiveBasis::HumanVerbatim)
+    }
+}
+
+/// Put all readings of a message to the trust gate. Each of them has to pass.
+fn put_to_gate(
     conn: &Connection,
     mem: &MemoryRow,
     ver: &VersionRow,
     ev_row: &EvidenceRow,
-    event: &EventRow,
+    testimony: &Testimony,
     is_effective_verbatim: bool,
-) -> Result<siltbed_core::trust::BootstrapDecision, StoreError> {
+) -> Result<Verdict, StoreError> {
     // §3.9 / M1-40: re-verifying an ALREADY effective `human_verbatim` version evaluates
     // ONLY evidence validity, never re-checking first-promotion guards (supersede/pin/existing).
     let (current_effective_basis, guards) = if is_effective_verbatim {
@@ -2897,28 +2888,53 @@ fn evaluate_matched_gate(
         )
     };
 
-    Ok(evaluate_bootstrap_eligibility(&BootstrapCandidate {
-        scope: mem.scope,
-        lifecycle: mem.lifecycle,
-        stance: ver.stance,
-        actor: WriteActor::Agent,
-        current_effective_basis,
-        guards,
-        source_state: SourceState::Matched,
-        evidence_author: Some(event.author_kind),
-        event_text: Some(&event.text),
-        event_quoted_spans: &event.quoted_spans,
-        quote: ev_row.quote.as_deref(),
-        body: &ver.body,
-        allow_global_policy_override: false,
-    }))
+    let quote = ev_row.quote.as_deref();
+    let mut worst: Option<Verdict> = None;
+    for reading in &testimony.readings {
+        let decision = evaluate_bootstrap_eligibility(&BootstrapCandidate {
+            scope: mem.scope,
+            lifecycle: mem.lifecycle,
+            stance: ver.stance,
+            actor: WriteActor::Agent,
+            current_effective_basis,
+            guards,
+            source_state: SourceState::Matched,
+            evidence_author: Some(reading.author_kind),
+            event_text: Some(&reading.text),
+            event_quoted_spans: &reading.quoted_spans,
+            quote,
+            body: &ver.body,
+            allow_global_policy_override: false,
+        });
+        let first_match =
+            || quote.and_then(|quote| locate_quote(&reading.text, quote).into_iter().next());
+        let span = decision.verified_span.or(decision.located_span);
+        let Some(span) = span.or_else(first_match) else {
+            continue;
+        };
+        let verdict = Verdict {
+            event_id: reading.event_id.clone(),
+            span,
+            decision,
+        };
+        let against = |verdict: &Verdict| (!verdict.is_verbatim(), verdict.decision.reasons.len());
+        if worst
+            .as_ref()
+            .is_none_or(|worst| against(&verdict) > against(worst))
+        {
+            worst = Some(verdict);
+        }
+    }
+    worst.ok_or(StoreError::CorruptData {
+        context: "memory_evidence.quote",
+    })
 }
 
 fn finish_reverify_verbatim_tx(
     tx: Transaction<'_>,
     mem: &MemoryRow,
     ver: &VersionRow,
-    decision: siltbed_core::trust::BootstrapDecision,
+    decision: BootstrapDecision,
     now_ms: i64,
 ) -> Result<VerifyEvidenceOutcome, StoreError> {
     if decision.eligibility == BootstrapEligibility::Eligible(EffectiveBasis::HumanVerbatim) {
@@ -2948,7 +2964,7 @@ fn finish_candidate_promotion_tx(
     tx: Transaction<'_>,
     mem: &MemoryRow,
     ver: &VersionRow,
-    decision: siltbed_core::trust::BootstrapDecision,
+    decision: BootstrapDecision,
     now_ms: i64,
 ) -> Result<VerifyEvidenceOutcome, StoreError> {
     let is_proposed_active_head = mem.archived_at.is_none()
@@ -3005,100 +3021,6 @@ fn finish_candidate_promotion_tx(
             commit_seq,
         })
     }
-}
-
-/// Independently verify ALL §3.9 candidate source constraints (M1-07, M1-121) and
-/// return the located quote span directly without depending on trust-gate promotion.
-fn verify_candidate_event_source(
-    conn: &Connection,
-    mem: &MemoryRow,
-    ver: &VersionRow,
-    event: &EventRow,
-    stored_quote: Option<&str>,
-) -> Result<Result<QuotedSpan, SourceMismatchReason>, StoreError> {
-    if event.role != TranscriptRole::User {
-        return Ok(Err(SourceMismatchReason::NotUserRole));
-    }
-    if event.author_kind != AuthorKind::Human {
-        return Ok(Err(SourceMismatchReason::NotHumanAuthor));
-    }
-
-    let Some(occ) = event.occurred_at else {
-        return Ok(Err(SourceMismatchReason::OutsideTimeWindow));
-    };
-    let lower = ver.recorded_at.saturating_sub(EVIDENCE_WINDOW_BEFORE_MS);
-    let upper = ver.recorded_at.saturating_add(EVIDENCE_WINDOW_AFTER_MS);
-    if occ < lower || occ > upper {
-        return Ok(Err(SourceMismatchReason::OutsideTimeWindow));
-    }
-
-    let Some(ver_provider) = ver.provider.as_deref() else {
-        return Ok(Err(SourceMismatchReason::ProviderMismatch));
-    };
-    if event.provider != ver_provider {
-        return Ok(Err(SourceMismatchReason::ProviderMismatch));
-    }
-
-    let expected_project_id = match mem.scope {
-        Scope::Project => {
-            let Some(pid) = mem.project_id.as_deref() else {
-                return Ok(Err(SourceMismatchReason::ProjectMismatch));
-            };
-            Some(pid)
-        }
-        Scope::Global => ver.origin_project_id.as_deref(),
-    };
-
-    if let Some(ver_session_id) = ver.native_session_id.as_deref() {
-        let session_proj: Option<Option<String>> = conn
-            .query_row(
-                "SELECT s.project_id
-                 FROM session_events se
-                 JOIN sessions s ON s.id = se.session_id
-                 WHERE se.event_id = ?1
-                   AND s.provider = ?2
-                   AND s.native_session_id = ?3
-                 LIMIT 1",
-                params![event.id, ver_provider, ver_session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(sess_project_id) = session_proj else {
-            return Ok(Err(SourceMismatchReason::SessionMismatch));
-        };
-        // §3.9 / M1-33:
-        // - Project scope: session MUST already be assigned to `mem.project_id` (NULL rejected).
-        // - Global scope: session's `project_id` MUST match `ver.origin_project_id`.
-        if sess_project_id.as_deref() != expected_project_id {
-            return Ok(Err(SourceMismatchReason::ProjectMismatch));
-        }
-    } else {
-        let linked: Option<i64> = conn
-            .query_row(
-                "SELECT 1
-                 FROM session_events se
-                 JOIN sessions s ON s.id = se.session_id
-                 WHERE se.event_id = ?1
-                   AND s.provider = ?2
-                   AND s.project_id IS ?3
-                 LIMIT 1",
-                params![event.id, ver_provider, expected_project_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if linked.is_none() {
-            return Ok(Err(SourceMismatchReason::ProjectMismatch));
-        }
-    }
-
-    let Some(quote) = stored_quote else {
-        return Ok(Err(SourceMismatchReason::QuoteNotFoundInEvent));
-    };
-    let Some(first_span) = locate_quote(&event.text, quote).into_iter().next() else {
-        return Ok(Err(SourceMismatchReason::QuoteNotFoundInEvent));
-    };
-
-    Ok(Ok(first_span))
 }
 
 fn revoke_effective_in_tx(
@@ -3451,62 +3373,6 @@ fn load_version(conn: &Connection, version_id: &str) -> Result<Option<VersionRow
         native_session_id,
         recorded_at,
         content_hash,
-    }))
-}
-
-fn load_event(conn: &Connection, event_id: &str) -> Result<Option<EventRow>, StoreError> {
-    let raw = conn
-        .query_row(
-            "SELECT id, provider, dedupe_key, role, author_kind, text,
-                    quoted_spans, content_hash, occurred_at
-             FROM events
-             WHERE id = ?1",
-            params![event_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Vec<u8>>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
-                ))
-            },
-        )
-        .optional()?;
-
-    let Some((
-        id,
-        provider,
-        dedupe_key,
-        role_s,
-        author_s,
-        text,
-        spans_json,
-        content_hash,
-        occurred_at,
-    )) = raw
-    else {
-        return Ok(None);
-    };
-
-    let role = parse_stored::<TranscriptRole>(&role_s, "events.role")?;
-    let author_kind = parse_stored::<AuthorKind>(&author_s, "events.author_kind")?;
-    let quoted_spans: Vec<QuotedSpan> = parse_json(&spans_json, "events.quoted_spans")?;
-
-    Ok(Some(EventRow {
-        id,
-        provider,
-        dedupe_key,
-        role,
-        author_kind,
-        text,
-        quoted_spans,
-        content_hash,
-        occurred_at,
     }))
 }
 

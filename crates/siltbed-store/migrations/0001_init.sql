@@ -74,6 +74,8 @@ CREATE INDEX ix_sessions_parent
 ON sessions(parent_session_id)
 WHERE parent_session_id IS NOT NULL;
 
+-- What a transcript says about a message. A row never changes: `id` is derived from all of it, and a
+-- session that comes to read the message differently is linked to another row (§3.8).
 CREATE TABLE events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -83,31 +85,34 @@ CREATE TABLE events (
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
     author_kind TEXT NOT NULL CHECK (author_kind IN ('human', 'agent', 'harness', 'compaction', 'unknown')),
     author_basis TEXT NOT NULL,
-    author_rule_version INTEGER NOT NULL,
     origin_kind TEXT NOT NULL CHECK (origin_kind IN ('direct', 'delegated', 'unknown')),
     text TEXT NOT NULL,
     quoted_spans TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(quoted_spans)),
     actions TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(actions)),
     vendor_meta TEXT NOT NULL CHECK (json_valid(vendor_meta)),
     content_hash BLOB NOT NULL,
-    parser_version INTEGER NOT NULL,
-    redactor_version INTEGER NOT NULL,
     occurred_at INTEGER,
-    recorded_at INTEGER NOT NULL,
-    UNIQUE (provider, dedupe_key)
+    recorded_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX ix_events_key
+ON events(provider, dedupe_key, COALESCE(occurred_at, recorded_at) DESC);
 CREATE INDEX ix_events_time ON events(COALESCE(occurred_at, recorded_at) DESC, id);
 CREATE INDEX ix_events_verify_candidates
 ON events(provider, occurred_at)
 WHERE role = 'user' AND author_kind = 'human' AND occurred_at IS NOT NULL;
 
+-- At most one event of each `(provider, dedupe_key)` per session: the way the session reads it now,
+-- and which versions read it that way.
 CREATE TABLE session_events (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     ordinal INTEGER NOT NULL,
     inherited INTEGER NOT NULL DEFAULT 0 CHECK (inherited IN (0, 1)),
     source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    parser_version INTEGER NOT NULL,
+    author_rule_version INTEGER NOT NULL,
+    redactor_version INTEGER NOT NULL,
     PRIMARY KEY (session_id, event_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -396,5 +401,6 @@ CREATE TABLE change_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     entity TEXT NOT NULL CHECK (entity IN ('event', 'memory')),
     entity_id TEXT NOT NULL,
-    op TEXT NOT NULL CHECK (op IN ('upsert', 'delete'))
+    op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+    nonce BLOB NOT NULL DEFAULT (randomblob(16)) CHECK (length(nonce) = 16)
 ) STRICT;

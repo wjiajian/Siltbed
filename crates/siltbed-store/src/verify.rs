@@ -7,14 +7,15 @@
 //! transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use siltbed_core::ids::{EventId, VersionId};
-use siltbed_core::model::{AuthorKind, HeadState, Scope, SourceState, TranscriptRole};
-use siltbed_core::quote::{locate_quote, normalize_quote};
+use siltbed_core::model::{HeadState, Scope, SourceState};
 
-use crate::memory::{EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS};
+use crate::evidence::{
+    BOUND_EVIDENCE_SQL, CandidateSearchResult, EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS,
+    QuoteOrigin, RETRY_EVIDENCE_SQL, find_candidate_events, message_of_event,
+};
 use crate::truth::TruthStore;
 use crate::types::{
     ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
@@ -28,8 +29,8 @@ pub enum VerifyScope {
     /// Immediate check for all non-purged evidence rows on a single memory version.
     Version(VersionId),
     /// Incremental check after L1 ingestion or session-project assignment:
-    /// rechecks evidence bound to `event_ids` and searches candidates for matching
-    /// `pending` / `unmatched` / `stale` evidence rows.
+    /// rechecks evidence bound to the messages of `event_ids`, however they were read, and
+    /// searches candidates for matching `pending` / `unmatched` / `stale` evidence rows.
     Events(Vec<EventId>),
     /// Periodic sweep of all eligible `pending` evidence rows, transitioning those
     /// >= 24 hours old with zero candidates to `unmatched`.
@@ -98,19 +99,24 @@ struct EvidenceTargetInfo {
     search_eligible: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CandidateSearchResult {
-    None,
-    Unique(EventId),
-    Multiple,
+impl EvidenceTargetInfo {
+    fn find_candidates(&self, conn: &Connection) -> Result<CandidateSearchResult, StoreError> {
+        let origin = QuoteOrigin {
+            scope: self.scope,
+            project_id: self.project_id.as_deref(),
+            origin_project_id: self.origin_project_id.as_deref(),
+            provider: self.provider.as_deref(),
+            native_session_id: self.native_session_id.as_deref(),
+            recorded_at: self.recorded_at,
+        };
+        find_candidate_events(conn, &origin, self.quote.as_deref())
+    }
 }
 
 struct VerificationTask {
     at: VerifyPosition,
     trigger: TaskTrigger,
 }
-
-type TaskMap = BTreeMap<VerifyPosition, TaskTrigger>;
 
 impl TruthStore {
     /// Enumerate evidence rows matching `scope`, locate candidates using indexed time-window
@@ -179,13 +185,15 @@ impl TruthStore {
             }
         }
 
-        match find_candidate_events(self.connection(), info)? {
+        match info.find_candidates(self.connection())? {
             CandidateSearchResult::Unique(event_id) => {
                 let outcome = self.apply_evidence_verification(
                     &ApplyEvidenceVerificationRequest {
                         version_id: vid,
                         ord: info.ord,
-                        outcome: EvidenceMatchInput::Matched { event_id },
+                        outcome: EvidenceMatchInput::Matched {
+                            event_id: EventId::from_raw(event_id),
+                        },
                     },
                     now_ms,
                 )?;
@@ -238,13 +246,15 @@ impl TruthStore {
         report: &mut VerifyBatchReport,
     ) -> Result<(), StoreError> {
         if trigger == TaskTrigger::BoundEventChanged && info.search_eligible {
-            match find_candidate_events(self.connection(), info)? {
+            match info.find_candidates(self.connection())? {
                 CandidateSearchResult::Unique(event_id) => {
                     let outcome = self.apply_evidence_verification(
                         &ApplyEvidenceVerificationRequest {
                             version_id: vid,
                             ord: info.ord,
-                            outcome: EvidenceMatchInput::Matched { event_id },
+                            outcome: EvidenceMatchInput::Matched {
+                                event_id: EventId::from_raw(event_id),
+                            },
                         },
                         now_ms,
                     )?;
@@ -363,7 +373,12 @@ fn collect_verification_tasks(
     after: Option<&VerifyPosition>,
     limit: usize,
 ) -> Result<(Vec<VerificationTask>, Option<VerifyPosition>), StoreError> {
-    let mut ordered = TaskMap::new();
+    let mut page = TaskPage {
+        after,
+        limit,
+        tasks: BTreeMap::new(),
+        has_more: false,
+    };
     match scope {
         VerifyScope::Version(version_id) => {
             let mut stmt = conn.prepare(
@@ -372,34 +387,60 @@ fn collect_verification_tasks(
                  WHERE version_id = ?1 AND source_state <> 'purged'",
             )?;
             for at in stmt.query_map(params![version_id.as_str()], position_from_row)? {
-                ordered.insert(at?, TaskTrigger::VersionCheck);
+                page.add(at?, TaskTrigger::VersionCheck);
             }
         }
         VerifyScope::Events(event_ids) => {
-            collect_tasks_for_events(conn, event_ids, &mut ordered)?;
+            collect_tasks_for_events(conn, event_ids, &mut page)?;
         }
         VerifyScope::Sweep => {
-            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-            let (version_id, ord) = after.map_or(("", 0), |at| (&at.version_id, at.ord));
+            let (version_id, ord, fetch_limit) = page.sql_range();
             let mut stmt = conn.prepare(SWEEP_PENDING_SQL)?;
             for at in stmt.query_map(params![version_id, ord, fetch_limit], position_from_row)? {
-                ordered.insert(at?, TaskTrigger::PeriodicSweep);
+                page.add(at?, TaskTrigger::PeriodicSweep);
             }
         }
     }
 
-    let mut remaining = ordered
+    let tasks: Vec<VerificationTask> = page
+        .tasks
         .into_iter()
-        .filter(|(at, _)| after.is_none_or(|after| at > after));
-    let tasks: Vec<VerificationTask> = remaining
-        .by_ref()
-        .take(limit)
         .map(|(at, trigger)| VerificationTask { at, trigger })
         .collect();
-    let next = remaining
-        .next()
-        .and_then(|_| tasks.last().map(|task| task.at.clone()));
+    let next = tasks.last().filter(|_| page.has_more);
+    let next = next.map(|task| task.at.clone());
     Ok((tasks, next))
+}
+
+/// The first `limit` tasks after `after`, whatever order they are found in.
+struct TaskPage<'a> {
+    after: Option<&'a VerifyPosition>,
+    limit: usize,
+    tasks: BTreeMap<VerifyPosition, TaskTrigger>,
+    has_more: bool,
+}
+
+impl<'a> TaskPage<'a> {
+    /// The position to read after and the most rows to read: one more than fit, to know of it.
+    fn sql_range(&self) -> (&'a str, i64, i64) {
+        let (version_id, ord) = self.after.map_or(("", 0), |at| (&at.version_id, at.ord));
+        let rows = i64::try_from(self.limit.saturating_add(1)).unwrap_or(i64::MAX);
+        (version_id, ord, rows)
+    }
+
+    fn add(&mut self, at: VerifyPosition, trigger: TaskTrigger) {
+        if self.after.is_some_and(|after| at <= *after) {
+            return;
+        }
+        self.tasks
+            .entry(at)
+            .and_modify(|known| *known = known.merge(trigger))
+            .or_insert(trigger);
+        if self.tasks.len() > self.limit {
+            self.tasks.pop_last();
+            self.has_more = true;
+        }
+    }
 }
 
 fn position_from_row(row: &Row<'_>) -> rusqlite::Result<VerifyPosition> {
@@ -412,135 +453,37 @@ fn position_from_row(row: &Row<'_>) -> rusqlite::Result<VerifyPosition> {
 fn collect_tasks_for_events(
     conn: &Connection,
     event_ids: &[EventId],
-    ordered: &mut TaskMap,
+    page: &mut TaskPage<'_>,
 ) -> Result<(), StoreError> {
-    let unique_ids: BTreeSet<&str> = event_ids.iter().map(EventId::as_str).collect();
-    for eid in unique_ids {
-        collect_bound_evidence_for_event(conn, eid, ordered)?;
-        collect_matching_retry_evidence_for_event(conn, eid, ordered)?;
+    let (version_id, ord, rows) = page.sql_range();
+    let mut messages: BTreeSet<(String, String)> = BTreeSet::new();
+    for event_id in event_ids {
+        messages.extend(message_of_event(conn, event_id.as_str())?);
     }
-    Ok(())
-}
-
-fn collect_bound_evidence_for_event(
-    conn: &Connection,
-    eid: &str,
-    ordered: &mut TaskMap,
-) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT version_id, ord
-         FROM memory_evidence
-         WHERE event_id = ?1 AND source_state <> 'purged'",
-    )?;
-    for at in stmt.query_map(params![eid], position_from_row)? {
-        ordered
-            .entry(at?)
-            .and_modify(|t| *t = t.merge(TaskTrigger::BoundEventChanged))
-            .or_insert(TaskTrigger::BoundEventChanged);
-    }
-    Ok(())
-}
-
-/// SQL kept `pub(crate)` for §4 M2a `EXPLAIN QUERY PLAN` tests.
-pub(crate) const RETRY_EVIDENCE_IN_WINDOW_SQL: &str = "
-SELECT e.version_id, e.ord, m.scope, m.project_id,
-       mv.origin_project_id, mv.native_session_id
-FROM memory_versions mv
-JOIN memory_evidence e ON e.version_id = mv.id
-JOIN memories m ON m.id = mv.memory_id
-WHERE mv.provider = ?1
-  AND mv.recorded_at >= ?2
-  AND mv.recorded_at <= ?3
-  AND e.source_state IN ('pending', 'unmatched', 'stale')
-  AND m.archived_at IS NULL
-  AND m.superseded_by IS NULL
-  AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
-";
-
-fn collect_matching_retry_evidence_for_event(
-    conn: &Connection,
-    eid: &str,
-    ordered: &mut TaskMap,
-) -> Result<(), StoreError> {
-    let ev_meta: Option<(String, String, String, Option<i64>)> = conn
-        .query_row(
-            "SELECT provider, role, author_kind, occurred_at FROM events WHERE id = ?1",
-            params![eid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((provider, role_s, author_s, Some(occurred_at))) = ev_meta else {
-        return Ok(());
-    };
-    if TranscriptRole::from_str(&role_s).ok() != Some(TranscriptRole::User)
-        || AuthorKind::from_str(&author_s).ok() != Some(AuthorKind::Human)
-    {
-        return Ok(());
-    }
-
-    let event_sessions: Vec<(String, Option<String>)> = {
-        let mut stmt = conn.prepare(
-            "SELECT s.native_session_id, s.project_id
-             FROM session_events se
-             JOIN sessions s ON s.id = se.session_id
-             WHERE se.event_id = ?1 AND s.provider = ?2",
+    let mut bound = conn.prepare(BOUND_EVIDENCE_SQL)?;
+    let mut retried = conn.prepare(RETRY_EVIDENCE_SQL)?;
+    for (provider, dedupe_key) in &messages {
+        let bound = bound.query_map(
+            params![provider, dedupe_key, version_id, ord, rows],
+            position_from_row,
         )?;
-        let rows = stmt.query_map(params![eid, provider], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        for at in bound {
+            page.add(at?, TaskTrigger::BoundEventChanged);
         }
-        out
-    };
-    if event_sessions.is_empty() {
-        return Ok(());
-    }
-
-    // `occurred_at in [recorded_at - 24h, recorded_at + 2min]`
-    //  <=> `recorded_at in [occurred_at - 2min, occurred_at + 24h]`.
-    let rec_lower = occurred_at.saturating_sub(EVIDENCE_WINDOW_AFTER_MS);
-    let rec_upper = occurred_at.saturating_add(EVIDENCE_WINDOW_BEFORE_MS);
-
-    let mut stmt = conn.prepare(RETRY_EVIDENCE_IN_WINDOW_SQL)?;
-    let rows = stmt.query_map(params![provider, rec_lower, rec_upper], |r| {
-        Ok((
-            position_from_row(r)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-        ))
-    })?;
-
-    for row in rows {
-        let (at, scope_s, mem_proj, origin_proj, ver_sess) = row?;
-        let Ok(scope) = Scope::from_str(&scope_s) else {
-            continue;
-        };
-        let expected_proj = match scope {
-            Scope::Project => {
-                let Some(p) = mem_proj.as_deref() else {
-                    continue;
-                };
-                Some(p)
-            }
-            Scope::Global => origin_proj.as_deref(),
-        };
-        let session_matches = match ver_sess.as_deref() {
-            Some(nsid) => event_sessions
-                .iter()
-                .any(|(s_nsid, s_proj)| s_nsid == nsid && s_proj.as_deref() == expected_proj),
-            None => event_sessions
-                .iter()
-                .any(|(_, s_proj)| s_proj.as_deref() == expected_proj),
-        };
-        if session_matches {
-            ordered
-                .entry(at)
-                .and_modify(|t| *t = t.merge(TaskTrigger::CandidateEventArrived))
-                .or_insert(TaskTrigger::CandidateEventArrived);
+        let retried = retried.query_map(
+            params![
+                provider,
+                dedupe_key,
+                version_id,
+                ord,
+                rows,
+                EVIDENCE_WINDOW_BEFORE_MS,
+                EVIDENCE_WINDOW_AFTER_MS
+            ],
+            position_from_row,
+        )?;
+        for at in retried {
+            page.add(at?, TaskTrigger::CandidateEventArrived);
         }
     }
     Ok(())
@@ -618,117 +561,4 @@ fn load_evidence_target_info(
         recorded_at,
         search_eligible,
     }))
-}
-
-/// SQL query templates kept `pub(crate)` for §4 M2a `EXPLAIN QUERY PLAN` tests.
-pub(crate) const CANDIDATE_EVENTS_WITH_SESSION_SQL: &str = "
-SELECT e.id, e.text
-FROM events e
-WHERE e.role = 'user'
-  AND e.author_kind = 'human'
-  AND e.provider = ?1
-  AND e.occurred_at >= ?2
-  AND e.occurred_at <= ?3
-  AND EXISTS (
-      SELECT 1
-      FROM session_events se
-      JOIN sessions s ON s.id = se.session_id
-      WHERE se.event_id = e.id
-        AND s.provider = ?1
-        AND s.native_session_id = ?4
-        AND s.project_id IS ?5
-  )
-ORDER BY e.occurred_at ASC, e.id ASC
-";
-
-pub(crate) const CANDIDATE_EVENTS_BY_PROJECT_SQL: &str = "
-SELECT e.id, e.text
-FROM events e
-WHERE e.role = 'user'
-  AND e.author_kind = 'human'
-  AND e.provider = ?1
-  AND e.occurred_at >= ?2
-  AND e.occurred_at <= ?3
-  AND EXISTS (
-      SELECT 1
-      FROM session_events se
-      JOIN sessions s ON s.id = se.session_id
-      WHERE se.event_id = e.id
-        AND s.provider = ?1
-        AND s.project_id IS ?4
-  )
-ORDER BY e.occurred_at ASC, e.id ASC
-";
-
-/// Search indexed candidate human events within `[recorded_at - 24h, recorded_at + 2min]`,
-/// stopping immediately upon finding a second distinct matching event (§3.9).
-fn find_candidate_events(
-    conn: &Connection,
-    info: &EvidenceTargetInfo,
-) -> Result<CandidateSearchResult, StoreError> {
-    let Some(quote) = info.quote.as_deref() else {
-        return Ok(CandidateSearchResult::None);
-    };
-    if normalize_quote(quote).is_empty() {
-        return Ok(CandidateSearchResult::None);
-    }
-    let Some(provider) = info.provider.as_deref() else {
-        return Ok(CandidateSearchResult::None);
-    };
-    let expected_project = match info.scope {
-        Scope::Project => {
-            let Some(pid) = info.project_id.as_deref() else {
-                return Ok(CandidateSearchResult::None);
-            };
-            Some(pid)
-        }
-        Scope::Global => info.origin_project_id.as_deref(),
-    };
-
-    let lower = info.recorded_at.saturating_sub(EVIDENCE_WINDOW_BEFORE_MS);
-    let upper = info.recorded_at.saturating_add(EVIDENCE_WINDOW_AFTER_MS);
-
-    let mut first_match: Option<String> = None;
-
-    if let Some(nsid) = info.native_session_id.as_deref() {
-        let mut stmt = conn.prepare(CANDIDATE_EVENTS_WITH_SESSION_SQL)?;
-        let rows = stmt.query_map(
-            params![provider, lower, upper, nsid, expected_project],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?;
-        for row in rows {
-            let (eid, text) = row?;
-            if !locate_quote(&text, quote).is_empty() {
-                if let Some(ref first) = first_match {
-                    if first != &eid {
-                        return Ok(CandidateSearchResult::Multiple);
-                    }
-                } else {
-                    first_match = Some(eid);
-                }
-            }
-        }
-    } else {
-        let mut stmt = conn.prepare(CANDIDATE_EVENTS_BY_PROJECT_SQL)?;
-        let rows = stmt.query_map(params![provider, lower, upper, expected_project], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (eid, text) = row?;
-            if !locate_quote(&text, quote).is_empty() {
-                if let Some(ref first) = first_match {
-                    if first != &eid {
-                        return Ok(CandidateSearchResult::Multiple);
-                    }
-                } else {
-                    first_match = Some(eid);
-                }
-            }
-        }
-    }
-
-    Ok(match first_match {
-        Some(eid) => CandidateSearchResult::Unique(EventId::from_raw(eid)),
-        None => CandidateSearchResult::None,
-    })
 }

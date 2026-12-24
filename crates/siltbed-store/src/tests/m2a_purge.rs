@@ -9,9 +9,7 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId};
-use siltbed_core::ingest::{
-    IngestIssue, SourceCursor, ToolAction, derive_event_id, derive_session_id,
-};
+use siltbed_core::ingest::{IngestIssue, SourceCursor, ToolAction, derive_session_id};
 use siltbed_core::model::{RefKind, Scope};
 use siltbed_core::trust::WriteActor;
 
@@ -240,14 +238,22 @@ fn seed_fork_batches(
         },
         fingerprint: None,
         parser_version: 1,
-        sessions: vec![s_child, s_other],
-        events: vec![ev_fork_link, ev_other],
+        sessions: vec![s_child],
+        events: vec![ev_fork_link],
         issues: Vec::new(),
     };
-    assert!(matches!(
-        store.ingest_batch(&b2, 9_800).unwrap(),
-        IngestOutcome::Applied(_)
-    ));
+    let other = IngestBatch {
+        locator: "/logs/s-other.jsonl".into(),
+        sessions: vec![s_other],
+        events: vec![ev_other],
+        ..b2.clone()
+    };
+    for batch in [&b2, &other] {
+        assert!(matches!(
+            store.ingest_batch(batch, 9_800).unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+    }
     (b1, b2)
 }
 
@@ -403,10 +409,7 @@ fn assert_fork_evidence_states(store: &TruthStore, fx: &ForkFixture, s_child_id:
         .unwrap();
     assert_eq!(
         (else_st.as_str(), else_eid.as_deref()),
-        (
-            "matched",
-            Some(derive_event_id("claude_code", "dk-other").as_str())
-        )
+        ("matched", Some(super::event_id(store, "dk-other").as_str()))
     );
 
     let child_parent: Option<String> = store
@@ -830,7 +833,6 @@ fn m2a_purge_single_event_purges_stale_bound_evidence_and_blocks_rescan() {
         store.ingest_batch(&b1, 9_600).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    let eid = derive_event_id("claude_code", "dk-stale");
 
     // Approved memory bound to dk-stale, then event mutates -> evidence turns `stale` while keeping `event_id`.
     let mut req = base_project_req(pid.as_str(), "Release rule", "Approved summary");
@@ -866,6 +868,7 @@ fn m2a_purge_single_event_purges_stale_bound_evidence_and_blocks_rescan() {
         store.ingest_batch(&b2, 10_100).unwrap(),
         IngestOutcome::Applied(_)
     ));
+    let eid = super::event_id(&store, "dk-stale");
     assert_eq!(
         store
             .verify_evidence(&VerifyScope::Events(vec![eid.clone()]), None, 10_150, 10)
@@ -1067,7 +1070,7 @@ fn memories_deleted_with(event_text: &str, memories: &[(&str, &str, Option<&str>
         titles.insert(id, (*title).to_string());
     }
     let PurgePlanOutcome::Planned(plan) = store
-        .plan_purge(&PurgeTarget::Event(derive_event_id("claude_code", "dk")))
+        .plan_purge(&PurgeTarget::Event(super::event_id(&store, "dk")))
         .unwrap()
     else {
         panic!("expected plan");

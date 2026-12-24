@@ -173,7 +173,15 @@ impl EventOracle {
                 self.bound_snaps.remove(vid);
                 continue;
             };
-            let changed = before_ev.get(vid).is_none_or(|b| b != after);
+            let before = before_ev.get(vid);
+            if let (Some(before), Some(bound)) = (before, self.bound_snaps.get_mut(vid))
+                && (before.checked_at, &before.stamp_blob) == (after.checked_at, &after.stamp_blob)
+            {
+                // It moved along with a message that was read anew, and was not checked again.
+                bound.0 = eid.to_string();
+                continue;
+            }
+            let changed = before.is_none_or(|b| b != after);
             if changed && let Some(ev) = self.events.get(eid) {
                 self.bound_snaps
                     .insert(vid.clone(), (eid.to_string(), ev.content_snap()));

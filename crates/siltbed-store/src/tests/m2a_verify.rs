@@ -4,7 +4,6 @@
 //! archived/dismissed filtering, paging, and repeat no-op zero writes.
 
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, VersionId};
-use siltbed_core::ingest::derive_event_id;
 use siltbed_core::model::{AuthorKind, EffectiveBasis, HeadState, Lifecycle};
 use siltbed_core::trust::WriteActor;
 
@@ -53,7 +52,7 @@ fn ingest_one(store: &mut TruthStore, spec: &OneEventSpec<'_>) -> EventId {
         store.ingest_batch(&batch, spec.occurred_at + 10).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    derive_event_id("claude_code", spec.dk)
+    super::event_id(store, spec.dk)
 }
 
 fn create_dir_project(store: &mut TruthStore, cwd: &str) -> ProjectId {
@@ -423,7 +422,7 @@ fn m2a_verify_unassigned_session_retries_after_backfill_and_bound_event_updates(
     assert_eq!(promote_rep.promoted, 1);
 
     // Update bound event keeping sentence intact -> refreshed without revocation.
-    let _ = ingest_one(
+    let eid = ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/unassigned.jsonl",
@@ -439,12 +438,12 @@ fn m2a_verify_unassigned_session_retries_after_backfill_and_bound_event_updates(
         },
     );
     let refresh_rep = store
-        .verify_evidence(&VerifyScope::Events(vec![eid.clone()]), None, 10_400, 10)
+        .verify_evidence(&VerifyScope::Events(vec![eid]), None, 10_400, 10)
         .unwrap();
     assert_eq!((refresh_rep.refreshed, refresh_rep.revoked), (1, 0));
 
     // Update bound event removing sentence -> stale & revoked!
-    let _ = ingest_one(
+    let eid = ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/unassigned.jsonl",
@@ -517,7 +516,7 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
     assert_eq!(evidence_state(&store, &vid).0, "pending");
 
     let q2 = "记住，以后统一使用中文写提交说明。";
-    let eid2 = ingest_one(
+    ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/arch.jsonl",
@@ -564,6 +563,7 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
         store.ingest_batch(&b_break, 10_500).unwrap(),
         IngestOutcome::Applied(_)
     ));
+    let eid2 = super::event_id(&store, "dk-arch2");
     let recheck = store
         .verify_evidence(&VerifyScope::Events(vec![eid2]), None, 10_600, 10)
         .unwrap();
@@ -722,7 +722,7 @@ fn m2a_verify_ambiguous_rechecks_when_bound_event_itself_changes() {
             eid
         };
 
-    let e1 = ingest_ar(&mut store, "dk-ar1", q, 9_500, 1);
+    ingest_ar(&mut store, "dk-ar1", q, 9_500, 1);
     let mut req = base_project_req(pid.as_str(), "SQLite ver", q);
     req.quote = Some(q.into());
     let (mid, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
@@ -737,7 +737,7 @@ fn m2a_verify_ambiguous_rechecks_when_bound_event_itself_changes() {
     // Add two more events with same quote and mutate e1 so e1 breaks -> ambiguous (retaining event_id=e1).
     let e2 = ingest_ar(&mut store, "dk-ar2", q, 9_600, 1);
     let _ = ingest_ar(&mut store, "dk-ar3", q, 9_700, 1);
-    let _ = ingest_ar(&mut store, "dk-ar1", "Different content 1", 9_500, 2);
+    let e1 = ingest_ar(&mut store, "dk-ar1", "Different content 1", 9_500, 2);
 
     let r_amb = store
         .verify_evidence(&VerifyScope::Events(vec![e1.clone()]), None, 10_100, 10)
@@ -750,7 +750,7 @@ fn m2a_verify_ambiguous_rechecks_when_bound_event_itself_changes() {
 
     // Remove quote from e3 so only e2 matches, then update bound e1 -> Events([e1]) re-checks ambiguous & promotes via e2.
     let _ = ingest_ar(&mut store, "dk-ar3", "No longer matching", 9_700, 2);
-    let _ = ingest_ar(&mut store, "dk-ar1", "Still different content 1", 9_500, 3);
+    let e1 = ingest_ar(&mut store, "dk-ar1", "Still different content 1", 9_500, 3);
     let r_rebound = store
         .verify_evidence(&VerifyScope::Events(vec![e1]), None, 10_200, 10)
         .unwrap();
@@ -833,7 +833,7 @@ fn m2a_verify_paging_visits_every_row_once_and_ends() {
         store.ingest_batch(&batch, 15_000).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    let scope = VerifyScope::Events(vec![derive_event_id("claude_code", "dk-page")]);
+    let scope = VerifyScope::Events(vec![super::event_id(&store, "dk-page")]);
     // The event is a candidate for all ten rows; five of them match and stay bound to it.
     assert_eq!(pages(&mut store, &scope, 3), [3, 3, 3, 1]);
     let matched: i64 = store

@@ -7,23 +7,23 @@ use std::collections::BTreeSet;
 use rusqlite::params;
 use serde_json::json;
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
-use siltbed_core::ingest::{IngestIssue, derive_event_id, derive_session_id};
-use siltbed_core::model::{AuthorKind, QuotedSpan, Scope};
+use siltbed_core::ingest::{IngestIssue, derive_session_id};
+use siltbed_core::model::{AuthorKind, Scope};
 use siltbed_core::trust::WriteActor;
 
 use super::m2a_ingest::{
     full_snapshot, make_cursor, make_event, make_session, scan_dir_for_needle,
 };
-use super::{base_project_req, insert_project, total_changes, unwrap_written};
+use super::{base_project_req, event_id, insert_project, total_changes, unwrap_written};
 use crate::{
     ArchiveOutcome, ArchiveRequest, IngestBatch, IngestOutcome, IngestReport, InvalidBatchReason,
     PurgeOutcome, PurgePlan, PurgePlanOutcome, PurgeTarget, RememberOutcome, RetainedMemoryReason,
     SUPERSEDER_PURGED_REASON, TruthStore, VerifyBatchReport, VerifyScope,
 };
 
-const PHRASE: &str = "Always keep the orange blossom marker in every report";
+pub(super) const PHRASE: &str = "Always keep the orange blossom marker in every report";
 
-fn store_with_projects(ids: &[&str]) -> TruthStore {
+pub(super) fn store_with_projects(ids: &[&str]) -> TruthStore {
     let store = TruthStore::open_in_memory().unwrap();
     for id in ids {
         insert_project(&store, id);
@@ -31,7 +31,7 @@ fn store_with_projects(ids: &[&str]) -> TruthStore {
     store
 }
 
-fn ingest(store: &mut TruthStore, batch: &IngestBatch, now_ms: i64) -> IngestReport {
+pub(super) fn ingest(store: &mut TruthStore, batch: &IngestBatch, now_ms: i64) -> IngestReport {
     match store.ingest_batch(batch, now_ms).unwrap() {
         IngestOutcome::Applied(report) => report,
         other => panic!("expected Applied, got {other:?}"),
@@ -39,7 +39,12 @@ fn ingest(store: &mut TruthStore, batch: &IngestBatch, now_ms: i64) -> IngestRep
 }
 
 /// One new source holding one session with the given `(dedupe_key, text)` events.
-fn batch(locator: &str, session: &str, project: &str, events: &[(&str, &str)]) -> IngestBatch {
+pub(super) fn batch(
+    locator: &str,
+    session: &str,
+    project: &str,
+    events: &[(&str, &str)],
+) -> IngestBatch {
     let mut declared = make_session(session);
     declared.project_id = Some(ProjectId::from_raw(project));
     IngestBatch {
@@ -63,12 +68,8 @@ fn batch(locator: &str, session: &str, project: &str, events: &[(&str, &str)]) -
     }
 }
 
-fn session_id(session: &str) -> SessionId {
+pub(super) fn session_id(session: &str) -> SessionId {
     derive_session_id("claude_code", session)
-}
-
-fn event_id(key: &str) -> EventId {
-    derive_event_id("claude_code", key)
 }
 
 fn plan(store: &TruthStore, target: &PurgeTarget) -> PurgePlan {
@@ -101,7 +102,7 @@ fn identical_text_in_an_unrelated_project_and_session_is_left_alone() {
     let (same, _, _) = unwrap_written(store.remember(&same_project, 2_000).unwrap());
     unwrap_written(store.remember(&other_project, 2_001).unwrap());
 
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(deleted_ids(&plan), BTreeSet::from([same]));
     assert_eq!(plan.retained_memories, []);
 }
@@ -215,7 +216,7 @@ fn system_written_audit_reasons_are_not_copies_of_an_event_that_mentions_them() 
     };
     assert_eq!(report.superseded_archived, [old]);
 
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(plan.deleted_memories, []);
 }
 
@@ -254,7 +255,7 @@ fn a_binding_to_a_deleted_event_outweighs_a_valid_binding_elsewhere() {
         "both versions must be bound for this test to mean anything"
     );
 
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(deleted_ids(&plan), BTreeSet::from([memory]));
 }
 
@@ -277,7 +278,7 @@ fn a_memory_written_by_the_human_is_kept_and_listed() {
         .execute("DELETE FROM memory_reviews", [])
         .unwrap();
 
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(plan.deleted_memories, []);
     let kept: Vec<_> = plan
         .retained_memories
@@ -334,24 +335,43 @@ fn session_text(store: &TruthStore, session: &str) -> (Option<String>, String, O
 
 #[test]
 fn a_session_that_lost_an_event_never_takes_a_title_again() {
-    let mut store = store_with_projects(&["p1"]);
-    let first = ingest(
-        &mut store,
-        &batch("/a", "s1", "p1", &[("k1", PHRASE), ("k2", "another line")]),
-        1_900,
-    );
-    store
-        .purge(&PurgeTarget::Event(event_id("k1")), 2_000)
-        .unwrap();
+    let issue = IngestIssue {
+        native_session_id: "s1".into(),
+        position: "line:1".into(),
+        reason: "unknown_line".into(),
+        line_type: None,
+        shape: None,
+        byte_len: 1,
+    };
+    for (title, meta, issues, has_text) in [
+        (Some("a title"), None, vec![], 1),
+        (None, Some(json!({"model": "m"})), vec![], 1),
+        (None, None, vec![issue], 1),
+        // There may be nothing to delete yet, but what comes later still counts.
+        (None, None, vec![], 0),
+    ] {
+        let mut store = store_with_projects(&["p1"]);
+        let mut first = batch("/a", "s1", "p1", &[("k1", PHRASE), ("k2", "another line")]);
+        first.sessions[0].title = title.map(Into::into);
+        first.sessions[0].vendor_meta = meta;
+        first.issues = issues;
+        let first = ingest(&mut store, &first, 1_900);
+        let target = PurgeTarget::Event(event_id(&store, "k1"));
+        let PurgePlanOutcome::Planned(plan) = store.plan_purge(&target).unwrap() else {
+            panic!("expected a plan");
+        };
+        assert_eq!(plan.sessions_to_scrub_text, has_text);
+        store.purge(&target, 2_000).unwrap();
 
-    // The next batch no longer carries the deleted event, only the session's title.
-    let mut later = batch("/a", "s1", "p1", &[("k3", "a new line")]);
-    later.expected_cursor = Some(first.cursor);
-    later.next_cursor = make_cursor(20);
-    later.sessions[0].title = Some(PHRASE.into());
-    later.sessions[0].vendor_meta = Some(json!({"summary": PHRASE}));
-    ingest(&mut store, &later, 2_100);
-    assert_eq!(session_text(&store, "s1"), (None, "{}".into(), Some(2_000)));
+        // The next batch no longer carries the deleted event, only the session's title.
+        let mut later = batch("/a", "s1", "p1", &[("k3", "a new line")]);
+        later.expected_cursor = Some(first.cursor);
+        later.next_cursor = make_cursor(20);
+        later.sessions[0].title = Some(PHRASE.into());
+        later.sessions[0].vendor_meta = Some(json!({"summary": PHRASE}));
+        ingest(&mut store, &later, 2_100);
+        assert_eq!(session_text(&store, "s1"), (None, "{}".into(), Some(2_000)));
+    }
 }
 
 #[test]
@@ -365,9 +385,8 @@ fn an_existing_session_loses_its_title_when_a_deleted_event_shows_up_in_it() {
     let mut fork = batch("/b", "fork", "p1", &[("k2", "another line")]);
     fork.sessions[0].title = Some(PHRASE.into());
     let fork_report = ingest(&mut store, &fork, 1_901);
-    store
-        .purge(&PurgeTarget::Event(event_id("k1")), 2_000)
-        .unwrap();
+    let target = PurgeTarget::Event(event_id(&store, "k1"));
+    store.purge(&target, 2_000).unwrap();
     // Not linked to the deleted event yet, so nothing says this title belongs to it.
     assert_eq!(session_text(&store, "fork").0.as_deref(), Some(PHRASE));
 
@@ -393,7 +412,10 @@ fn moving_a_session_to_another_project_reports_all_of_its_events() {
     moved.next_cursor = make_cursor(20);
     let report = ingest(&mut store, &moved, 2_000);
     let affected: BTreeSet<EventId> = report.affected_event_ids.into_iter().collect();
-    assert_eq!(affected, BTreeSet::from([event_id("k1"), event_id("k2")]));
+    assert_eq!(
+        affected,
+        BTreeSet::from([event_id(&store, "k1"), event_id(&store, "k2")])
+    );
     let logged: i64 = store
         .connection()
         .query_row(
@@ -405,7 +427,7 @@ fn moving_a_session_to_another_project_reports_all_of_its_events() {
     assert_eq!(logged, 2);
 }
 
-fn scalar(store: &TruthStore, sql: &str) -> String {
+pub(super) fn scalar(store: &TruthStore, sql: &str) -> String {
     store
         .connection()
         .query_row(sql, [], |r| r.get::<_, Option<String>>(0))
@@ -413,12 +435,16 @@ fn scalar(store: &TruthStore, sql: &str) -> String {
         .unwrap_or_default()
 }
 
-fn count(store: &TruthStore, sql: &str) -> i64 {
+pub(super) fn count(store: &TruthStore, sql: &str) -> i64 {
     store.connection().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 /// Repeat a batch at the cursor it left behind; nothing at all may be written.
-fn assert_replay_changes_nothing(store: &mut TruthStore, applied: &IngestBatch, now_ms: i64) {
+pub(super) fn assert_replay_changes_nothing(
+    store: &mut TruthStore,
+    applied: &IngestBatch,
+    now_ms: i64,
+) {
     let mut replay = applied.clone();
     replay.expected_cursor = Some(applied.next_cursor.clone());
     let before = (full_snapshot(store), total_changes(store));
@@ -426,7 +452,11 @@ fn assert_replay_changes_nothing(store: &mut TruthStore, applied: &IngestBatch, 
     assert_eq!((full_snapshot(store), total_changes(store)), before);
 }
 
-fn verified(store: &mut TruthStore, version: &VersionId, now_ms: i64) -> VerifyBatchReport {
+pub(super) fn verified(
+    store: &mut TruthStore,
+    version: &VersionId,
+    now_ms: i64,
+) -> VerifyBatchReport {
     store
         .verify_evidence(&VerifyScope::Version(version.clone()), None, now_ms, 10)
         .unwrap()
@@ -470,10 +500,8 @@ fn a_kept_memory_does_not_stay_active_on_words_that_were_deleted() {
         2_006,
     );
 
-    let PurgeOutcome::Purged(report) = store
-        .purge(&PurgeTarget::Event(event_id("k3")), 2_007)
-        .unwrap()
-    else {
+    let target = PurgeTarget::Event(event_id(&store, "k3"));
+    let PurgeOutcome::Purged(report) = store.purge(&target, 2_007).unwrap() else {
         panic!("expected purged");
     };
     assert_eq!(
@@ -504,39 +532,29 @@ fn a_kept_memory_does_not_stay_active_on_words_that_were_deleted() {
 }
 
 #[test]
-fn an_older_parser_cannot_claim_an_event_for_a_session_that_never_had_it() {
-    let mut store = store_with_projects(&["p1", "p2"]);
+fn an_older_parser_speaks_for_sessions_that_no_newer_one_has_read() {
+    let mut store = store_with_projects(&["p1"]);
     let mut newer = batch("/a", "s1", "p1", &[("k1", PHRASE)]);
     newer.parser_version = 2;
     newer.events[0].parser_version = 2;
     ingest(&mut store, &newer, 1_900);
 
-    let claim = batch("/b", "s2", "p2", &[("k1", "something else entirely")]);
-    let report = ingest(&mut store, &claim, 1_901);
-    assert_eq!((report.links_upserted, report.issues_recorded), (0, 1));
-    assert_replay_changes_nothing(&mut store, &claim, 1_902);
-
-    let mut request = base_project_req("p2", "note", PHRASE);
-    request.native_session_id = Some("s2".into());
-    request.quote = Some(PHRASE.into());
-    let (_, version, _) = unwrap_written(store.remember(&request, 2_000).unwrap());
-    assert_eq!(verified(&mut store, &version, 2_001).promoted, 0);
-    store
-        .purge(&PurgeTarget::Session(session_id("s2")), 2_002)
-        .unwrap();
-    assert_eq!(scalar(&store, "SELECT text FROM events"), PHRASE);
-
-    // The same session read by an older parser is ordinary, and a fork with the same text is too.
     let mut older = batch("/c", "s1", "p1", &[("k1", "read differently before")]);
     older.events[0].ordinal = 7;
     let report = ingest(&mut store, &older, 2_003);
     assert_eq!((report.links_upserted, report.issues_recorded), (0, 0));
-    let report = ingest(
-        &mut store,
-        &batch("/d", "fork", "p1", &[("k1", PHRASE)]),
-        2_004,
-    );
+    older.locator = "/d".into();
+    older.sessions = vec![make_session("fork")];
+    older.events[0].native_session_id = "fork".into();
+    let report = ingest(&mut store, &older, 2_004);
     assert_eq!((report.links_upserted, report.issues_recorded), (1, 0));
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT group_concat(text, '; ') FROM (SELECT text FROM events ORDER BY text)"
+        ),
+        format!("{PHRASE}; read differently before")
+    );
 }
 
 #[test]
@@ -555,9 +573,8 @@ fn a_deleted_word_does_not_survive_in_issues_or_come_back_with_them() {
         byte_len: 10,
     }];
     ingest(&mut store, &first, 1_900);
-    store
-        .purge(&PurgeTarget::Event(event_id("k1")), 2_000)
-        .unwrap();
+    let target = PurgeTarget::Event(event_id(&store, "k1"));
+    store.purge(&target, 2_000).unwrap();
     assert_eq!(count(&store, "SELECT count(*) FROM ingest_issues"), 0);
 
     let mut rescan = first.clone();
@@ -648,7 +665,7 @@ fn a_reason_typed_by_a_person_is_a_copy_even_if_it_reads_like_a_system_one() {
     store
         .dismiss(&memory, &version, Some(SUPERSEDER_PURGED_REASON), 2_001)
         .unwrap();
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(plan.deleted_memories.len(), 1);
 }
 
@@ -681,56 +698,39 @@ fn parents(store: &TruthStore) -> Vec<(String, String)> {
 }
 
 #[test]
-fn parents_declared_together_are_judged_together() {
-    let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
-        list.iter()
-            .map(|(c, p)| ((*c).to_string(), (*p).to_string()))
-            .collect()
-    };
-    let declare = |locator: &str, list: &[(&str, &str)]| {
-        let mut batch = batch(locator, "unused", "p1", &[]);
-        batch.sessions = list
-            .iter()
-            .map(|(child, parent)| {
-                let mut session = make_session(child);
-                session.parent_native_session_id = Some((*parent).into());
-                session
-            })
-            .collect();
-        batch
-    };
-    // (stored before, declared together, expected)
-    let cases: [(&[_], &[_], &[_]); 5] = [
-        // Turning a link around while moving its old child away.
+fn a_session_never_becomes_its_own_ancestor() {
+    // (declared one after another, the parents that remain)
+    let cases: [(&[_], &[_]); 5] = [
+        (&[("a", "a")], &[]),
+        (&[("a", "b"), ("b", "a")], &[("a", "b")]),
         (
-            &[("p", "c")],
-            &[("c", "p"), ("p", "root")],
-            &[("c", "p"), ("p", "root")],
+            &[("a", "b"), ("b", "c"), ("c", "d"), ("d", "a")],
+            &[("a", "b"), ("b", "c"), ("c", "d")],
         ),
-        // A real loop: the first declaration wins, and the other session keeps no parent.
-        (&[], &[("a", "b"), ("b", "a")], &[("a", "b")]),
-        // The loser keeps its earlier parent if that is still possible.
+        // The refused one keeps its earlier parent.
         (
-            &[("b", "z")],
-            &[("a", "b"), ("b", "a")],
+            &[("b", "z"), ("a", "b"), ("b", "a")],
             &[("a", "b"), ("b", "z")],
         ),
-        // Its earlier parent would close a loop now.
+        // Turning a link around once the old child was moved away.
         (
-            &[("b", "a")],
-            &[("a", "x"), ("x", "b"), ("b", "a")],
-            &[("a", "x"), ("x", "b")],
+            &[("p", "c"), ("p", "root"), ("c", "p")],
+            &[("c", "p"), ("p", "root")],
         ),
-        // Against a session outside the batch.
-        (&[("p", "c")], &[("c", "p")], &[("p", "c")]),
     ];
-    for (stored, declared, expected) in cases {
+    for (declared, expected) in cases {
         let mut store = store_with_projects(&["p1"]);
-        ingest(&mut store, &declare("/a", stored), 1_900);
-        let batch = declare("/b", declared);
-        ingest(&mut store, &batch, 1_901);
-        assert_eq!(parents(&store), pairs(expected), "{stored:?} {declared:?}");
-        assert_replay_changes_nothing(&mut store, &batch, 1_902);
+        for (n, (child, parent)) in declared.iter().enumerate() {
+            let mut batch = batch(&format!("/{n}"), child, "p1", &[]);
+            batch.sessions[0].parent_native_session_id = Some((*parent).into());
+            ingest(&mut store, &batch, 1_900);
+            assert_replay_changes_nothing(&mut store, &batch, 1_901);
+        }
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|(child, parent)| ((*child).into(), (*parent).into()))
+            .collect();
+        assert_eq!(parents(&store), expected, "{declared:?}");
     }
 }
 
@@ -780,7 +780,7 @@ fn a_locator_that_looks_like_a_digest_is_its_own_source() {
 }
 
 #[test]
-fn a_deleted_session_cannot_fail_the_batch_it_appears_in() {
+fn only_a_session_that_is_read_needs_its_project() {
     let mut store = store_with_projects(&["p1"]);
     ingest(
         &mut store,
@@ -790,20 +790,21 @@ fn a_deleted_session_cannot_fail_the_batch_it_appears_in() {
     store
         .purge(&PurgeTarget::Session(session_id("gone")), 2_000)
         .unwrap();
-    let mut mixed = batch("/b", "ok", "p1", &[("k2", "normal")]);
-    for name in ["gone", "not/valid"] {
-        let mut skipped = make_session(name);
-        skipped.project_id = Some(ProjectId::from_raw("missing"));
-        mixed.sessions.push(skipped);
+    for (session, is_skipped) in [("gone", true), ("not/valid", true), ("ok", false)] {
+        let batch = batch("/b", session, "missing", &[("k2", "normal")]);
+        match store.ingest_batch(&batch, 2_001).unwrap() {
+            IngestOutcome::Applied(report) => {
+                assert!(is_skipped);
+                assert_eq!(report.events_inserted, 0);
+                let source = "UPDATE sources SET locator = 'read ' || id";
+                store.connection().execute(source, []).unwrap();
+            }
+            IngestOutcome::InvalidBatch(InvalidBatchReason::ProjectNotFound) => {
+                assert!(!is_skipped);
+            }
+            other => panic!("{session}: {other:?}"),
+        }
     }
-    assert_eq!(ingest(&mut store, &mixed, 2_001).events_inserted, 1);
-
-    mixed.locator = "/c".into();
-    mixed.sessions[0].project_id = Some(ProjectId::from_raw("missing"));
-    assert_eq!(
-        store.ingest_batch(&mixed, 2_002).unwrap(),
-        IngestOutcome::InvalidBatch(InvalidBatchReason::ProjectNotFound)
-    );
 }
 
 /// Many events and many memories sharing one text must not be compared pair by pair.
@@ -863,55 +864,6 @@ fn a_reparsed_event_that_still_has_the_quote_refreshes_the_binding() {
 }
 
 #[test]
-fn a_known_author_survives_a_reparse_that_could_not_tell() {
-    let author =
-        "SELECT json_array(author_kind, author_basis, parser_version, vendor_meta) FROM events";
-    let mut store = store_with_projects(&["p1"]);
-    let mut source = batch("/a", "s1", "p1", &[("k1", PHRASE)]);
-    let mut unknown = source.clone();
-    unknown.events[0].author_kind = AuthorKind::Unknown;
-    unknown.events[0].author_basis = "t3_unattributed".into();
-    ingest(&mut store, &unknown, 1_900);
-
-    source.expected_cursor = Some(source.next_cursor.clone());
-    source.events[0].author_basis = "t3_user_web".into();
-    source.events[0].vendor_meta = json!({"t3_message_id": "m1"});
-    ingest(&mut store, &source, 1_901);
-    let known = scalar(&store, author);
-    assert!(
-        known.contains("t3_user_web") && known.contains("m1"),
-        "{known}"
-    );
-
-    unknown.expected_cursor = Some(unknown.next_cursor.clone());
-    unknown.parser_version = 2;
-    unknown.events[0].parser_version = 2;
-    ingest(&mut store, &unknown, 1_902);
-    assert_eq!(scalar(&store, author), known.replace(",1,", ",2,"));
-
-    // Different text, quoted parts or rules need a new answer.
-    let changes: [fn(&mut IngestBatch); 3] = [
-        |batch| batch.events[0].text = "read differently now".into(),
-        |batch| batch.events[0].quoted_spans = vec![QuotedSpan::new(0, 4)],
-        |batch| batch.events[0].author_rule_version = 2,
-    ];
-    for (step, change) in changes.into_iter().enumerate() {
-        let version = 3 + 2 * i64::try_from(step).unwrap();
-        let mut known = source.clone();
-        known.expected_cursor = Some(known.next_cursor.clone());
-        known.events[0].parser_version = version;
-        known.events[0].author_rule_version = 1;
-        ingest(&mut store, &known, 1_903);
-        assert!(scalar(&store, author).starts_with("[\"human\""), "{step}");
-        let mut unsure = unknown.clone();
-        unsure.events[0].parser_version = version + 1;
-        change(&mut unsure);
-        ingest(&mut store, &unsure, 1_904);
-        assert!(scalar(&store, author).starts_with("[\"unknown\""), "{step}");
-    }
-}
-
-#[test]
 fn an_unapproved_global_copy_goes_with_the_project_its_words_came_from() {
     let mut store = store_with_projects(&["p1"]);
     ingest(
@@ -949,7 +901,7 @@ fn a_session_without_a_project_still_identifies_its_copies() {
     let elsewhere = base_project_req("p1", "another session", PHRASE);
     unwrap_written(store.remember(&elsewhere, 2_002).unwrap());
 
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(deleted_ids(&plan), BTreeSet::from([copy, longer]));
 }
 
@@ -976,7 +928,7 @@ fn a_reason_given_by_an_agent_is_a_copy_like_any_other_text() {
         .unwrap();
     assert!(matches!(archived, ArchiveOutcome::Archived { .. }));
 
-    let plan = plan(&store, &PurgeTarget::Event(event_id("k1")));
+    let plan = plan(&store, &PurgeTarget::Event(event_id(&store, "k1")));
     assert_eq!(deleted_ids(&plan), BTreeSet::from([memory]));
 }
 
@@ -998,9 +950,8 @@ fn a_version_keeps_its_standing_when_only_another_version_loses_its_quote() {
     request.quote = Some(PHRASE.into());
     unwrap_written(store.remember(&request, 2_002).unwrap());
 
-    let outcome = store
-        .purge(&PurgeTarget::Event(event_id("k2")), 2_003)
-        .unwrap();
+    let target = PurgeTarget::Event(event_id(&store, "k2"));
+    let outcome = store.purge(&target, 2_003).unwrap();
     let PurgeOutcome::Purged(report) = outcome else {
         panic!("expected purged");
     };
@@ -1016,4 +967,131 @@ fn a_version_keeps_its_standing_when_only_another_version_loses_its_quote() {
         scalar(&store, "SELECT effective_version_id FROM memories"),
         v1.as_str()
     );
+}
+
+#[test]
+fn issues_recorded_before_a_deleted_event_turned_up_are_deleted_with_it() {
+    let text = "OnlyThisTextWasRemoved";
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TruthStore::open(&dir.path().join("store.db")).unwrap();
+    insert_project(&store, "p1");
+    ingest(&mut store, &batch("/a", "a", "p1", &[("k", text)]), 100);
+    let target = PurgeTarget::Event(event_id(&store, "k"));
+    store.purge(&target, 200).unwrap();
+    store
+        .connection()
+        .execute("DELETE FROM meta WHERE key = 'purge_cleanup_pending'", [])
+        .unwrap();
+
+    // A fork is read in several batches, and from a copy of its file as well.
+    let issue = |session: &str| IngestIssue {
+        native_session_id: session.into(),
+        position: "offset:1".into(),
+        reason: "unknown_line_type".into(),
+        line_type: None,
+        shape: Some(text.into()),
+        byte_len: 22,
+    };
+    let mut first = batch("/b", "b", "p1", &[]);
+    first.issues = vec![issue("b")];
+    let mut copy = batch("/copy-of-b", "b", "p1", &[]);
+    copy.issues = vec![issue("b")];
+    let mut unrelated = batch("/c", "c", "p1", &[]);
+    unrelated.issues = vec![issue("c")];
+    for source in [&first, &copy, &unrelated] {
+        assert!(!ingest(&mut store, source, 300).cleanup_needed);
+    }
+    assert_eq!(store.purge_cleanup_pending().unwrap(), None);
+
+    let mut rest = batch("/b", "b", "p1", &[("k", text)]);
+    rest.expected_cursor = Some(first.next_cursor.clone());
+    rest.next_cursor = make_cursor(20);
+    let report = ingest(&mut store, &rest, 400);
+    assert_eq!(report.skipped_tombstoned_events, 1);
+    assert!(report.cleanup_needed);
+    assert_eq!(store.purge_cleanup_pending().unwrap(), Some(400));
+    let sessions = "SELECT group_concat(native_session_id) FROM ingest_issues";
+    assert_eq!(scalar(&store, sessions), "c");
+    assert_replay_changes_nothing(&mut store, &rest, 500);
+
+    store
+        .connection()
+        .execute("DELETE FROM ingest_issues", [])
+        .unwrap();
+    assert!(store.checkpoint_wal_truncate().unwrap());
+    assert_eq!(
+        scan_dir_for_needle(dir.path(), text.as_bytes()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn new_words_for_a_topic_are_not_mistaken_for_a_deleted_memory() {
+    let mut store = store_with_projects(&["p1"]);
+    let mut old = base_project_req("p1", "Old", PHRASE);
+    old.topic_key = Some("topic".into());
+    let (deleted, _, _) = unwrap_written(store.remember(&old, 100).unwrap());
+    store.purge(&PurgeTarget::Memory(deleted), 200).unwrap();
+
+    let mut new = old.clone();
+    new.body = "Replacement".into();
+    let (kept, version, _) = unwrap_written(store.remember(&new, 300).unwrap());
+    // Without naming the version it changes, the request is for a new memory.
+    old.actor = WriteActor::Human;
+    assert!(matches!(
+        store.remember(&old, 400).unwrap(),
+        RememberOutcome::RejectedPurged
+    ));
+    old.expected_version = Some(version);
+    let (updated, _, _) = unwrap_written(store.remember(&old, 400).unwrap());
+    assert_eq!(updated, kept);
+}
+
+#[test]
+fn a_session_already_cleared_is_not_announced_again() {
+    let mut store = store_with_projects(&["p1"]);
+    ingest(
+        &mut store,
+        &batch("/a", "s1", "p1", &[("k1", "yes"), ("k2", "ok")]),
+        100,
+    );
+    for (key, cleared) in [("k1", 1), ("k2", 0)] {
+        let target = PurgeTarget::Event(event_id(&store, key));
+        let preview = plan(&store, &target);
+        let PurgeOutcome::Purged(report) = store.purge(&target, 200).unwrap() else {
+            panic!("expected a purge");
+        };
+        assert_eq!(preview.sessions_to_scrub_text, cleared, "{key}");
+        assert_eq!(report.sessions_text_purged, cleared, "{key}");
+    }
+}
+
+#[test]
+fn a_sentence_said_everywhere_is_deleted_only_where_it_was_said() {
+    const SESSIONS: usize = 150;
+    let names: Vec<String> = (0..SESSIONS).map(|i| format!("s{i}")).collect();
+    let mut store = store_with_projects(&["p1", "p2"]);
+    let mut expected = BTreeSet::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut source = batch(&format!("/{name}"), name, "p1", &[(name, PHRASE)]);
+        source.sessions[0].project_id = None;
+        ingest(&mut store, &source, 1_900);
+        // Its own text around the same sentence, remembered in that session or in no known one.
+        for (session, is_related) in [(name.clone(), true), (format!("other-{i}"), false)] {
+            let body = format!("Note {i} of {session}: {PHRASE}.");
+            let mut request = base_project_req("p2", &format!("note {i}"), &body);
+            request.native_session_id = Some(session);
+            let (memory, _, _) = unwrap_written(store.remember(&request, 2_000).unwrap());
+            if is_related {
+                expected.insert(memory);
+            }
+        }
+    }
+    store
+        .connection()
+        .execute("UPDATE sessions SET project_id = 'p1'", [])
+        .unwrap();
+    let plan = plan(&store, &PurgeTarget::Project(ProjectId::from_raw("p1")));
+    assert_eq!(plan.events_to_delete, SESSIONS);
+    assert_eq!(deleted_ids(&plan), expected);
 }
