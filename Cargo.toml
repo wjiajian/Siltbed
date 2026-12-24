@@ -15,7 +15,7 @@ version = "0.1.0-alpha.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/your-org/siltbed"
+repository = "https://github.com/wjiajian/Siltbed"
 readme = "README.md"
 keywords = ["ai", "agent", "memory", "mcp", "sqlite"]
 categories = ["command-line-utilities", "database"]
@@ -61,3 +61,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 zstd = { version = "0.13", default-features = false }
+
+# Building the automaton takes most of the time of the tests that plan many purges.
+[profile.dev.package.aho-corasick]
+opt-level = 3
