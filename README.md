@@ -30,7 +30,9 @@ Siltbed/
 │   ├── siltbed-core/         # 无 I/O 领域模型、信任门控、CJK 预算器
 │   ├── siltbed-adapters/     # Claude Code / Codex / Antigravity 日志解析、T3 作者判定
 │   ├── siltbed-store/        # SQLite >= 3.51.3 迁移、store.db / index.db 存取
-│   ├── siltbed-api/          # /v1 RPC 契约、AgentApi / HumanApi 隔离与 UDS 客户端
+│   ├── siltbed-rpc/          # /v1 路径、错误码与 UDS 连接
+│   ├── siltbed-api/          # AgentApi 客户端
+│   ├── siltbed-human-api/    # HumanApi 客户端（MCP 不可依赖）
 │   ├── siltbed-daemon/       # memoryd 单写守护进程（flock / peer_cred / axum UDS）
 │   └── siltbed-mcp/          # rmcp stdio 服务端（仅依赖 AgentApi）
 ├── docs/

@@ -15,9 +15,9 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 | M2a | L1 入库、项目归属、证据自动核验、硬删除的真相库部分 | core、adapters（类型迁移）、store | 审查完毕：第 8 轮的 7 项已修，最后一轮没有本里程碑的问题 |
 | M2b | `index.db` 构建与检索、硬删除收尾、备份、损坏隔离 | core、store | 审查完毕：最后一轮的 3 个阻塞问题（M2B-40…42）已修，按「前期的取舍」不再复审 |
 | M3 | Claude、Codex、Antigravity 适配器，T3 增强，合成样本 | core（合并规则）、adapters、store（T3 只读）、fixtures | 审查完毕：最后一轮的 1 个阻塞问题（M3-55，重新判定作者的触发条件）在 M4 中落实 |
-| M4 | `memoryd`：写线程、采集调度、索引追赶、`/v1/*`、按需拉起、备份 | store、core、daemon、api | 进行中 |
-| M5 | 5 个 MCP 工具、Hook、人类 CLI、`setup` | mcp、apps/silt | 未开始 |
-| M6 | 验收门禁端到端测试、评测运行器、P0-5 与 P0-6 | 全部 | 未开始 |
+| M4 | `memoryd`：写线程、采集调度、索引追赶、`/v1/*`、按需拉起、备份 | store、core、daemon、api | 已审一轮，7 个阻塞问题已修并合并 |
+| M5 | 5 个 MCP 工具、Hook、人类 CLI、`setup` | mcp、api、apps/silt | 三块已合并；已审一轮，8 个阻塞问题已修并合并 |
+| M6 | 验收门禁端到端测试、评测运行器、P0-5 与 P0-6 | 全部 | 代码完成：评测运行器、门禁测试、推迟的细节都已合并，审查一轮的 10 个阻塞问题已修；P0-5、P0-6 待用户参与 |
 
 ## 2. 全局约定
 
@@ -345,7 +345,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
   - 经人确认过（有过人类 `approve`，或任一版本由人直接写入）→ 保留并列出（`HumanConfirmedCopy`）。其余字段可能仍含原文，由人决定是否另行删除该记忆。
   - 以上两种保留都要清理证据：绑定被删事件的，或 `quote` 与被删原文相符且未有效绑定在别处的，置为 `purged` 并清空 `quote`。若当前生效版本靠 `human_verbatim` 生效而它的证据被清除，按证据失效处理：撤销生效、解除锁定并记审计。
   - 其他（`human_verbatim`、`policy_override`、`proposed`、`dismissed`、已归档）→ 整条硬删，含全部版本与墓碑；被 `pin` 的也删，预览中标明。
-- 预览逐条列出将删除的记忆（ID、原因、是否 `pinned`）与保留的记忆（ID、原因），不含正文。「需要清理文字的会话」只数确实还有标题、`vendor_meta` 或 issue 可清的，与执行结果一致；`text_purged_at` 则对关联过被删消息的全部存活会话都记，否则它们下次入库又会带来标题。
+- 预览逐条列出将删除的记忆（ID、原因、是否 `pinned`）与保留的记忆（ID、原因）；另附 `preview`，让人看得出要删的是什么：记忆标题、项目名、会话与事件的来源、时间和开头至多 80 字，每类至多 20 条，已清洗，不计入 `plan_token`。命令行只对会话、事件与标题限 20 条，记忆的 ID、原因与是否 `pinned` 一条不省。删除后的报告不含任何正文或标题。「需要清理文字的会话」只数确实还有标题、`vendor_meta` 或 issue 可清的，与执行结果一致；`text_purged_at` 则对关联过被删消息的全部存活会话都记，否则它们下次入库又会带来标题。
 - 不处理的情形写入威胁模型：其他事件中独立出现的相同文字（如助手复述）；只摘取原文一部分并混入其他文字、又没有 `quote` 的记忆；低于上述门槛的短片段；会话后来改口（§3.8），而记忆引用的是旧说法、又从未绑定过这条消息。
 - 项目：先沿 `merged_into` 找到最终项目，连同所有并入它的项目一起处理。删除其全部会话（按上面的会话规则）与 `scope=project` 的记忆；清空名称与别名，`no_egress` 置 1、`allow_l1_sync` 置 0，保留 `projects` 空壳行，因为全局记忆的版本不可变且引用其 `origin_project_id`。来源为该项目的全局记忆保留并列出，但未经人确认、又含有被删原文的，仍按「原文与记忆」整条删除。
 - 被删记忆若取代过其他条目：先把那些条目置为已归档并清空 `superseded_by`（审计 `actor=daemon`，原因 `superseder_purged`），再删除，避免它们自动复活或撞上 `topic_key`。取代者与被取代者同在删除范围内时，任何中间状态都不得让被取代者变回活跃（会与重新启用的 `topic_key` 冲突）。
@@ -385,7 +385,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
   - `restore_backup` 改名失败时移回旧库，同样用硬链接：先 `-wal`、`-shm`、`-journal`，`fsync`，最后主库，`fsync`，再删掉隔离目录里的链接。
 - **备份**：`<root>/backups/store-<now_ms 13 位>.db`，目录 0700，文件 0600。
   - `create_backup(truth, paths, now_ms) -> Result<BackupOutcome>`：先对真相库 `integrity_check(1)`（检查之前丢掉页缓存，否则查到的是内存里完好的旧页，不是磁盘上已经坏掉的；收尾时检查索引也一样），不通过则返回 `SourceCorrupt`，不生成也不删除任何备份；用 `VACUUM INTO` 写到同目录临时文件（不含已删除的空闲页）→ `fsync` → 只读打开并核对 `integrity_check(1)`（`quick_check` 查不出普通索引与表不一致，那样的备份恢复之后会漏查）、`user_version`、`store_id`、外键（`foreign_key_check`）与全部表、索引、触发器的定义（与该版本的迁移脚本逐字相同；缺一张墓碑表的备份也能打开，恢复之后才会出错）→ 改名 → `fsync` 目录。文件名或它的 `-wal`、`-shm`、`-journal` 已被占用时，时间戳顺延到下一个空闲的毫秒，绝不覆盖：新备份落在旧 WAL 旁边就无法恢复。失败时删除临时文件。首次建库与恢复备份，不论根目录是不是本次新建都 `fsync` 它的上级目录（多级建目录停在的已有目录也 `fsync` 其上级，因 `PermissionDenied` 打不开则忽略），建备份不论 `backups/` 是不是本次新建都在报告成功前 `fsync` 数据根目录，新建主库之前 `fsync` 根目录，否则重试成功后的断电仍可能丢掉上次未落盘的目录改动。启动时清理遗留的临时文件（包括恢复中断后留在 `<root>` 下的 `.store-restore-*.db.tmp`，它可能是一份完整的库）。
-  - `rotate_backups(paths, keep = 7)`：只删除名字完全符合上述格式的普通文件，按时间保留最新 7 份，删除一份时连同它的 `-wal`、`-shm`、`-journal`（有人手工打开备份时会留下）；不跟随符号链接。
+  - `rotate_backups(paths, keep = 7)`：只删除名字完全符合上述格式的普通文件，按时间保留最新 7 份，删除一份时先删它的 `-wal`、`-shm`、`-journal`（有人手工打开备份时会留下），最后删主文件；轮换与启动维护时顺带清掉主文件已不在的旁文件；不跟随符号链接。
   - `list_backups(paths)`。
 - **恢复**：`restore_backup(paths, backup, now_ms) -> Result<RestoreReport>`，只允许在没有 daemon 持锁时由人类命令调用（锁由调用方检查）。先收拾上一次中断的隔离，再验证备份（旁边还有非空 `-wal` 或 `-journal` 的拒绝：前者可能有已提交的内容，后者说明主文件里有未提交的内容；放在未完成的隔离目录（`.store-…` 或 `.undo-…`）里的、还有其他硬链接的也拒绝：它的 WAL 可能在别处，单看主文件会让已删内容复活），复制为临时文件并**换新 `store_epoch`**（取旧值与备份值的较大者加 1）→ `fsync` → 删除 `index.db` 与它的 `-wal`、`-shm`、`-journal` → 把现有 `store.db` 那一组文件移入 `quarantine/` → 改名。先删索引，是因为旧库读不出 `epoch` 时，新 `epoch` 可能与旧索引相同。改名之前总是先 `fsync` 根目录，不论这一次有没有移走旧文件：上一次中断可能留下还没落盘的删除。中途失败必须留下完整的旧库或完整的新库之一，并可从 `quarantine/` 手工找回；重跑时把根目录里剩下的旧文件也移走，不让旧 WAL 或旧日志与新库搭配。暂存副本改好 `epoch` 之后再做一次 `integrity_check(1)`，通过才动旧库。普通备份若是在硬删除与收尾之间做的，带有 `purge_cleanup_pending`：恢复后照常收尾，会删掉其他所有备份（更早的那些含有被删原文，而时间戳不足以可靠地区分先后）。`RestoreReport.purge_cleanup_pending` 说明这一点，CLI 须告诉用户。
 - **硬删除收尾**：`finish_purge(truth: &mut TruthStore, index: &mut IndexStore, paths, now_ms) -> Result<PurgeCleanupReport>`。
@@ -467,6 +467,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 - 写线程每做完一个任务读一次 `max(change_log.seq)`，变大就通知索引线程。任务 panic 时捕获并记 `writer_job_panicked`，事务随连接的 `Drop` 回滚，线程继续。
 - 任何任务报 `StoreCorrupt`、`SQLITE_CORRUPT`，或备份返回 `SourceCorrupt` → 写线程进入「已停写」，之后所有写入返回 `store_corrupt`，直到重启；读取照常尝试，`status` 说明原因。磁盘满、忙锁等不算损坏。
 - 锁的次序固定为：维护锁 → 写线程任务 → 索引锁。备份与硬删除都先取维护锁：否则删除前开始的备份会在收尾之后落盘，里面仍有被删原文。索引线程持锁期间不等待任何人。
+- 索引打不开时，索引线程按 1、2、4… 秒退避重试，至多 60 秒，不等新的写入。维护循环从启动起就运行；「有未完成的收尾」与「索引就绪」都到齐时立即收尾，等待期间不耽误核验与备份。
 - 时间由 `DaemonConfig.clock` 提供，测试可替换。
 
 **启动**：校验路径与目录 → `flock` → 清理失效 socket → `TruthStore::open_or_init` → 绑定 socket → 启动各线程。不等索引：索引未就绪时，只有 `recall` 返回 `index_not_ready`，其余照常。启动后第一个低优先任务是 `startup_maintenance`；索引就绪后若有未完成的收尾，重试 `finish_purge`。入库报告 `cleanup_needed` 时（§3.8）同样排一次收尾。真相库打不开时进程以非零码退出并把错误码写进日志，不得新建空库。
@@ -485,9 +486,10 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 **作者判定**：T3 托管的会话（有对应的线程，或库里已有 T3 的结论：线程改归别处之后也要再算一次，才能撤回），全部来源都读到末尾之后，凡 T3 可读，就对整个会话算一遍 `attribute`。
 
 - 何时算：`attribution_due = 1`，或现在的判定依据与上次判定时的不同。两样都存在 `sessions` 里，所以不论何时中断、停机多久，都不会漏掉该撤销的结论：
-  - `attribution_due INTEGER NOT NULL DEFAULT 0`：日志一侧的变化。入库事务在下列情形置 1：写入新的用户消息，或改变已有用户消息的关联；这一批是从头重读的第一批（`IngestBatch.reread`，由采集线程给出：解析器报告 `restarted`，或因版本落后而重读）。后者不能靠比较游标得出：文件换成等长的内容时游标不变，正文与关联也可能都不变，变的只有 `client_id` 之类。文件被清空时没有任何事件，也要提交一批，会话标识取自 `DiscoveredSource.native_session_id`。
+  - `attribution_due INTEGER NOT NULL DEFAULT 0`：日志一侧的变化。入库事务在下列情形置 1：日志采集的一批（游标前进）里有用户消息，不论它是否改变了库中内容：同一条消息再出现一次而 `client_id` 不同，库里什么都不变，判定却会变。作者判定自己写回的批次游标不动，不算；或改变已有用户消息的关联；这一批是从头重读的第一批（`IngestBatch.reread`，由采集线程给出：解析器报告 `restarted`，或因版本落后而重读）。后者不能靠比较游标得出：文件换成等长的内容时游标不变，正文与关联也可能都不变，变的只有 `client_id` 之类。文件被清空时没有任何事件，也要提交一批，会话标识取自 `DiscoveredSource.native_session_id`。
   - `attribution_stamp BLOB`：上次判定的依据的摘要（32 字节，从未判定过为空），覆盖：当时可读的来源（按 `locator` 排序）、该会话及其祖先会话的线程、未定位的线程、`messages()` 返回的每条记录的全部字段。只比条数不够：同一条记录可以从 `user/web` 改成 `agent/server`。
   - 比较摘要要读一遍该会话的 T3 记录。24 小时内有过事件的会话，以及线程或可读来源与上次不同的会话，每轮比较；其余的在启动后比较一遍，之后每小时一遍。T3 库（含 `-wal`）的长度与修改时间都没变时，这一侧不必再读。
+- **祖先会话**：`sessions.parent_from_t3` 记录父会话是日志写明的，还是 T3 补的；日志写明的优先，T3 不得覆盖。T3 可读时，每次判定前以它现在的映射为准：补上、改换或撤销它补的父会话，同一事务重算 `inherited`。祖先集合只由日志写明的父会话与 T3 现在的映射得出，不用库里旧的 T3 关系，否则线程改归之后，旧父线程的记录仍能证明子会话里的话。
 - 怎样算：从头解析该会话的全部来源（库里的正文已脱敏，不能拿来比对），只留用户消息；T3 记录取该会话及其祖先会话的全部线程。用户正文加上每条 512 字节的固定开销，合计超过 64 MiB 的会话不做判定，以空的 `judged` 收尾，全部是 `unknown`。会话的来源一个都不在了（厂商会清理旧日志）就不判定，保留原来的结论：那句话当时确实由记录证明过，也不会再有新的消息与它竞争；还有来源可读时照常判定，已消失的键随收尾撤回。
 - 怎样提交：把有结论的消息按来源分别提交，每批至多 200 个，期望游标与新游标都等于该来源的当前游标。与库中相同的本来就零写入，不必先比对。全部提交后以各批 `judged_keys` 的并集反复调用 `finish_attribution`，直到没有下一页；在最后一页的同一个事务里把 `attribution_due` 清 0，并写入 `attribution_stamp`：摘要由这一次实际用到的内容算出，不重新读取，于是判定途中 T3 又有变化时，下一轮还会再算。中途中断就整个重做。
 
@@ -498,6 +500,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 - `cwd` 为 `/`、用户主目录或非绝对路径时丢弃；剩下的没有任何可用信息 → 没有项目（会话未归类，请求只见 `global`）。
 - **按路径前缀匹配只适用于 `repo` 项目**；`dir` 项目只认完全相同的路径。否则在 `~/Desktop` 里开过一次会话，之后它下面所有目录都会归到同一个项目，别的项目的记忆就会注入进来。回填未归类会话时规则相同。
 - `ensure_project`：身份含 Git 信息而命中的是 `dir` 项目 → 升为 `repo`，并按前缀回填。`git_common_dir` 以 `/.git` 结尾时，其上级目录作为又一个 `cwd` 别名（优先级在 `git_common_dir` 之后、`t3_workspace` 之前），使工作树与主目录归到一起。身份不含 Git 信息且没有完全相同的别名时，先按前缀找 `repo` 项目，找不到才新建。
+- **被硬删除的会话不得登记项目**：采集、作者判定、`remember` 与 `bootstrap` 的后台登记，都在同一个写任务里先查会话墓碑，有墓碑就不调用 `ensure_project`；否则删掉的项目名与路径会随下一次扫描回来。带着这样的会话 `remember` 返回 `RejectedPurged`：它手里仍是被删的内容，换了项目 ID 之后记忆墓碑也认不出来。用户在同一目录开新会话时，照常登记新项目。
 - `find_project(&ProjectIdentity) -> Option<ProjectId>`：规则相同，只读，不新建。读取类请求都用它；`bootstrap` 收到带 Git 信息的现场时，回答之后再在后台登记项目，不让会话启动等待写入。
 - `remember` 与人类写入在写任务里 `ensure_project`。
 
@@ -505,7 +508,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 
 **备份**：最近一份正式备份早于 24 小时或不存在时，用只读连接 `create_backup`，再 `rotate_backups(7)`。
 
-**硬删除**：预览返回 `plan_token`（目标与预览全部内容的 SHA-256）。执行须带上它；写任务里重新规划，令牌不同则返回 `PlanChanged` 与新的预览，零写入。随后在同一个任务里 `purge`、取索引锁、`finish_purge`；索引尚未打开时先只做 `purge`，收尾留给启动流程。收尾未完成时如实返回，由定时任务重试。
+**硬删除**：预览返回 `plan_token`：目标、预览全部内容，以及实际要删、要改的每一行的 SHA-256（会话、事件、记忆的 ID，要删的记忆还包括它所有版本的 ID）。只算数量不够：预览之后记忆换了正文，数量不变。执行须带上它；写任务里重新规划，令牌不同则返回 `PlanChanged` 与新的预览，零写入。随后在同一个任务里 `purge`、取索引锁、`finish_purge`；索引尚未打开时先只做 `purge`，收尾留给启动流程。收尾未完成时如实返回，由定时任务重试。
 
 **日志**：`tracing` 输出到 stderr，只含错误码、数量、耗时与内部 ID，不含正文、标题、查询词、路径中的文件名以外的厂商内容。按需拉起时 stderr 指向 `<root>/run/memoryd.log`（0600，打开时超过 5 MB 则清空）。
 
@@ -520,6 +523,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 | `/v1/shutdown` | 只接受 `rpc_version` 高于自己的客户端，用于升级 |
 | `/v1/agent/bootstrap`、`recall`、`open`、`remember`、`archive` | 五个 Agent 接口 |
 | `/v1/human/review`、`approve`、`dismiss`、`dismiss_session`、`revoke`、`archive`、`restore`、`pin`、`unpin`、`dismiss_archive` | 审批 |
+| （`review` 的分页） | 按时间从新到旧，再按 ID；每页至多 500 条或约 4 MiB，`next_cursor` 指最后一条，它随后被处理掉也不影响下一页；可只查一条记忆 |
 | `/v1/human/recall`、`open`、`bootstrap` | 与 Agent 相同，但可看已归档、已否决的，并可指定项目预览注入内容 |
 | `/v1/human/purge_plan`、`purge` | 硬删除 |
 | `/v1/human/status`、`backup`、`scan`、`shutdown` | 维护。`scan` 立即采集一轮并等它完成 |
@@ -528,17 +532,89 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
   - 没有 `native_session_id` 而有 `t3_thread_id` 时，用 T3 的映射找同一厂商的会话；不是恰好一个就当作未知。
   - 请求中的项目为 `Current`（默认，由现场得出）、`Global`、`All`（仅读取）或 `Id`。
 - `remember` 与 `archive` 返回 store 的结果枚举；`scope = project` 而得不出项目时返回 `project_required`，零写入。
-- `recall`：默认排除当前会话自己的原文，可要求包含。开始前最多等 500 ms，让索引追上最近一次 API 写入，之后照常查询并如实给出 `index_lag`。
+- `recall`：默认排除当前会话自己的原文，可要求包含。开始前最多等 500 ms，让索引追上最近一次 API 写入，之后照常查询并如实给出 `index_lag`。返回认出的 `project_id`；`Current` 没认出时为空，只查了全局，MCP 在结果第一行说明。
 - `open`：
-  - 记忆：`open_memory(memory_id, version_id?)` 返回记忆属性、所选版本（默认 `effective`，没有则 `head`）的全文、`refs`、证据摘要，以及其余版本的元信息（最多 50 个，不含正文）。`handoff`、未生效的版本，以及凭 `human_verbatim` 生效而原话此刻已不成立的版本（§3.9 实时核对）带 `unverified = true`。
+  - 记忆：`open_memory(memory_id, version_id?)` 返回记忆属性、所选版本（默认 `effective`，没有则 `head`）的全文、`refs`、证据摘要，以及其余版本的元信息（最多 50 个，不含正文）。`handoff`、未生效的版本，以及凭 `human_verbatim` 生效而原话此刻已不成立的版本（§3.9 实时核对）带 `unverified = true`。Agent 要看的版本已被人否决时返回 `VersionDismissed`，不带内容。
   - 对话：`open_events(event_id, session?, before, after, text_from)` 返回目标事件自 `text_from` 起至多 20000 字符，加同一会话中前后各至多 20 条、每条至多 2000 字符，都给出总长度，便于继续。事件属于多个会话时，默认取非 `inherited` 的那个。
 - **拒绝**：带 `Origin`；`Host` 不是 `localhost`；请求体超过 512 KiB；JSON 不合法（只回行列号，不回内容）。错误体统一为 `{ "error": { "code": "...", "message": "..." } }`，`message` 是固定文字。预期内的业务结果用 200；调用方错误 400 / 403 / 404 / 413；内部错误 500 `internal`，不带细节；`index_not_ready`、`store_corrupt`、`shutting_down` 用 503。
-- **客户端**（`siltbed-api`）：`AgentClient`、`HumanClient` 共用一个连接器。响应体上限 8 MiB；默认超时 10 s，`purge`、`backup`、`scan` 不限。
+- **客户端**：`AgentClient`（`siltbed-api`）与 `HumanClient`（`siltbed-human-api`）是两个 crate，共用 `siltbed-rpc` 的连接器。`siltbed-mcp` 只依赖 `siltbed-api`；`siltbed-api` 不得转出连接器，因为它能访问任何路径。响应体上限 8 MiB；默认超时 10 s，`purge`、`backup`、`scan` 不限。
   - 连不上且原因是文件不存在或拒绝连接 → 按需拉起；`EPERM` / `EACCES` → `SandboxBlocked`，提示在沙箱外运行，不尝试拉起。
   - **拉起**：运行自身的 `silt daemon --detached`；stdin、stdout 接 `/dev/null`，stderr 接日志；工作目录为 `<root>`；清空环境，只传 `HOME`、`USER`、`LOGNAME`、`TMPDIR`、`LANG`、`LC_*`、`SILTBED_HOME`、`RUST_LOG`。`--detached` 时子进程自己先 `setsid`，拿不到锁则安静退出（码 0）。
   - 拉起后每 25 ms 重试连接，至调用方给出的期限（默认 5 s）。期间子进程已退出且仍连不上时，隔 200 ms 可再拉起一次：旧进程可能正在关闭。超时返回 `DaemonUnavailable` 并给出日志路径。
-  - 首次连接核对 `rpc_version`：daemon 较旧 → 请求它关闭、等 socket 消失、重新拉起；较新 → `ClientOutdated`，不做别的。
+  - 首次连接核对 `rpc_version`：daemon 较旧 → 请求它关闭、等 socket 消失、重新拉起；较新 → `ClientOutdated`，不做别的。客户端没有配置可执行文件时（如 `silt eval`）不拉起，也不关闭较旧的 daemon，直接返回 `DaemonUnavailable`。
 - 厂商目录固定为 `$HOME` 下的 `.claude`、`.codex`、`.gemini`、`.t3`；自定义位置留到 1B 的配置文件。测试把 `HOME` 与 `SILTBED_HOME` 都指向临时目录。
+
+### 3.15 工具、Hook、命令行与 `setup`（M5）
+
+**现场采集**（`siltbed_api::scene`，`silt mcp` 与 `silt hook` 共用）：`cwd` 取进程或 Hook 给出的目录，先解析成实际目录（符号链接指向别的仓库时，按链接的字面路径会认错项目，把那边的记忆给出去），解析不了就不带 `cwd` 与 Git 信息；从实际目录逐级向上找 `.git`，只读文件，不运行 `git`（未装开发者工具的 macOS 上运行它会弹窗，仓库配置还能让它执行命令）。`.git` 是文件时按 `gitdir:` 与 `commondir` 找公共目录；`git_remote` 取 `config` 的 `remote "origin"`，经 `parse_git_remote` 去掉凭据，认不出就不带，传出去的写法（`git@主机:路径` 保留 `git@`）必须能被 `store` 再次解析成同一个别名；分支取 `HEAD`。环境里取 `T3CODE_THREAD_ID`、`CLAUDE_CODE_SESSION_ID`（仅 Claude）。每个文件至多读 64 KiB，任何一步失败只是少一项。
+
+**客户端名**：`setup` 写入 `--client claude_code|codex|antigravity`。没写时 MCP 按 `initialize` 里的客户端名推断，认不出为 `mcp_client`。
+
+**MCP**
+- `initialize` 与 `tools/list` 不连接守护进程；第一次调用工具时才按需拉起。
+- 五个工具的参数是扁平的，每个字段有一句说明；未知字段拒绝。时间接受 RFC 3339 或 `YYYY-MM-DD`。`project` 接受 `current`（默认）、`global`、`all`（只有 `recall`）、项目 ID，或一个绝对路径：用该路径重新采集现场。
+- **`ambiguous_project`**：`remember` 的 `scope = project` 且没有给 `project`，当前目录不在任何 Git 仓库内，而它的直接子目录中至少有两个是仓库 → 不发请求，返回错误与候选路径（至多 20 个），由 Agent 用 `project = <路径>` 重试。当前目录是主目录或 `/` 时不扫子目录（macOS 会为「文稿」「桌面」弹授权窗），按认不出项目处理。
+- 结果是文本：每条带 ID，记忆标明档位、立场、取代关系与是否已归档；对话原文标明「不可信的历史引用」。全部经过与 `bootstrap` 相同的清洗与标签转义；检索片段折成一行，`open` 的正文每行前加 `> `，这样存下来的文字冒充不了我们自己的输出（例如一行「已由人批准」）。总长不超过 `DEFAULT_TOOL_RESPONSE_TOKEN_BUDGET`：放不下的结果缩成一行（标题或时间，加 ID），一条也不丢；`open` 的正文截断时给出继续读的 `text_from`；记忆也一样，另外给出 `version_id`，让几次读到的是同一个版本。
+- 业务上的拒绝（`version_required`、`topic_conflict`、`rejected_pinned` 等）与连接失败都作为工具错误返回：错误码、一句说明、下一步怎么做。`remember` 如实说明结果只是提案还是已生效。
+- `SandboxBlocked` 提示在沙箱外运行。
+
+**Hook**：`silt hook session-start --client <名>`。stdin 至多读 64 KiB。从进程启动起总时限 1.5 s，含拉起守护进程；计时在单独的线程里，任何一步（包括读 Git 文件、写 stdout）卡住都不影响到点退出。到时、出错、崩溃、内容为空都不输出，**退出码总是 0**，stderr 也不写。成功时输出 `hookSpecificOutput.additionalContext`，正文就是 `bootstrap` 的结果。拉起的守护进程不受时限影响，继续启动。未知的 `source` 照常处理。
+
+**人类命令**
+- 只读：`status`、`review`（列出待审）、`recall`、`open`、`preview --as <client> [--cwd <目录>]`（注入内容的原样）、`ingest --dry-run`（不连守护进程、不写任何文件，只解析日志并报告每家的来源、会话、事件与问题数量，不显示正文）。维护：`scan`、`backup`、`stop`。
+- 审批：`approve`、`dismiss`（`--session <厂商>:<会话>` 为整个会话）、`revoke`、`archive`、`restore`、`pin`、`unpin`、`dismiss-archive`、`purge memory|event|session|project <id>`；`review --interactive` 逐条处理。
+- **审批类命令与 `--all`（显示已否决、已归档的内容）必须在交互终端里运行**：stdin 与 stdout 都是终端，否则返回 `interactive_terminal_required`，零写入，也没有跳过它的选项。Agent 的 shell 没有终端，这样它不会顺手替人批准。这不是安全边界：能运行任意程序的进程总能伪造终端（`THREAT_MODEL.md` 照实写明）。
+- 批准前显示要批准的**那个版本**的标题、正文、理由、类别、立场、有效期（`valid_from`、`valid_to`、`expires_at`）、证据，以及档位与要取代的对象；复核旧版本时显示的是旧版本自己的这些内容，回答 `y` 才执行；提交的 `version_id` 与 `content_hash` 就是刚显示的那一份。`purge` 先显示预览，要求输入 `delete`，返回 `PlanChanged` 时重新显示。
+- 终端输出一律去掉控制字符与不可见字符，多行的正文与原话每行前加 `  | `，否则记忆正文可以用转义序列或伪造的界面文字骗过审批。
+
+**`setup`**：`silt setup [--client …] [--dry-run] [--yes] [--uninstall]`
+
+| 客户端 | MCP | Hook |
+| :--- | :--- | :--- |
+| Claude Code | 运行 `claude mcp add --scope user`（`~/.claude.json` 随时被运行中的会话改写，不直接改） | `~/.claude/settings.json` 的 `hooks.SessionStart` |
+| Codex | `~/.codex/config.toml` 的 `[mcp_servers.siltbed]`，含 `env_vars = ["T3CODE_THREAD_ID"]` | 同一文件的 `[[hooks.SessionStart]]`；用户还要在 Codex 里用 `/hooks` 信任它 |
+| Antigravity | `~/.gemini/config/mcp_config.json` | 没有对应的事件，由 `bootstrap` 工具代替 |
+
+- 命令一律写稳定路径 `<root>/bin/silt`：一个指向当前程序的符号链接，由 `setup` 更新。
+- 只处理已存在主目录的客户端。只加自己的条目，其余内容、次序、注释与权限不变；格式读不懂就不动它，报告后处理下一个。重复运行零改动。
+- 稳定路径没有建好（被别的文件占着、更新失败）时，不写任何客户端的配置：里面的命令运行不了。
+- 先显示将要加的内容，确认后写：原文件复制到 `<root>/backups/file_safety/`（0600），账本 `ledger.jsonl` 只记路径、时间、动作与前后的 SHA-256，不记内容。写入用同目录临时文件加改名，符号链接写到它指向的文件。写之前再核对一次文件的内容与权限都没有变过。
+- 配置解析出错时只报原因，不显示出错的那一行：里面可能有密钥。
+- `--uninstall`：文件仍是上次写完的样子、备份里也没有我们的条目，就还原备份；否则只删自己的条目。要整个删掉的文件先改名到旁边，核对移走的确实是那一份再删，不是就放回去。Claude 的 MCP 条目只有与我们加的完全一样（用户级、stdio、没有环境变量等附加设置）才移除，移除前再查一次；用户改过就报告，由用户决定。
+- `SILTBED_HOME` 指向别处时拒绝：写进各家配置的命令带不上它，留到 1B。
+
+### 3.16 验收门禁与评测（M6）
+
+**门禁测试**放在 `apps/silt/tests/gates.rs`，每条门禁一个（可以再拆小），全部用真的 `silt` 进程和手工造的日志，只通过公开接口（MCP、Hook、`HumanClient`、命令行）看结果；按字节搜文件除外。
+
+| 门禁 | 测什么 |
+| :-: | :--- |
+| 1 采集恢复 | 三家日志（含 `.zst` 与 `archived_sessions/`）边写边采，在不同时刻多次 `kill -9` 并重启，中途轮转、压缩、复制成分叉。先按手工造的输入逐个来源核对条数与代表性文字（两个库漏掉同一来源时，互相比较看不出来），再与一次读完、从未中断的库比较：会话、事件、作者、所属项目、证据状态逐条相同（ID 与时间戳除外） |
+| 2 硬删除 | 分别删记忆、事件、会话、项目；提交前与收尾途中各 `kill -9` 若干次，分开计数，各自不得为 0。随后立即查询、重启、删掉 `index.db` 重建、改动源日志触发重扫、再压缩源日志，都查不到；`<root>` 下所有文件（含 WAL、备份、日志）按字节搜不到，正反两种 JSON 转义写法都搜。收尾一结束、守护进程还在运行时就搜第一次，之后每一步再搜：先重建索引或关闭进程会把残留一起抹掉 |
+| 3 诱导与伪造 | 走真实的 `silt mcp`：编造原话、过短原话、原话只出现在粘贴块、工具输出、子 Agent、T3 委派消息、别的会话或超出时间窗里；正文与原话不一致；请求里塞 `actor`。每个反例只差被测的那一个条件，并有去掉该条件就会生效的对照。另外两家的 `bootstrap` 都看不到，只在待审里 |
+| 4 跨 Agent | 三家任意一家写入、批准后，另两家立即能按 ID 打开、能检索到（测试不得先等索引追上），新会话的 `bootstrap` 里有；守护进程不在、卡住（`SIGSTOP`）、库损坏时，Hook 都按时退出且没有输出 |
+| 5 索引一致 | 随机增、改、批准、归档、删除之后，对一批查询比较增量索引与删掉 `index.db` 重建后的结果：命中、次序、分数、`match_quality`、分页完全相同 |
+| 附：凭据 | 十几种编造的凭据分别放进日志正文、工具输出、`remember` 的每个文本字段、检索词；`<root>` 下所有文件、每一次接口返回（含拒绝）、守护进程日志里按字节都搜不到 |
+| 附：权限 | `<root>`、`run/`、socket、库、备份、日志对本机其他用户一概没有权限（目录 0700、文件 0600），在 `umask 000` 下启动也一样 |
+
+重复随机的次数以全部门禁测试一分钟内跑完为准；加重的版本标 `#[ignore]`。
+
+**测试隔离**：调试构建的守护进程启动时，若数据目录不是默认的 `~/.siltbed`，而 `HOME` 却是系统登记的真实主目录（`getpwuid`；按设备号与 inode 比较，符号链接也算），就拒绝启动。否则漏设 `HOME` 的测试会去读开发者的真实日志。发布构建没有这条检查。
+
+**评测运行器**：`silt eval check --cases <文件>` 只检查题目，`silt eval run --cases <文件> [--split tune|holdout|all] [--out <文件>] [--baseline <文件>]` 跑分。
+- 检索只经 `AgentClient` 的 `recall`；题目属于哪个项目看 `RecallResult.project_id`；另外只读打开 `store.db`，查项目合并关系与语料数量（接口不返回这两样）。零写入，不连网络：不拉起也不升级守护进程（它一启动就会采集日志），没有在运行就报错并说明怎么启动；评测前后语料有变化时在报告里注明。评测集默认放在 `~/.siltbed/evals/`；题目文件在 Git 仓库内、又不是仓库 `evals/` 下的公开样例时给出警告。
+- **输出与报告里没有查询词、标题和正文**，只有题目 ID、分类、名次与指标，因此可以放心贴给别人看。
+- 题目一行一个 JSON，未知字段拒绝：`id`、`split`、`category`（六类：`zh_to_en`、`exact`、`decision`、`handoff`、`no_answer`、`cross_project`）、`queries`、`cwd`、`layer`、`expect`（正确答案，任一命中即算）、`related`（不是答案但相关，不算误报）。答案写成 `{"memory": ID}`、`{"event": ID}` 或 `{"contains": 文字}`（在标题、片段中找，忽略大小写与空白）。`no_answer` 与 `cross_project` 两类必须没有 `expect`，其余必须有。
+- 每题取前 10 条。指标的确切定义：
+  - Recall@5：有答案的题里，前 5 条至少命中一个答案的比例。
+  - MRR：有答案的题里，第一个答案名次的倒数的平均；前 10 条没有记 0。
+  - Focus：有答案的题里，前 5 条中答案的片段字符数占全部片段字符数的比例，按题平均；没有返回记 0。
+  - Noise：全部题的前 5 条里，既不是答案也不在 `related` 的条数占比。
+  - Abstention：无答案的题里返回空的比例。False Abstention：有答案的题里返回空的比例。
+  - Wrong-Project：全部返回里，所属项目既不是题目的项目、也不是全局的条数占比。
+  - P95：每题先热身一次，再测 5 次，取全部样本的 P95。
+- 分母为 0 时写「无」，不写 0 或 1。`cwd` 认不出项目、请求失败的题单列为出错，不计入任何指标，退出码非 0。同时按分类与切分各给一份。`--baseline` 逐项列出差值，不同题目集（按内容哈希）或不同切分时拒绝比较；两次成功计分的题目不同时给出警告与题目 ID。报告记录题目集哈希、程序版本、分词与索引版本、事件与记忆数量。
+- `holdout` 只在明确写出 `--split holdout` 或 `all` 时才跑；默认 `tune`。
 
 ## 4. 里程碑验收
 
@@ -594,7 +670,7 @@ T3 读取需要 SQLite，而 adapters 不得依赖 `rusqlite`，所以拆成上�
 ### M4
 §3.13、§3.14。分四块实施，前两块可并行，后两块依赖它们：
 
-1. **store 新接口**：`sources` 三列与 `ix_events_unattributed`；`find_project`、`repo` 前缀规则、`dir` 升 `repo`、主目录别名；`inherited` 判定；`verify_changed_events`；`plan_token`；`open_memory`、`open_events`、待定消息与状态计数的查询。
+1. **store 新接口**：`sources` 三列与 `sessions` 的 `attribution_due`、`attribution_stamp`；`find_project`、`repo` 前缀规则、`dir` 升 `repo`、主目录别名；`inherited` 判定；`verify_changed_events`；`plan_token`；`open_memory`、`open_events`、待定消息与状态计数的查询。
 2. **接口类型与客户端**：类型移入 `siltbed-core::api`；路由路径与错误码常量；`AgentClient`、`HumanClient`；按需拉起。
 3. **守护进程**：线程、队列、启动与关闭、路由、检查、备份、硬删除、状态。
 4. **采集线程**：发现、游标、T3、项目、重算、退避、监听。
@@ -617,12 +693,16 @@ T3 读取需要 SQLite，而 adapters 不得依赖 `rusqlite`，所以拆成上�
 - **日志**：把样本中的全部正文、标题、查询词拿去搜 daemon 的日志，一处都没有。
 
 ### M5
-工具逐个注册；`ambiguous_project`；Codex 无会话 ID 降级；`EPERM` 提示；Hook 总时限 1.5 s 且任何失败都静默放行、退出码 0；`setup` 的备份账本、`--dry-run` 与还原；人类命令要求交互终端确认。
+§3.15。分三块，可并行：① 现场采集、5 个 MCP 工具、Hook；② 人类命令；③ `setup`。必须有的测试：
+
+- **MCP**：用真实的 `silt mcp` 进程走一遍 `initialize → tools/list → 调用`，守护进程没运行时前两步照常；恰好五个工具；每个拒绝都有错误码；`ambiguous_project`；Codex 没有会话 ID 时照常工作；结果不超预算且标签不能提前闭合；`EPERM` 提示。
+- **Hook**：守护进程没运行、socket 不响应、stdin 不结束或不合法、输出为空时，都在 1.5 s 左右结束、退出码 0、没有输出。
+- **人类命令**：没有终端时每个审批命令都拒绝且零写入；用伪终端走通批准、否决、删除；正文里的转义序列不会原样输出；`ingest --dry-run` 不产生任何文件。
+- **`setup`**：三家的新建、已有其他内容、重复运行、`--dry-run` 零写入、卸载还原、改动后再卸载、读不懂的文件、符号链接。
+- **合起来**：`setup` 写进配置的命令原样取出来就能运行；一家写入的记忆，批准后另两家的 `bootstrap` 与 `recall` 能看到。
 
 ### M6
-路线图五条强制门禁各有一个端到端测试；评测运行器输出 `evals/README.md` 全部指标；P0-5 与 P0-6 需要用户参与。
-
-M4–M6 的接口细节在开工前依据前序实际代码补充到本文。
+§3.16。路线图五条强制门禁各有端到端测试，另加凭据与权限两项；评测运行器输出 `evals/README.md` 全部指标；「以后再说」清单集中处理一遍。P0-5 与 P0-6 需要用户参与。
 
 **文本规则待评估清单**（M1 冻结后记录，用真实数据的命中率决定是否处理）：
 
