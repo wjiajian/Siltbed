@@ -3,12 +3,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
 use crate::hash::CanonicalHasher;
 use crate::ids::ProjectId;
-use crate::lexical::{FtsColumn, QueryTerm, TokenizedText, build_fts_query, is_cjk};
+use crate::lexical::{FtsColumn, QueryTerm, Token};
 use crate::model::{AuthorKind, EffectiveBasis, HeadState, MatchQuality};
 
 /// Maximum number of queries accepted in one `recall` request (§3.6).
@@ -203,34 +204,23 @@ pub fn common_term_df_threshold(total_docs: u64) -> u64 {
 
 /// Pre-indexed token sets for fast multi-query coverage calculation over one document.
 #[derive(Debug)]
-pub struct DocTokenSets<'a> {
-    bi: HashSet<&'a str>,
-    uni: HashSet<&'a str>,
-    ident: HashSet<&'a str>,
-}
+pub struct DocTokenSet<'t>(HashSet<(FtsColumn, &'t str)>);
 
-impl<'a> DocTokenSets<'a> {
-    pub fn from_tokenized(tok: &'a TokenizedText) -> Self {
-        Self {
-            bi: tok.bi.iter().map(String::as_str).collect(),
-            uni: tok.uni.iter().map(String::as_str).collect(),
-            ident: tok.ident.iter().map(String::as_str).collect(),
-        }
+impl<'t> DocTokenSet<'t> {
+    pub fn new(tokens: &'t [Token]) -> Self {
+        let terms = tokens.iter().map(|t| (t.column, t.term.as_str()));
+        Self(terms.collect())
     }
 
     pub fn contains(&self, term: &QueryTerm) -> bool {
-        match term.column {
-            FtsColumn::Bi => self.bi.contains(term.term.as_str()),
-            FtsColumn::Uni => self.uni.contains(term.term.as_str()),
-            FtsColumn::Ident => self.ident.contains(term.term.as_str()),
-        }
+        self.0.contains(&(term.column, term.term.as_str()))
     }
 }
 
 /// Compute IDF-weighted coverage of `query_terms` in `doc_tokens` in `[0.0, 1.0]` (§3.6).
 pub fn compute_coverage(
     query_terms: &[QueryTerm],
-    doc_tokens: &DocTokenSets<'_>,
+    doc_tokens: &DocTokenSet<'_>,
     idf_lookup: &impl Fn(&QueryTerm) -> f64,
 ) -> f64 {
     if query_terms.is_empty() {
@@ -447,140 +437,46 @@ pub fn decode_recall_cursor(
     Ok(payload.pos)
 }
 
-/// Extract a deterministic truth-store snippet of at most `max_chars` Unicode scalar values
-/// centered around the best-matching query term inside `[focus_char_start, focus_char_end)` (§3.6).
+/// Extract a deterministic snippet of at most `max_chars` Unicode scalar values from `text`, around
+/// the bytes `shown` of it, or from its beginning (§3.6).
 ///
-/// Returned `char_start..char_end` are exact Unicode scalar offsets into `full_text` such that
-/// slicing `full_text` by those char offsets equals `snippet.text`.
-pub fn extract_snippet(
-    full_text: &str,
-    focus_char_start: usize,
-    focus_char_end: usize,
-    prioritized_terms: &[QueryTerm],
-    max_chars: usize,
-) -> Snippet {
-    let mut byte_offsets: Vec<usize> = Vec::new();
-    let mut all_chars: Vec<char> = Vec::new();
-    for (byte_idx, ch) in full_text.char_indices() {
-        byte_offsets.push(byte_idx);
-        all_chars.push(ch);
-    }
-    byte_offsets.push(full_text.len());
-
-    let total = all_chars.len();
-    let f_start = focus_char_start.min(total);
-    let f_end = focus_char_end.clamp(f_start, total);
-    let f_len = f_end - f_start;
+/// Returned `char_start..char_end` are exact Unicode scalar offsets into `text` such that slicing
+/// `text` by those char offsets equals `snippet.text`.
+pub fn extract_snippet(text: &str, shown: Option<Range<usize>>, max_chars: usize) -> Snippet {
+    let (mut offsets, chars): (Vec<usize>, Vec<char>) = text.char_indices().unzip();
+    offsets.push(text.len());
     let limit = max_chars.max(1);
 
-    let (win_start_rel, win_end_rel) = if f_len <= limit {
-        (0, f_len)
+    let (char_start, char_end) = if chars.len() <= limit {
+        (0, chars.len())
+    } else if let Some(shown) = shown {
+        let char_at = |byte| offsets.partition_point(|offset| *offset < byte);
+        compute_snippet_window(&chars, &(char_at(shown.start)..char_at(shown.end)), limit)
     } else {
-        let focus_chars = all_chars.get(f_start..f_end).unwrap_or(&[]);
-        match find_first_prioritized_hit(focus_chars, prioritized_terms) {
-            Some((hit_start, hit_end)) => {
-                compute_snippet_window(focus_chars, hit_start, hit_end, limit)
-            }
-            None => (0, trim_end_to_boundary(focus_chars, 0, limit, 0)),
-        }
+        (0, trim_end_to_boundary(&chars, 0, limit, 0))
     };
 
-    let abs_start = f_start + win_start_rel;
-    let abs_end = f_start + win_end_rel;
-    let byte_start = byte_offsets
-        .get(abs_start)
-        .copied()
-        .unwrap_or(full_text.len());
-    let byte_end = byte_offsets
-        .get(abs_end)
-        .copied()
-        .unwrap_or(full_text.len());
-    let text = full_text
-        .get(byte_start..byte_end)
-        .unwrap_or("")
-        .to_string();
-
+    let offset_of = |at: usize| offsets.get(at).copied().unwrap_or(text.len());
+    let bytes = offset_of(char_start)..offset_of(char_end);
     Snippet {
-        text,
-        char_start: abs_start,
-        char_end: abs_end,
+        text: text.get(bytes).unwrap_or("").to_string(),
+        char_start,
+        char_end,
     }
 }
 
-fn find_first_prioritized_hit(
-    focus_chars: &[char],
-    prioritized_terms: &[QueryTerm],
-) -> Option<(usize, usize)> {
-    if prioritized_terms.is_empty() || focus_chars.is_empty() {
-        return None;
-    }
-
-    // Build lowercase char stream preserving each entry's original index in `focus_chars`.
-    let mut lower_chars: Vec<char> = Vec::with_capacity(focus_chars.len());
-    let mut orig_idx: Vec<usize> = Vec::with_capacity(focus_chars.len());
-    for (idx, &ch) in focus_chars.iter().enumerate() {
-        for lc in ch.to_lowercase() {
-            lower_chars.push(lc);
-            orig_idx.push(idx);
-        }
-    }
-
-    for qt in prioritized_terms {
-        let needle: Vec<char> = qt.term.chars().flat_map(char::to_lowercase).collect();
-        if needle.is_empty() || needle.len() > lower_chars.len() {
-            continue;
-        }
-        if let Some(pos) = find_char_subslice(&lower_chars, &needle) {
-            let start = orig_idx.get(pos).copied().unwrap_or(0);
-            let end_pos = pos + needle.len() - 1;
-            let end = orig_idx
-                .get(end_pos)
-                .copied()
-                .map_or(focus_chars.len(), |i| (i + 1).min(focus_chars.len()));
-            return Some((start, end));
-        }
-    }
-
-    None
-}
-
-fn find_char_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
-    let n = needle.len();
-    if n == 0 || n > haystack.len() {
-        return None;
-    }
-    let first = *needle.first()?;
-    let limit = haystack.len() - n;
-    for i in 0..=limit {
-        if haystack.get(i) == Some(&first) && haystack.get(i..i + n) == Some(needle) {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn compute_snippet_window(
-    focus_chars: &[char],
-    hit_start: usize,
-    hit_end: usize,
-    limit: usize,
-) -> (usize, usize) {
-    let f_len = focus_chars.len();
-    let lead = limit / 3;
-    let mut win_start = hit_start.saturating_sub(lead);
-    let mut win_end = win_start.saturating_add(limit).min(f_len);
-    if win_end == f_len {
-        win_start = win_end.saturating_sub(limit);
-    }
-    if hit_start < win_start {
-        win_start = hit_start;
-        win_end = win_start.saturating_add(limit).min(f_len);
-    }
-
-    let required_end = hit_end.min(win_start.saturating_add(limit)).min(f_len);
-    win_start = trim_start_to_boundary(focus_chars, win_start, hit_start);
-    win_end = trim_end_to_boundary(focus_chars, win_start, win_end, required_end);
-    (win_start, win_end)
+/// Up to a third of the window goes to what is in front of `shown`, unless `shown` needs the room.
+fn compute_snippet_window(chars: &[char], shown: &Range<usize>, limit: usize) -> (usize, usize) {
+    let lead = (limit / 3).min(limit.saturating_sub(shown.len()));
+    let start = shown.start.saturating_sub(lead);
+    let end = start.saturating_add(limit).min(chars.len());
+    let start = if end == chars.len() {
+        end.saturating_sub(limit)
+    } else {
+        start
+    };
+    let start = trim_start_to_boundary(chars, start, shown.start);
+    (start, trim_end_to_boundary(chars, start, end, shown.end))
 }
 
 fn trim_start_to_boundary(chars: &[char], start: usize, hit_start: usize) -> usize {
@@ -650,60 +546,6 @@ pub fn event_shares_deleted_text(deleted_norm: &str, other_norm: &str) -> bool {
     }
     sharing_text_weight(deleted_norm) >= MIN_SHARING_PARTIAL_WEIGHT
         && other_norm.contains(deleted_norm)
-}
-
-/// Extract FTS terms that MUST appear in any event whose normalized text contains `deleted_norm`.
-///
-/// Includes:
-/// - every CJK bigram in `deleted_norm` (adjacent CJK chars stay adjacent regardless of prefix/suffix),
-/// - every term produced by whitespace-bounded interior tokens (not the first or last word).
-pub fn extract_required_sharing_terms(deleted_norm: &str) -> Vec<QueryTerm> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    // 1. All CJK bigrams are invariant under arbitrary prefix/suffix attachment.
-    let mut cjk_run: Vec<char> = Vec::new();
-    for ch in deleted_norm.chars() {
-        if is_cjk(ch) {
-            cjk_run.push(ch);
-        } else {
-            push_cjk_bigrams(&cjk_run, &mut seen, &mut out);
-            cjk_run.clear();
-        }
-    }
-    push_cjk_bigrams(&cjk_run, &mut seen, &mut out);
-
-    // 2. Interior whitespace-delimited words are flanked by whitespace in any containing text.
-    let words: Vec<&str> = deleted_norm.split_whitespace().collect();
-    if words.len() >= 3
-        && let Some(interior) = words.get(1..words.len() - 1)
-    {
-        for word in interior {
-            if let Some(fts) = build_fts_query(word) {
-                for qt in fts.terms {
-                    if seen.insert(qt.clone()) {
-                        out.push(qt);
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
-fn push_cjk_bigrams(run: &[char], seen: &mut HashSet<QueryTerm>, out: &mut Vec<QueryTerm>) {
-    for pair in run.windows(2) {
-        if let [a, b] = pair {
-            let qt = QueryTerm {
-                column: FtsColumn::Bi,
-                term: format!("{a}{b}"),
-            };
-            if seen.insert(qt.clone()) {
-                out.push(qt);
-            }
-        }
-    }
 }
 
 const B64URL_ALPHABET: &[u8; 64] =
@@ -791,7 +633,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lexical::tokenize;
+    use crate::lexical::{build_fts_query, tokenize};
     use crate::model::QuotedSpan;
     use crate::quote::slice_by_char_span;
 
@@ -814,16 +656,8 @@ mod tests {
             }
         };
 
-        let cov_rare = compute_coverage(
-            &q.terms,
-            &DocTokenSets::from_tokenized(&tok_rare_only),
-            &lookup,
-        );
-        let cov_common = compute_coverage(
-            &q.terms,
-            &DocTokenSets::from_tokenized(&tok_common_only),
-            &lookup,
-        );
+        let cov_rare = compute_coverage(&q.terms, &DocTokenSet::new(&tok_rare_only), &lookup);
+        let cov_common = compute_coverage(&q.terms, &DocTokenSet::new(&tok_common_only), &lookup);
         assert!(cov_rare > cov_common);
         assert!(cov_rare > 0.6);
         assert!(cov_common < 0.4);
@@ -913,13 +747,12 @@ mod tests {
         let mut full = "前缀说明文字 ".repeat(80); // ~560 chars
         full.push_str("这里讨论了 SQLite 3.51.3 死锁检测方案");
         full.push_str(&" 后缀说明文字".repeat(80));
-        let total = full.chars().count();
 
-        let q = build_fts_query("3.51.3 死锁检测").unwrap();
-        let snip = extract_snippet(&full, 0, total, &q.terms, MAX_SNIPPET_CHARS);
+        let version = full.find("3.51.3").unwrap();
+        let snip = extract_snippet(&full, Some(version..version + 6), MAX_SNIPPET_CHARS);
 
         assert!(snip.text.chars().count() <= MAX_SNIPPET_CHARS);
-        assert!(snip.text.contains("3.51.3") || snip.text.contains("死锁"));
+        assert!(snip.text.contains("SQLite 3.51.3 死锁检测"));
         assert_eq!(
             slice_by_char_span(&full, QuotedSpan::new(snip.char_start, snip.char_end)),
             Some(snip.text.as_str())
@@ -928,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn sharing_thresholds_and_required_terms_respect_spec() {
+    fn sharing_thresholds_respect_spec() {
         // Exact match requires >= 8 chars.
         assert!(!event_shares_deleted_text("1234567", "1234567"));
         assert!(event_shares_deleted_text("12345678", "12345678"));
@@ -949,20 +782,6 @@ mod tests {
             "七个中文字啊吧",
             "前面七个中文字啊吧后面"
         ));
-
-        let req_terms = extract_required_sharing_terms("prefix middle_tok 死锁检测 suffix");
-        assert!(
-            req_terms
-                .iter()
-                .any(|t| t.column == FtsColumn::Ident && t.term == "middle_tok")
-        );
-        assert!(
-            req_terms
-                .iter()
-                .any(|t| t.column == FtsColumn::Bi && t.term == "死锁")
-        );
-        assert!(!req_terms.iter().any(|t| t.term == "prefix"));
-        assert!(!req_terms.iter().any(|t| t.term == "suffix"));
     }
 
     #[test]
@@ -972,5 +791,29 @@ mod tests {
         assert_eq!(common_term_df_threshold(10_000), 2_000);
         assert_eq!(common_term_df_threshold(10_001), 2_001);
         assert_eq!(common_term_df_threshold(100_000), 20_000);
+    }
+
+    #[test]
+    fn a_snippet_has_the_whole_word_if_that_fits() {
+        for (before, word) in [(0, 390), (50, 390), (1_000, 400), (133, 267), (134, 268)] {
+            for after in [0, 7, 1_000] {
+                let text = format!(
+                    "{}{} {}",
+                    "ab ".repeat(before / 3 + 1),
+                    "w".repeat(word),
+                    "cd ".repeat(after)
+                );
+                let start = text.find('w').unwrap();
+                let shown = extract_snippet(&text, Some(start..start + word), MAX_SNIPPET_CHARS);
+                assert!(shown.text.contains(&"w".repeat(word)), "{shown:?}");
+                assert!(shown.text.len() <= MAX_SNIPPET_CHARS);
+                assert_eq!(text[shown.char_start..shown.char_end], shown.text);
+            }
+        }
+        // Of a longer one, the beginning is shown.
+        let text = format!("some words {}", "w".repeat(500));
+        let shown = extract_snippet(&text, Some(11..511), MAX_SNIPPET_CHARS);
+        assert_eq!(shown.text, "w".repeat(MAX_SNIPPET_CHARS));
+        assert_eq!(shown.char_start, 11);
     }
 }

@@ -16,6 +16,7 @@ const DOMAIN_DEDUPE_HASH: &str = "siltbed:dedupe_hash:v1";
 const DOMAIN_IDEMPOTENCY_KEY: &str = "siltbed:idempotency_key:v1";
 const DOMAIN_IDEMPOTENCY_REQ: &str = "siltbed:idempotency_req:v1";
 const DOMAIN_EVIDENCE_STAMP: &str = "siltbed:evidence_stamp:v1";
+const DOMAIN_EVIDENCE_STAMP_SET: &str = "siltbed:evidence_stamp_set:v1";
 const DOMAIN_TOMBSTONE_SESSION: &str = "siltbed:tombstone:session:v1";
 const DOMAIN_TOMBSTONE_EVENT: &str = "siltbed:tombstone:event:v1";
 const DOMAIN_TOMBSTONE_MEMORY_ID: &str = "siltbed:tombstone:memory_id:v1";
@@ -267,15 +268,54 @@ pub fn evidence_stamp(
     h.finalize()
 }
 
-/// Lowercase hex SHA-256 of arbitrary bytes, e.g. for `sources.fingerprint`.
-pub fn sha256_hex(input: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let digest: [u8; 32] = Sha256::digest(input).into();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(&mut out, "{b:02x}");
+/// Combine the stamps of all readings of a message that evidence depends on. A single stamp stands
+/// for itself.
+pub fn evidence_stamp_of_all(stamps: &BTreeSet<[u8; 32]>) -> [u8; 32] {
+    if let (1, Some(only)) = (stamps.len(), stamps.first()) {
+        return *only;
     }
-    out
+    let mut h = CanonicalHasher::new(DOMAIN_EVIDENCE_STAMP_SET);
+    h.update_list_len(stamps.len());
+    for stamp in stamps {
+        h.update_bytes(stamp);
+    }
+    h.finalize()
+}
+
+/// SHA-256 of arbitrary bytes.
+pub fn sha256(input: &[u8]) -> [u8; 32] {
+    Sha256::digest(input).into()
+}
+
+/// Lowercase hex SHA-256 of arbitrary bytes.
+pub fn sha256_hex(input: &[u8]) -> String {
+    let mut stream = Sha256Stream::default();
+    stream.update(input);
+    stream.finish_hex()
+}
+
+/// SHA-256 of bytes that arrive in parts, e.g. for `sources.fingerprint`.
+#[derive(Debug, Clone, Default)]
+pub struct Sha256Stream(Sha256);
+
+impl Sha256Stream {
+    pub fn update(&mut self, part: &[u8]) {
+        self.0.update(part);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+
+    /// The hash as lowercase hex.
+    pub fn finish_hex(self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(64);
+        for b in self.finish() {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
 }
 
 /// Return `sha256:<64 lowercase hex>` for hashing sensitive source locators (§3.8, M2A-06).

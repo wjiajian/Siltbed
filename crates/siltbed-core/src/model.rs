@@ -152,6 +152,11 @@ pub fn merge_quoted_spans(spans: &[QuotedSpan]) -> Vec<QuotedSpan> {
     merged
 }
 
+/// Whether every character covered by `inner` is covered by `outer` too.
+pub fn quoted_spans_cover(outer: &[QuotedSpan], inner: &[QuotedSpan]) -> bool {
+    merge_quoted_spans(&[outer, inner].concat()) == merge_quoted_spans(outer)
+}
+
 /// Coarse role recorded in a vendor transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

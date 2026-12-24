@@ -1,8 +1,10 @@
 //! Deterministic text chunking and entity text rendering for `index.db` and `recall` (§3.6).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::ingest::ToolAction;
+use crate::lexical::start_of_split_token;
 use crate::quote::is_sentence_boundary_at;
 
 /// Target chunk size in Unicode scalar values (chars) for L1 event texts (§3.6).
@@ -12,88 +14,53 @@ pub const DEFAULT_CHUNK_CHARS: usize = 1200;
 pub const DEFAULT_CHUNK_OVERLAP: usize = 120;
 
 /// One deterministic slice of a source text with half-open Unicode scalar offsets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextChunk<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChunk {
     pub chunk_no: usize,
     pub char_start: usize,
     pub char_end: usize,
-    pub text: &'a str,
+    pub bytes: Range<usize>,
 }
 
-/// Split `text` into overlapping chunks using the default §3.6 parameters (~1200 chars, 120 overlap).
-pub fn chunk_text(text: &str) -> Vec<TextChunk<'_>> {
-    chunk_text_with(text, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP)
-}
-
-/// Split `text` into overlapping chunks of at most `target_chars` Unicode scalar values with
-/// `overlap_chars` overlap, preferring newline or sentence-boundary breaks.
-pub fn chunk_text_with(
-    text: &str,
-    target_chars: usize,
-    overlap_chars: usize,
-) -> Vec<TextChunk<'_>> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let target = target_chars.max(1);
-    let overlap = overlap_chars.min(target.saturating_sub(1));
-
-    let mut chars: Vec<char> = Vec::new();
-    let mut byte_offsets: Vec<usize> = Vec::new();
-    for (byte_idx, ch) in text.char_indices() {
-        chars.push(ch);
-        byte_offsets.push(byte_idx);
-    }
-    byte_offsets.push(text.len());
+/// Split `text` into overlapping chunks of at most [`DEFAULT_CHUNK_CHARS`], preferring newline or
+/// sentence-boundary breaks. Every token of `text` is within one of them: if a break splits some,
+/// the next chunk starts early enough to have them whole.
+pub fn chunk_text(text: &str) -> Vec<TextChunk> {
+    let (mut offsets, chars): (Vec<usize>, Vec<char>) = text.char_indices().unzip();
+    offsets.push(text.len());
+    let offset_of = |at: usize| offsets.get(at).copied().unwrap_or(text.len());
 
     let total = chars.len();
-    if total <= target {
-        return vec![TextChunk {
-            chunk_no: 0,
-            char_start: 0,
-            char_end: total,
-            text,
-        }];
-    }
-
     let mut chunks = Vec::new();
     let mut start: usize = 0;
-
     while start < total {
-        let ideal_end = start.saturating_add(target).min(total);
+        let ideal_end = start.saturating_add(DEFAULT_CHUNK_CHARS).min(total);
         let end = if ideal_end == total {
             total
         } else {
-            choose_break_point(&chars, start, ideal_end, target, overlap)
+            choose_break_point(&chars, start, ideal_end)
         };
-
-        let byte_start = byte_offsets.get(start).copied().unwrap_or(text.len());
-        let byte_end = byte_offsets.get(end).copied().unwrap_or(text.len());
-        let slice = text.get(byte_start..byte_end).unwrap_or("");
         chunks.push(TextChunk {
             chunk_no: chunks.len(),
             char_start: start,
             char_end: end,
-            text: slice,
+            bytes: offset_of(start)..offset_of(end),
         });
-
         if end >= total {
             break;
         }
-        let next_start = end.saturating_sub(overlap).max(start.saturating_add(1));
-        start = next_start;
+        let split_token = start_of_split_token(text, offset_of(end));
+        let split_token = offsets.partition_point(|offset| *offset < split_token);
+        start = end
+            .saturating_sub(DEFAULT_CHUNK_OVERLAP)
+            .min(split_token)
+            .max(start.saturating_add(1));
     }
-
     chunks
 }
 
-fn choose_break_point(
-    chars: &[char],
-    start: usize,
-    ideal_end: usize,
-    target: usize,
-    overlap: usize,
-) -> usize {
+fn choose_break_point(chars: &[char], start: usize, ideal_end: usize) -> usize {
+    let (target, overlap) = (DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP);
     // Keep enough forward progress past the overlap window while searching the final quarter
     // of the chunk for a clean newline, sentence boundary, or whitespace break.
     let min_progress = start.saturating_add(overlap.saturating_add(1));
@@ -190,7 +157,7 @@ mod tests {
         assert_eq!(chunks[0].chunk_no, 0);
         assert_eq!(chunks[0].char_start, 0);
         assert_eq!(chunks[0].char_end, short.chars().count());
-        assert_eq!(chunks[0].text, short);
+        assert_eq!(chunks[0].bytes, 0..short.len());
     }
 
     #[test]
@@ -204,7 +171,6 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].char_start, 0);
         assert_eq!(chunks[0].char_end, 1050);
-        assert!(chunks[0].text.ends_with('\n'));
         assert_eq!(chunks[1].char_start, 1050 - DEFAULT_CHUNK_OVERLAP);
         assert_eq!(chunks[1].char_end, 1550);
 
@@ -215,7 +181,6 @@ mod tests {
         let zh_chunks = chunk_text(&zh);
         assert_eq!(zh_chunks.len(), 2);
         assert_eq!(zh_chunks[0].char_end, 1021);
-        assert!(zh_chunks[0].text.ends_with('。'));
         assert_eq!(zh_chunks[1].char_start, 1021 - DEFAULT_CHUNK_OVERLAP);
         assert_eq!(zh_chunks[1].char_end, zh.chars().count());
     }
@@ -233,7 +198,7 @@ mod tests {
         }
         for (i, c) in chunks.iter().enumerate() {
             assert_eq!(c.chunk_no, i);
-            assert_eq!(c.text.chars().count(), c.char_end - c.char_start);
+            assert_eq!(c.bytes, c.char_start * 3..c.char_end * 3);
         }
     }
 

@@ -211,12 +211,48 @@ pub fn derive_session_id(provider: &str, native_session_id: &str) -> SessionId {
     SessionId::from_raw(digest_to_uuid_v8(&h.finalize()).to_string())
 }
 
-/// Deterministically derive a stable RFC 9562 `UUIDv8` `EventId` from `(provider, dedupe_key)` (§3.8).
-pub fn derive_event_id(provider: &str, dedupe_key: &str) -> EventId {
+/// Everything a transcript says about one message, as stored: texts are redacted, and lists are
+/// JSON.
+#[derive(Debug, Clone, Copy)]
+pub struct EventReading<'a> {
+    pub provider: &'a str,
+    pub dedupe_key: &'a str,
+    pub native_event_id: Option<&'a str>,
+    /// See [`event_content_hash`].
+    pub content_hash: &'a [u8; 32],
+    pub author_kind: AuthorKind,
+    pub origin_kind: OriginKind,
+    pub author_basis: &'a str,
+    pub quoted_spans: &'a str,
+    pub vendor_meta: &'a str,
+    pub occurred_at: Option<i64>,
+}
+
+/// Derive the ID of an event from all it says, so that transcripts share an event exactly if they
+/// say the same, and an event never changes (§3.8).
+pub fn derive_event_id(reading: &EventReading<'_>) -> EventId {
     let mut h = CanonicalHasher::new(DOMAIN_EVENT_ID);
-    h.update_str(provider);
-    h.update_str(dedupe_key);
+    h.update_str(reading.provider);
+    h.update_str(reading.dedupe_key);
+    h.update_opt_str(reading.native_event_id);
+    h.update_bytes(reading.content_hash);
+    h.update_str(reading.author_kind.as_str());
+    h.update_str(reading.origin_kind.as_str());
+    h.update_str(reading.author_basis);
+    h.update_str(reading.quoted_spans);
+    h.update_str(reading.vendor_meta);
+    h.update_opt_i64(reading.occurred_at);
     EventId::from_raw(digest_to_uuid_v8(&h.finalize()).to_string())
+}
+
+/// Whether T3 Code may still tell who wrote a message, because its transcript does not (§3.12).
+pub fn is_author_pending(author_basis: &str) -> bool {
+    matches!(author_basis, "sdk_unattributed" | "t3_unattributed")
+}
+
+/// Whether the author of a message is known, or known to be in doubt, from T3 Code.
+pub fn is_t3_verdict(author_basis: &str) -> bool {
+    author_basis.starts_with("t3_") && !is_author_pending(author_basis)
 }
 
 fn digest_to_uuid_v8(digest: &[u8; 32]) -> Uuid {
@@ -292,6 +328,12 @@ pub fn event_content_hash(
 /// - Strips `file://` authority userinfo (`file://alice@localhost/Repo.git` -> `file:///Repo`)
 /// - Lowercases the hostname (retains non-default port)
 /// - Strips trailing `/` and `.git`
+/// - Rejects `?` and `#`: Git takes them for a part of the path, so without them two repositories
+///   could look like one
+/// - Tells apart what only a hosting service makes the same. For the user `git`, the path is the one
+///   that the service shows on the web. For any other user, SSH means a path on the server: an
+///   absolute one keeps its leading `/`, and one relative to the home directory is rejected, since
+///   whose home it is depends on the user.
 ///
 /// Returns both the userinfo-stripped pre-normalization string and the canonical alias so callers
 /// can check secret redaction on both forms (§3.8, M2A-07).
@@ -299,30 +341,39 @@ pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_ALIAS_PATH_BYTES
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#'))
     {
         return None;
     }
 
     if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
         let scheme = scheme_raw.to_ascii_lowercase();
-        let without_qf = strip_query_and_fragment(rest);
-        if without_qf.contains("://") {
+        if rest.contains("://") {
             return None;
         }
         if scheme == "file" {
-            return parse_file_git_remote(without_qf);
+            return parse_file_git_remote(rest);
         }
         if !is_supported_network_scheme(&scheme) {
             return None;
         }
-        let (authority, path_part) = without_qf.split_once('/')?;
+        let (authority, path_part) = rest.split_once('/')?;
         if path_part.contains('@') || path_part.contains("://") {
             return None;
         }
         let (raw_host_port, canonical_host_port) =
             parse_and_normalize_authority(authority, default_port_for_scheme(&scheme))?;
-        let norm_path = normalize_remote_repo_path(path_part)?;
+        let is_ssh = matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git");
+        let norm_path = if is_ssh && !is_hosting_service_user(authority) {
+            if path_part.starts_with('~') {
+                return None;
+            }
+            format!("/{}", normalize_remote_repo_path(path_part)?)
+        } else {
+            normalize_remote_repo_path(path_part)?
+        };
         return Some(ParsedGitRemote {
             without_userinfo: format!("{scheme}://{raw_host_port}/{path_part}"),
             normalized: format!("{canonical_host_port}/{norm_path}"),
@@ -330,18 +381,23 @@ pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
     }
 
     // SCP-like syntax: `[user@]host:path` (only when `:` precedes any `/`).
-    if let Some((left, path_part)) = trimmed.split_once(':')
+    if let Some((left, path_part)) = split_scp_locator(trimmed)
         && !left.contains('/')
         && !is_windows_drive_prefix(left)
     {
-        let clean_path = strip_query_and_fragment(path_part);
-        if clean_path.contains('@') || clean_path.contains("://") {
+        if path_part.contains('@') || path_part.contains("://") {
             return None;
         }
         let (raw_host, host_lower) = parse_scp_host(left)?;
-        let norm_path = normalize_remote_repo_path(clean_path)?;
+        let norm_path = if path_part.starts_with('/') {
+            format!("/{}", normalize_remote_repo_path(path_part)?)
+        } else if is_hosting_service_user(left) {
+            normalize_remote_repo_path(path_part)?
+        } else {
+            return None;
+        };
         return Some(ParsedGitRemote {
-            without_userinfo: format!("{raw_host}:{clean_path}"),
+            without_userinfo: format!("{raw_host}:{path_part}"),
             normalized: format!("{host_lower}/{norm_path}"),
         });
     }
@@ -375,21 +431,18 @@ fn parse_file_git_remote(rest: &str) -> Option<ParsedGitRemote> {
         Some((_, after)) => after,
         None => authority,
     };
-    if !is_valid_remote_hostname(host) {
-        return None;
-    }
+    let canonical_host = normalize_remote_host(host)?;
     let abs_raw = format!("/{path_after_slash}");
     let norm = normalize_file_remote_path(&abs_raw)?;
-    if host.eq_ignore_ascii_case("localhost") {
+    if canonical_host == "localhost" {
         Some(ParsedGitRemote {
             without_userinfo: format!("file://{abs_raw}"),
             normalized: format!("file://{norm}"),
         })
     } else {
-        let host_lower = host.to_ascii_lowercase();
         Some(ParsedGitRemote {
             without_userinfo: format!("file://{host}{abs_raw}"),
-            normalized: format!("file://{host_lower}{norm}"),
+            normalized: format!("file://{canonical_host}{norm}"),
         })
     }
 }
@@ -406,9 +459,10 @@ fn is_windows_drive_prefix(left: &str) -> bool {
     bytes.len() == 1 && bytes.first().is_some_and(u8::is_ascii_alphabetic)
 }
 
-fn strip_query_and_fragment(s: &str) -> &str {
-    let end = s.find(['?', '#']).unwrap_or(s.len());
-    s.get(..end).unwrap_or(s)
+/// Whether `[user[:password]@]host` logs in as `git`, like at every service that hosts repositories.
+fn is_hosting_service_user(authority: &str) -> bool {
+    let user = authority.rsplit_once('@').map(|(user, _)| user);
+    user.is_some_and(|user| user == "git" || user.starts_with("git:"))
 }
 
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {
@@ -478,18 +532,29 @@ fn format_host_port(host: &str, port: &str, default_port: Option<u16>) -> Option
     }
 }
 
+/// Split `[user@]host:path`. The colons of an IPv6 address are inside its brackets.
+fn split_scp_locator(locator: &str) -> Option<(&str, &str)> {
+    let (left, path) = locator.split_once(':')?;
+    if !left.contains('[') {
+        return Some((left, path));
+    }
+    let (host, path) = locator.split_once("]:")?;
+    Some((locator.get(..=host.len())?, path))
+}
+
 fn parse_scp_host(left: &str) -> Option<(&str, String)> {
     let host = match left.rsplit_once('@') {
         Some((_, after)) => after,
         None => left,
     };
+    Some((host, normalize_remote_host(host)?))
+}
+
+fn normalize_remote_host(host: &str) -> Option<String> {
     if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return Some((host, normalize_ipv6_host(inner)?));
+        return normalize_ipv6_host(inner);
     }
-    if !is_valid_remote_hostname(host) {
-        return None;
-    }
-    Some((host, host.to_ascii_lowercase()))
+    is_valid_remote_hostname(host).then(|| host.to_ascii_lowercase())
 }
 
 fn is_valid_remote_hostname(host: &str) -> bool {
@@ -524,19 +589,12 @@ fn normalize_ipv6_host(inner: &str) -> Option<String> {
 
 fn normalize_remote_repo_path(path: &str) -> Option<String> {
     let mut segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    if let Some(last) = segments.last_mut() {
-        if last.eq_ignore_ascii_case(".git") {
+    if let Some(last) = segments.last_mut()
+        && let Some(stem) = last.strip_suffix(".git")
+    {
+        *last = stem;
+        if stem.is_empty() {
             segments.pop();
-        } else if last.len() > 4 {
-            let split_at = last.len() - 4;
-            if last.is_char_boundary(split_at)
-                && last
-                    .get(split_at..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".git"))
-                && let Some(stem) = last.get(..split_at)
-            {
-                *last = stem;
-            }
         }
     }
     if segments.is_empty() {
@@ -547,18 +605,10 @@ fn normalize_remote_repo_path(path: &str) -> Option<String> {
 
 fn normalize_file_remote_path(path: &str) -> Option<String> {
     let norm = normalize_alias_path(path)?;
-    if norm.len() > 4 {
-        let split_at = norm.len() - 4;
-        if norm.is_char_boundary(split_at)
-            && norm
-                .get(split_at..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".git"))
-            && let Some(stem) = norm.get(..split_at)
-        {
-            return normalize_alias_path(stem);
-        }
+    match norm.strip_suffix(".git") {
+        Some(stem) => normalize_alias_path(stem),
+        None => Some(norm),
     }
-    Some(norm)
 }
 
 /// Normalize an absolute filesystem path alias (`git_common_dir`, `t3_workspace`, `cwd`) per §3.8:
@@ -704,7 +754,21 @@ mod tests {
     fn deterministic_ids_are_valid_uuid_v8_and_domain_separated() {
         let s1 = derive_session_id("claude_code", "sess-1");
         let s2 = derive_session_id("claude_code", "sess-1");
-        let e1 = derive_event_id("claude_code", "sess-1");
+        let content_hash = [7; 32];
+        let reading = EventReading {
+            provider: "ab",
+            dedupe_key: "c",
+            native_event_id: None,
+            content_hash: &content_hash,
+            author_kind: AuthorKind::Human,
+            origin_kind: OriginKind::Direct,
+            author_basis: "typed",
+            quoted_spans: "[]",
+            vendor_meta: "{}",
+            occurred_at: None,
+        };
+        let e1 = derive_event_id(&reading);
+        assert_eq!(e1, derive_event_id(&reading));
         assert_eq!(s1, s2);
         assert_ne!(s1.as_str(), e1.as_str());
 
@@ -715,11 +779,26 @@ mod tests {
         assert_eq!(parsed_s.get_variant(), uuid::Variant::RFC4122);
         assert_eq!(parsed_e.get_variant(), uuid::Variant::RFC4122);
 
-        // Field split resistance.
-        assert_ne!(
-            derive_event_id("ab", "c").as_str(),
-            derive_event_id("a", "bc").as_str()
-        );
+        // Whatever differs makes another event, and no text can move from one field to the next.
+        let changes: [fn(&mut EventReading<'_>); 11] = [
+            |r| r.provider = "x",
+            |r| (r.provider, r.dedupe_key) = ("a", "bc"),
+            |r| r.native_event_id = Some(""),
+            |r| r.content_hash = &[8; 32],
+            |r| r.author_kind = AuthorKind::Unknown,
+            |r| r.origin_kind = OriginKind::Unknown,
+            |r| r.author_basis = "typed_twice",
+            |r| r.quoted_spans = "[1]",
+            |r| r.vendor_meta = "[]",
+            |r| r.occurred_at = Some(0),
+            |r| r.dedupe_key = "d",
+        ];
+        let mut ids = std::collections::HashSet::from([e1]);
+        for change in changes {
+            let mut other = reading;
+            change(&mut other);
+            assert!(ids.insert(derive_event_id(&other)), "{other:?}");
+        }
     }
 
     #[test]
@@ -771,7 +850,7 @@ mod tests {
             "ssh://git@github.com:22/Acme/Siltbed/",
             "git://github.com/Acme/Siltbed.git",
             "git+ssh://git@github.com:22/Acme/Siltbed.git",
-            "http://github.com:80/Acme/Siltbed.git?foo=1#bar",
+            "http://github.com:80/Acme/Siltbed.git",
         ] {
             assert_eq!(
                 normalize_git_remote(raw),
@@ -805,8 +884,22 @@ mod tests {
         for raw in [
             "https://[2001:DB8::1]/r",
             "ssh://git@[2001:db8:0:0::1]:22/r",
+            "git@[2001:db8::1]:r.git",
+            "git@[2001:db8::1]:r",
         ] {
             assert_eq!(normalize_git_remote(raw), Some("[2001:db8::1]/r".into()));
+        }
+        let file = parse_git_remote("file://me@[2001:DB8::1]/srv/r.git").unwrap();
+        assert_eq!(file.without_userinfo, "file://[2001:DB8::1]/srv/r.git");
+        assert_eq!(file.normalized, "file://[2001:db8::1]/srv/r");
+        for raw in [
+            "git@[2001:db8::1]r",
+            "git@[2001:db8::1:r",
+            "git@x[2001:db8::1]:r",
+            "file://[2001:db8::1/r",
+            "file://[nothing]/r",
+        ] {
+            assert_eq!(normalize_git_remote(raw), None, "{raw}");
         }
         assert_eq!(normalize_git_remote("https://[:::]/r"), None);
         assert_eq!(normalize_git_remote("https://[1:2]/r"), None);
@@ -828,6 +921,41 @@ mod tests {
             normalize_git_remote("file:///tmp/https://alice:RawSecret1234@localhost/repo.git"),
             None
         );
+    }
+
+    #[test]
+    fn different_repositories_never_get_the_same_alias() {
+        // An SSH path that is not the one of a hosting service is one on the server.
+        for (raw, normalized) in [
+            ("git@host:/team/app.git", "host//team/app"),
+            ("alice@host:/team/app", "host//team/app"),
+            ("host:/team/app/.git", "host//team/app"),
+            ("ssh://alice@host/team/app.git/", "host//team/app"),
+            ("ssh://host:2222//team/app", "host:2222//team/app"),
+            ("git+ssh://alice@host:22/team/app", "host//team/app"),
+            ("git@host:~alice/app", "host/~alice/app"),
+            ("https://host/~alice/app", "host/~alice/app"),
+            ("https://alice@host/team/app", "host/team/app"),
+            ("https://host/team/App.GIT", "host/team/App.GIT"),
+            ("file:///team/app.GIT", "file:///team/app.GIT"),
+        ] {
+            assert_eq!(normalize_git_remote(raw), Some(normalized.into()), "{raw}");
+        }
+        // Whose home, or which repository, is not known.
+        for raw in [
+            "alice@host:team/app",
+            "host:team/app.git",
+            "alice@host:~/app",
+            "ssh://alice@host/~/app",
+            "ssh://host/~bob/app",
+            "git@host:team/app#east.git",
+            "git@host:team/app?two.git",
+            "https://host/team/app?two",
+            "ssh://git@host/team/app#east.git",
+            "file:///team/app#east.git",
+        ] {
+            assert_eq!(normalize_git_remote(raw), None, "{raw}");
+        }
     }
 
     #[test]

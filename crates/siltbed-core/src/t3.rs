@@ -9,6 +9,9 @@ pub struct T3Session {
     pub native_session_id: String,
     /// Every T3 thread that ran in this session, sorted.
     pub thread_ids: Vec<String>,
+    /// The threads that may have run in this session as well, because T3 Code's note of the session
+    /// they ran in cannot be read, sorted.
+    pub unplaced_thread_ids: Vec<String>,
     pub title: Option<String>,
     pub workspace_root: Option<String>,
     /// Set if the session's thread is a subagent of a thread with the same provider.
@@ -16,6 +19,9 @@ pub struct T3Session {
 }
 
 /// A prompt recorded by T3 Code.
+///
+/// What cannot be read is `None`: any prompt near a record without a text may belong to it, and any
+/// prompt at all to one without a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct T3Message {
     pub message_id: String,
@@ -23,6 +29,20 @@ pub struct T3Message {
     pub creation_source: String,
     /// The message reports a finished task or another notification.
     pub is_notification: bool,
-    pub text: String,
-    pub created_at: i64,
+    pub text: Option<String>,
+    pub created_at: Option<i64>,
+}
+
+impl T3Message {
+    /// Construct a placeholder for a T3 row whose payload cannot be parsed.
+    pub fn unreadable(message_id: String, created_at: Option<i64>) -> Self {
+        Self {
+            message_id,
+            created_by: String::new(),
+            creation_source: String::new(),
+            is_notification: false,
+            text: None,
+            created_at,
+        }
+    }
 }
