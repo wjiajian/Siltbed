@@ -19,6 +19,7 @@ mod tests;
 mod truth;
 mod types;
 mod verify;
+mod wal_check;
 
 pub use backup::{
     BackupInfo, BackupOutcome, DEFAULT_BACKUP_KEEP, MAX_BACKUP_TIMESTAMP_MS, RestoreReport,

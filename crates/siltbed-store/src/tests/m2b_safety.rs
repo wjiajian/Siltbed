@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::recall::RecallProjectFilter;
 
 use super::m2a_ingest::{ingest_by_session, make_cursor, make_event, make_session};
+use super::m2b_index::normalized_index_rows;
 use super::m2b_search_followup::{create_proj, ingest_one, unwrap_ok};
 use super::{base_project_req, unwrap_written};
 use crate::backup::{
@@ -673,12 +674,14 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
         })
         .expect("expected temporary quarantine directory creation");
 
+    let root_parent = root.parent().unwrap().to_path_buf();
     assert_eq!(
         ops,
         vec![
             FsOp::FsyncFile(root.join("store.db")),
             FsOp::FsyncFile(root.join("store.db-wal")),
             FsOp::FsyncFile(root.join("store.db-shm")),
+            FsOp::FsyncDir(root_parent),
             FsOp::CreateDir(qroot.clone()),
             FsOp::FsyncDir(root.clone()),
             FsOp::CreateDir(temp_dir.clone()),
@@ -783,12 +786,23 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
     start_fs_recording();
     restore_backup(&fx_restore.paths, &fx_restore.backup, 4_100).unwrap();
     let restore_ops = take_fs_recording();
-    let tmp_path = match &restore_ops[0] {
-        FsOp::FsyncFile(p) if p.parent() == Some(r_root.as_path()) => p.clone(),
-        other => panic!("expected FsyncFile(restore temp) first, got {other:?}"),
+    let r_parent = r_root.parent().unwrap().to_path_buf();
+    assert_eq!(
+        restore_ops[0],
+        FsOp::FsyncDir(r_parent),
+        "restore must sync parent of root before staging"
+    );
+    let tmp_path = match &restore_ops[1] {
+        FsOp::CreateFile(p) if p.parent() == Some(r_root.as_path()) => p.clone(),
+        other => panic!("expected CreateFile(restore temp) after parent sync, got {other:?}"),
     };
     assert_eq!(
-        &restore_ops[1..3],
+        restore_ops[2],
+        FsOp::FsyncFile(tmp_path.clone()),
+        "restore must fsync staged temp file after creation"
+    );
+    assert_eq!(
+        &restore_ops[3..5],
         &[
             FsOp::RemoveFile(fx_restore.paths.index_db()),
             FsOp::FsyncDir(r_root.clone()),
@@ -878,17 +892,29 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
         take_fs_recording(),
         vec![
             FsOp::FsyncDir(root_parent.clone()),
-            FsOp::FsyncDir(root.clone())
+            FsOp::FsyncDir(root.clone()),
+            FsOp::CreateFile(fx_new.paths.store_db()),
+            FsOp::FsyncDir(root.clone()),
         ]
     );
     fs::remove_dir_all(fx_new.paths.backups_dir()).unwrap();
     start_fs_recording();
     create_backup(&fresh, &fx_new.paths, 6_000).unwrap();
+    let backup_ops = take_fs_recording();
+    let bak_tmp = match &backup_ops[4] {
+        FsOp::CreateFile(p) if p.parent() == Some(fx_new.paths.backups_dir().as_path()) => {
+            p.clone()
+        }
+        other => panic!("expected CreateFile(backup temp), got {other:?}"),
+    };
     assert_eq!(
-        take_fs_recording(),
+        backup_ops,
         vec![
+            FsOp::FsyncDir(root_parent.clone()),
             FsOp::FsyncDir(root_parent),
+            FsOp::CreateDir(fx_new.paths.backups_dir()),
             FsOp::FsyncDir(root),
+            FsOp::CreateFile(bak_tmp),
             FsOp::FsyncDir(fx_new.paths.backups_dir()),
         ]
     );
@@ -2099,7 +2125,7 @@ fn m2b_search_looks_at_exactly_a_thousand_documents_of_a_layer() {
 }
 
 #[test]
-fn fts5vocab_matches_rust_tokenize_across_all_unicode() {
+fn fts5vocab_matches_rust_tokenize_random_combinations() {
     use siltbed_core::lexical::{FtsColumn, tokenize};
     use std::collections::BTreeSet;
 
@@ -2208,6 +2234,133 @@ fn fts5vocab_matches_rust_tokenize_across_all_unicode() {
     assert_eq!(actual, expected);
 }
 
+fn seed_all_unicode_scalar_events(home: &mut Home, scalars: &[char], scalars_per_event: usize) {
+    let tx = home.truth.write_tx().unwrap();
+    tx.execute(
+        "INSERT INTO sessions(id, provider, native_session_id, project_id, started_at, last_event_at)
+         VALUES ('s-unicode', 'claude_code', 'ns-unicode', ?1, 1000, 1000)",
+        [home.project.as_str()],
+    )
+    .unwrap();
+    let mut ins_ev = tx
+        .prepare(
+            "INSERT INTO events(
+                id, provider, dedupe_key, role, author_kind, author_basis,
+                origin_kind, text, quoted_spans, actions, vendor_meta,
+                content_hash, occurred_at, recorded_at
+             ) VALUES (
+                ?1, 'claude_code', ?2, 'user', 'human', 'direct',
+                'direct', ?3, '[]', '[]', '{}',
+                X'01', 2000, 2000
+             )",
+        )
+        .unwrap();
+    let mut ins_se = tx
+        .prepare(
+            "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES ('s-unicode', ?1, ?2, 1, 1, 2)",
+        )
+        .unwrap();
+
+    let mut text = String::with_capacity(scalars_per_event * 16 + 1);
+    for (batch_idx, chunk) in scalars.chunks(scalars_per_event).enumerate() {
+        text.clear();
+        let base = batch_idx * scalars_per_event;
+        for (offset, &ch) in chunk.iter().enumerate() {
+            let next = scalars[(base + offset + 1) % scalars.len()];
+            // Every scalar appears isolated between spaces, adjacent to `甲` (for CJK bigrams),
+            // and adjacent to the next Unicode scalar value.
+            text.push(' ');
+            text.push(ch);
+            text.push(' ');
+            text.push('甲');
+            text.push(ch);
+            text.push(next);
+        }
+        text.push(' ');
+        let eid = format!("uni-{batch_idx:05}");
+        let ord = i64::try_from(batch_idx).unwrap();
+        ins_ev.execute(rusqlite::params![eid, eid, text]).unwrap();
+        ins_se.execute(rusqlite::params![eid, ord]).unwrap();
+    }
+    drop(ins_se);
+    drop(ins_ev);
+    tx.commit().unwrap();
+}
+
+#[test]
+fn fts5vocab_matches_rust_tokenize_all_unicode_scalars() {
+    use siltbed_core::lexical::{FtsColumn, tokenize};
+    use std::collections::HashSet;
+
+    const SCALARS_PER_EVENT: usize = 190;
+
+    let scalars: Vec<char> = (0u32..=0x10_FFFF).filter_map(char::from_u32).collect();
+    assert_eq!(scalars.len(), 1_112_064);
+
+    let mut home = Home::new();
+    // Insert directly into truth tables in one transaction so redaction and NUL filtering cannot
+    // alter or drop any of the 1,112,064 Unicode scalars, then build index.db through the real
+    // `IndexStore::rebuild` -> `index_render::render_entity` path.
+    let total_events = scalars.len().div_ceil(SCALARS_PER_EVENT);
+    seed_all_unicode_scalar_events(&mut home, &scalars, SCALARS_PER_EVENT);
+
+    let rebuilt = home.index.rebuild(&home.truth).unwrap();
+    assert_eq!(rebuilt.events_indexed, total_events);
+
+    // Compute expected `(col, term)` set from the exact texts stored in truth `events`.
+    let mut expected: HashSet<(String, String)> = HashSet::with_capacity(300_000);
+    let mut stored_events = 0usize;
+    {
+        let mut stmt = home
+            .truth
+            .connection()
+            .prepare("SELECT text FROM events")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let stored_text: String = row.get(0).unwrap();
+            stored_events += 1;
+            for token in tokenize(&stored_text) {
+                let col = match token.column {
+                    FtsColumn::Bi => "bi",
+                    FtsColumn::Uni => "uni",
+                    FtsColumn::Ident => "ident",
+                };
+                expected.insert((col.to_string(), token.term));
+            }
+        }
+    }
+    assert_eq!(stored_events, total_events);
+
+    home.index
+        .connection()
+        .execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.all_unicode_vocab USING fts5vocab(main, docs_fts, col);",
+        )
+        .unwrap();
+    let mut stmt = home
+        .index
+        .connection()
+        .prepare("SELECT col, term FROM temp.all_unicode_vocab")
+        .unwrap();
+    let actual: HashSet<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let only_in_actual: Vec<_> = actual.difference(&expected).take(10).collect();
+    let only_in_expected: Vec<_> = expected.difference(&actual).take(10).collect();
+    assert!(
+        only_in_actual.is_empty() && only_in_expected.is_empty(),
+        "vocab mismatch across 1,112,064 scalars: only_in_actual={only_in_actual:?}, only_in_expected={only_in_expected:?}"
+    );
+    assert_eq!(actual.len(), expected.len());
+}
+
 #[test]
 fn greek_final_sigma_coverage_matches_spec_formula() {
     let mut home = Home::new();
@@ -2278,9 +2431,15 @@ fn long_dot_run_chunking_does_not_fabricate_whole_word_match() {
 
 #[test]
 fn overlong_version_is_not_searchable_by_numeric_fragment() {
-    let overlong = format!("v{}1", "1.".repeat(256));
-    assert_eq!(find_only_event(&overlong, "1"), None);
-    assert_eq!(find_only_event(&overlong, "v1"), None);
+    let overlong_bare = format!("{}1", "1.".repeat(256));
+    assert_eq!(find_only_event(&overlong_bare, "1"), None);
+
+    let overlong_v = format!("v{}1", "1.".repeat(256));
+    assert_eq!(find_only_event(&overlong_v, "1"), None);
+    assert!(
+        find_only_event(&overlong_v, "v1").is_some(),
+        "letter-attached leading segment `v1` in >512 dotted run is an ordinary word"
+    );
 
     let bare_512 = format!("{}.5", "1".repeat(510));
     let v_513 = format!("v{bare_512}");
@@ -2634,6 +2793,115 @@ fn retry_after_kill_syncs_root_parent_and_backups_parent() {
             "create_backup must sync backups/: {ops:?}"
         );
     }
+
+    // 4. `restore_backup` retrying into a target root already created by a killed prior attempt
+    //    must sync the parent directory of `root` so `root` survives a subsequent power failure.
+    {
+        let src = Home::new();
+        let backup = src.back_up(1_000);
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("fresh-restore-root");
+        fs::create_dir(&root).unwrap();
+        let paths = SiltbedPaths::from_root(&root);
+
+        start_fs_recording();
+        let report = restore_backup(&paths, &backup.path, 5_000).unwrap();
+        let ops = take_fs_recording();
+        assert_eq!(report.new_epoch, 2);
+        assert!(
+            ops.contains(&FsOp::FsyncDir(outer.path().to_path_buf())),
+            "restore_backup retry on existing root must sync parent dir: {ops:?}"
+        );
+    }
+
+    // 5. `quarantine` with a pre-existing `quarantine/` created by a killed prior attempt must
+    //    still sync `root` before creating the temporary quarantine subdir.
+    {
+        let fx = store_with_a_purge_in_its_wal();
+        let root = fx.paths.root().to_path_buf();
+        let qroot = fx.paths.quarantine_dir();
+
+        start_fs_recording();
+        let _qdir = TruthStore::quarantine(&fx.paths, 4_000).unwrap();
+        let ops = take_fs_recording();
+        let temp_create = ops
+            .iter()
+            .position(|op| matches!(op, FsOp::CreateDir(p) if p.parent() == Some(qroot.as_path())))
+            .expect("expected temp quarantine dir creation");
+        let root_sync_before_temp = ops[..temp_create]
+            .iter()
+            .any(|op| *op == FsOp::FsyncDir(root.clone()));
+        assert!(
+            root_sync_before_temp,
+            "quarantine with pre-existing quarantine/ must sync root before creating temp dir: {ops:?}"
+        );
+    }
+}
+
+fn assert_index_recreate_sync_order(existing_stale_files: bool) {
+    let home = Home::new();
+    let identity = home.truth.identity().unwrap();
+    drop(home.index);
+    if existing_stale_files {
+        fs::write(home.paths.index_db(), b"corrupt-index-bytes").unwrap();
+        fs::write(home.paths.index_db_wal(), b"stale-wal").unwrap();
+        fs::write(home.paths.index_db_shm(), b"stale-shm").unwrap();
+    } else {
+        for p in [
+            home.paths.index_db(),
+            home.paths.index_db_wal(),
+            home.paths.index_db_shm(),
+        ] {
+            let _ = fs::remove_file(p);
+        }
+    }
+    let root = home.paths.root().to_path_buf();
+
+    start_fs_recording();
+    let (_recreated, outcome) = IndexStore::open(&home.paths, &identity).unwrap();
+    let ops = take_fs_recording();
+    if existing_stale_files {
+        assert!(matches!(outcome, IndexOpenOutcome::Recreated { .. }));
+    } else {
+        assert_eq!(
+            outcome,
+            IndexOpenOutcome::Recreated {
+                reason: IndexMismatchReason::Missing
+            }
+        );
+    }
+
+    let create_idx = ops
+        .iter()
+        .position(|op| *op == FsOp::CreateFile(home.paths.index_db()))
+        .unwrap_or_else(|| panic!("expected CreateFile(index.db): {ops:?}"));
+    let after_removals = if existing_stale_files {
+        let last_remove = ops
+            .iter()
+            .rposition(|op| {
+                matches!(
+                    op,
+                    FsOp::RemoveFile(p)
+                        if *p == home.paths.index_db()
+                            || *p == home.paths.index_db_wal()
+                            || *p == home.paths.index_db_shm()
+                )
+            })
+            .unwrap_or_else(|| panic!("expected RemoveFile for old index files: {ops:?}"));
+        assert!(
+            last_remove < create_idx,
+            "removals must precede CreateFile(index.db): {ops:?}"
+        );
+        last_remove + 1
+    } else {
+        0
+    };
+    assert!(
+        ops[after_removals..create_idx]
+            .iter()
+            .any(|op| *op == FsOp::FsyncDir(root.clone())),
+        "must FsyncDir(root) after last old index removal (or 0 removals) and before CreateFile(index.db): {ops:?}"
+    );
 }
 
 #[test]
@@ -2691,31 +2959,415 @@ fn retry_after_kill_syncs_cleanup_and_index_recreate_dirs() {
         );
     }
 
-    // 2. Recreating an index after a killed attempt already unlinked old index files still syncs
-    //    `root` before reporting ready.
-    {
-        let home = Home::new();
-        let identity = home.truth.identity().unwrap();
-        drop(home.index);
-        for p in [
-            home.paths.index_db(),
-            home.paths.index_db_wal(),
-            home.paths.index_db_shm(),
-        ] {
-            let _ = fs::remove_file(p);
-        }
-        start_fs_recording();
-        let (_recreated, outcome) = IndexStore::open(&home.paths, &identity).unwrap();
-        let ops = take_fs_recording();
-        assert_eq!(
-            outcome,
-            IndexOpenOutcome::Recreated {
-                reason: IndexMismatchReason::Missing
+    // 2. Recreating an index (both with existing stale index files and with 0 files to remove)
+    //    must order: last RemoveFile(old index file) -> FsyncDir(root) -> CreateFile(index.db).
+    assert_index_recreate_sync_order(true);
+    assert_index_recreate_sync_order(false);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryMetaSnap {
+    is_dir: bool,
+    ino: u64,
+    mode: u32,
+    bytes: Option<Vec<u8>>,
+}
+
+fn snapshot_tree_full(dir: &Path) -> BTreeMap<PathBuf, EntryMetaSnap> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, EntryMetaSnap>) {
+        for entry in fs::read_dir(cur).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let is_dir = meta.file_type().is_dir();
+            let bytes = if meta.file_type().is_file() {
+                Some(fs::read(&path).unwrap())
+            } else {
+                None
+            };
+            out.insert(
+                rel,
+                EntryMetaSnap {
+                    is_dir,
+                    ino: meta.ino(),
+                    mode: meta.permissions().mode() & 0o777,
+                    bytes,
+                },
+            );
+            if is_dir {
+                walk(base, &path, out);
             }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn quarantine_incomplete_permissions_make_zero_changes_across_all_modes_and_entries() {
+    let modes = [0o000u32, 0o100, 0o300, 0o500, 0o600];
+
+    // Case 1: reconcile_quarantine_with_root_store (root has store.db linked into store-4000
+    //         alongside a user file).
+    for mode in modes {
+        for lock_subdir in [true, false] {
+            let fx = store_with_a_purge_in_its_wal();
+            let qdir = fx.paths.quarantine_dir().join("store-4000");
+            fs::create_dir(&qdir).unwrap();
+            for name in ["store.db", "store.db-wal", "store.db-shm"] {
+                fs::hard_link(fx.paths.root().join(name), qdir.join(name)).unwrap();
+            }
+            fs::write(qdir.join("user.txt"), b"keep-user-data").unwrap();
+            let locked = if lock_subdir {
+                qdir.clone()
+            } else {
+                fx.paths.quarantine_dir()
+            };
+
+            let before = snapshot_tree_full(fx.paths.root());
+            let orig_mode = fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+
+            assert!(
+                matches!(TruthStore::open_or_init(&fx.paths), Err(StoreError::Io(_))),
+                "with_root mode={mode:#o} lock_subdir={lock_subdir}: open_or_init"
+            );
+            assert!(
+                matches!(TruthStore::init_new(&fx.paths), Err(StoreError::Io(_))),
+                "with_root mode={mode:#o} lock_subdir={lock_subdir}: init_new"
+            );
+            assert!(
+                matches!(
+                    TruthStore::quarantine(&fx.paths, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "with_root mode={mode:#o} lock_subdir={lock_subdir}: quarantine"
+            );
+            assert!(
+                matches!(
+                    restore_backup(&fx.paths, &fx.backup, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "with_root mode={mode:#o} lock_subdir={lock_subdir}: restore_backup"
+            );
+
+            assert_eq!(
+                fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert_eq!(
+                snapshot_tree_full(fx.paths.root()),
+                before,
+                "with_root mode={mode:#o} lock_subdir={lock_subdir}: tree modified on error"
+            );
+
+            // Once permissions are restored, retry completes cleanly and keeps user.txt.
+            let opened = TruthStore::open_or_init(&fx.paths).unwrap();
+            assert_eq!(count_events(&opened), 0);
+            assert_eq!(fs::read(qdir.join("user.txt")).unwrap(), b"keep-user-data");
+            assert!(!qdir.join("store.db").exists());
+        }
+    }
+
+    // Case 2: reconcile_quarantine_without_root_store (no root store.db; `.undo-...` holds a user
+    //         file waiting to be restored to its formal name).
+    for mode in modes {
+        for lock_subdir in [true, false] {
+            let fx = store_with_a_purge_in_its_wal();
+            for name in ["store.db", "store.db-wal", "store.db-shm"] {
+                fs::remove_file(fx.paths.root().join(name)).unwrap();
+            }
+            let undo_dir = fx
+                .paths
+                .quarantine_dir()
+                .join(".undo-0123456789abcdef0123456789abcdef-store-4000");
+            fs::create_dir(&undo_dir).unwrap();
+            fs::write(undo_dir.join("user.txt"), b"keep-undo-user").unwrap();
+            let locked = if lock_subdir {
+                undo_dir.clone()
+            } else {
+                fx.paths.quarantine_dir()
+            };
+
+            let before = snapshot_tree_full(fx.paths.root());
+            let orig_mode = fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+
+            assert!(
+                matches!(TruthStore::open_or_init(&fx.paths), Err(StoreError::Io(_))),
+                "without_root mode={mode:#o} lock_subdir={lock_subdir}: open_or_init"
+            );
+            assert!(
+                matches!(TruthStore::init_new(&fx.paths), Err(StoreError::Io(_))),
+                "without_root mode={mode:#o} lock_subdir={lock_subdir}: init_new"
+            );
+            assert!(
+                matches!(
+                    TruthStore::quarantine(&fx.paths, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "without_root mode={mode:#o} lock_subdir={lock_subdir}: quarantine"
+            );
+            assert!(
+                matches!(
+                    restore_backup(&fx.paths, &fx.backup, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "without_root mode={mode:#o} lock_subdir={lock_subdir}: restore_backup"
+            );
+
+            assert_eq!(
+                fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert_eq!(
+                snapshot_tree_full(fx.paths.root()),
+                before,
+                "without_root mode={mode:#o} lock_subdir={lock_subdir}: tree modified on error"
+            );
+
+            // Restore permissions -> retry finishes undo and puts user.txt back in store-4000.
+            let _ = TruthStore::init_new(&fx.paths).unwrap();
+            assert!(!undo_dir.exists());
+            assert_eq!(
+                fs::read(
+                    fx.paths
+                        .quarantine_dir()
+                        .join("store-4000")
+                        .join("user.txt")
+                )
+                .unwrap(),
+                b"keep-undo-user"
+            );
+        }
+    }
+
+    // Case 3: Nothing to undo in quarantine/, but quarantine/ itself has incomplete permissions
+    //         while index.db exists: quarantine() and restore_backup() must fail before removing
+    //         index.db or creating temp files.
+    for mode in modes {
+        let fx = store_with_a_purge_in_its_wal();
+        fs::write(fx.paths.index_db(), b"index-must-survive").unwrap();
+        let qroot = fx.paths.quarantine_dir();
+        let before = snapshot_tree_full(fx.paths.root());
+        let orig_mode = fs::symlink_metadata(&qroot).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&qroot, fs::Permissions::from_mode(mode)).unwrap();
+
+        assert!(
+            matches!(
+                TruthStore::quarantine(&fx.paths, 4_001),
+                Err(StoreError::Io(_))
+            ),
+            "clean_q mode={mode:#o}: quarantine"
         );
         assert!(
-            ops.contains(&FsOp::FsyncDir(home.paths.root().to_path_buf())),
-            "recreating missing index must sync root: {ops:?}"
+            matches!(
+                restore_backup(&fx.paths, &fx.backup, 4_001),
+                Err(StoreError::Io(_))
+            ),
+            "clean_q mode={mode:#o}: restore_backup"
         );
+
+        fs::set_permissions(&qroot, fs::Permissions::from_mode(orig_mode)).unwrap();
+        assert_eq!(
+            snapshot_tree_full(fx.paths.root()),
+            before,
+            "clean_q mode={mode:#o}: tree modified on error"
+        );
+        let report = restore_backup(&fx.paths, &fx.backup, 4_002).unwrap();
+        assert!(report.quarantined_dir.is_some());
+    }
+
+    // Case 4 (macOS): directory keeps Unix mode 0700, but an ACL denies listing (`read_dir`).
+    // Verifies the explicit `read_dir` walk catches non-mode read restrictions before any change.
+    #[cfg(target_os = "macos")]
+    {
+        let fx = store_with_a_purge_in_its_wal();
+        let qdir = fx.paths.quarantine_dir().join("store-4000");
+        fs::create_dir(&qdir).unwrap();
+        fs::set_permissions(&qdir, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["store.db", "store.db-wal", "store.db-shm"] {
+            fs::hard_link(fx.paths.root().join(name), qdir.join(name)).unwrap();
+        }
+        fs::write(qdir.join("user.txt"), b"acl-keep").unwrap();
+        let before = snapshot_tree_full(fx.paths.root());
+
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone deny list"])
+                .arg(&qdir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            TruthStore::open_or_init(&fx.paths),
+            Err(StoreError::Io(_))
+        ));
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .arg("-N")
+                .arg(&qdir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            snapshot_tree_full(fx.paths.root()),
+            before,
+            "ACL deny-list subdir must be untouched on error"
+        );
+        let opened = TruthStore::open_or_init(&fx.paths).unwrap();
+        assert_eq!(count_events(&opened), 0);
+        assert_eq!(fs::read(qdir.join("user.txt")).unwrap(), b"acl-keep");
+    }
+}
+
+#[test]
+fn quarantine_name_conflict_has_no_1000_cap() {
+    let seed = Home::new();
+    let backup = seed.back_up(1_000);
+
+    for max_occupied in [999u64, 1_500] {
+        let next_free = max_occupied + 1;
+        let expected_name = format!("store-4000-{next_free}");
+
+        // 1. open_or_init undoing `.undo-...-store-4000` with user file.
+        {
+            let home = Home::new();
+            let qroot = home.paths.quarantine_dir();
+            fs::create_dir(&qroot).unwrap();
+            fs::create_dir(qroot.join("store-4000")).unwrap();
+            fs::write(qroot.join("store-4000").join("keep.txt"), b"existing-0").unwrap();
+            for i in 1..=max_occupied {
+                fs::create_dir(qroot.join(format!("store-4000-{i}"))).unwrap();
+            }
+            let undo = qroot.join(".undo-0123456789abcdef0123456789abcdef-store-4000");
+            fs::create_dir(&undo).unwrap();
+            fs::write(undo.join("user.txt"), b"undo-open-content").unwrap();
+
+            let _opened = TruthStore::open_or_init(&home.paths).unwrap();
+            assert!(!undo.exists());
+            assert_eq!(
+                fs::read(qroot.join(&expected_name).join("user.txt")).unwrap(),
+                b"undo-open-content"
+            );
+            assert_eq!(
+                fs::read(qroot.join("store-4000").join("keep.txt")).unwrap(),
+                b"existing-0"
+            );
+        }
+
+        // 2. restore_backup reconciling `.undo-...-store-4000` AND quarantining live store at 4000.
+        {
+            let home = Home::new();
+            let qroot = home.paths.quarantine_dir();
+            fs::create_dir(&qroot).unwrap();
+            fs::create_dir(qroot.join("store-4000")).unwrap();
+            for i in 1..=max_occupied {
+                fs::create_dir(qroot.join(format!("store-4000-{i}"))).unwrap();
+            }
+            let undo = qroot.join(".undo-fedcba9876543210fedcba9876543210-store-4000");
+            fs::create_dir(&undo).unwrap();
+            fs::write(undo.join("user.txt"), b"undo-restore-content").unwrap();
+
+            let paths = home.paths.clone();
+            drop((home.truth, home.index));
+            let report = restore_backup(&paths, &backup.path, 4_000).unwrap();
+            assert!(!undo.exists());
+            assert_eq!(
+                fs::read(qroot.join(&expected_name).join("user.txt")).unwrap(),
+                b"undo-restore-content"
+            );
+            assert_eq!(
+                report.quarantined_dir,
+                Some(qroot.join(format!("store-4000-{}", next_free + 1)))
+            );
+        }
+
+        // 3. quarantine() itself when store-4000..store-4000-{max_occupied} are all taken.
+        {
+            let home = Home::new();
+            let qroot = home.paths.quarantine_dir();
+            fs::create_dir(&qroot).unwrap();
+            fs::create_dir(qroot.join("store-4000")).unwrap();
+            for i in 1..=max_occupied {
+                fs::create_dir(qroot.join(format!("store-4000-{i}"))).unwrap();
+            }
+            let paths = home.paths.clone();
+            drop((home.truth, home.index));
+            let qdir = TruthStore::quarantine(&paths, 4_000).unwrap();
+            assert_eq!(qdir, qroot.join(&expected_name));
+            assert!(qdir.join("store.db").is_file());
+        }
+    }
+}
+
+#[test]
+fn finish_purge_rebuilds_index_on_meta_mismatch_sql_and_on_disk() {
+    let assert_matches_fresh_rebuild = |home: &Home| {
+        let mut fresh = IndexStore::open_in_memory(&home.truth.identity().unwrap()).unwrap();
+        let rep = fresh.rebuild(&home.truth).unwrap();
+        assert_eq!(home.index.applied_seq().unwrap(), rep.applied_seq);
+        assert_eq!(
+            normalized_index_rows(&home.index),
+            normalized_index_rows(&fresh)
+        );
+    };
+
+    // 1. Tamper each of the 4 metadata keys via SQL on an already-open IndexStore.
+    for key in [
+        "tokenizer_version",
+        "render_version",
+        "store_id",
+        "store_epoch",
+    ] {
+        let (mut home, id) = Home::with_secret();
+        home.say("kept", "surviving words for rebuild comparison");
+        home.catch_up();
+        home.index
+            .connection()
+            .execute(
+                "UPDATE index_meta
+                 SET value = CASE WHEN key = 'store_id' THEN 'wrong-store-id' ELSE value + 1 END
+                 WHERE key = ?1",
+                [key],
+            )
+            .unwrap();
+        home.purge(id);
+        let report = home.finish(5_000);
+        assert!(report.complete, "key={key}: {report:?}");
+        assert_eq!(
+            home.reopen_index(),
+            IndexOpenOutcome::Ready,
+            "key={key}: reopen after finish_purge must be Ready"
+        );
+        assert_matches_fresh_rebuild(&home);
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+    }
+
+    // 2. Flip the `tokenizer_version` byte directly on disk while the connection stays open.
+    {
+        let (mut home, id) = Home::with_secret();
+        home.say("kept", "surviving words for cold disk tamper");
+        home.catch_up();
+        let cur = u8::try_from(crate::INDEX_TOKENIZER_VERSION).unwrap();
+        damage_index_meta(&home.paths, b"tokenizer_version", &[cur], &[cur + 1]);
+
+        home.purge(id);
+        let report = home.finish(5_000);
+        assert!(report.complete, "on-disk tamper: {report:?}");
+        assert_eq!(
+            home.reopen_index(),
+            IndexOpenOutcome::Ready,
+            "on-disk tamper: reopen after finish_purge must be Ready"
+        );
+        assert_matches_fresh_rebuild(&home);
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
     }
 }

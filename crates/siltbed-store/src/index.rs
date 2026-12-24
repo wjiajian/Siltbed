@@ -16,8 +16,8 @@ use rusqlite::{
 use siltbed_core::paths::SiltbedPaths;
 
 use crate::backup::{
-    create_private_empty_file, op_fsync_dir, same_file_identity, set_file_mode_0600,
-    validate_existing_dir,
+    create_private_empty_file, op_fsync_dir, op_remove_file, same_file_identity,
+    set_file_mode_0600, validate_existing_dir,
 };
 use crate::index_render::{IndexEntity, RenderedDoc, render_entity};
 use crate::truth::{
@@ -300,11 +300,12 @@ impl IndexStore {
             return Err(StoreError::IndexReadOnly);
         }
         self.verify_matches_truth_identity(truth)?;
+        let expected_identity = truth.identity()?;
 
         let is_intact = match &self.conn {
             Some(conn) => {
                 forget_clean_pages(conn)?;
-                match check_index_conn(conn, true) {
+                match check_index_conn(conn, &expected_identity, IndexCheckScope::Full) {
                     Ok(()) => true,
                     Err(OpenError::Unusable(_)) => false,
                     Err(OpenError::Failed(err)) => return Err(err),
@@ -835,7 +836,7 @@ fn remove_index_files_checked(paths: &SiltbedPaths) -> Result<(), StoreError> {
     for (p, ctx) in [(&idx, "index_db"), (&wal, "index_wal"), (&shm, "index_shm")] {
         if check_regular_if_exists(p, ctx)? {
             ensure_not_store_file(paths, p)?;
-            match fs::remove_file(p) {
+            match op_remove_file(p) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(StoreError::Io(err)),
@@ -916,11 +917,24 @@ fn unusable(reason: IndexMismatchReason) -> impl Fn(rusqlite::Error) -> OpenErro
     }
 }
 
-/// Verify required tables, FTS `secure-delete = 1`, and (when `check_full` is true)
-/// `PRAGMA integrity_check(1)` and bidirectional `docs` <-> `docs_fts` parity (§3.7, §3.11).
-/// Shared by writer/reader open and `finish_purge` so both enforce the exact same invariants.
-fn check_index_conn(conn: &Connection, check_full: bool) -> Result<(), OpenError> {
-    if check_full {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexCheckScope {
+    /// Full writer check: `integrity_check(1)`, schema + FTS `secure-delete = 1`,
+    /// bidirectional `docs` <-> `docs_fts` parity, and `index_meta` identity/version/positions.
+    Full,
+    /// Read-only open check: schema + FTS `secure-delete = 1` and `index_meta`
+    /// identity/version/positions without scanning the full database.
+    SchemaAndMeta,
+}
+
+/// Single authoritative index verification shared by writer open, read-only open, and
+/// `finish_purge` (§3.7, §3.11).
+fn check_index_conn(
+    conn: &Connection,
+    identity: &StoreIdentity,
+    scope: IndexCheckScope,
+) -> Result<(), OpenError> {
+    if scope == IndexCheckScope::Full {
         // Checks secondary indexes (which hard deletes rely on to find docs) as well as FTS tables.
         let status: String = conn
             .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
@@ -948,49 +962,13 @@ fn check_index_conn(conn: &Connection, check_full: bool) -> Result<(), OpenError
         return Err(OpenError::Unusable(IndexMismatchReason::SchemaMissing));
     }
 
-    if check_full {
+    if scope == IndexCheckScope::Full {
         // Nothing would ever delete words without a row in `docs`, because it says whose they are.
         if docs_fts_differs(conn).map_err(&schema_missing)? {
             return Err(OpenError::Unusable(IndexMismatchReason::DocsMismatch));
         }
     }
 
-    Ok(())
-}
-
-fn docs_fts_differs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM docs d WHERE NOT EXISTS
-                        (SELECT 1 FROM docs_fts_docsize f WHERE f.id = d.docid))
-             OR EXISTS (SELECT 1 FROM docs_fts_docsize f WHERE NOT EXISTS
-                        (SELECT 1 FROM docs d WHERE d.docid = f.id))",
-        [],
-        |row| row.get(0),
-    )
-}
-
-/// Open an index, and check that it is complete and of this store.
-///
-/// Full `integrity_check(1)` and `docs`/`docs_fts` parity scan run only for the writer; readers
-/// verify schema and metadata without scanning the entire database on every open (§3.7).
-fn open_existing(
-    path: &Path,
-    read_only: bool,
-    identity: &StoreIdentity,
-) -> Result<Connection, OpenError> {
-    let access = if read_only {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    };
-    let conn = open_connection(path, access).map_err(unusable(IndexMismatchReason::OpenFailed))?;
-    check_index_conn(&conn, !read_only)?;
-    check_meta(&conn, identity)?;
-    Ok(conn)
-}
-
-/// Check what the index says about itself.
-fn check_meta(conn: &Connection, identity: &StoreIdentity) -> Result<(), OpenError> {
     let corrupt = unusable(IndexMismatchReason::MetaCorrupt);
     let read = |key: &str| read_meta(conn, key).map_err(&corrupt);
     if read(META_KEY_REBUILD_IN_PROGRESS)?.is_some() {
@@ -1029,5 +1007,41 @@ fn check_meta(conn: &Connection, identity: &StoreIdentity) -> Result<(), OpenErr
     if read_positions(conn).map_err(&corrupt)?.is_none() {
         return Err(OpenError::Unusable(IndexMismatchReason::MetaCorrupt));
     }
+
     Ok(())
+}
+
+fn docs_fts_differs(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM docs d WHERE NOT EXISTS
+                        (SELECT 1 FROM docs_fts_docsize f WHERE f.id = d.docid))
+             OR EXISTS (SELECT 1 FROM docs_fts_docsize f WHERE NOT EXISTS
+                        (SELECT 1 FROM docs d WHERE d.docid = f.id))",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Open an index, and check that it is complete and of this store.
+///
+/// Full `integrity_check(1)` and `docs`/`docs_fts` parity scan run only for the writer; readers
+/// verify schema and metadata without scanning the entire database on every open (§3.7).
+fn open_existing(
+    path: &Path,
+    read_only: bool,
+    identity: &StoreIdentity,
+) -> Result<Connection, OpenError> {
+    let access = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let scope = if read_only {
+        IndexCheckScope::SchemaAndMeta
+    } else {
+        IndexCheckScope::Full
+    };
+    let conn = open_connection(path, access).map_err(unusable(IndexMismatchReason::OpenFailed))?;
+    check_index_conn(&conn, identity, scope)?;
+    Ok(conn)
 }

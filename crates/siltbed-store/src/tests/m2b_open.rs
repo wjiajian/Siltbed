@@ -11,9 +11,10 @@ use rusqlite::{Connection, OpenFlags};
 use siltbed_core::paths::SiltbedPaths;
 
 use super::m2a_ingest::{make_cursor, make_event, make_session, unwrap_resolved};
+use super::m2b_safety::store_with_a_purge_in_its_wal;
 use crate::{
-    IngestBatch, IngestOutcome, ProjectIdentity, PurgeOutcome, PurgeTarget, STORE_SCHEMA_VERSION,
-    StoreError, TruthStore,
+    IndexStore, IngestBatch, IngestOutcome, ProjectIdentity, PurgeOutcome, PurgeTarget,
+    STORE_SCHEMA_VERSION, StoreError, TruthStore,
 };
 
 fn dir_byte_snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -639,4 +640,700 @@ fn m2b_no_connection_writes_temporary_data_to_disk() {
             .unwrap();
         assert_eq!(temp_store, 2);
     }
+}
+
+#[test]
+fn m2b_truth_write_connections_set_fullfsync_and_index_does_not() {
+    let check_truth = |store: &TruthStore, label: &str| {
+        let sync: i64 = store
+            .connection()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let full: i64 = store
+            .connection()
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))
+            .unwrap();
+        let ckpt_full: i64 = store
+            .connection()
+            .pragma_query_value(None, "checkpoint_fullfsync", |r| r.get(0))
+            .unwrap();
+        assert_eq!((sync, full, ckpt_full), (2, 1, 1), "{label}");
+    };
+    let check_index = |index: &IndexStore, label: &str| {
+        let sync: i64 = index
+            .connection()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let full: i64 = index
+            .connection()
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))
+            .unwrap();
+        let ckpt_full: i64 = index
+            .connection()
+            .pragma_query_value(None, "checkpoint_fullfsync", |r| r.get(0))
+            .unwrap();
+        assert_eq!((sync, full, ckpt_full), (1, 0, 0), "{label}");
+    };
+
+    let tmp1 = tempfile::tempdir().unwrap();
+    let p1 = SiltbedPaths::from_root(tmp1.path());
+    let created = TruthStore::open_or_init(&p1).unwrap();
+    check_truth(&created, "open_or_init_fresh");
+    let identity = created.identity().unwrap();
+    drop(created);
+
+    let reopened = TruthStore::open_or_init(&p1).unwrap();
+    check_truth(&reopened, "open_or_init_existing");
+    drop(reopened);
+
+    let plain = TruthStore::open(&p1.store_db()).unwrap();
+    check_truth(&plain, "open");
+    drop(plain);
+
+    let (idx_fresh, _) = IndexStore::open(&p1, &identity).unwrap();
+    check_index(&idx_fresh, "index_fresh");
+    drop(idx_fresh);
+
+    let (idx_reopen, _) = IndexStore::open(&p1, &identity).unwrap();
+    check_index(&idx_reopen, "index_reopen");
+    drop(idx_reopen);
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let p2 = SiltbedPaths::from_root(tmp2.path());
+    let initialized = TruthStore::init_new(&p2).unwrap();
+    check_truth(&initialized, "init_new");
+}
+
+#[test]
+fn m2b_wal_check_header_byte_flips_reject_without_modifying_root() {
+    let base = store_with_a_purge_in_its_wal();
+    let base_db = fs::read(base.paths.store_db()).unwrap();
+    let base_wal = fs::read(base.paths.store_db_wal()).unwrap();
+    assert!(base_wal.len() > 32);
+
+    let cases: Vec<(usize, u8)> = (0..32usize)
+        .flat_map(|offset| [(offset, 0x01u8), (offset, 0x80u8)])
+        .collect();
+    let worker_count = 8usize;
+    let chunk_size = cases.len().div_ceil(worker_count);
+    std::thread::scope(|scope| {
+        for chunk in cases.chunks(chunk_size) {
+            let base_db = &base_db;
+            let base_wal = &base_wal;
+            scope.spawn(move || {
+                for &(offset, mask) in chunk {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = SiltbedPaths::from_root(dir.path());
+                    fs::write(paths.store_db(), base_db).unwrap();
+                    let mut wal = base_wal.clone();
+                    wal[offset] ^= mask;
+                    fs::write(paths.store_db_wal(), &wal).unwrap();
+
+                    let before = dir_byte_snapshot(dir.path());
+                    let err = TruthStore::open_or_init(&paths).err().unwrap_or_else(|| {
+                        panic!("expected StoreCorrupt for header byte {offset} mask {mask:#x}")
+                    });
+                    assert!(
+                        matches!(
+                            err,
+                            StoreError::StoreCorrupt {
+                                reason: "wal_header"
+                            }
+                        ),
+                        "byte={offset} mask={mask:#x}: {err:?}"
+                    );
+                    assert_eq!(
+                        dir_byte_snapshot(dir.path()),
+                        before,
+                        "byte={offset} mask={mask:#x}: root modified or -shm created"
+                    );
+                }
+            });
+        }
+    });
+}
+
+fn read_event_state(store: &TruthStore) -> Vec<(String, String)> {
+    let mut stmt = store
+        .connection()
+        .prepare("SELECT dedupe_key, text FROM events ORDER BY dedupe_key")
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+struct MultiCommitWalFixture {
+    db_bytes: Vec<u8>,
+    wal_bytes: Vec<u8>,
+    page_size: usize,
+    states: Vec<Vec<(String, String)>>,
+}
+
+fn build_multi_commit_wal_fixture() -> MultiCommitWalFixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    let pid = unwrap_resolved(
+        store
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some("/repo/wal-multi".into()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap(),
+    )
+    .project_id;
+    assert!(store.checkpoint_wal_truncate().unwrap());
+
+    // Disable autocheckpoint and hold a reader snapshot so all 6 commits stay in the WAL.
+    store
+        .connection()
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    let reader = Connection::open_with_flags(
+        paths.store_db(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+
+    let mut states = vec![read_event_state(&store)];
+    let payload_lens = [40usize, 10_000, 26_000, 60, 18_000, 34_000];
+    let mut cursor = None;
+    for (idx, payload_len) in payload_lens.into_iter().enumerate() {
+        let mut sess = make_session("s-wal-multi");
+        sess.project_id = Some(pid.clone());
+        let text = format!(
+            "commit-{idx}-{}",
+            char::from(b'a' + u8::try_from(idx).unwrap())
+                .to_string()
+                .repeat(payload_len)
+        );
+        let ev = make_event(
+            "claude_code",
+            "s-wal-multi",
+            &format!("dk-wal-{idx}"),
+            i64::try_from(idx).unwrap(),
+            &text,
+        );
+        let next = make_cursor(u64::try_from(idx + 1).unwrap());
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: "/logs/wal-multi.jsonl".into(),
+            expected_cursor: cursor,
+            next_cursor: next.clone(),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![sess],
+            events: vec![ev],
+            issues: Vec::new(),
+        };
+        assert!(matches!(
+            store
+                .ingest_batch(&batch, 2_000 + i64::try_from(idx).unwrap())
+                .unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+        cursor = Some(next);
+        states.push(read_event_state(&store));
+    }
+
+    let page_size = usize::try_from(
+        store
+            .connection()
+            .pragma_query_value::<i64, _>(None, "page_size", |r| r.get(0))
+            .unwrap(),
+    )
+    .unwrap();
+    let db_bytes = fs::read(paths.store_db()).unwrap();
+    let wal_bytes = fs::read(paths.store_db_wal()).unwrap();
+    drop(reader);
+    drop(store);
+    MultiCommitWalFixture {
+        db_bytes,
+        wal_bytes,
+        page_size,
+        states,
+    }
+}
+
+#[test]
+fn m2b_wal_check_multi_commit_random_frame_bit_flips() {
+    let MultiCommitWalFixture {
+        db_bytes,
+        wal_bytes,
+        page_size,
+        states,
+    } = build_multi_commit_wal_fixture();
+    let frame_size = 24 + page_size;
+    let total_frames = (wal_bytes.len() - 32) / frame_size;
+    assert_eq!(wal_bytes.len(), 32 + total_frames * frame_size);
+
+    // Independently locate every commit frame and confirm >= 5 commits with varying frame counts.
+    let mut is_commit = Vec::with_capacity(total_frames);
+    let mut commit_frame_counts = Vec::new();
+    let mut frames_in_cur_commit = 0usize;
+    for f in 0..total_frames {
+        let hdr = &wal_bytes[32 + f * frame_size..32 + f * frame_size + 24];
+        let db_size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        frames_in_cur_commit += 1;
+        let commit = db_size != 0;
+        is_commit.push(commit);
+        if commit {
+            commit_frame_counts.push(frames_in_cur_commit);
+            frames_in_cur_commit = 0;
+        }
+    }
+    assert!(
+        commit_frame_counts.len() >= 5,
+        "expected >= 5 commits, got {commit_frame_counts:?}"
+    );
+    let unique_counts: std::collections::BTreeSet<usize> =
+        commit_frame_counts.iter().copied().collect();
+    assert!(
+        unique_counts.len() >= 3,
+        "expected varying commit frame counts, got {commit_frame_counts:?}"
+    );
+
+    let mut rng: u64 = 0x5117_0029_CAFE_BABE;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let frame_area_len = wal_bytes.len() - 32;
+    let mut cases = Vec::with_capacity(320);
+    for _ in 0..320 {
+        let rel = usize::try_from(next_u64() % u64::try_from(frame_area_len).unwrap()).unwrap();
+        let bit = u8::try_from(next_u64() % 8).unwrap();
+        let byte_offset = 32 + rel;
+        let frame_idx = rel / frame_size;
+        let commits_after = is_commit[frame_idx + 1..].iter().filter(|&&c| c).count();
+        cases.push((byte_offset, bit, frame_idx, commits_after));
+    }
+
+    let must_reject_count = cases.iter().filter(|c| c.3 >= 2).count();
+    let tail_count = cases.iter().filter(|c| c.3 < 2).count();
+    assert!(must_reject_count > 50 && tail_count > 20);
+
+    let worker_count = 8usize;
+    let chunk_size = cases.len().div_ceil(worker_count);
+    std::thread::scope(|scope| {
+        for chunk in cases.chunks(chunk_size) {
+            let db_bytes = &db_bytes;
+            let wal_bytes = &wal_bytes;
+            let states = &states;
+            scope.spawn(move || {
+                for &(byte_offset, bit, frame_idx, commits_after) in chunk {
+                    let dir = tempfile::tempdir().unwrap();
+                    let paths = SiltbedPaths::from_root(dir.path());
+                    fs::write(paths.store_db(), db_bytes).unwrap();
+                    let mut wal = wal_bytes.clone();
+                    wal[byte_offset] ^= 1u8 << bit;
+                    fs::write(paths.store_db_wal(), &wal).unwrap();
+
+                    let before = dir_byte_snapshot(dir.path());
+                    match TruthStore::open_or_init(&paths) {
+                        Err(StoreError::StoreCorrupt {
+                            reason: "wal_frames",
+                        }) => {
+                            assert_eq!(
+                                dir_byte_snapshot(dir.path()),
+                                before,
+                                "rejected frame={frame_idx} offset={byte_offset} modified root"
+                            );
+                        }
+                        Err(other) => {
+                            panic!(
+                                "unexpected error at frame={frame_idx} offset={byte_offset}: {other:?}"
+                            );
+                        }
+                        Ok(store) => {
+                            assert!(
+                                commits_after < 2,
+                                "must reject when commits_after={commits_after} >= 2 (frame={frame_idx}, offset={byte_offset})"
+                            );
+                            let actual = read_event_state(&store);
+                            assert!(
+                                states.contains(&actual),
+                                "opened state did not match any committed snapshot (frame={frame_idx}, offset={byte_offset})"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn assert_wal_reuse_old_salt_tail_accepted() {
+    let src = tempfile::tempdir().unwrap();
+    let src_paths = SiltbedPaths::from_root(src.path());
+    let mut store = TruthStore::open_or_init(&src_paths).unwrap();
+    store
+        .connection()
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    let pid = unwrap_resolved(
+        store
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some("/repo/wal-reuse".into()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap(),
+    )
+    .project_id;
+    // Cycle 1: many large frames.
+    for i in 0..5i64 {
+        let mut sess = make_session(&format!("reuse-old-{i}"));
+        sess.project_id = Some(pid.clone());
+        let ev = make_event(
+            "claude_code",
+            &format!("reuse-old-{i}"),
+            &format!("dk-ro-{i}"),
+            i,
+            &"Z".repeat(20_000),
+        );
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/ro-{i}.jsonl"),
+            expected_cursor: None,
+            next_cursor: make_cursor(1),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![sess],
+            events: vec![ev],
+            issues: Vec::new(),
+        };
+        store.ingest_batch(&batch, 2_000 + i).unwrap();
+    }
+    // Checkpoint with RESTART so WAL file is NOT truncated, then write 2 tiny commits.
+    let _: (i64, i64, i64) = store
+        .connection()
+        .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    let reader = Connection::open_with_flags(
+        src_paths.store_db(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    for i in 0..2i64 {
+        let mut sess = make_session(&format!("reuse-new-{i}"));
+        sess.project_id = Some(pid.clone());
+        let ev = make_event(
+            "claude_code",
+            &format!("reuse-new-{i}"),
+            &format!("dk-rn-{i}"),
+            i,
+            "tiny",
+        );
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/rn-{i}.jsonl"),
+            expected_cursor: None,
+            next_cursor: make_cursor(1),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![sess],
+            events: vec![ev],
+            issues: Vec::new(),
+        };
+        store.ingest_batch(&batch, 3_000 + i).unwrap();
+    }
+    let dst = tempfile::tempdir().unwrap();
+    let dst_paths = SiltbedPaths::from_root(dst.path());
+    fs::copy(src_paths.store_db(), dst_paths.store_db()).unwrap();
+    fs::copy(src_paths.store_db_wal(), dst_paths.store_db_wal()).unwrap();
+    drop(reader);
+    drop(store);
+
+    let reopened = TruthStore::open_or_init(&dst_paths).unwrap();
+    let count: i64 = reopened
+        .connection()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 7);
+}
+
+fn assert_uncommitted_spill_wal_accepted() {
+    let src = tempfile::tempdir().unwrap();
+    let src_paths = SiltbedPaths::from_root(src.path());
+    let mut store = TruthStore::open_or_init(&src_paths).unwrap();
+    let _ = seed_one_event(&mut store, "committed", 1_000);
+    assert!(store.checkpoint_wal_truncate().unwrap());
+    store
+        .connection()
+        .pragma_update(None, "cache_size", -16)
+        .unwrap();
+    store.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+    for i in 0..30i64 {
+        store
+            .connection()
+            .execute(
+                "INSERT INTO projects(id, name, kind, no_egress, allow_l1_sync, created_at)
+                 VALUES (?1, ?2, 'dir', 0, 0, 2000)",
+                rusqlite::params![format!("spill-{i}"), "S".repeat(4_000)],
+            )
+            .unwrap();
+    }
+    assert!(
+        fs::metadata(src_paths.store_db_wal()).unwrap().len() > 32,
+        "expected uncommitted spill frames in WAL"
+    );
+    let dst = tempfile::tempdir().unwrap();
+    let dst_paths = SiltbedPaths::from_root(dst.path());
+    fs::copy(src_paths.store_db(), dst_paths.store_db()).unwrap();
+    fs::copy(src_paths.store_db_wal(), dst_paths.store_db_wal()).unwrap();
+    store.connection().execute_batch("ROLLBACK").unwrap();
+    drop(store);
+
+    let reopened = TruthStore::open_or_init(&dst_paths).unwrap();
+    let spill_count: i64 = reopened
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM projects WHERE id LIKE 'spill-%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(spill_count, 0);
+}
+
+#[test]
+fn m2b_wal_check_normal_cases_and_page_size_mismatch() {
+    let MultiCommitWalFixture {
+        db_bytes,
+        wal_bytes,
+        page_size,
+        states,
+    } = build_multi_commit_wal_fixture();
+    let frame_size = 24 + page_size;
+    let total_frames = (wal_bytes.len() - 32) / frame_size;
+
+    // Locate the start of the last commit so we can simulate partial last-commit writes.
+    let mut prev_commit_frame = 0usize;
+    for f in 0..total_frames - 1 {
+        let hdr = &wal_bytes[32 + f * frame_size..32 + f * frame_size + 24];
+        if u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 0 {
+            prev_commit_frame = f;
+        }
+    }
+    let last_commit_start = 32 + (prev_commit_frame + 1) * frame_size;
+
+    // 1. Truncated at various bytes (header <= 32, partial frame 0, mid-last-commit).
+    for trunc_len in [
+        0usize,
+        1,
+        16,
+        31,
+        32,
+        33,
+        55,
+        56,
+        100,
+        last_commit_start,
+        last_commit_start + 12,
+        last_commit_start + 24,
+        last_commit_start + frame_size / 2,
+        wal_bytes.len() - 1,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        fs::write(paths.store_db(), &db_bytes).unwrap();
+        fs::write(paths.store_db_wal(), &wal_bytes[..trunc_len]).unwrap();
+        let store = TruthStore::open_or_init(&paths)
+            .unwrap_or_else(|e| panic!("trunc_len={trunc_len} falsely rejected: {e:?}"));
+        assert!(states.contains(&read_event_state(&store)));
+    }
+
+    // 2. Trailing zero-filled last commit.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        fs::write(paths.store_db(), &db_bytes).unwrap();
+        let mut wal = wal_bytes.clone();
+        wal[last_commit_start..].fill(0);
+        fs::write(paths.store_db_wal(), &wal).unwrap();
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        assert!(states.contains(&read_event_state(&store)));
+    }
+
+    // 3. Trailing frames replaced with old-salt content.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        fs::write(paths.store_db(), &db_bytes).unwrap();
+        let mut wal = wal_bytes.clone();
+        let old_salt1 = u32::from_be_bytes([wal[16], wal[17], wal[18], wal[19]]).wrapping_sub(1);
+        for f in (prev_commit_frame + 1)..total_frames {
+            let off = 32 + f * frame_size;
+            wal[off + 8..off + 12].copy_from_slice(&old_salt1.to_be_bytes());
+        }
+        fs::write(paths.store_db_wal(), &wal).unwrap();
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        assert!(states.contains(&read_event_state(&store)));
+    }
+
+    // 4. WAL reuse leaving old-salt frames after new commits.
+    assert_wal_reuse_old_salt_tail_accepted();
+
+    // 5. Uncommitted spill frames (small cache_size spilling uncommitted pages to WAL).
+    assert_uncommitted_spill_wal_accepted();
+
+    // 6. Page size mismatch (swap WAL from an 8192-byte-page database onto our 4096-byte store).
+    {
+        let other = tempfile::tempdir().unwrap();
+        let other_db = other.path().join("other.db");
+        let conn = Connection::open(&other_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 8192;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t(x TEXT);
+             INSERT INTO t VALUES ('hello');",
+        )
+        .unwrap();
+        let other_wal = fs::read(other.path().join("other.db-wal")).unwrap();
+        assert!(other_wal.len() > 32);
+        drop(conn);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        fs::write(paths.store_db(), &db_bytes).unwrap();
+        fs::write(paths.store_db_wal(), &other_wal).unwrap();
+        let before = dir_byte_snapshot(dir.path());
+        let err = TruthStore::open_or_init(&paths).err().unwrap();
+        assert!(
+            matches!(
+                err,
+                StoreError::StoreCorrupt {
+                    reason: "wal_header"
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(dir_byte_snapshot(dir.path()), before);
+    }
+}
+
+#[test]
+fn m2b_wal_check_concurrent_writer_does_not_false_positive() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    store
+        .connection()
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             PRAGMA synchronous = OFF;
+             PRAGMA fullfsync = OFF;
+             PRAGMA checkpoint_fullfsync = OFF;",
+        )
+        .unwrap();
+    let page_size = u32::try_from(
+        store
+            .connection()
+            .pragma_query_value::<i64, _>(None, "page_size", |r| r.get(0))
+            .unwrap(),
+    )
+    .unwrap();
+    let pid = unwrap_resolved(
+        store
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some("/repo/wal-conc".into()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap(),
+    )
+    .project_id;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cycles = Arc::new(AtomicUsize::new(0));
+    let stop_writer = Arc::clone(&stop);
+    let cycles_writer = Arc::clone(&cycles);
+    let wal_path = paths.store_db_wal();
+
+    let writer = std::thread::spawn(move || {
+        let mut seq = 0i64;
+        // Repeatedly write multi-commit bursts and RESTART-checkpoint the WAL so header salts and
+        // early frames are constantly rewritten over older frames.
+        while !stop_writer.load(Ordering::Relaxed) {
+            for burst in 0..5i64 {
+                seq += 1;
+                let tx = store.write_tx().unwrap();
+                tx.execute(
+                    "INSERT INTO projects(id, name, kind, no_egress, allow_l1_sync, created_at)
+                     VALUES (?1, ?2, 'dir', 0, 0, ?3)",
+                    rusqlite::params![
+                        format!("conc-{seq}"),
+                        format!(
+                            "payload-{seq}-{}",
+                            "X".repeat(if burst == 0 { 200 } else { 8_000 })
+                        ),
+                        2_000 + seq
+                    ],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            let _: (i64, i64, i64) = store
+                .connection()
+                .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            cycles_writer.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(pid);
+        store
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut checks = 0usize;
+    while Instant::now() < deadline || cycles.load(Ordering::Relaxed) < 10 {
+        if Instant::now() >= deadline + Duration::from_secs(3) {
+            break;
+        }
+        crate::wal_check::verify_wal(&wal_path, page_size).unwrap_or_else(|err| {
+            panic!("concurrent writer caused false positive at check {checks}: {err:?}")
+        });
+        checks += 1;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let store = writer.join().unwrap();
+    assert!(
+        checks >= 50,
+        "expected many concurrent checks, got {checks}"
+    );
+    assert!(
+        cycles.load(Ordering::Relaxed) >= 5,
+        "expected multiple WAL cycles"
+    );
+    assert!(store.integrity_check().unwrap());
 }

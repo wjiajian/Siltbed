@@ -14,12 +14,12 @@ use siltbed_core::redact::{
 use uuid::Uuid;
 
 use crate::backup::{
-    create_private_empty_file, ensure_private_dir, has_sqlite_magic_header, op_fsync_dir,
-    op_fsync_dir_if_accessible, parent_dir, parse_backup_filename, quarantine_store_files,
-    reconcile_quarantine, safe_remove_regular_file, same_file_identity, set_file_mode_0600,
-    sqlite_immutable_uri, validate_existing_dir, validate_regular_file_in_dir,
-    verify_required_meta,
+    SqliteHeader, create_private_empty_file, ensure_private_dir, op_fsync_dir,
+    parse_backup_filename, quarantine_store_files, read_sqlite_header, reconcile_quarantine,
+    safe_remove_regular_file, same_file_identity, set_file_mode_0600, sqlite_immutable_uri,
+    validate_existing_dir, validate_regular_file_in_dir, verify_required_meta,
 };
+use crate::wal_check::verify_wal;
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
@@ -127,14 +127,31 @@ impl TruthStore {
         if let Some(ref meta) = existing_meta
             && meta.len() > 0
         {
-            if is_store_blank(paths)? {
+            let page_size = match read_sqlite_header(&store_path)? {
+                SqliteHeader::Valid { page_size } => page_size,
+                SqliteHeader::NotADatabase => {
+                    return Err(StoreError::StoreCorrupt {
+                        reason: "sqlite_notadb",
+                    });
+                }
+                SqliteHeader::InvalidPageSize => {
+                    return Err(StoreError::StoreCorrupt {
+                        reason: "sqlite_corrupt",
+                    });
+                }
+            };
+            let wal_non_empty = is_wal_non_empty(paths)?;
+            if wal_non_empty {
+                verify_wal(&paths.store_db_wal(), page_size)?;
+            }
+            if is_store_blank(&store_path, wal_non_empty)? {
                 if has_other_usage_traces(paths)? {
                     return Err(StoreError::StoreMissing);
                 }
                 // Creating the store was cut off before its first commit.
                 return Self::create_and_init_store(paths, true);
             }
-            return Self::open_existing_strict(paths);
+            return Self::open_existing_strict(&store_path, wal_non_empty);
         }
 
         if root_exists && has_usage_traces(paths)? {
@@ -225,20 +242,11 @@ impl TruthStore {
         Self::migrate(conn, false)
     }
 
-    fn open_existing_strict(paths: &SiltbedPaths) -> Result<Self, StoreError> {
-        let store_path = paths.store_db();
-        let wal_non_empty = is_wal_non_empty(paths)?;
-
-        if !has_sqlite_magic_header(&store_path)? {
-            return Err(StoreError::StoreCorrupt {
-                reason: "sqlite_notadb",
-            });
-        }
-
+    fn open_existing_strict(store_path: &Path, wal_non_empty: bool) -> Result<Self, StoreError> {
         // Pre-check read-only before opening read-write so corrupt or future-version
         // databases are rejected without modifying files or creating WAL/SHM sidecars.
         {
-            let probe = open_probe(&store_path, wal_non_empty)?;
+            let probe = open_probe(store_path, wal_non_empty)?;
             let probe_ver: u32 = probe
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .map_err(map_sqlite_err)?;
@@ -253,11 +261,9 @@ impl TruthStore {
             let _ = verify_required_meta(&probe, probe_ver)?;
         }
 
-        let conn = open_connection(&store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        let conn = open_connection(store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(map_sqlite_err)?;
-        ensure_wal_mode(&conn)?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(map_sqlite_err)?;
+        configure_truth_wal_durability(&conn)?;
 
         let current_version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -285,12 +291,7 @@ impl TruthStore {
         reuse_existing_empty_file: bool,
     ) -> Result<Self, StoreError> {
         let root = paths.root();
-        let created_root = ensure_private_dir(root, "root_dir")?;
-        // Even when `root` already existed (e.g. from a killed prior attempt), ensure its entry
-        // in its parent directory has reached disk before initializing the store.
-        if !created_root && let Some(parent) = parent_dir(root) {
-            op_fsync_dir_if_accessible(parent)?;
-        }
+        let _ = ensure_private_dir(root, "root_dir")?;
         // An old WAL that has just been removed must not come back next to the new store after a
         // power failure.
         op_fsync_dir(root)?;
@@ -303,6 +304,10 @@ impl TruthStore {
             match create_private_empty_file(&store_path) {
                 Ok(file) => {
                     drop(file);
+                    // Sync the new `store.db` directory entry before SQLite commits the schema,
+                    // so a power failure after init (or after a retry opens it) cannot lose the
+                    // database file.
+                    op_fsync_dir(root)?;
                     true
                 }
                 Err(StoreError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -339,9 +344,7 @@ impl TruthStore {
 
     fn migrate(mut conn: Connection, enable_wal: bool) -> Result<Self, StoreError> {
         if enable_wal {
-            ensure_wal_mode(&conn)?;
-            conn.pragma_update(None, "synchronous", "FULL")
-                .map_err(map_sqlite_err)?;
+            configure_truth_wal_durability(&conn)?;
         }
 
         let current_version: u32 = conn
@@ -604,12 +607,8 @@ fn is_wal_non_empty(paths: &SiltbedPaths) -> Result<bool, StoreError> {
 }
 
 /// Whether `store.db` is a sound database in which nothing was ever committed.
-fn is_store_blank(paths: &SiltbedPaths) -> Result<bool, StoreError> {
-    let store_path = paths.store_db();
-    if !has_sqlite_magic_header(&store_path)? {
-        return Ok(false);
-    }
-    let probe = open_probe(&store_path, is_wal_non_empty(paths)?)?;
+fn is_store_blank(store_path: &Path, wal_non_empty: bool) -> Result<bool, StoreError> {
+    let probe = open_probe(store_path, wal_non_empty)?;
     let version: u32 = probe
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sqlite_err)?;
@@ -689,6 +688,22 @@ pub(crate) fn load_tombstone_hmac_key(
     raw.try_into().map_err(|_| StoreError::CorruptData {
         context: "meta.tombstone_hmac_key",
     })
+}
+
+/// Configure durable WAL settings for writable `store.db` connections (§3.11).
+///
+/// On macOS, plain `fsync` does not guarantee data reached stable media or write ordering; both
+/// WAL corruption detection and hard-delete durability rely on `fullfsync` and
+/// `checkpoint_fullfsync`. `index.db` is rebuildable and intentionally does not call this.
+fn configure_truth_wal_durability(conn: &Connection) -> Result<(), StoreError> {
+    ensure_wal_mode(conn)?;
+    conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(map_sqlite_err)?;
+    conn.pragma_update(None, "fullfsync", "ON")
+        .map_err(map_sqlite_err)?;
+    conn.pragma_update(None, "checkpoint_fullfsync", "ON")
+        .map_err(map_sqlite_err)?;
+    Ok(())
 }
 
 /// Enable WAL journal mode with bounded busy/lock retries (total <= 5 seconds including

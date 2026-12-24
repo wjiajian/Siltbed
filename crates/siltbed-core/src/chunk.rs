@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::ingest::ToolAction;
-use crate::lexical::start_of_split_token;
+use crate::lexical::{record_scan_steps, start_of_split_token};
 use crate::quote::is_sentence_boundary_at;
 
 /// Target chunk size in Unicode scalar values (chars) for L1 event texts (§3.6).
@@ -27,6 +27,7 @@ pub struct TextChunk {
 /// the next chunk starts early enough to have them whole.
 pub fn chunk_text(text: &str) -> Vec<TextChunk> {
     let (mut offsets, chars): (Vec<usize>, Vec<char>) = text.char_indices().unzip();
+    record_scan_steps(chars.len());
     offsets.push(text.len());
     let offset_of = |at: usize| offsets.get(at).copied().unwrap_or(text.len());
 
@@ -70,12 +71,14 @@ fn choose_break_point(chars: &[char], start: usize, ideal_end: usize) -> usize {
         .min(ideal_end);
 
     for idx in (min_preferred..ideal_end).rev() {
+        record_scan_steps(1);
         if chars.get(idx) == Some(&'\n') {
             return idx + 1;
         }
     }
 
     for idx in (min_preferred..ideal_end).rev() {
+        record_scan_steps(1);
         if is_sentence_boundary_at(chars, idx) {
             return idx + 1;
         }
@@ -85,6 +88,7 @@ fn choose_break_point(chars: &[char], start: usize, ideal_end: usize) -> usize {
         .saturating_sub(overlap.max(target / 10))
         .max(min_progress);
     for idx in (min_ws..ideal_end).rev() {
+        record_scan_steps(1);
         if chars.get(idx).is_some_and(|c| c.is_whitespace()) {
             return idx + 1;
         }

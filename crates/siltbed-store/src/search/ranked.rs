@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use siltbed_core::lexical::{
-    FtsQuery, QueryTerm, Token, build_fts_query, match_any, tokenize, tokenize_part,
+    FtsColumn, FtsQuery, QueryTerm, Token, build_fts_query, match_any, tokenize, tokenize_part,
 };
 use siltbed_core::model::MatchQuality;
 use siltbed_core::recall::{
@@ -92,28 +92,44 @@ impl Frequencies {
         self.of(term) >= common_term_df_threshold(self.docs)
     }
 
-    /// Where a text first has the rarest of the terms that it shares with a query. Of two terms
-    /// equally rare, the longer one (measured in characters of the matched source span) says more.
-    fn best_place(&self, source: &str, tokens: &[Token], query: &FtsQuery) -> Option<Range<usize>> {
-        let shared = tokens.iter().filter_map(|token| {
-            let is_same =
-                |term: &&QueryTerm| term.column == token.column && term.term == token.term;
-            let term = query.terms.iter().find(is_same)?;
-            Some((term, token.bytes.clone()))
-        });
-        let best = shared.min_by_key(|(term, bytes)| {
-            let QueryTerm { column, term: text } = *term;
-            let char_len = source.get(bytes.clone()).unwrap_or("").chars().count();
-            (
-                self.of(term),
-                Reverse(char_len),
-                text,
-                column.as_str(),
-                bytes.start,
-            )
-        });
-        best.map(|(_, bytes)| bytes)
+    /// Pre-index query term document frequencies for O(1) lookup inside [`best_place`].
+    fn query_term_dfs<'q>(&self, query: &'q FtsQuery) -> HashMap<(FtsColumn, &'q str), u64> {
+        query
+            .terms
+            .iter()
+            .map(|term| ((term.column, term.term.as_str()), self.of(term)))
+            .collect()
     }
+}
+
+/// Where a text first has the rarest of the terms that it shares with a query. Of two terms
+/// equally rare, the longer one (measured in characters of the matched source span) says more.
+fn best_place(
+    source: &str,
+    tokens: &[Token],
+    query_terms: &HashMap<(FtsColumn, &str), u64>,
+) -> Option<Range<usize>> {
+    tokens
+        .iter()
+        .filter_map(|token| {
+            let df = *query_terms.get(&(token.column, token.term.as_str()))?;
+            Some((df, token))
+        })
+        .min_by_key(|&(df, token)| {
+            let char_len = source
+                .get(token.bytes.clone())
+                .unwrap_or("")
+                .chars()
+                .count();
+            (
+                df,
+                Reverse(char_len),
+                token.term.as_str(),
+                token.column.as_str(),
+                token.bytes.start,
+            )
+        })
+        .map(|(_, token)| token.bytes.clone())
 }
 
 /// A result, and which part of it matches which of the queries best.
@@ -169,11 +185,16 @@ pub(super) fn best_matches(
             is_memory,
         }
     });
+    let query_term_maps: Vec<HashMap<(FtsColumn, &str), u64>> = ranking
+        .queries
+        .iter()
+        .map(|query| ranking.frequencies.query_term_dfs(query))
+        .collect();
     let hits = page.iter().map(|m| {
-        let query = &ranking.queries[m.query];
+        let query_terms = &query_term_maps[m.query];
         let pick = |text: &str, part| {
             let tokens = tokenize_part(text, part);
-            ranking.frequencies.best_place(text, &tokens, query)
+            best_place(text, &tokens, query_terms)
         };
         Ok(RecallHit {
             item: search.read_again(&m.summary, &m.focus, &pick)?,
@@ -510,5 +531,54 @@ mod tests {
         assert!(recent.get_or_read("gone", || Ok(None)).unwrap().is_none());
         let again = recent.get_or_read("gone", || panic!("read twice"));
         assert!(again.unwrap().is_none());
+    }
+
+    #[test]
+    fn best_place_map_matches_linear_reference_including_tie_breakers() {
+        let linear_ref = |freqs: &Frequencies,
+                          source: &str,
+                          tokens: &[Token],
+                          query: &FtsQuery|
+         -> Option<Range<usize>> {
+            tokens
+                .iter()
+                .filter_map(|token| {
+                    let term = query
+                        .terms
+                        .iter()
+                        .find(|t| t.column == token.column && t.term == token.term)?;
+                    Some((term, token.bytes.clone()))
+                })
+                .min_by_key(|(term, bytes)| {
+                    let char_len = source.get(bytes.clone()).unwrap_or("").chars().count();
+                    (
+                        freqs.of(term),
+                        Reverse(char_len),
+                        term.term.as_str(),
+                        term.column.as_str(),
+                        bytes.start,
+                    )
+                })
+                .map(|(_, bytes)| bytes)
+        };
+
+        let samples = [
+            ("alpha beta 中文 gamma_delta 3.51.3", "beta 中文 3.51.3"),
+            ("aaa zzzzz 中文 abcd", "aaa zzzzz 中文 abcd"),
+            ("no matching tokens here", "absent query"),
+            ("getCatalogEntry catalog entry", "cat catalog entry"),
+        ];
+        for (source, raw_query) in samples {
+            let query = build_fts_query(raw_query).unwrap();
+            let mut by_term = HashMap::new();
+            for (idx, term) in query.terms.iter().enumerate() {
+                by_term.insert(term.clone(), u64::try_from((idx % 3) + 1).unwrap());
+            }
+            let freqs = Frequencies { docs: 100, by_term };
+            let tokens = tokenize(source);
+            let expected = linear_ref(&freqs, source, &tokens, &query);
+            let actual = best_place(source, &tokens, &freqs.query_term_dfs(&query));
+            assert_eq!(actual, expected, "source={source:?} query={raw_query:?}");
+        }
     }
 }

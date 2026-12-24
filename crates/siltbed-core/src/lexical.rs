@@ -8,11 +8,35 @@ use crate::recall::MAX_RECALL_QUERY_CHARS;
 
 /// Monotonic tokenizer version stored in `index_meta.tokenizer_version`.
 /// Bump whenever tokenization rules change so `index.db` triggers full rebuild.
-pub const INDEX_TOKENIZER_VERSION: u32 = 6;
+pub const INDEX_TOKENIZER_VERSION: u32 = 7;
 
 /// Longer tokens are left out, because no query can ask for them. This also limits how far around a
 /// part of a text one has to look to know its tokens.
 const MAX_TOKEN_CHARS: usize = MAX_RECALL_QUERY_CHARS;
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scan_steps() {
+    SCAN_STEPS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn scan_steps() -> usize {
+    SCAN_STEPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn record_scan_steps(n: usize) {
+    SCAN_STEPS.with(|c| c.set(c.get().saturating_add(n)));
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn record_scan_steps(_n: usize) {}
 
 /// Returns `true` if `ch` is a CJK ideograph (including Extensions A–J and
 /// Compatibility blocks), Hiragana, Katakana (excluding punctuation), or
@@ -157,7 +181,10 @@ fn widen(text: &str, part: &Range<usize>, chars: usize) -> Range<usize> {
     let after = text.get(part.end..).unwrap_or("").chars();
     let length = |chars: &mut dyn Iterator<Item = char>| -> usize {
         chars
-            .take_while(|ch| is_ident_char(*ch))
+            .take_while(|ch| {
+                record_scan_steps(1);
+                is_ident_char(*ch)
+            })
             .map(char::len_utf8)
             .sum()
     };
@@ -189,11 +216,13 @@ fn runs(text: &str, part: Range<usize>) -> impl Iterator<Item = (Script, Range<u
     std::iter::from_fn(move || {
         loop {
             let (start, first) = chars.next()?;
+            record_scan_steps(1);
             let Some(script) = script_of(first) else {
                 continue;
             };
             let mut end = start + first.len_utf8();
             while let Some((at, ch)) = chars.next_if(|(_, ch)| script_of(*ch) == Some(script)) {
+                record_scan_steps(1);
                 end = at + ch.len_utf8();
             }
             return Some((script, start..end));
@@ -317,6 +346,77 @@ pub fn match_any<'t>(terms: impl IntoIterator<Item = &'t QueryTerm>) -> String {
     terms.join(" OR ")
 }
 
+/// Consume an overlong (> `MAX_TOKEN_CHARS`) dotted numeric run starting at `ds`, dropping all
+/// pure-digit segments while keeping any letter-attached leading/trailing segments as normal words.
+/// Returns `(next_rest, next_at)` relative to `run.start`.
+fn consume_overlong_dotted_run(
+    text: &str,
+    run_start: usize,
+    end: usize,
+    rest: usize,
+    ds: usize,
+    add: &mut impl FnMut(Range<usize>),
+) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    // Only treat the first segment as letter-attached when preceded by a non-CJK alphanumeric
+    // inside this run (at `ds == run_start`, any letter before `run_start` lies >= 1024 chars left
+    // of `part.start` and cannot start a token inside `part`).
+    let first_attached = ds > run_start
+        && text
+            .get(run_start..ds)
+            .and_then(|prefix| prefix.chars().next_back())
+            .is_some_and(is_non_cjk_alnum);
+    let mut seg_start = ds;
+    let mut seg_end = ds;
+    loop {
+        while seg_end < end && bytes.get(seg_end).is_some_and(u8::is_ascii_digit) {
+            record_scan_steps(1);
+            seg_end += 1;
+        }
+        if seg_end + 1 < end
+            && bytes.get(seg_end) == Some(&b'.')
+            && bytes.get(seg_end + 1).is_some_and(u8::is_ascii_digit)
+        {
+            record_scan_steps(2);
+            if seg_start == ds {
+                let flush_to = if first_attached { seg_end } else { ds };
+                for_each_part(text, run_start + rest..flush_to, add);
+            }
+            seg_start = seg_end + 1;
+            seg_end = seg_start;
+            continue;
+        }
+        break;
+    }
+    let last_attached = seg_end < end
+        && text
+            .get(seg_end..end)
+            .and_then(|tail| tail.chars().next())
+            .is_some_and(is_non_cjk_alnum);
+    let next_rest = if seg_start == ds {
+        match (first_attached, last_attached) {
+            (true, true) => rest,
+            (true, false) => {
+                for_each_part(text, run_start + rest..seg_end, add);
+                seg_end - run_start
+            }
+            (false, true) => {
+                for_each_part(text, run_start + rest..ds, add);
+                seg_start - run_start
+            }
+            (false, false) => {
+                for_each_part(text, run_start + rest..ds, add);
+                seg_end - run_start
+            }
+        }
+    } else if last_attached {
+        seg_start - run_start
+    } else {
+        seg_end - run_start
+    };
+    (next_rest, seg_end - run_start)
+}
+
 /// Call `add` with each word in `run`: all of it, its version numbers, and what separators and
 /// capital letters divide the rest into.
 fn for_each_word(
@@ -333,114 +433,134 @@ fn for_each_word(
     if run.start < end
         && run.start >= part.start
         && end <= part.end
-        && !text
-            .get(run.end..)
-            .unwrap_or("")
-            .trim_start_matches(['.', ':'])
-            .chars()
-            .next()
-            .is_some_and(is_ident_char)
+        && !has_ident_after_trailing_punct(text.get(run.end..).unwrap_or(""))
     {
         add(run.start..end);
     }
 
+    let bytes = text.as_bytes();
     let (mut rest, mut at) = (0, 0);
-    while let Some(ch) = trimmed.get(at..).and_then(|rest| rest.chars().next()) {
-        let abs_start = run.start + at;
-        let Some((is_version, abs_next)) = scan_version_candidate(text, abs_start, at == 0) else {
+    while let Some(ch) = trimmed.get(at..).and_then(|s| s.chars().next()) {
+        record_scan_steps(1);
+        if !ch.is_ascii_digit() {
             at += ch.len_utf8();
             continue;
-        };
-        let next = (abs_next - run.start).min(trimmed.len());
-        if is_version {
-            for_each_part(text, run.start + rest..abs_start, add);
-            add(abs_start..abs_next);
-            if matches!(ch, 'v' | 'V') {
-                add(abs_start + 1..abs_next);
-            }
-            rest = next;
         }
-        at = next;
+        let ds = run.start + at;
+        // `widen` already gives 2 * MAX_TOKEN_CHARS (1024) ident chars left of `part.start`. If
+        // `run` started mid-dotted-run, either the visible suffix from `run.start` already exceeds
+        // 512 chars (classified Overlong) or the whole dotted run ends >= 512 chars before
+        // `part.start` and cannot affect any token inside `part`—so no leftward scan is needed.
+        match probe_dotted_numeric_run(text, ds) {
+            DottedNumericRun::Overlong => {
+                (rest, at) = consume_overlong_dotted_run(text, run.start, end, rest, ds, add);
+            }
+            DottedNumericRun::Short {
+                end: de,
+                has_dot: false,
+            } => {
+                at = (de - run.start).min(trimmed.len());
+            }
+            DottedNumericRun::Short {
+                end: de,
+                has_dot: true,
+            } => {
+                let right_alnum = text
+                    .get(de..)
+                    .and_then(|tail| tail.chars().next())
+                    .is_some_and(is_non_cjk_alnum);
+                if right_alnum {
+                    // Right boundary fails for every suffix of this dotted run too.
+                    at = (de - run.start).min(trimmed.len());
+                    continue;
+                }
+                let prev = text.get(..ds).and_then(|p| p.chars().next_back());
+                let (ver_start, has_v) = if matches!(prev, Some('v' | 'V'))
+                    && ds > run.start + rest
+                    && !text
+                        .get(..ds - 1)
+                        .and_then(|p| p.chars().next_back())
+                        .is_some_and(is_non_cjk_alnum)
+                {
+                    (ds - 1, true)
+                } else if prev.is_some_and(is_non_cjk_alnum) {
+                    // First segment is letter-attached (e.g. `a1.2.3`); advance only past its
+                    // digits so the following segment (`2.3`) is still checked as a version.
+                    let mut first_end = ds;
+                    while first_end < end && bytes.get(first_end).is_some_and(u8::is_ascii_digit) {
+                        record_scan_steps(1);
+                        first_end += 1;
+                    }
+                    at = first_end - run.start;
+                    continue;
+                } else {
+                    (ds, false)
+                };
+                for_each_part(text, run.start + rest..ver_start, add);
+                add(ver_start..de);
+                if has_v {
+                    add(ds..de);
+                }
+                let next = (de - run.start).min(trimmed.len());
+                rest = next;
+                at = next;
+            }
+        }
     }
     for_each_part(text, run.start + rest..end, add);
+}
+
+fn has_ident_after_trailing_punct(tail: &str) -> bool {
+    for ch in tail.chars() {
+        record_scan_steps(1);
+        if matches!(ch, '.' | ':') {
+            continue;
+        }
+        return is_ident_char(ch);
+    }
+    false
 }
 
 fn is_non_cjk_alnum(ch: char) -> bool {
     !is_cjk(ch) && ch.is_alphanumeric()
 }
 
-fn scan_version_candidate(text: &str, start: usize, at_run_start: bool) -> Option<(bool, usize)> {
+enum DottedNumericRun {
+    Short { end: usize, has_dot: bool },
+    Overlong,
+}
+
+/// Probe a maximal `[0-9]+ ('.' [0-9]+)*` starting at `start`, stopping as soon as its length
+/// exceeds `MAX_TOKEN_CHARS` so long dotted runs stay strictly linear during chunking.
+fn probe_dotted_numeric_run(text: &str, start: usize) -> DottedNumericRun {
     let bytes = text.as_bytes();
-    let &first = bytes.get(start)?;
-    let num_start = if first.is_ascii_digit() {
-        start
-    } else if matches!(first, b'v' | b'V') && bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
-        start + 1
-    } else {
-        return None;
-    };
-
-    // Fast path when not truncated inside a leading digit/v prefix by `widen`.
-    let needs_left_walk = at_run_start
-        && first.is_ascii_digit()
-        && start > 0
-        && bytes
-            .get(start - 1)
-            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'v' | b'V'));
-    if !needs_left_walk
-        && text
-            .get(..start)
-            .and_then(|p| p.chars().next_back())
-            .is_some_and(is_non_cjk_alnum)
-    {
-        return None;
-    }
-
-    let mut p = num_start;
-    while bytes.get(p).is_some_and(u8::is_ascii_digit) {
-        p += 1;
-    }
-    let mut dot_count: usize = 0;
-    while bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit) {
-        dot_count += 1;
-        p += 1;
+    let mut p = start;
+    let mut has_dot = false;
+    loop {
         while bytes.get(p).is_some_and(u8::is_ascii_digit) {
+            record_scan_steps(1);
             p += 1;
+            if p - start > MAX_TOKEN_CHARS {
+                return DottedNumericRun::Overlong;
+            }
         }
+        if bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit) {
+            record_scan_steps(2);
+            has_dot = true;
+            p += 2;
+            if p - start > MAX_TOKEN_CHARS {
+                return DottedNumericRun::Overlong;
+            }
+            continue;
+        }
+        return DottedNumericRun::Short { end: p, has_dot };
     }
-    if dot_count == 0 {
-        return Some((false, p));
-    }
-
-    if needs_left_walk {
-        let mut left_pos = start;
-        while left_pos > 0 && bytes.get(left_pos - 1).is_some_and(u8::is_ascii_digit) {
-            left_pos -= 1;
-        }
-        if left_pos > 0 && matches!(bytes.get(left_pos - 1), Some(b'v' | b'V')) {
-            left_pos -= 1;
-        }
-        if text
-            .get(..left_pos)
-            .and_then(|p| p.chars().next_back())
-            .is_some_and(is_non_cjk_alnum)
-        {
-            return None;
-        }
-    }
-
-    let right_alnum = text
-        .get(p..)
-        .and_then(|t| t.chars().next())
-        .is_some_and(is_non_cjk_alnum);
-    // Version recognition is independent of token length so overlong versions never shatter into
-    // numeric fragments; `term_of` filters individual outputs exceeding `MAX_TOKEN_CHARS`.
-    Some((!right_alnum, p))
 }
 
 fn for_each_part(text: &str, range: Range<usize>, add: &mut impl FnMut(Range<usize>)) {
     let separators = ['/', '@', ':', '#', '$', '_', '-', '.', '+'];
     let part = text.get(range.clone()).unwrap_or("");
+    record_scan_steps(part.chars().count());
     let ends = part.match_indices(separators).map(|(at, _)| at);
     let mut start = range.start;
     for end in ends.chain([part.len()]).map(|at| range.start + at) {
@@ -461,6 +581,7 @@ fn for_each_camel_case_part(text: &str, range: Range<usize>, add: &mut impl FnMu
         .char_indices()
         .peekable();
     while let Some((at, ch)) = chars.next() {
+        record_scan_steps(1);
         let starts_word = ch.is_uppercase()
             && previous.is_some_and(|previous| {
                 previous.is_lowercase()
@@ -712,12 +833,74 @@ mod tests {
             "死", "锁", "Σ", "ß", "İ", "é", "３", "\n", "😀",
         ];
         let mut text = String::new();
-        for _ in 0..=rng(12) {
+        for _ in 0..=rng(8) {
             let piece = pieces[rng(pieces.len())];
             let other = pieces[rng(pieces.len())];
-            match rng(4) {
+            match rng(7) {
                 0 => text.push_str(&format!("{piece}{other}").repeat(rng(700))),
                 1 => text.push_str(&piece.repeat(rng(1_500))),
+                2 => {
+                    // Dotted numeric run of length 1..=3000, optionally prefixed/suffixed by letters.
+                    let target = 1 + rng(3_000);
+                    match rng(4) {
+                        0 => text.push('v'),
+                        1 => text.push('a'),
+                        2 => text.push('V'),
+                        _ => {}
+                    }
+                    let mut built = 0usize;
+                    while built < target {
+                        if built > 0 && built + 2 <= target && rng(3) != 0 {
+                            text.push('.');
+                            built += 1;
+                        }
+                        let seg = 1 + rng((target - built).min(400));
+                        text.push_str(&"1".repeat(seg));
+                        built += seg;
+                    }
+                    match rng(4) {
+                        0 => text.push('x'),
+                        1 => text.push('X'),
+                        _ => {}
+                    }
+                }
+                3 => {
+                    // Boundary lengths around 510..=515 and 1020..=1030.
+                    let target = if rng(2) == 0 {
+                        510 + rng(6)
+                    } else {
+                        1_020 + rng(11)
+                    };
+                    if rng(2) == 0 {
+                        text.push(if rng(2) == 0 { 'v' } else { 'a' });
+                    }
+                    let mut built = 0usize;
+                    while built < target {
+                        if built > 0 && built + 2 <= target && rng(2) == 0 {
+                            text.push('.');
+                            built += 1;
+                        }
+                        let seg = 1 + rng((target - built).min(200));
+                        text.push_str(&"2".repeat(seg));
+                        built += seg;
+                    }
+                    if rng(3) == 0 {
+                        text.push(if rng(2) == 0 { 'x' } else { 'X' });
+                    }
+                }
+                4 => {
+                    // Dotted run with an embedded long digit segment in the middle.
+                    let mid = 100 + rng(1_200);
+                    if rng(2) == 0 {
+                        text.push('a');
+                    }
+                    text.push_str("1.");
+                    text.push_str(&"9".repeat(mid));
+                    text.push_str(".3");
+                    if rng(2) == 0 {
+                        text.push('Z');
+                    }
+                }
                 _ => (0..rng(60)).for_each(|_| text.push_str(pieces[rng(pieces.len())])),
             }
         }
@@ -803,6 +986,16 @@ mod tests {
                     "{overlap} {text:?}"
                 );
             }
+            let whole_terms: HashSet<(FtsColumn, String)> = super::tokenize(&text)
+                .into_iter()
+                .map(|t| (t.column, t.term))
+                .collect();
+            let chunk_terms: HashSet<(FtsColumn, String)> = chunks
+                .iter()
+                .flat_map(|chunk| tokenize_part(&text, chunk.bytes.clone()))
+                .map(|t| (t.column, t.term))
+                .collect();
+            assert_eq!(chunk_terms, whole_terms);
         }
     }
 
@@ -918,54 +1111,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn part_tokens_match_whole_text_with_long_runs_and_versions() {
-        let mut rng = xorshift(0x5117_BEEF_CAFE);
+    fn stress_text_with_long_runs_and_versions(rng: &mut impl FnMut(usize) -> usize) -> String {
         let repeat_units = [".", ":", "-", "1", "a", "B", "死"];
         let small_pieces = [
             "cat-dog", "v1.2.3", "3.51.3", "a", "B", "v", "1", ".", ":", "-", "/", " ", "死锁",
             "\n",
         ];
-
-        for _ in 0..120 {
-            let mut text = String::new();
-            for _ in 0..=rng(6) {
-                match rng(5) {
-                    0 => {
-                        let unit = repeat_units[rng(repeat_units.len())];
-                        let len = 1 + rng(3_000);
-                        text.push_str(&unit.repeat(len));
+        let mut text = String::new();
+        for _ in 0..=rng(6) {
+            match rng(8) {
+                0 => {
+                    let unit = repeat_units[rng(repeat_units.len())];
+                    text.push_str(&unit.repeat(1 + rng(3_000)));
+                }
+                1 => {
+                    let segments = 1 + rng(1_500);
+                    match rng(4) {
+                        0 => text.push('v'),
+                        1 => text.push('a'),
+                        2 => text.push('V'),
+                        _ => {}
                     }
-                    1 => {
-                        let segments = 1 + rng(300);
-                        if rng(2) == 0 {
-                            text.push('v');
+                    text.push_str(&"1.".repeat(segments));
+                    match rng(4) {
+                        0 => text.push_str("2a"),
+                        1 => text.push_str("2X"),
+                        _ => text.push('2'),
+                    }
+                }
+                2 => {
+                    let digits = 1 + rng(2_500);
+                    match rng(3) {
+                        0 => text.push('v'),
+                        1 => text.push('a'),
+                        _ => {}
+                    }
+                    text.push_str(&"9".repeat(digits));
+                    text.push_str(".5");
+                    if rng(3) == 0 {
+                        text.push('x');
+                    }
+                }
+                3 => {
+                    // Dotted runs whose exact length lands near the 510..=515 and 1020..=1030
+                    // boundaries, with optional leading/trailing letters or `v` prefix.
+                    let target_len = if rng(2) == 0 {
+                        510 + rng(6)
+                    } else {
+                        1_020 + rng(11)
+                    };
+                    match rng(4) {
+                        0 => text.push('v'),
+                        1 => text.push('a'),
+                        2 => text.push_str("foo"),
+                        _ => {}
+                    }
+                    let mut built = 0usize;
+                    while built < target_len {
+                        if built > 0 && built + 2 <= target_len && rng(3) == 0 {
+                            text.push('.');
+                            built += 1;
                         }
-                        text.push_str(&"1.".repeat(segments));
-                        text.push(if rng(3) == 0 { 'a' } else { '2' });
+                        let rem = target_len - built;
+                        let seg = 1 + rng(rem.min(300));
+                        text.push_str(&"1".repeat(seg));
+                        built += seg;
                     }
-                    2 => {
-                        let digits = 1 + rng(2_500);
-                        if rng(2) == 0 {
-                            text.push('v');
-                        }
-                        text.push_str(&"9".repeat(digits));
-                        text.push_str(".5");
+                    match rng(4) {
+                        0 => text.push('x'),
+                        1 => text.push('X'),
+                        2 => text.push_str(".2.3"),
+                        _ => {}
                     }
-                    3 => {
-                        let sep = if rng(2) == 0 { "." } else { ":" };
-                        text.push_str(small_pieces[rng(3)]);
-                        text.push_str(&sep.repeat(1 + rng(3_000)));
-                        text.push_str(small_pieces[rng(3)]);
+                }
+                4 => {
+                    // Dotted run with an embedded long numeric segment in the middle.
+                    let mid = 100 + rng(1_200);
+                    if rng(2) == 0 {
+                        text.push('a');
                     }
-                    _ => {
-                        for _ in 0..=rng(8) {
-                            text.push_str(small_pieces[rng(small_pieces.len())]);
-                        }
+                    text.push_str("1.2.");
+                    text.push_str(&"8".repeat(mid));
+                    text.push_str(".3.4");
+                    if rng(2) == 0 {
+                        text.push('Z');
+                    }
+                }
+                5 => {
+                    let sep = if rng(2) == 0 { "." } else { ":" };
+                    text.push_str(small_pieces[rng(3)]);
+                    text.push_str(&sep.repeat(1 + rng(3_000)));
+                    text.push_str(small_pieces[rng(3)]);
+                }
+                _ => {
+                    for _ in 0..=rng(8) {
+                        text.push_str(small_pieces[rng(small_pieces.len())]);
                     }
                 }
             }
+        }
+        text
+    }
 
+    #[test]
+    fn part_tokens_match_whole_text_with_long_runs_and_versions() {
+        let mut rng = xorshift(0x5117_BEEF_CAFE);
+
+        for _ in 0..150 {
+            let text = stress_text_with_long_runs_and_versions(&mut rng);
             let all = all_tokens(&text);
             let places: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
             let mut parts: Vec<Range<usize>> = crate::chunk::chunk_text(&text)
@@ -1045,13 +1298,20 @@ mod tests {
             super::tokenize(text).into_iter().map(|t| t.term).collect()
         };
 
-        // 514-char dotted version: dropped as a whole without shattering into "v1" or "1".
+        // 514-char `v1.1...1`: dotted run is 513 chars (> 512), so pure-digit segments ("1") are
+        // dropped while the letter-attached first segment ("v1") is kept as an ordinary word.
         let dotted_514 = format!("v{}1", "1.".repeat(256));
         assert_eq!(dotted_514.len(), 514);
-        assert!(whole_terms(&dotted_514).is_empty());
+        assert_eq!(whole_terms(&dotted_514), HashSet::from(["v1".to_string()]));
         assert_eq!(chunk_terms(&dotted_514), whole_terms(&dotted_514));
 
-        // 513-char v-prefixed version whose bare numeric form is 512 chars: keeps bare form only.
+        // 513-char bare `1.1...1`: all segments are pure digits -> dropped completely.
+        let bare_dotted_513 = format!("{}1", "1.".repeat(256));
+        assert_eq!(bare_dotted_513.len(), 513);
+        assert!(whole_terms(&bare_dotted_513).is_empty());
+        assert_eq!(chunk_terms(&bare_dotted_513), whole_terms(&bare_dotted_513));
+
+        // 513-char v-prefixed version whose dotted run is 512 chars: keeps bare form only.
         let bare_512 = format!("{}.5", "1".repeat(510));
         let v_513 = format!("v{bare_512}");
         assert_eq!(bare_512.len(), 512);
@@ -1079,11 +1339,17 @@ mod tests {
             let v_ver = format!("v{v_bare}");
             assert_eq!(v_ver.len(), total_len);
             let mut expected_v = HashSet::new();
-            if v_ver.len() <= MAX_TOKEN_CHARS {
-                expected_v.insert(v_ver.clone());
-            }
             if v_bare.len() <= MAX_TOKEN_CHARS {
+                if v_ver.len() <= MAX_TOKEN_CHARS {
+                    expected_v.insert(v_ver.clone());
+                }
                 expected_v.insert(v_bare.clone());
+            } else {
+                // Dotted run > 512: first segment `v111...` is an ordinary word if <= 512 chars.
+                let first_seg = format!("v{}", "1".repeat(total_len - 5));
+                if first_seg.len() <= MAX_TOKEN_CHARS {
+                    expected_v.insert(first_seg);
+                }
             }
             assert_eq!(whole_terms(&v_ver), expected_v, "v len={total_len}");
             assert_eq!(chunk_terms(&v_ver), expected_v, "v chunk len={total_len}");
@@ -1094,6 +1360,168 @@ mod tests {
                 chunk_terms(&padded),
                 whole_terms(&padded),
                 "padded v len={total_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotted_numeric_run_hardcoded_examples() {
+        assert_eq!(INDEX_TOKENIZER_VERSION, 7);
+
+        let terms = |text: &str| -> Vec<String> {
+            let mut out: Vec<String> = super::tokenize(text).into_iter().map(|t| t.term).collect();
+            out.sort();
+            out
+        };
+        let chunk_terms = |text: &str| -> Vec<String> {
+            let mut set = std::collections::BTreeSet::new();
+            for chunk in crate::chunk::chunk_text(text) {
+                for tok in tokenize_part(text, chunk.bytes) {
+                    set.insert(tok.term);
+                }
+            }
+            set.into_iter().collect()
+        };
+
+        let bare_512 = format!("{}.5", "1".repeat(510));
+        let v_513_bare_512 = format!("v{bare_512}");
+        assert_eq!(terms(&v_513_bare_512), vec![bare_512.clone()]);
+        assert_eq!(chunk_terms(&v_513_bare_512), vec![bare_512]);
+
+        let v_511_seg = format!("v{}", "1".repeat(511));
+        let v_514_dot5 = format!("{v_511_seg}.5");
+        assert_eq!(terms(&v_514_dot5), vec![v_511_seg.clone()]);
+        assert_eq!(chunk_terms(&v_514_dot5), vec![v_511_seg]);
+
+        let v_515_dot5 = format!("v{}.5", "1".repeat(512));
+        assert_eq!(terms(&v_515_dot5), Vec::<String>::new());
+        assert_eq!(chunk_terms(&v_515_dot5), Vec::<String>::new());
+
+        let v_dotted_514 = format!("v{}1", "1.".repeat(256));
+        assert_eq!(terms(&v_dotted_514), vec!["v1".to_string()]);
+        assert_eq!(chunk_terms(&v_dotted_514), vec!["v1".to_string()]);
+
+        let bare_dotted_513 = format!("{}1", "1.".repeat(256));
+        assert_eq!(terms(&bare_dotted_513), Vec::<String>::new());
+        assert_eq!(chunk_terms(&bare_dotted_513), Vec::<String>::new());
+
+        let a_to_x_513 = format!("a1.{}3x", "2.".repeat(255));
+        assert_eq!(terms(&a_to_x_513), vec!["3x".to_string(), "a1".to_string()]);
+        assert_eq!(
+            chunk_terms(&a_to_x_513),
+            vec!["3x".to_string(), "a1".to_string()]
+        );
+
+        let a_to_upper_x_513 = format!("a1.{}3X", "2.".repeat(255));
+        assert_eq!(
+            terms(&a_to_upper_x_513),
+            vec![
+                "3".to_string(),
+                "3x".to_string(),
+                "a1".to_string(),
+                "x".to_string()
+            ]
+        );
+        assert_eq!(
+            chunk_terms(&a_to_upper_x_513),
+            vec![
+                "3".to_string(),
+                "3x".to_string(),
+                "a1".to_string(),
+                "x".to_string()
+            ]
+        );
+
+        let a_508_ver = format!("a{}.2.3", "1".repeat(508));
+        assert_eq!(
+            terms(&a_508_ver),
+            vec!["2.3".to_string(), format!("a{}", "1".repeat(508))]
+        );
+        let a_509_overlong = format!("a{}.2.3", "1".repeat(509));
+        assert_eq!(
+            terms(&a_509_overlong),
+            vec![format!("a{}", "1".repeat(509))]
+        );
+
+        let digits_512 = "9".repeat(512);
+        assert_eq!(terms(&digits_512), vec![digits_512]);
+        let digits_513 = "9".repeat(513);
+        assert_eq!(terms(&digits_513), Vec::<String>::new());
+
+        let single_seg_upper_513 = format!("a{}X", "1".repeat(513));
+        assert_eq!(terms(&single_seg_upper_513), vec!["x".to_string()]);
+        assert_eq!(chunk_terms(&single_seg_upper_513), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn chunk_and_tokenize_scan_count_scales_linearly_across_adversarial_inputs() {
+        type InputBuilder = Box<dyn Fn(usize) -> String>;
+        const MAX_STEPS_PER_BYTE: usize = 40;
+
+        fn make_repeated(unit: &str, target_bytes: usize) -> String {
+            let reps = target_bytes.div_ceil(unit.len());
+            let mut s = unit.repeat(reps);
+            while s.len() > target_bytes {
+                s.pop();
+            }
+            s
+        }
+
+        fn make_dotted_segments(seg_len: usize, target_bytes: usize) -> String {
+            let unit = format!("{}.", "1".repeat(seg_len));
+            let mut s = make_repeated(&unit, target_bytes);
+            if s.ends_with('.') {
+                s.pop();
+                s.push('1');
+            }
+            s
+        }
+
+        let small_n = 128 * 1024;
+        let large_n = 1024 * 1024;
+        let cases: Vec<(&str, InputBuilder)> = vec![
+            (
+                "v_dotted",
+                Box::new(|n| format!("v{}1", "1.".repeat((n.saturating_sub(2)) / 2))),
+            ),
+            (
+                "a_dotted_x",
+                Box::new(|n| format!("a{}1x", "1.".repeat((n.saturating_sub(3)) / 2))),
+            ),
+            ("all_digits", Box::new(|n| "7".repeat(n))),
+            ("all_dots", Box::new(|n| ".".repeat(n))),
+            ("digits_and_cjk", Box::new(|n| make_repeated("12345汉", n))),
+            ("seg_511", Box::new(|n| make_dotted_segments(511, n))),
+            ("seg_512", Box::new(|n| make_dotted_segments(512, n))),
+            ("seg_513", Box::new(|n| make_dotted_segments(513, n))),
+            ("long_letters", Box::new(|n| "a".repeat(n))),
+        ];
+
+        for (label, make_input) in cases {
+            let measure = |n: usize| -> (u128, u128) {
+                let text = make_input(n);
+                reset_scan_steps();
+                let chunks = crate::chunk::chunk_text(&text);
+                for chunk in chunks {
+                    let _ = tokenize_part(&text, chunk.bytes);
+                }
+                let steps = scan_steps();
+                let len = text.len();
+                assert!(
+                    steps <= MAX_STEPS_PER_BYTE * len,
+                    "{label} (len={len}): {steps} steps exceeded {MAX_STEPS_PER_BYTE} * {len}"
+                );
+                (steps as u128, len as u128)
+            };
+            let (steps_small, len_small) = measure(small_n);
+            let (steps_large, len_large) = measure(large_n);
+            let lhs = steps_large * len_small;
+            let rhs = steps_small * len_large;
+            let diff = lhs.abs_diff(rhs);
+            let denom = lhs.max(rhs);
+            assert!(
+                diff * 10 <= denom,
+                "{label}: per-byte scan rate drifted >10% (128KiB={steps_small}/{len_small}, 1MiB={steps_large}/{len_large})"
             );
         }
     }

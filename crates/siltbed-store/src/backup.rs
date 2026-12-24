@@ -93,6 +93,7 @@ pub(crate) enum FsOp {
     FsyncFile(PathBuf),
     FsyncDir(PathBuf),
     CreateDir(PathBuf),
+    CreateFile(PathBuf),
     HardLink { from: PathBuf, to: PathBuf },
     Rename { from: PathBuf, to: PathBuf },
     RemoveFile(PathBuf),
@@ -206,7 +207,7 @@ fn op_rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-fn op_remove_file(path: &Path) -> io::Result<()> {
+pub(crate) fn op_remove_file(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     trace_fs_op(FsOp::RemoveFile(path.to_path_buf()));
     fs::remove_file(path)
@@ -352,11 +353,7 @@ fn create_backup_inner(
 
     let _ = ensure_private_dir(paths.root(), "root_dir")?;
     let backups_dir = paths.backups_dir();
-    let created_backups = ensure_private_dir(&backups_dir, "backups_dir")?;
-    if !created_backups {
-        // Even when `backups/` already existed, a killed prior attempt may not have synced `root`.
-        op_fsync_dir(paths.root())?;
-    }
+    let _ = ensure_private_dir(&backups_dir, "backups_dir")?;
 
     let tmp_name = format_backup_temp_filename(now_ms)?;
     let tmp_path = backups_dir.join(&tmp_name);
@@ -444,7 +441,11 @@ fn first_free_timestamp(backups_dir: &Path, now_ms: i64) -> Result<i64, StoreErr
         if is_free {
             return Ok(timestamp_ms);
         }
-        timestamp_ms += 1;
+        timestamp_ms = timestamp_ms
+            .checked_add(1)
+            .ok_or(StoreError::InvalidTimestamp {
+                context: "backup_timestamp",
+            })?;
     }
 }
 
@@ -565,7 +566,13 @@ fn restore_backup_inner(
     let root = paths.root();
     let finished_quarantine = if validate_existing_dir(root, "root_dir")? {
         // Reconcile before looking at `backup`, which may be inside a quarantine directory.
-        reconcile_quarantine(paths)?
+        let finished = reconcile_quarantine(paths)?;
+        if !collect_existing_store_files(paths)?.is_empty()
+            && validate_existing_dir(&paths.quarantine_dir(), "quarantine_dir")?
+        {
+            check_dir_manageable(&paths.quarantine_dir(), "quarantine_dir")?;
+        }
+        finished
     } else {
         None
     };
@@ -777,14 +784,18 @@ pub(crate) fn quarantine_store_files(
         return finished.ok_or(StoreError::StoreMissing);
     }
 
+    let quarantine_root = paths.quarantine_dir();
+    if validate_existing_dir(&quarantine_root, "quarantine_dir")? {
+        check_dir_manageable(&quarantine_root, "quarantine_dir")?;
+    }
+
     // Step 1: fsync every existing file, create quarantine/ (syncing root on first creation)
     // and a temporary directory `.store-<now_ms>-<uuid>`, link all files in, and fsync it.
     for &name in &to_move {
         op_fsync_file(&root.join(name))?;
     }
 
-    let quarantine_root = paths.quarantine_dir();
-    let created_quarantine_root = ensure_quarantine_root(root, &quarantine_root)?;
+    let created_quarantine_root = ensure_private_dir(&quarantine_root, "quarantine_dir")?;
     let temp_dir = create_quarantine_temp_dir(&quarantine_root, now_ms)?;
 
     let target_dir = match (|| -> Result<PathBuf, StoreError> {
@@ -900,6 +911,12 @@ fn reconcile_quarantine_with_root_store(
             to_undo.push(qdir);
         }
     }
+    if !to_undo.is_empty() {
+        check_dir_manageable(&quarantine_dir, "quarantine_dir")?;
+        for qdir in &to_undo {
+            check_dir_manageable(qdir, "quarantine_subdir")?;
+        }
+    }
     if links_root_file {
         // A rollback may just have put `store.db` back. If that never reached the disk, its
         // link in quarantine/ would be the only one.
@@ -981,6 +998,13 @@ fn reconcile_quarantine_without_root_store(
         }
     }
 
+    if !temp_matches.is_empty() {
+        check_dir_manageable(&quarantine_dir, "quarantine_dir")?;
+        for temp_dir in &temp_matches {
+            check_dir_manageable(temp_dir, "quarantine_subdir")?;
+        }
+    }
+
     for temp_dir in temp_matches {
         undo_quarantine_dir(&temp_dir, root, &quarantine_dir)?;
     }
@@ -1011,24 +1035,24 @@ fn dir_links_any_store_file(qdir: &Path, root: &Path) -> Result<bool, StoreError
     Ok(false)
 }
 
-fn ensure_quarantine_root(root: &Path, quarantine_root: &Path) -> Result<bool, StoreError> {
-    match fs::symlink_metadata(quarantine_root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(StoreError::UnsafePath {
-                    context: "quarantine_dir",
-                });
-            }
-            tighten_dir_group_other_bits(quarantine_root, &meta)?;
-            Ok(false)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            op_create_private_dir(quarantine_root)?;
-            op_fsync_dir(root)?;
-            Ok(true)
-        }
-        Err(err) => Err(StoreError::Io(err)),
+/// Verify before any mutation that `dir` is a real directory whose entries can be listed to
+/// completion and (on Unix) whose owner bits include full `0700` (`rwx`).
+fn check_dir_manageable(dir: &Path, context: &'static str) -> Result<(), StoreError> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(StoreError::UnsafePath { context });
     }
+    #[cfg(unix)]
+    if (meta.permissions().mode() & 0o700) != 0o700 {
+        return Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "quarantine_dir_permissions_incomplete",
+        )));
+    }
+    for entry in fs::read_dir(dir)? {
+        let _ = entry?;
+    }
+    Ok(())
 }
 
 fn create_quarantine_temp_dir(quarantine_root: &Path, now_ms: i64) -> Result<PathBuf, StoreError> {
@@ -1127,13 +1151,11 @@ fn rename_to_free_quarantine_dir(
     if try_rename_dir_no_replace(src, &preferred)? {
         return Ok(preferred);
     }
-    let base = existing_suffix
+    let mut suffix = existing_suffix
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    for step in 1u64..1000 {
-        let Some(suffix) = base.checked_add(step) else {
-            break;
-        };
+    while let Some(next) = suffix.checked_add(1) {
+        suffix = next;
         let candidate = quarantine_root.join(format!("store-{ts}-{suffix}"));
         if try_rename_dir_no_replace(src, &candidate)? {
             return Ok(candidate);
@@ -1661,16 +1683,53 @@ fn map_meta_query_err(err: rusqlite::Error) -> StoreError {
     }
 }
 
-/// Check that `path` is at least 100 bytes and begins with `"SQLite format 3\0"`.
-pub(crate) fn has_sqlite_magic_header(path: &Path) -> Result<bool, StoreError> {
+/// Result of inspecting the 18-byte prefix of a SQLite database file header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqliteHeader {
+    NotADatabase,
+    InvalidPageSize,
+    Valid { page_size: u32 },
+}
+
+/// Read the SQLite magic header and declared page size in a single file open.
+///
+/// Bytes 16..18 store the big-endian `u16` page size, where `1` means `65536`.
+pub(crate) fn read_sqlite_header(path: &Path) -> Result<SqliteHeader, StoreError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.len() < SQLITE_HEADER_MIN_LEN {
-        return Ok(false);
+        return Ok(SqliteHeader::NotADatabase);
     }
     let mut file = File::open(path)?;
-    let mut header = [0u8; 16];
-    file.read_exact(&mut header)?;
-    Ok(&header == SQLITE_HEADER_MAGIC)
+    let mut header = [0u8; 18];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok(SqliteHeader::NotADatabase);
+        }
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+    if header.get(..16) != Some(SQLITE_HEADER_MAGIC.as_slice()) {
+        return Ok(SqliteHeader::NotADatabase);
+    }
+    let raw_page_size = u16::from_be_bytes([header[16], header[17]]);
+    let page_size = if raw_page_size == 1 {
+        65_536
+    } else {
+        u32::from(raw_page_size)
+    };
+    if page_size.is_power_of_two() && (512..=65_536).contains(&page_size) {
+        Ok(SqliteHeader::Valid { page_size })
+    } else {
+        Ok(SqliteHeader::InvalidPageSize)
+    }
+}
+
+/// Check that `path` is at least 100 bytes and begins with `"SQLite format 3\0"`.
+pub(crate) fn has_sqlite_magic_header(path: &Path) -> Result<bool, StoreError> {
+    Ok(!matches!(
+        read_sqlite_header(path)?,
+        SqliteHeader::NotADatabase
+    ))
 }
 
 /// Build an `immutable=1` SQLite URI without touching the filesystem.
@@ -1697,14 +1756,14 @@ pub(crate) fn sqlite_immutable_uri(path: &Path) -> Result<String, StoreError> {
     Ok(uri)
 }
 
-pub(crate) fn parent_dir(path: &Path) -> Option<&Path> {
+fn parent_dir(path: &Path) -> Option<&Path> {
     match path.parent() {
         Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
         other => other,
     }
 }
 
-pub(crate) fn op_fsync_dir_if_accessible(dir: &Path) -> Result<(), StoreError> {
+fn op_fsync_dir_if_accessible(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         let file = match File::open(dir) {
@@ -1723,9 +1782,17 @@ pub(crate) fn op_fsync_dir_if_accessible(dir: &Path) -> Result<(), StoreError> {
     }
 }
 
-/// Ensure `dir` exists as a real directory (not a symlink) and is inaccessible to group/other.
-/// Preserves existing owner bits so read-only directories (e.g. 0500) are not unlocked.
-/// Returns `Ok(true)` if this call created `dir`, or `Ok(false)` if it already existed.
+/// Ensure `dir` exists as a private directory whose directory entry is durable on disk (§3.11).
+///
+/// On `Ok(created)`, guarantees:
+/// 1. `dir` exists and is a real directory (not a symlink).
+/// 2. Group and other permission bits are cleared (`0700` when created by this call; existing
+///    owner bits are preserved so read-only directories like `0500` are not unlocked).
+/// 3. `dir`'s own entry in its parent directory has been `fsync`ed—even when `dir` already
+///    existed (e.g. left unsynced by a killed prior attempt)—along with every newly created
+///    ancestor and the existing ancestor where creation stopped. `PermissionDenied` when opening
+///    an ancestor parent directory is ignored.
+/// 4. `created` is `true` iff this call created `dir`.
 pub(crate) fn ensure_private_dir(dir: &Path, context: &'static str) -> Result<bool, StoreError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -1733,17 +1800,19 @@ pub(crate) fn ensure_private_dir(dir: &Path, context: &'static str) -> Result<bo
                 return Err(StoreError::UnsafePath { context });
             }
             tighten_dir_group_other_bits(dir, &meta)?;
+            if let Some(parent) = parent_dir(dir) {
+                op_fsync_dir_if_accessible(parent)?;
+            }
             Ok(false)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_private_dir_recursive(dir, context)?;
-            Ok(true)
+            create_private_dir_recursive(dir, context)
         }
         Err(err) => Err(StoreError::Io(err)),
     }
 }
 
-fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(), StoreError> {
+fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<bool, StoreError> {
     let parent = parent_dir(dir).unwrap_or(Path::new("."));
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
@@ -1767,19 +1836,16 @@ fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(),
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_private_dir_recursive(parent, context)?;
+            let _ = create_private_dir_recursive(parent, context)?;
         }
         Err(err) => return Err(StoreError::Io(err)),
     }
 
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    match builder.create(dir) {
+    match op_create_private_dir(dir) {
         Ok(()) => {
-            set_dir_mode_0700(dir)?;
             // Whatever is synced inside is lost if the directory itself never reached the disk.
-            op_fsync_dir(parent)
+            op_fsync_dir_if_accessible(parent)?;
+            Ok(true)
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(dir)?;
@@ -1787,7 +1853,8 @@ fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(),
                 return Err(StoreError::UnsafePath { context });
             }
             tighten_dir_group_other_bits(dir, &meta)?;
-            op_fsync_dir(parent)
+            op_fsync_dir_if_accessible(parent)?;
+            Ok(false)
         }
         Err(err) => Err(StoreError::Io(err)),
     }
@@ -1855,6 +1922,8 @@ pub(crate) fn safe_remove_regular_file(
 
 /// Atomically create a brand-new 0600 regular file (`O_CREAT | O_EXCL`), never following symlinks.
 pub(crate) fn create_private_empty_file(path: &Path) -> Result<File, StoreError> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::CreateFile(path.to_path_buf()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1872,16 +1941,6 @@ pub(crate) fn set_file_mode_0600(path: &Path) -> Result<(), StoreError> {
     }
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
-}
-
-fn set_dir_mode_0700(dir: &Path) -> Result<(), StoreError> {
-    #[cfg(unix)]
-    {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
     Ok(())
 }
 
