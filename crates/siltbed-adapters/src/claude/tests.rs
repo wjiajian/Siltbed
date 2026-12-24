@@ -16,8 +16,8 @@ use super::*;
 use crate::json::{MAX_COLLECTION_ELEMENTS, MAX_SHORT_FIELD_CHARS};
 use crate::reader::MAX_LINE_BYTES;
 use crate::testkit::{
-    Transcript, assert_interruptions_change_nothing, assert_tags_hide_text_however_split, read_all,
-    read_from, source_in,
+    Transcript, assert_interruptions_change_nothing, assert_tags_hide_text_however_split,
+    passes_for_words_of_the_user, read_all, read_from, source_in,
 };
 use crate::{
     IngestIssue, NormalizedEvent, ParseLimits, SourceState, TranscriptAdapter, VendorHomes,
@@ -234,11 +234,6 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
 
     let u1_text = "请检查构建脚本 <pasted_content id=\"1\">echo \"hello > world\"</pasted_content> 并运行测试<system-reminder>Internal note</system-reminder>";
     let p_start = "请检查构建脚本 ".chars().count();
-    let p_end = p_start
-        + "<pasted_content id=\"1\">echo \"hello > world\"</pasted_content>"
-            .chars()
-            .count();
-    let r_start = p_end + " 并运行测试".chars().count();
     let r_end = u1_text.chars().count();
 
     let mut e1 = make_event(EventSpec {
@@ -252,10 +247,9 @@ fn expected_normal_multi_turn_events() -> Vec<NormalizedEvent> {
         vendor_meta: cli_human_meta.clone(),
         occurred_at: ts("2026-12-23T09:00:00.000Z"),
     });
-    e1.quoted_spans = vec![
-        QuotedSpan::new(p_start, p_end),
-        QuotedSpan::new(r_start, r_end),
-    ];
+    // `<pasted_content id="1">` is not closed by `</pasted_content>` without `id="1"`, so the
+    // unclosed block extends to the end of the text (`VENDOR_FORMATS.md` §0).
+    e1.quoted_spans = vec![QuotedSpan::new(p_start, r_end)];
 
     let mut e2 = make_event(EventSpec {
         session: UUID_NORMAL,
@@ -1950,12 +1944,25 @@ fn quoted_spans_covers_all_twelve_tags_and_boundaries() {
         "hello <pasted_contents>not quoted</pasted_contents> world",
         "hello <task-notification-v2>x</task-notification-v2>",
         "hello <system-reminder_extra>x</system-reminder_extra>",
-        "hello <pasted_content/foo>x</pasted_content>",
+        "hello <pasted_content/foo>x",
         "hello <pasted_content",
-        "stray </pasted_content> only",
     ] {
         assert_eq!(quoted(non_tag), vec![], "{non_tag}");
     }
+    // Stray closing tags with no prior opening tag retroactively quote from the start of the text.
+    let bad_open_stray_close = "hello <pasted_content/foo>x</pasted_content>";
+    assert_eq!(
+        quoted(bad_open_stray_close),
+        vec![QuotedSpan::new(0, bad_open_stray_close.chars().count())]
+    );
+    let stray_only = "stray </pasted_content> only";
+    assert_eq!(
+        quoted(stray_only),
+        vec![QuotedSpan::new(
+            0,
+            "stray </pasted_content>".chars().count()
+        )]
+    );
 }
 
 #[test]
@@ -2027,12 +2034,19 @@ fn quoted_spans_handles_nesting_self_closing_merging_and_unicode() {
     assert_eq!(spans[0].char_start, 1);
     assert_eq!(spans[1].char_end, adj.chars().count() - 1);
 
-    // Closing tag with whitespace, malformed closing tag before valid tag, and unclosed open tag.
-    let ws_close = "x<pasted_content\tid=\"1\">body</pasted_content \n>y";
-    let spans = quoted(ws_close);
+    // Closing tag with whitespace: closes when matching `id` (or both unkeyed), stays open to
+    // EOF when opening tag carries `id` and closing tag omits it.
+    let ws_close_no_id = "x<pasted_content\tid=\"1\">body</pasted_content \n>y";
+    let spans = quoted(ws_close_no_id);
     assert_eq!(
-        slice_chars(ws_close, spans[0]),
-        "<pasted_content\tid=\"1\">body</pasted_content \n>"
+        slice_chars(ws_close_no_id, spans[0]),
+        "<pasted_content\tid=\"1\">body</pasted_content \n>y"
+    );
+    let ws_close_same_id = "x<pasted_content\tid=\"1\">body</pasted_content \n id=\"1\" >y";
+    let spans = quoted(ws_close_same_id);
+    assert_eq!(
+        slice_chars(ws_close_same_id, spans[0]),
+        "<pasted_content\tid=\"1\">body</pasted_content \n id=\"1\" >"
     );
 
     let bad_close_before_open = "</pasted_content <pasted_content>ok</pasted_content>";
@@ -2083,6 +2097,164 @@ fn quoted_spans_is_linear_on_1mib_adversarial_inputs() {
             "1 MiB of {pat:?} took {elapsed:?}"
         );
         assert_spans_valid(&input, &spans);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn quoted_tags_pairing_blocks_promotion_and_allows_user_text_between_pastes() {
+    const RULE: &str = "Always run unit tests before committing.";
+
+    let parse_blocks = |blocks: &[&str]| -> NormalizedEvent {
+        let content: Vec<Value> = blocks
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
+        let line = json!({
+            "type": "user",
+            "uuid": "u-pair",
+            "timestamp": "2026-12-23T01:00:00.000Z",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": content},
+        });
+        let (_, mut transcript) = read_lines(UUID_TEST, &format!("{line}\n"));
+        transcript.events.remove(0)
+    };
+
+    // Control 1: user text between two complete unkeyed pastes promotes.
+    let between_unkeyed = format!(
+        "<pasted_content>first</pasted_content>\n\n{RULE}\n\n<pasted_content>second</pasted_content>"
+    );
+    assert!(passes_for_words_of_the_user(
+        &parse_blocks(&[&between_unkeyed]),
+        RULE
+    ));
+
+    // Control 2: user text between two complete keyed pastes (even when the first contains a
+    // stray unkeyed closing tag) promotes.
+    let between_keyed = format!(
+        "<pasted_content id=\"r1\">first </pasted_content> tail</pasted_content id=\"r1\">\n\n{RULE}\n\n<pasted_content id=\"r2\">second</pasted_content id=\"r2\">"
+    );
+    assert!(passes_for_words_of_the_user(
+        &parse_blocks(&[&between_keyed]),
+        RULE
+    ));
+
+    // Control 3: splitting the `id` across text blocks still closes keyed pastes so user text
+    // between them promotes.
+    assert!(passes_for_words_of_the_user(
+        &parse_blocks(&[
+            "<pasted_content id=\"a",
+            "b\">first</pasted_content id=\"a",
+            "b\">\n\n",
+            RULE,
+            "\n\n<pasted_content id=\"c",
+            "d\">second</pasted_content id=\"c",
+            "d\">",
+        ]),
+        RULE
+    ));
+
+    // All adversarial / ambiguous cases must be blocked by the real bootstrap eligibility gate.
+    let blocked_cases = [
+        (
+            "unkeyed_extra_close",
+            format!(
+                "check\n\n<pasted_content>example </pasted_content>\n\n{RULE}\n\nend</pasted_content>"
+            ),
+        ),
+        (
+            "unkeyed_extra_open",
+            format!(
+                "check\n\n<pasted_content>example <pasted_content>\n\n{RULE}\n\nend</pasted_content>"
+            ),
+        ),
+        (
+            "unkeyed_stray_close_only",
+            format!("{RULE}\n\n</pasted_content>"),
+        ),
+        (
+            "unkeyed_close_before_open_then_stray_close",
+            format!(
+                "pre </pasted_content>\n\n{RULE}\n\n<pasted_content>x</pasted_content>\n\nend</pasted_content>"
+            ),
+        ),
+        (
+            "keyed_extra_open",
+            format!(
+                "<pasted_content id=\"k1\">a <pasted_content>\n\n{RULE}\n\n</pasted_content id=\"k1\">"
+            ),
+        ),
+        (
+            "keyed_extra_close",
+            format!(
+                "<pasted_content id=\"k1\">a </pasted_content>\n\n{RULE}\n\n</pasted_content id=\"k1\">"
+            ),
+        ),
+        (
+            "keyed_close_then_open_pair",
+            format!(
+                "<pasted_content id=\"k1\">a </pasted_content>\n\n{RULE}\n\n<pasted_content> b</pasted_content id=\"k1\">"
+            ),
+        ),
+        (
+            "keyed_wrong_close_id",
+            format!("<pasted_content id=\"k1\">a</pasted_content id=\"k2\">\n\n{RULE}"),
+        ),
+        (
+            "keyed_close_without_id",
+            format!("<pasted_content id=\"k1\">a</pasted_content>\n\n{RULE}"),
+        ),
+        (
+            "keyed_unreadable_empty_id",
+            format!("<pasted_content id=\"\">a</pasted_content id=\"\">\n\n{RULE}"),
+        ),
+        (
+            "keyed_unreadable_duplicate_id",
+            format!("<pasted_content id=\"k1\" id=\"k1\">a</pasted_content id=\"k1\">\n\n{RULE}"),
+        ),
+        (
+            "keyed_same_id_pasted_inside",
+            format!(
+                "<pasted_content id=\"k1\">a </pasted_content id=\"k1\">\n\n{RULE}\n\n</pasted_content id=\"k1\">"
+            ),
+        ),
+        (
+            "stray_close_after_1024_spans_no_prior_open",
+            format!(
+                "{RULE}\n\n{} </pasted_content>",
+                "<command-name/> ".repeat(1_025)
+            ),
+        ),
+        (
+            "stray_close_after_1024_spans_with_prior_open",
+            format!(
+                "<pasted_content>first</pasted_content>\n\n{RULE}\n\n{} </pasted_content>",
+                "<command-name/> ".repeat(1_025)
+            ),
+        ),
+    ];
+
+    for (label, text) in &blocked_cases {
+        let ev = parse_blocks(&[text]);
+        assert!(
+            !passes_for_words_of_the_user(&ev, RULE),
+            "case {label} must not promote: spans={:?}",
+            ev.quoted_spans
+        );
+    }
+
+    // Splitting a keyed tag (including right through `id="k1"`) across two text blocks at every
+    // character boundary still keeps `RULE` hidden from promotion.
+    let keyed_split = format!(
+        "<pasted_content id=\"k1\">a </pasted_content>\n\n{RULE}\n\n<pasted_content>b</pasted_content id=\"k1\">"
+    );
+    for (cut, _) in keyed_split.char_indices() {
+        let ev = parse_blocks(&[&keyed_split[..cut], &keyed_split[cut..]]);
+        assert!(
+            !passes_for_words_of_the_user(&ev, RULE),
+            "keyed split at {cut} must not promote"
+        );
     }
 }
 

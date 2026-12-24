@@ -11,16 +11,16 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use siltbed_core::claims::{Author, Claim, Merged, Versions};
 use siltbed_core::hash::{sha256_hex_prefixed, tombstone_event_hmac, tombstone_session_hmac};
 use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::ingest::{
     EventReading, INGEST_ISSUE_TTL_MS, IngestIssue, MAX_ALIAS_PATH_BYTES, MAX_INGEST_BATCH_EVENTS,
     MAX_VENDOR_META_STR_CHARS, NormalizedEvent, SourceCursor, ToolAction, derive_event_id,
-    derive_session_id, event_content_hash, is_t3_verdict, is_valid_event_key, is_valid_fingerprint,
-    is_valid_issue_line_type, is_valid_issue_shape, is_valid_snake_code, is_valid_vendor_meta_key,
-    normalize_alias_path,
+    derive_session_id, event_content_hash, is_author_pending, is_t3_verdict, is_valid_event_key,
+    is_valid_fingerprint, is_valid_issue_line_type, is_valid_issue_shape, is_valid_snake_code,
+    is_valid_vendor_meta_key, normalize_alias_path,
 };
 use siltbed_core::model::{
     AuthorKind, OriginKind, TranscriptRole, is_valid_native_session_id, is_valid_provider,
@@ -39,6 +39,29 @@ const LOCATOR_DIGEST_PREFIX: &str = "sha256:";
 
 /// Maximum expired `ingest_issues` rows pruned opportunistically per batch (§3.8).
 const INGEST_ISSUE_PRUNE_LIMIT: i64 = 100;
+
+/// Maximum events updated in a single [`TruthStore::finish_attribution`] transaction (§3.8).
+const FINISH_ATTRIBUTION_UPDATE_LIMIT: usize = MAX_INGEST_BATCH_EVENTS;
+
+/// Maximum `session_events` rows scanned per [`TruthStore::finish_attribution`] transaction so
+/// large sessions stay bounded per transaction while total work remains linear in session size.
+const FINISH_ATTRIBUTION_SCAN_LIMIT: usize = 1_000;
+
+/// Scans one page of a session's linked events via `session_events`'s primary key
+/// `(session_id, event_id)`, avoiding re-scanning prior pages or touching other sessions (§3.8).
+pub(crate) const FINISH_ATTRIBUTION_SCAN_SQL: &str = "
+SELECT e.id, e.dedupe_key, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
+       e.author_basis, se.ordinal, se.inherited, se.source_id,
+       se.parser_version, se.author_rule_version, se.redactor_version,
+       e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans,
+       e.role, e.provider
+FROM session_events se
+JOIN events e ON e.id = se.event_id
+WHERE se.session_id = ?1
+  AND se.event_id > ?2
+ORDER BY se.event_id ASC
+LIMIT ?3
+";
 
 /// Session metadata declared in an [`IngestBatch`] (§3.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +135,19 @@ pub struct IngestReport {
     /// Text stored earlier was removed because it belongs to a deleted event. Like after a purge,
     /// [`crate::finish_purge`] has to remove the remaining traces of it.
     pub cleanup_needed: bool,
+    pub affected_event_ids: Vec<EventId>,
+    pub commit_seq: Option<i64>,
+    /// Deduplicated, sorted `dedupe_key`s of accepted events in this batch that carried a T3
+    /// verdict and whose author matches the session's final merged author (§3.8).
+    pub judged_keys: Vec<String>,
+}
+
+/// Summary of one page of [`TruthStore::finish_attribution`] (§3.8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttributionReport {
+    pub events_updated: usize,
+    /// Pass back as `after` to continue with the next page, or `None` when done.
+    pub next: Option<String>,
     pub affected_event_ids: Vec<EventId>,
     pub commit_seq: Option<i64>,
 }
@@ -188,7 +224,7 @@ struct Reading<'a> {
 
 /// A message that a batch says something about.
 struct ReadMessage<'a> {
-    dedupe_key: &'a str,
+    dedupe_key: String,
     session_id: &'a str,
     /// The event that the session is linked to so far.
     stored_as: Option<String>,
@@ -233,6 +269,7 @@ struct BatchAccum {
     dropped_event_ids: BTreeSet<String>,
     /// Memories with evidence that now points to another event.
     changed_memory_ids: BTreeSet<String>,
+    judged_keys: BTreeSet<String>,
     internal_issues: Vec<SafeIssueRecord>,
 }
 
@@ -262,6 +299,7 @@ impl BatchAccum {
             cleanup_needed: self.cleanup_needed,
             affected_event_ids,
             commit_seq,
+            judged_keys: self.judged_keys.into_iter().collect(),
         }
     }
 }
@@ -293,6 +331,79 @@ impl TruthStore {
             #[cfg(test)]
             None,
         )
+    }
+
+    /// Finalize one T3 attribution pass for a session (§3.8, §3.13).
+    ///
+    /// Any user message linked to `(provider, native_session_id)` whose current author is pending
+    /// or a T3 verdict and whose `dedupe_key` is not in `judged` is revoked to `t3_unmatched` with
+    /// empty `t3_quoted_spans` (preserving text, transcript-marked `quoted_spans`, versions,
+    /// `ordinal`, and `source_id`). Runs one transaction per page, updating at most 200 messages
+    /// and rolling back with zero writes when nothing changes.
+    pub fn finish_attribution(
+        &mut self,
+        provider: &str,
+        native_session_id: &str,
+        judged: &HashSet<String>,
+        after: Option<&str>,
+        now_ms: i64,
+    ) -> Result<AttributionReport, StoreError> {
+        if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
+            return Ok(AttributionReport::default());
+        }
+        let session_id = derive_session_id(provider, native_session_id);
+        let tx = self.write_tx()?;
+        let hmac_key = load_tombstone_hmac_key(&tx)?;
+        if is_session_tombstoned(&tx, &hmac_key, provider, native_session_id)?
+            || load_session(&tx, session_id.as_str())?.is_none()
+        {
+            tx.rollback()?;
+            return Ok(AttributionReport::default());
+        }
+
+        let (revocations, next) = collect_unjudged_revocations(
+            &tx,
+            session_id.as_str(),
+            provider,
+            judged,
+            after.unwrap_or(""),
+        )?;
+        if revocations.is_empty() {
+            tx.rollback()?;
+            return Ok(AttributionReport {
+                next,
+                ..AttributionReport::default()
+            });
+        }
+
+        let messages: Vec<ReadMessage<'_>> = revocations
+            .into_iter()
+            .map(|(dedupe_key, event_id, reading)| ReadMessage {
+                dedupe_key,
+                session_id: session_id.as_str(),
+                stored_as: Some(event_id),
+                reading,
+            })
+            .collect();
+
+        let mut acc = BatchAccum::default();
+        let _ = apply_event_readings(
+            &tx,
+            provider,
+            now_ms,
+            &messages,
+            &mut acc,
+            #[cfg(test)]
+            None,
+        )?;
+        let (affected_event_ids, commit_seq) = flush_change_log(&tx, &acc)?;
+        tx.commit()?;
+        Ok(AttributionReport {
+            events_updated: acc.events_updated,
+            next,
+            affected_event_ids,
+            commit_seq,
+        })
     }
 
     #[cfg(test)]
@@ -885,29 +996,22 @@ fn execute_ingest_tx(
         return simulate_abrupt_crash(tx);
     }
 
-    let deferred_links = insert_events_in_tx(&tx, &ctx, &session_resolutions, &mut acc)?;
+    let messages = read_messages(&tx, &ctx, &session_resolutions, &mut acc)?;
+    let crashed = apply_event_readings(
+        &tx,
+        &batch.provider,
+        now_ms,
+        &messages,
+        &mut acc,
+        #[cfg(test)]
+        crash_after,
+    )?;
     #[cfg(test)]
-    if crash_after == Some(CrashAfterStep::InsertEvents) {
+    if crashed {
         return simulate_abrupt_crash(tx);
     }
-
-    for link in &deferred_links {
-        upsert_session_event_link(&tx, link, &mut acc)?;
-    }
-    #[cfg(test)]
-    if crash_after == Some(CrashAfterStep::UpsertLinks) {
-        return simulate_abrupt_crash(tx);
-    }
-
-    for link in &deferred_links {
-        if let Some(old) = link.replaces.as_deref() {
-            leave_event(&tx, link, old, &mut acc)?;
-        }
-    }
-    #[cfg(test)]
-    if crash_after == Some(CrashAfterStep::DropEvents) {
-        return simulate_abrupt_crash(tx);
-    }
+    #[cfg(not(test))]
+    let _ = crashed;
 
     let pruned_issues = record_all_issues_in_tx(&tx, &ctx, &session_resolutions, &mut acc)?;
     #[cfg(test)]
@@ -1522,18 +1626,23 @@ fn leads_to(tx: &Transaction<'_>, start: &str, target: &str) -> Result<bool, Sto
     Ok(false)
 }
 
-/// Store the events that the session does not have yet, and return the links it should have.
-fn insert_events_in_tx(
+/// Commit a set of updated/new session readings using the single shared path: insert missing
+/// events, update `session_events` links, move evidence, and drop unlinked old rows (§3.8).
+///
+/// Returns `true` only when a test crash-injection point triggered so the caller can drop `tx`
+/// abruptly without rollback.
+fn apply_event_readings(
     tx: &Transaction<'_>,
-    ctx: &IngestTxCtx<'_>,
-    session_resolutions: &HashMap<String, SessionResolution>,
+    provider: &str,
+    now_ms: i64,
+    messages: &[ReadMessage<'_>],
     acc: &mut BatchAccum,
-) -> Result<Vec<DeferredLink>, StoreError> {
-    let messages = read_messages(tx, ctx, session_resolutions, acc)?;
+    #[cfg(test)] crash_after: Option<CrashAfterStep>,
+) -> Result<bool, StoreError> {
     let mut deferred_links = Vec::with_capacity(messages.len());
     for message in messages {
-        let (event_id, is_new) = insert_event_if_missing(tx, ctx, &message)?;
-        let replaces = message.stored_as.filter(|old| *old != event_id);
+        let (event_id, is_new) = insert_event_if_missing(tx, provider, now_ms, message)?;
+        let replaces = message.stored_as.clone().filter(|old| *old != event_id);
         if replaces.is_some() {
             acc.events_updated += 1;
         } else if is_new {
@@ -1551,7 +1660,86 @@ fn insert_events_in_tx(
             versions: message.reading.claim.versions,
         });
     }
-    Ok(deferred_links)
+    #[cfg(test)]
+    if crash_after == Some(CrashAfterStep::InsertEvents) {
+        return Ok(true);
+    }
+
+    for link in &deferred_links {
+        upsert_session_event_link(tx, link, acc)?;
+    }
+    #[cfg(test)]
+    if crash_after == Some(CrashAfterStep::UpsertLinks) {
+        return Ok(true);
+    }
+
+    for link in &deferred_links {
+        if let Some(old) = link.replaces.as_deref() {
+            leave_event(tx, link, old, acc)?;
+        }
+    }
+    #[cfg(test)]
+    if crash_after == Some(CrashAfterStep::DropEvents) {
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+/// The messages to revoke, as `(dedupe_key, event_id, reading)`, and where the next page starts.
+type RevocationBatch = (Vec<(String, String, Reading<'static>)>, Option<String>);
+
+/// Scan one page of `session_events` for `session_id` after `after_event_id`, collecting up to
+/// [`FINISH_ATTRIBUTION_UPDATE_LIMIT`] user messages whose pending or T3 author must be revoked
+/// because their `dedupe_key` is absent from `judged`.
+fn collect_unjudged_revocations(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    provider: &str,
+    judged: &HashSet<String>,
+    after_event_id: &str,
+) -> Result<RevocationBatch, StoreError> {
+    let scan_fetch_limit = i64::try_from(FINISH_ATTRIBUTION_SCAN_LIMIT + 1).unwrap_or(i64::MAX);
+    let mut stmt = tx.prepare_cached(FINISH_ATTRIBUTION_SCAN_SQL)?;
+    let mut rows = stmt.query(params![session_id, after_event_id, scan_fetch_limit])?;
+
+    let mut updates = Vec::new();
+    let mut scanned = 0usize;
+    let mut last_event_id: Option<String> = None;
+    let mut has_more = false;
+
+    while let Some(row) = rows.next()? {
+        if updates.len() >= FINISH_ATTRIBUTION_UPDATE_LIMIT
+            || scanned >= FINISH_ATTRIBUTION_SCAN_LIMIT
+        {
+            has_more = true;
+            break;
+        }
+        scanned += 1;
+        let event_id: String = row.get(0)?;
+        last_event_id = Some(event_id.clone());
+
+        let role: String = row.get(17)?;
+        let row_provider: String = row.get(18)?;
+        if role != "user" || row_provider != provider {
+            continue;
+        }
+        let dedupe_key: String = row.get(1)?;
+        if judged.contains(&dedupe_key) {
+            continue;
+        }
+        let author_basis: String = row.get(6)?;
+        if !is_author_pending(&author_basis) && !is_t3_verdict(&author_basis) {
+            continue;
+        }
+        let mut reading = parse_reading_row(row, 2)?;
+        if reading.claim.revoke_t3_verdict() {
+            updates.push((dedupe_key, event_id, reading));
+        }
+    }
+
+    let next = if has_more { last_event_id } else { None };
+    Ok((updates, next))
 }
 
 /// How the session reads each message of the batch in the end, starting from what is stored.
@@ -1564,12 +1752,15 @@ fn read_messages<'a>(
     acc: &mut BatchAccum,
 ) -> Result<Vec<ReadMessage<'a>>, StoreError> {
     let mut messages: Vec<ReadMessage<'a>> = Vec::with_capacity(ctx.batch.events.len());
+    let mut incoming_t3: Vec<Vec<Author>> = Vec::with_capacity(ctx.batch.events.len());
     let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(ctx.batch.events.len());
     for (ev, outcome) in ctx.batch.events.iter().zip(&ctx.prep.events) {
         let resolution = session_resolutions.get(&ev.native_session_id);
         let Some((session_id, prep)) = accept_event(tx, ctx, resolution, ev, outcome, acc)? else {
             continue;
         };
+        let incoming_author =
+            is_t3_verdict(&prep.claim.author.basis).then(|| prep.claim.author.clone());
         let index = if let Some(&index) = index_of.get(ev.dedupe_key.as_str()) {
             acc.events_unchanged += 1;
             Some(index)
@@ -1578,33 +1769,53 @@ fn read_messages<'a>(
             load_reading(tx, session_id, &ev.provider, &ev.dedupe_key)?.map(
                 |(event_id, reading)| {
                     messages.push(ReadMessage {
-                        dedupe_key: &ev.dedupe_key,
+                        dedupe_key: ev.dedupe_key.clone(),
                         session_id,
                         stored_as: Some(event_id),
                         reading,
                     });
+                    incoming_t3.push(Vec::new());
                     messages.len() - 1
                 },
             )
         };
         let new = Reading::new(ev, prep, ctx.source_id);
-        let Some(message) = index.and_then(|index| messages.get_mut(index)) else {
+        let Some(idx) = index else {
             messages.push(ReadMessage {
-                dedupe_key: &ev.dedupe_key,
+                dedupe_key: ev.dedupe_key.clone(),
                 session_id,
                 stored_as: None,
                 reading: new,
             });
+            incoming_t3.push(incoming_author.into_iter().collect());
             continue;
         };
-        if message.reading.read_again(new) {
-            // Where it was first, for the issue to be the same one when the batch is repeated.
-            acc.internal_issues.push(internal_issue(
-                Some(&ev.native_session_id),
-                &event_position(Some(&ev.native_session_id), message.reading.ordinal),
-                "dedupe_content_conflict",
-                prep.redacted_text.len(),
-            ));
+        let Some(message) = messages.get_mut(idx) else {
+            continue;
+        };
+        match message.reading.read_again(new) {
+            Merged::Replaced | Merged::Agreed => {
+                if let Some(author) = incoming_author
+                    && let Some(authors) = incoming_t3.get_mut(idx)
+                {
+                    authors.push(author);
+                }
+            }
+            Merged::Outdated => {}
+            Merged::Contradicted => {
+                // Where it was first, for the issue to be the same one when the batch is repeated.
+                acc.internal_issues.push(internal_issue(
+                    Some(&ev.native_session_id),
+                    &event_position(Some(&ev.native_session_id), message.reading.ordinal),
+                    "dedupe_content_conflict",
+                    prep.redacted_text.len(),
+                ));
+            }
+        }
+    }
+    for (message, authors) in messages.iter().zip(&incoming_t3) {
+        if authors.contains(&message.reading.claim.author) {
+            acc.judged_keys.insert(message.dedupe_key.clone());
         }
     }
     Ok(messages)
@@ -1693,25 +1904,26 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// The session says the message once more. Returns whether it contradicts itself.
-    fn read_again(&mut self, new: Self) -> bool {
-        match self.claim.merge(new.claim) {
+    /// The session says the message once more.
+    fn read_again(&mut self, new: Self) -> Merged {
+        let merged = self.claim.merge(new.claim);
+        match merged {
             Merged::Replaced => {
                 let claim = self.claim.clone();
                 *self = Self { claim, ..new };
             }
             Merged::Agreed => self.source_id = self.source_id.or(new.source_id),
-            Merged::Outdated => {}
-            Merged::Contradicted => return true,
+            Merged::Outdated | Merged::Contradicted => {}
         }
-        false
+        merged
     }
 }
 
 /// Returns the ID of the event, and whether it was missing.
 fn insert_event_if_missing(
     tx: &Transaction<'_>,
-    ctx: &IngestTxCtx<'_>,
+    provider: &str,
+    now_ms: i64,
     message: &ReadMessage<'_>,
 ) -> Result<(String, bool), StoreError> {
     let reading = &message.reading;
@@ -1726,8 +1938,8 @@ fn insert_event_if_missing(
             context: "events.t3_quoted_spans",
         })?;
     let id = derive_event_id(&EventReading {
-        provider: &ctx.batch.provider,
-        dedupe_key: message.dedupe_key,
+        provider,
+        dedupe_key: &message.dedupe_key,
         native_event_id: reading.native_event_id.as_deref(),
         content_hash: &claim.content_hash,
         author_kind: author.kind,
@@ -1756,7 +1968,7 @@ fn insert_event_if_missing(
          ON CONFLICT(id) DO NOTHING",
         params![
             id.as_str(),
-            ctx.batch.provider,
+            provider,
             message.dedupe_key,
             reading.native_event_id.as_deref(),
             content.map(|content| content.role.as_str()),
@@ -1770,7 +1982,7 @@ fn insert_event_if_missing(
             reading.vendor_meta,
             claim.content_hash.as_slice(),
             claim.occurred_at,
-            ctx.now_ms,
+            now_ms,
             message.stored_as.as_deref(),
         ],
     )?;
@@ -2077,6 +2289,46 @@ fn load_session(
     .map_err(StoreError::from)
 }
 
+/// Parse a `Reading` whose 15 columns start at `base`:
+/// `(content_hash, occurred_at, native_event_id, vendor_meta, author_basis, ordinal, inherited,
+///   source_id, parser_version, author_rule_version, redactor_version, author_kind, origin_kind,
+///   quoted_spans, t3_quoted_spans)`.
+fn parse_reading_row(row: &Row<'_>, base: usize) -> Result<Reading<'static>, StoreError> {
+    let mut reading = Reading {
+        claim: Claim {
+            content_hash: row.get(base)?,
+            occurred_at: row.get(base + 1)?,
+            author: Author {
+                kind: AuthorKind::Unknown,
+                origin: OriginKind::Unknown,
+                basis: row.get(base + 4)?,
+            },
+            quoted_spans: Vec::new(),
+            t3_quoted_spans: Vec::new(),
+            versions: Versions {
+                parser: row.get(base + 8)?,
+                author_rule: row.get(base + 9)?,
+                redactor: row.get(base + 10)?,
+            },
+        },
+        content: None,
+        native_event_id: row.get(base + 2)?,
+        vendor_meta: row.get(base + 3)?,
+        ordinal: row.get(base + 5)?,
+        inherited: row.get(base + 6)?,
+        source_id: row.get(base + 7)?,
+    };
+    let kind: String = row.get(base + 11)?;
+    let origin: String = row.get(base + 12)?;
+    let quoted_spans: String = row.get(base + 13)?;
+    let t3_quoted_spans: String = row.get(base + 14)?;
+    reading.claim.author.kind = parse_stored(&kind, "events.author_kind")?;
+    reading.claim.author.origin = parse_stored(&origin, "events.origin_kind")?;
+    reading.claim.quoted_spans = parse_json(&quoted_spans, "events.quoted_spans")?;
+    reading.claim.t3_quoted_spans = parse_json(&t3_quoted_spans, "events.t3_quoted_spans")?;
+    Ok(reading)
+}
+
 /// The event that a session is linked to for a message, and how it reads the message so far.
 fn load_reading(
     tx: &Transaction<'_>,
@@ -2084,53 +2336,21 @@ fn load_reading(
     provider: &str,
     dedupe_key: &str,
 ) -> Result<Option<(String, Reading<'static>)>, StoreError> {
-    let row = tx
-        .prepare_cached(
-            "SELECT e.id, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
-                    e.author_basis, se.ordinal, se.inherited, se.source_id,
-                    se.parser_version, se.author_rule_version, se.redactor_version,
-                    e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans
-             FROM events e
-             JOIN session_events se ON se.event_id = e.id AND se.session_id = ?1
-             WHERE e.provider = ?2 AND e.dedupe_key = ?3",
-        )?
-        .query_row(params![session_id, provider, dedupe_key], |r| {
-            let reading = Reading {
-                claim: Claim {
-                    content_hash: r.get(1)?,
-                    occurred_at: r.get(2)?,
-                    author: Author {
-                        kind: AuthorKind::Unknown,
-                        origin: OriginKind::Unknown,
-                        basis: r.get(5)?,
-                    },
-                    quoted_spans: Vec::new(),
-                    t3_quoted_spans: Vec::new(),
-                    versions: Versions {
-                        parser: r.get(9)?,
-                        author_rule: r.get(10)?,
-                        redactor: r.get(11)?,
-                    },
-                },
-                content: None,
-                native_event_id: r.get(3)?,
-                vendor_meta: r.get(4)?,
-                ordinal: r.get(6)?,
-                inherited: r.get(7)?,
-                source_id: r.get(8)?,
-            };
-            let texts: [String; 4] = [r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?];
-            Ok((r.get(0)?, reading, texts))
-        })
-        .optional()?;
-    let Some((event_id, mut reading, [kind, origin, quoted_spans, t3_quoted_spans])) = row else {
+    let mut stmt = tx.prepare_cached(
+        "SELECT e.id, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
+                e.author_basis, se.ordinal, se.inherited, se.source_id,
+                se.parser_version, se.author_rule_version, se.redactor_version,
+                e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans
+         FROM events e
+         JOIN session_events se ON se.event_id = e.id AND se.session_id = ?1
+         WHERE e.provider = ?2 AND e.dedupe_key = ?3",
+    )?;
+    let mut rows = stmt.query(params![session_id, provider, dedupe_key])?;
+    let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let claim = &mut reading.claim;
-    claim.author.kind = parse_stored(&kind, "events.author_kind")?;
-    claim.author.origin = parse_stored(&origin, "events.origin_kind")?;
-    claim.quoted_spans = parse_json(&quoted_spans, "events.quoted_spans")?;
-    claim.t3_quoted_spans = parse_json(&t3_quoted_spans, "events.t3_quoted_spans")?;
+    let event_id: String = row.get(0)?;
+    let reading = parse_reading_row(row, 1)?;
     Ok(Some((event_id, reading)))
 }
 

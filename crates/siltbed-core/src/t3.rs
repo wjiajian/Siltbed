@@ -1,6 +1,8 @@
 //! Plain records read from the T3 Code database (§3.12). Matching them to transcripts is the
 //! adapters' job; reading them is the store's.
 
+use std::sync::Arc;
+
 /// All sessions of supported agents and the threads whose session could not be determined.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct T3Sessions {
@@ -19,8 +21,8 @@ pub struct T3Session {
     pub native_session_id: String,
     /// Every T3 thread that ran in this session, sorted.
     pub thread_ids: Vec<String>,
-    pub title: Option<String>,
-    pub workspace_root: Option<String>,
+    pub title: Option<Arc<str>>,
+    pub workspace_root: Option<Arc<str>>,
     /// Set if the session's thread is a subagent of a thread with the same provider.
     pub parent_native_session_id: Option<String>,
 }

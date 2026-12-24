@@ -2425,3 +2425,244 @@ fn parser_upgrade_preserves_t3_verdict_regardless_of_claim_order_and_batching() 
         }
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ingest_report_judged_keys_reflects_adopted_t3_verdicts_only() {
+    let mut store = store_with_projects(&["p1"]);
+    let mut initial = batch(
+        "/a",
+        "s1",
+        "p1",
+        &[
+            ("k-outdated", PHRASE),
+            ("k-conflict", PHRASE),
+            ("k-settled", PHRASE),
+            ("k-keep", PHRASE),
+            ("k-pending", PHRASE),
+        ],
+    );
+    set_versions(&mut initial, 2, 1);
+    for ev in &mut initial.events {
+        ev.author_kind = AuthorKind::Unknown;
+        ev.origin_kind = OriginKind::Unknown;
+        ev.author_basis = "t3_unattributed".into();
+    }
+    initial.events[0].author_kind = AuthorKind::Human;
+    initial.events[0].origin_kind = OriginKind::Direct;
+    initial.events[0].author_basis = "t3_user_web".into();
+    initial.events[2].author_kind = AuthorKind::Harness;
+    initial.events[2].origin_kind = OriginKind::Unknown;
+    initial.events[2].author_basis = "is_meta".into();
+
+    let r0 = ingest(&mut store, &initial, 1_900);
+    assert_eq!(r0.judged_keys, vec!["k-outdated"]);
+
+    // Lower-version batch carrying the same T3 verdict (`k-outdated`) is outdated -> excluded.
+    let mut outdated = batch("/old", "s1", "p1", &[("k-outdated", PHRASE)]);
+    set_versions(&mut outdated, 1, 1);
+    outdated.events[0].author_kind = AuthorKind::Human;
+    outdated.events[0].origin_kind = OriginKind::Direct;
+    outdated.events[0].author_basis = "t3_user_web".into();
+    let r_old = ingest(&mut store, &outdated, 1_910);
+    assert_eq!(r_old.judged_keys, Vec::<String>::new());
+
+    // Mixed batch at v2:
+    // - `k-keep` twice (deduped & sorted) -> included
+    // - `k-alpha` (new T3 verdict) -> included, sorted before `k-keep`
+    // - `k-conflict` (contradicting text) -> excluded
+    // - `k-settled` (existing `is_meta` beats T3) -> excluded
+    // - `k-pending` (pending basis, not a T3 verdict) -> excluded
+    // - `k-nul` (fails redaction -> skipped) -> excluded
+    let mut mixed = reread(&initial, |b| {
+        let mk = |key: &str, ord: i64, text: &str, kind, origin, basis: &str| {
+            let mut ev = initial.events[3].clone();
+            ev.dedupe_key = key.into();
+            ev.ordinal = ord;
+            ev.text = text.into();
+            ev.author_kind = kind;
+            ev.origin_kind = origin;
+            ev.author_basis = basis.into();
+            ev
+        };
+        b.events = vec![
+            mk(
+                "k-keep",
+                4,
+                PHRASE,
+                AuthorKind::Human,
+                OriginKind::Direct,
+                "t3_user_web",
+            ),
+            mk(
+                "k-keep",
+                4,
+                PHRASE,
+                AuthorKind::Human,
+                OriginKind::Direct,
+                "t3_user_web",
+            ),
+            mk(
+                "k-alpha",
+                10,
+                PHRASE,
+                AuthorKind::Agent,
+                OriginKind::Delegated,
+                "t3_agent",
+            ),
+            mk(
+                "k-conflict",
+                2,
+                "Different wording causes content conflict.",
+                AuthorKind::Human,
+                OriginKind::Direct,
+                "t3_user_web",
+            ),
+            mk(
+                "k-settled",
+                3,
+                PHRASE,
+                AuthorKind::Human,
+                OriginKind::Direct,
+                "t3_user_web",
+            ),
+            mk(
+                "k-pending",
+                5,
+                PHRASE,
+                AuthorKind::Unknown,
+                OriginKind::Unknown,
+                "sdk_unattributed",
+            ),
+            mk(
+                "k-nul",
+                11,
+                "contains\0nul",
+                AuthorKind::Human,
+                OriginKind::Direct,
+                "t3_user_web",
+            ),
+        ];
+    });
+    set_versions(&mut mixed, 2, 1);
+    let r_mixed = ingest(&mut store, &mixed, 1_920);
+    assert_eq!(r_mixed.judged_keys, vec!["k-alpha", "k-keep"]);
+
+    // Replay still reports the adopted T3 keys while doing zero writes.
+    let before_changes = total_changes(&store);
+    let before_snap = full_snapshot(&store);
+    let replay = IngestBatch {
+        expected_cursor: Some(mixed.next_cursor.clone()),
+        ..mixed
+    };
+    let r_replay = ingest(&mut store, &replay, 1_930);
+    assert_eq!(r_replay.judged_keys, vec!["k-alpha", "k-keep"]);
+    assert_eq!(total_changes(&store), before_changes);
+    assert_eq!(full_snapshot(&store), before_snap);
+}
+
+#[test]
+fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_plan() {
+    use std::collections::HashSet;
+
+    let mut store = store_with_projects(&["p1", "p2"]);
+
+    // Missing or invalid sessions are zero-write no-ops.
+    for (prov, sess) in [
+        ("claude_code", "does-not-exist"),
+        ("bad provider!", "s1"),
+        ("claude_code", "bad session id"),
+    ] {
+        let before = (total_changes(&store), full_snapshot(&store));
+        let rep = store
+            .finish_attribution(prov, sess, &HashSet::new(), None, 2_000)
+            .unwrap();
+        assert_eq!(rep.events_updated, 0);
+        assert_eq!(rep.next, None);
+        assert_eq!(rep.commit_seq, None);
+        assert_eq!(rep.affected_event_ids, Vec::new());
+        assert_eq!((total_changes(&store), full_snapshot(&store)), before);
+    }
+
+    // Two sessions share the exact same T3-attributed event row; revoking `s1` leaves `s2` and
+    // `s2`'s evidence completely intact while revoking `s1`'s memory.
+    let mut s1_src = batch("/s1", "s1", "p1", &[("shared-k", PHRASE)]);
+    s1_src.events[0].author_kind = AuthorKind::Human;
+    s1_src.events[0].origin_kind = OriginKind::Direct;
+    s1_src.events[0].author_basis = "t3_user_web".into();
+    let mut s2_src = batch("/s2", "s2", "p2", &[("shared-k", PHRASE)]);
+    s2_src.events[0].author_kind = AuthorKind::Human;
+    s2_src.events[0].origin_kind = OriginKind::Direct;
+    s2_src.events[0].author_basis = "t3_user_web".into();
+
+    ingest(&mut store, &s1_src, 1_900);
+    ingest(&mut store, &s2_src, 1_901);
+    assert_eq!(count(&store, "SELECT count(*) FROM events"), 1);
+
+    remember_quote(&mut store, "p1", Some("s1"));
+    remember_quote(&mut store, "p2", Some("s2"));
+    assert_eq!(drain_verify(&mut store, 2_100).promoted, 2);
+
+    // Query plan of `FINISH_ATTRIBUTION_SCAN_SQL` must seek `session_events` primary key with
+    // zero full-table scans and zero temp B-tree sorts.
+    let plan: Vec<String> = store
+        .connection()
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::ingest::FINISH_ATTRIBUTION_SCAN_SQL
+        ))
+        .unwrap()
+        .query_map(rusqlite::params!["s1", "", 1001_i64], |r| r.get(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter()
+            .all(|line| !line.starts_with("SCAN ") && !line.contains("TEMP B-TREE")),
+        "unexpected plan: {plan:?}"
+    );
+
+    let fin = store
+        .finish_attribution("claude_code", "s1", &HashSet::new(), None, 2_200)
+        .unwrap();
+    assert_eq!(fin.events_updated, 1);
+    assert_eq!(fin.next, None);
+    assert!(fin.commit_seq.is_some());
+    assert_eq!(count(&store, "SELECT count(*) FROM events"), 2);
+
+    assert_eq!(drain_verify(&mut store, 2_201).revoked, 1);
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT group_concat(project_id) FROM memories WHERE effective_basis = 'human_verbatim'"
+        ),
+        "p2"
+    );
+
+    // Second call on `s1` is strictly zero-write.
+    let before = (total_changes(&store), full_snapshot(&store));
+    let fin2 = store
+        .finish_attribution("claude_code", "s1", &HashSet::new(), None, 2_205)
+        .unwrap();
+    assert_eq!(fin2.events_updated, 0);
+    assert_eq!(fin2.commit_seq, None);
+    assert_eq!((total_changes(&store), full_snapshot(&store)), before);
+
+    // Tombstoned session (`s2` purged) is a zero-write no-op.
+    assert!(matches!(
+        store
+            .purge(
+                &PurgeTarget::Session(derive_session_id("claude_code", "s2")),
+                2_300,
+            )
+            .unwrap(),
+        PurgeOutcome::Purged(_)
+    ));
+    let before_tomb = (total_changes(&store), full_snapshot(&store));
+    let fin_tomb = store
+        .finish_attribution("claude_code", "s2", &HashSet::new(), None, 2_301)
+        .unwrap();
+    assert_eq!(fin_tomb.events_updated, 0);
+    assert_eq!(fin_tomb.commit_seq, None);
+    assert_eq!((total_changes(&store), full_snapshot(&store)), before_tomb);
+}

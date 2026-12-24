@@ -29,7 +29,9 @@ pub use index::{
     CATCH_UP_BATCH_SIZE, CatchUpReport, IndexMismatchReason, IndexOpenOutcome, IndexStore,
     RebuildReport,
 };
-pub use ingest::{IngestBatch, IngestOutcome, IngestReport, InvalidBatchReason, SessionInput};
+pub use ingest::{
+    AttributionReport, IngestBatch, IngestOutcome, IngestReport, InvalidBatchReason, SessionInput,
+};
 pub use maintenance::{
     CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport, finish_purge,
 };

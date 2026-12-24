@@ -4,16 +4,16 @@
 //! query reads raw columns into memory and ends its statement/transaction before JSON parsing so
 //! that T3 Code can always truncate its WAL.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, ffi, params};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
 use siltbed_core::model::is_valid_native_session_id;
 use siltbed_core::t3::{T3Message, T3Session, T3Sessions};
 use siltbed_core::time::{format_utc_ms, parse_rfc3339_ms};
@@ -60,22 +60,23 @@ FROM orchestration_v2_projection_provider_threads
 WHERE thread_id IS NOT NULL
 ";
 
-/// `?1` holds the thread IDs as a JSON array; `?2` caps any single materialized column in bytes so
-/// oversized fields are never loaded into memory. Every user row of those threads is returned once
-/// without SQL time filtering; timestamps are validated strictly in Rust.
+/// `?1` holds a JSON object mapping each queried `thread_id` to `1` (own session thread) or `0`
+/// (unplaced-only thread); `?2` caps any single materialized column in bytes so oversized fields
+/// are never loaded into memory. Unplaced-only rows never read or measure `payload_json` in SQL
+/// (§3.12). Every user row of those threads is returned once without SQL time filtering;
+/// timestamps are validated strictly in Rust.
 pub(crate) const MESSAGES_SQL: &str = "
 SELECT
     CASE WHEN octet_length(message_id) <= ?2 THEN message_id END,
-    CASE WHEN octet_length(thread_id) <= ?2 THEN thread_id END,
     CASE WHEN octet_length(created_at) <= ?2 THEN created_at END,
-    CASE WHEN octet_length(payload_json) <= ?2 THEN payload_json END,
+    CASE WHEN t.value = 1 AND octet_length(payload_json) <= ?2 THEN payload_json END,
     COALESCE(octet_length(message_id), 0)
         + COALESCE(octet_length(thread_id), 0)
-        + COALESCE(octet_length(created_at), 0),
-    COALESCE(octet_length(payload_json), 0)
-FROM orchestration_v2_projection_messages
-WHERE role = 'user'
-  AND thread_id IN (SELECT value FROM json_each(?1))
+        + COALESCE(octet_length(created_at), 0)
+        + CASE WHEN t.value = 1 THEN COALESCE(octet_length(payload_json), 0) ELSE 0 END
+FROM json_each(?1) t
+CROSS JOIN orchestration_v2_projection_messages
+  ON thread_id = t.key AND role = 'user'
 ";
 
 /// Counts user messages in the session's threads (`?1` is a JSON array of thread IDs).
@@ -352,8 +353,9 @@ impl T3Reader {
                 T3Session {
                     provider: provider.to_string(),
                     native_session_id: id.to_string(),
-                    title: newest.and_then(|thread| thread.title.clone()),
-                    workspace_root: newest.and_then(|thread| thread.workspace_root.clone()),
+                    title: newest.and_then(|thread| thread.title.as_ref().map(Arc::clone)),
+                    workspace_root: newest
+                        .and_then(|thread| thread.workspace_root.as_ref().map(Arc::clone)),
                     parent_native_session_id: parent.map(str::to_string),
                     thread_ids: thread_ids.into_iter().map(str::to_string).collect(),
                 }
@@ -388,32 +390,17 @@ impl T3Reader {
         own: &[&T3Session],
         limit: usize,
     ) -> Result<Vec<T3Message>, T3Unavailable> {
-        let own_threads: HashSet<&str> = own
-            .iter()
-            .flat_map(|session| session.thread_ids.iter().map(String::as_str))
-            .collect();
-        let all_threads = thread_list(&own_threads, &sessions.unplaced_thread_ids);
+        let threads_json = thread_flags(own, &sessions.unplaced_thread_ids)?;
         let raw_rows = {
             let mut budget = ByteBudget::new(limit);
             let mut statement = self.conn.prepare_cached(MESSAGES_SQL)?;
-            let mut rows = statement.query(params![all_threads, budget.max_field_bytes()])?;
+            let mut rows = statement.query(params![threads_json, budget.max_field_bytes()])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
-                let is_own = row
-                    .get_ref(1)?
-                    .as_str()
-                    .is_ok_and(|thread_id| own_threads.contains(thread_id));
-                let meta_bytes = column_bytes(row, 4)?;
-                let row_bytes = if is_own {
-                    meta_bytes.saturating_add(column_bytes(row, 5)?)
-                } else {
-                    meta_bytes
-                };
-                if !budget.charge_row(row_bytes) {
+                if !budget.charge_row(column_bytes(row, 3)?) {
                     return Ok(vec![T3Message::unreadable(String::new(), None)]);
                 }
-                let payload = if is_own { text(row, 3)? } else { None };
-                out.push((text(row, 0)?, text(row, 2)?, payload));
+                out.push((text(row, 0)?, text(row, 1)?, text(row, 2)?));
             }
             out
         };
@@ -443,11 +430,7 @@ impl T3Reader {
         sessions: &T3Sessions,
         own: &[&T3Session],
     ) -> Result<u64, T3Unavailable> {
-        let own_threads: HashSet<&str> = own
-            .iter()
-            .flat_map(|session| session.thread_ids.iter().map(String::as_str))
-            .collect();
-        let all_threads = thread_list(&own_threads, &sessions.unplaced_thread_ids);
+        let all_threads = thread_list(own, &sessions.unplaced_thread_ids)?;
         let mut statement = self.conn.prepare_cached(MESSAGE_COUNT_SQL)?;
         let count: i64 = statement.query_row(params![all_threads], |row| row.get(0))?;
         u64::try_from(count).map_err(|_| T3Unavailable::SchemaMismatch)
@@ -508,8 +491,8 @@ struct RawRun {
 /// A thread of T3 Code.
 struct Thread {
     id: String,
-    title: Option<String>,
-    workspace_root: Option<String>,
+    title: Option<Arc<str>>,
+    workspace_root: Option<Arc<str>>,
     created_at: Option<String>,
     active_run_id: Option<String>,
     /// The thread that started this one as its subagent.
@@ -536,21 +519,30 @@ fn column_bytes(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
     Ok(usize::try_from(raw).unwrap_or(usize::MAX))
 }
 
-/// The unique threads whose prompts matter to `own_threads` plus `unplaced`, as a JSON array.
-fn thread_list(own_threads: &HashSet<&str>, unplaced: &[String]) -> String {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(own_threads.len() + unplaced.len());
-    let mut ids: Vec<&str> = Vec::with_capacity(own_threads.len() + unplaced.len());
-    for &id in own_threads {
-        if seen.insert(id) {
-            ids.push(id);
-        }
-    }
+/// Sorted, deduplicated thread IDs mapped to `1` (own session) or `0` (unplaced only),
+/// serialized directly as a JSON object for [`MESSAGES_SQL`].
+fn thread_flags(own: &[&T3Session], unplaced: &[String]) -> Result<String, T3Unavailable> {
+    let mut flags: BTreeMap<&str, u8> = BTreeMap::new();
     for id in unplaced {
-        if seen.insert(id.as_str()) {
-            ids.push(id.as_str());
+        flags.insert(id.as_str(), 0);
+    }
+    for session in own {
+        for id in &session.thread_ids {
+            flags.insert(id.as_str(), 1);
         }
     }
-    json!(ids).to_string()
+    serde_json::to_string(&flags).map_err(|_| T3Unavailable::Failed)
+}
+
+/// The unique threads whose prompts matter to `own` plus `unplaced`, sorted and serialized
+/// directly as a JSON array for [`MESSAGE_COUNT_SQL`].
+fn thread_list(own: &[&T3Session], unplaced: &[String]) -> Result<String, T3Unavailable> {
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    for session in own {
+        ids.extend(session.thread_ids.iter().map(String::as_str));
+    }
+    ids.extend(unplaced.iter().map(String::as_str));
+    serde_json::to_string(&ids).map_err(|_| T3Unavailable::Failed)
 }
 
 fn read_raw_threads(
@@ -612,8 +604,8 @@ fn parse_threads(raw: Vec<RawThread>) -> HashMap<String, Thread> {
             id.clone(),
             Thread {
                 id,
-                title: row.title.filter(not_blank),
-                workspace_root: row.workspace_root.filter(not_blank),
+                title: row.title.filter(not_blank).map(Arc::<str>::from),
+                workspace_root: row.workspace_root.filter(not_blank).map(Arc::<str>::from),
                 created_at: row.created_at,
                 active_run_id: row.active_run_id,
                 parent_id,

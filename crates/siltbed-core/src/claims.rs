@@ -168,11 +168,132 @@ impl Claim {
     fn quote_also(&mut self, spans: &[QuotedSpan]) {
         self.quoted_spans = merge_quoted_spans(&[self.quoted_spans.as_slice(), spans].concat());
     }
+
+    /// Revoke an uncorroborated pending or T3 verdict to [`Author::t3_unmatched`], clearing
+    /// `t3_quoted_spans` while leaving content, transcript-marked `quoted_spans`, and versions
+    /// intact (§3.8). Returns `false` if nothing changed or the transcript itself decided the
+    /// author.
+    pub fn revoke_t3_verdict(&mut self) -> bool {
+        if !is_author_pending(&self.author.basis) && !is_t3_verdict(&self.author.basis) {
+            return false;
+        }
+        let target = Author::t3_unmatched();
+        if self.author == target && self.t3_quoted_spans.is_empty() {
+            return false;
+        }
+        self.author = target;
+        self.t3_quoted_spans.clear();
+        true
+    }
+}
+
+/// Basis when T3 Code was consulted and no record supports the message (§3.8, §3.12).
+pub const T3_UNMATCHED_BASIS: &str = "t3_unmatched";
+
+impl Author {
+    /// The single authoritative definition of the `t3_unmatched` author shared by adapters and
+    /// store (§3.8, §3.12).
+    pub fn t3_unmatched() -> Self {
+        Self {
+            kind: AuthorKind::Unknown,
+            origin: OriginKind::Unknown,
+            basis: T3_UNMATCHED_BASIS.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claim_with(
+        kind: AuthorKind,
+        origin: OriginKind,
+        basis: &str,
+        quoted: &[QuotedSpan],
+        t3_quoted: &[QuotedSpan],
+    ) -> Claim {
+        Claim {
+            content_hash: [1u8; 32],
+            occurred_at: Some(1_000),
+            author: Author {
+                kind,
+                origin,
+                basis: basis.to_string(),
+            },
+            quoted_spans: quoted.to_vec(),
+            t3_quoted_spans: t3_quoted.to_vec(),
+            versions: Versions {
+                parser: 2,
+                author_rule: 1,
+                redactor: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn revoke_t3_verdict_transitions_pending_and_t3_only() {
+        let q = [QuotedSpan::new(0, 3)];
+        let t3q = [QuotedSpan::new(4, 8)];
+
+        for (kind, origin, basis) in [
+            (AuthorKind::Unknown, OriginKind::Unknown, "sdk_unattributed"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_unattributed"),
+            (AuthorKind::Human, OriginKind::Direct, "t3_user_web"),
+            (AuthorKind::Agent, OriginKind::Delegated, "t3_agent"),
+            (AuthorKind::Harness, OriginKind::Unknown, "t3_notification"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_ambiguous"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_import"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_unrecognized"),
+        ] {
+            let mut claim = claim_with(kind, origin, basis, &q, &t3q);
+            let before_hash = claim.content_hash;
+            let before_at = claim.occurred_at;
+            let before_ver = claim.versions;
+            assert!(claim.revoke_t3_verdict(), "{basis}");
+            assert_eq!(claim.author, Author::t3_unmatched(), "{basis}");
+            assert_eq!(claim.quoted_spans, q, "{basis}");
+            assert!(claim.t3_quoted_spans.is_empty(), "{basis}");
+            assert_eq!(claim.content_hash, before_hash, "{basis}");
+            assert_eq!(claim.occurred_at, before_at, "{basis}");
+            assert_eq!(claim.versions, before_ver, "{basis}");
+            // Second revocation is a no-op.
+            assert!(!claim.revoke_t3_verdict(), "{basis} second");
+        }
+
+        // Already `t3_unmatched` with leftover `t3_quoted_spans` still clears them once.
+        let mut stale_spans = claim_with(
+            AuthorKind::Unknown,
+            OriginKind::Unknown,
+            T3_UNMATCHED_BASIS,
+            &q,
+            &t3q,
+        );
+        assert!(stale_spans.revoke_t3_verdict());
+        assert_eq!(stale_spans.t3_quoted_spans, Vec::new());
+        assert!(!stale_spans.revoke_t3_verdict());
+
+        // Transcript-claimed human or settled authors are never touched.
+        for (kind, origin, basis) in [
+            (AuthorKind::Human, OriginKind::Direct, "origin_human"),
+            (AuthorKind::Human, OriginKind::Direct, "codex_interactive"),
+            (AuthorKind::Human, OriginKind::Direct, "agy_user_explicit"),
+            (AuthorKind::Harness, OriginKind::Unknown, "is_meta"),
+            (AuthorKind::Agent, OriginKind::Direct, "role_assistant"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "content_conflict"),
+            (
+                AuthorKind::Unknown,
+                OriginKind::Unknown,
+                "client_id_conflict",
+            ),
+            (AuthorKind::Unknown, OriginKind::Unknown, "unattributed"),
+        ] {
+            let mut claim = claim_with(kind, origin, basis, &q, &[]);
+            let before = claim.clone();
+            assert!(!claim.revoke_t3_verdict(), "{basis}");
+            assert_eq!(claim, before, "{basis}");
+        }
+    }
 
     fn make_claim(
         author: (AuthorKind, OriginKind, &str),

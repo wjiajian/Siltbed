@@ -204,29 +204,17 @@ fn seed_single_session_db(path: &Path, wal: bool, driver: &str, native_id: &str)
     conn
 }
 
-/// Every call has to be fast, the first one as well.
-fn run_quick<T>(label: &str, mut call: impl FnMut() -> T) -> T {
-    let mut last = None;
-    for attempt in 1..=3 {
-        let start = Instant::now();
-        let value = call();
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "{label}: call {attempt} took {elapsed:?}"
-        );
-        last = Some(value);
-    }
-    last.unwrap()
-}
-
-/// Wrapper around [`T3Reader`] whose every method runs through [`run_quick`], so degraded-path
-/// tests cannot forget to check latency on `open`, `sessions`, `messages`, or `message_count`.
+/// Wrapper around [`T3Reader`] whose every method runs 3 timed calls and verifies every call
+/// stays under 200 ms and agrees on outcome, so first-call latency or error regressions fail.
 struct TimedT3Reader(T3Reader);
 
 impl TimedT3Reader {
     fn open(label: &str, path: &Path) -> Result<Self, T3Unavailable> {
-        run_quick(&format!("{label}: open"), || T3Reader::open(path).map(Self))
+        Self::check_consistent_by(
+            &format!("{label}: open"),
+            || T3Reader::open(path).map(Self),
+            |res| res.as_ref().map(|_| ()).map_err(|&err| err),
+        )
     }
 
     fn sessions(&self, label: &str) -> Result<T3Sessions, T3Unavailable> {
@@ -294,6 +282,95 @@ impl TimedT3Reader {
         }
         first.unwrap()
     }
+
+    fn check_consistent_by<T, K: PartialEq + std::fmt::Debug>(
+        label: &str,
+        mut call: impl FnMut() -> T,
+        mut key: impl FnMut(&T) -> K,
+    ) -> T {
+        let mut first_key: Option<K> = None;
+        let mut out: Option<T> = None;
+        for attempt in 1..=3 {
+            let start = Instant::now();
+            let value = call();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "{label}: call {attempt} took {elapsed:?}"
+            );
+            let current = key(&value);
+            if let Some(prev) = &first_key {
+                assert_eq!(&current, prev, "{label}: call {attempt} diverged");
+            } else {
+                first_key = Some(current);
+            }
+            out = Some(value);
+        }
+        out.unwrap()
+    }
+}
+
+#[test]
+fn timed_open_helper_rejects_first_call_error_or_divergence() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut calls = 0usize;
+    let first_err_then_other = catch_unwind(AssertUnwindSafe(|| {
+        TimedT3Reader::check_consistent_by(
+            "first Busy then NotInstalled",
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err::<(), T3Unavailable>(T3Unavailable::Busy)
+                } else {
+                    Err(T3Unavailable::NotInstalled)
+                }
+            },
+            |res| *res,
+        )
+    }));
+    assert!(first_err_then_other.is_err());
+
+    let mut calls = 0usize;
+    let first_err_then_ok = catch_unwind(AssertUnwindSafe(|| {
+        TimedT3Reader::check_consistent_by(
+            "first Busy then Ok",
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err::<usize, T3Unavailable>(T3Unavailable::Busy)
+                } else {
+                    Ok(calls)
+                }
+            },
+            |res| res.as_ref().map(|_| ()).map_err(|&err| err),
+        )
+    }));
+    assert!(first_err_then_ok.is_err());
+
+    let mut calls = 0usize;
+    let first_ok_then_err = catch_unwind(AssertUnwindSafe(|| {
+        TimedT3Reader::check_consistent_by(
+            "first Ok then Busy",
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok::<usize, T3Unavailable>(calls)
+                } else {
+                    Err(T3Unavailable::Busy)
+                }
+            },
+            |res| res.as_ref().map(|_| ()).map_err(|&err| err),
+        )
+    }));
+    assert!(first_ok_then_err.is_err());
+
+    let consistent = TimedT3Reader::check_consistent_by(
+        "consistent NotInstalled",
+        || Err::<(), T3Unavailable>(T3Unavailable::NotInstalled),
+        |res| *res,
+    );
+    assert_eq!(consistent, Err(T3Unavailable::NotInstalled));
 }
 
 fn sessions_with(thread_ids: &[&str], unplaced_thread_ids: &[&str]) -> T3Sessions {
@@ -1493,8 +1570,10 @@ fn mapping_validation_covers_invalid_ids_drivers_strengths_and_skip_rules() {
 
 #[test]
 fn sessions_unplaced_threads_scale_linearly_with_rows() {
-    const VALID: usize = 3_900;
-    const BROKEN: usize = 3_900;
+    // Keep the regular debug test small enough that even the first call stays well below 200 ms;
+    // the 3900+3900 scale is verified by `perf_sessions_3900_valid_and_3900_broken_mappings`.
+    const VALID: usize = 800;
+    const BROKEN: usize = 800;
 
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("many_unplaced.sqlite");
@@ -1524,16 +1603,7 @@ fn sessions_unplaced_threads_scale_linearly_with_rows() {
     drop(conn);
 
     let reader = TimedT3Reader::open("many broken mappings", &path).unwrap();
-    // With this many rows a busy machine alone may hold up one call, but slow code is slow in all.
-    let (elapsed, result) = (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            let result = reader.0.sessions().unwrap();
-            (start.elapsed(), result)
-        })
-        .min_by_key(|(elapsed, _)| *elapsed)
-        .unwrap();
-    assert!(elapsed < Duration::from_millis(200), "took {elapsed:?}");
+    let result = reader.sessions("many broken mappings").unwrap();
     assert_eq!(result.sessions.len(), VALID);
     assert_eq!(result.unplaced_thread_ids.len(), BROKEN);
     assert!(result.unplaced_thread_ids.windows(2).all(|w| w[0] < w[1]));
@@ -1928,6 +1998,8 @@ fn sessions_parent_resolution_scales_linearly_with_many_runs_and_children() {
 
 #[test]
 fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
+    const LIMIT: usize = 8 * 1024;
+    assert_eq!(MAX_SESSION_BYTES, 64 * 1024 * 1024);
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("large.sqlite");
     let conn = seed_single_session_db(&path, false, "codex", "sess-1");
@@ -1936,7 +2008,7 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
     // Each row charges message_id (2) + thread_id (2) + created_at + payload + 64 overhead.
     let row1_cost = 2 + 2 + ts_len + first_payload + 64;
     let row2_fixed = 2 + 2 + ts_len + 64;
-    let max_m2_payload = MAX_SESSION_BYTES - row1_cost - row2_fixed;
+    let max_m2_payload = LIMIT - row1_cost - row2_fixed;
     let fill = |len: usize| {
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_messages
@@ -1950,12 +2022,18 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
     let own = [&sessions.sessions[0]];
     fill(max_m2_payload);
     let reader = TimedT3Reader::open("over-budget setup", &path).unwrap();
-    assert_eq!(reader.0.messages(&sessions, &own).unwrap().len(), 2);
+    assert_eq!(
+        reader
+            .messages_with_limit("in-budget messages", &sessions, &own, LIMIT)
+            .unwrap()
+            .len(),
+        2
+    );
 
     fill(max_m2_payload + 1);
     assert_eq!(
         reader
-            .messages("over-budget messages", &sessions, &own)
+            .messages_with_limit("over-budget messages", &sessions, &own, LIMIT)
             .unwrap(),
         [T3Message::unreadable(String::new(), None)]
     );
@@ -1975,11 +2053,139 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
     let sessions = sessions_with(&["t1"], &["t2"]);
     assert_eq!(
         reader
-            .messages("over-budget unplaced", &sessions, &[&sessions.sessions[0]])
+            .messages_with_limit(
+                "over-budget unplaced",
+                &sessions,
+                &[&sessions.sessions[0]],
+                LIMIT
+            )
             .unwrap()
             .len(),
         2
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn unplaced_thread_payload_is_neither_read_in_sql_nor_charged_even_at_80_mib() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("unplaced_80mib.sqlite");
+    {
+        let conn = create_t3_db(&path, false);
+        insert_t3_project(&conn, "p1", "/work/siltbed", None);
+        insert_t3_thread(
+            &conn,
+            "t_own",
+            "p1",
+            "Own",
+            Some("pt_own"),
+            "2026-12-23T01:00:00.000Z",
+            None,
+            None,
+            &lineage_json(None, None),
+        );
+        insert_t3_provider_thread(
+            &conn,
+            "pt_own",
+            Some("t_own"),
+            Some("claudeAgent"),
+            &strong_ref_json("claudeAgent", "11111111-1111-4111-8111-111111111111"),
+        );
+        insert_t3_provider_thread(
+            &conn,
+            "pt_unplaced",
+            Some("t_unplaced"),
+            Some("claudeAgent"),
+            "{broken",
+        );
+        insert_t3_message(
+            &conn,
+            "m0",
+            "t_own",
+            "user",
+            "2026-12-23T01:00:00.000Z",
+            &user_msg_json("user", "web", "Always run unit tests before committing."),
+        );
+        // 5 x 16 MiB BLOB payloads (80 MiB total > 64 MiB session budget) in an unplaced thread.
+        for i in 1..=5 {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_messages(
+                    message_id, thread_id, role, created_at, updated_at, payload_json
+                 ) VALUES (?1, 't_unplaced', 'user', '2026-12-23T02:00:00.000Z', '', zeroblob(16777216))",
+                params![format!("u{i}")],
+            )
+            .unwrap();
+        }
+    }
+
+    let reader = TimedT3Reader::open("80 mib unplaced", &path).unwrap();
+    let sessions = reader.sessions("80 mib unplaced").unwrap();
+    assert_eq!(sessions.sessions.len(), 1);
+    assert_eq!(sessions.unplaced_thread_ids, vec!["t_unplaced"]);
+    let own = [&sessions.sessions[0]];
+
+    // All 6 rows are returned (1 readable own prompt + 5 unreadable unplaced placeholders) and
+    // stay well within 200 ms without tripping the 64 MiB cap.
+    let msgs = reader.messages("80 mib unplaced", &sessions, &own).unwrap();
+    assert_eq!(msgs.len(), 6);
+    assert_eq!(
+        msgs[0].text.as_deref(),
+        Some("Always run unit tests before committing.")
+    );
+    assert!(msgs[1..].iter().all(|m| m.text.is_none()));
+
+    // Tight limit equal to exact metadata + own payload cost: charging even 1 byte of the
+    // unplaced payloads would overflow to the 1-element sentinel.
+    let own_payload_len =
+        user_msg_json("user", "web", "Always run unit tests before committing.").len();
+    let ts_len = "2026-12-23T01:00:00.000Z".len();
+    let own_cost = "m0".len() + "t_own".len() + ts_len + own_payload_len + 64;
+    let unplaced_cost = 5 * ("u1".len() + "t_unplaced".len() + ts_len + 64);
+    let exact = own_cost + unplaced_cost;
+    assert_eq!(
+        reader
+            .messages_with_limit("80 mib exact", &sessions, &own, exact)
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(
+        reader
+            .messages_with_limit("80 mib under", &sessions, &own, exact - 1)
+            .unwrap(),
+        vec![T3Message::unreadable(String::new(), None)]
+    );
+
+    // Directly execute `MESSAGES_SQL` and prove SQLite itself returns NULL for unplaced
+    // `payload_json` (column 2) and excludes the 16 MiB BLOB from the SQL byte count (column 3).
+    let mut stmt = reader.0.connection().prepare(MESSAGES_SQL).unwrap();
+    let sql_rows: Vec<(String, Option<String>, i64)> = stmt
+        .query_map(
+            params![
+                r#"{"t_own":1,"t_unplaced":0}"#,
+                i64::try_from(MAX_SESSION_BYTES).unwrap()
+            ],
+            |r| Ok((r.get(0)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(sql_rows.len(), 6);
+    for (mid, payload, bytes) in sql_rows {
+        if mid == "m0" {
+            assert!(payload.is_some());
+            assert_eq!(usize::try_from(bytes).unwrap(), own_cost - 64);
+        } else {
+            assert_eq!(
+                payload, None,
+                "SQL must not return unplaced payload for {mid}"
+            );
+            assert!(
+                bytes < 128,
+                "SQL byte count for unplaced {mid} must exclude 16 MiB payload, got {bytes}"
+            );
+        }
+    }
 }
 
 fn assert_tiny_messages_overhead(tmp: &Path) {
@@ -2099,6 +2305,8 @@ fn budget_counts_per_row_overhead_for_many_small_messages_and_sessions() {
 
 #[test]
 fn messages_budget_counts_raw_bytes_for_valid_invalid_utf8_and_blob() {
+    const LIMIT: usize = 8 * 1024;
+    assert_eq!(MAX_SESSION_BYTES, 64 * 1024 * 1024);
     let tmp = TempDir::new().unwrap();
     let uid = "12345678-1234-4321-8123-456789abcdef";
     let cases = [
@@ -2107,21 +2315,21 @@ fn messages_budget_counts_raw_bytes_for_valid_invalid_utf8_and_blob() {
             "INSERT INTO orchestration_v2_projection_messages
                  (message_id, thread_id, role, created_at, updated_at, payload_json)
              VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
-                     replace(hex(zeroblob(33554432)), '00', 'xx'))",
+                     replace(hex(zeroblob(4096)), '00', 'xx'))",
         ),
         (
             "invalid_utf8_text",
             "INSERT INTO orchestration_v2_projection_messages
                  (message_id, thread_id, role, created_at, updated_at, payload_json)
              VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
-                     CAST(x'ff' || zeroblob(67108863) AS TEXT))",
+                     CAST(x'ff' || zeroblob(8191) AS TEXT))",
         ),
         (
             "blob",
             "INSERT INTO orchestration_v2_projection_messages
                  (message_id, thread_id, role, created_at, updated_at, payload_json)
              VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
-                     zeroblob(67108864))",
+                     zeroblob(8192))",
         ),
     ];
 
@@ -2158,7 +2366,7 @@ fn messages_budget_counts_raw_bytes_for_valid_invalid_utf8_and_blob() {
         assert_eq!(sessions.sessions.len(), 1, "{label}");
         assert_eq!(
             reader
-                .messages(label, &sessions, &[&sessions.sessions[0]])
+                .messages_with_limit(label, &sessions, &[&sessions.sessions[0]], LIMIT)
                 .unwrap(),
             vec![T3Message::unreadable(String::new(), None)],
             "{label}"
@@ -2176,15 +2384,17 @@ fn messages_budget_counts_raw_bytes_for_valid_invalid_utf8_and_blob() {
 
 #[test]
 fn budget_caps_oversized_thread_title_mapping_and_message_id() {
+    const LIMIT: usize = 4_096;
+    assert_eq!(MAX_SESSION_BYTES, 64 * 1024 * 1024);
     let tmp = TempDir::new().unwrap();
 
-    // Oversized thread title (> 64 MiB) causes sessions() to return Failed.
+    // Oversized thread title (> limit) causes sessions() to return Failed.
     let title_path = tmp.path().join("big_title.sqlite");
     {
         let conn = seed_single_session_db(&title_path, false, "codex", "sess-1");
         conn.execute(
             "UPDATE orchestration_v2_projection_threads
-             SET title = CAST(zeroblob(67108865) AS TEXT)
+             SET title = CAST(zeroblob(4097) AS TEXT)
              WHERE thread_id = 't1'",
             [],
         )
@@ -2192,18 +2402,18 @@ fn budget_caps_oversized_thread_title_mapping_and_message_id() {
     }
     let reader = TimedT3Reader::open("big_title", &title_path).unwrap();
     assert_eq!(
-        reader.sessions("big_title").err(),
+        reader.sessions_with_limit("big_title", LIMIT).err(),
         Some(T3Unavailable::Failed)
     );
     fs::remove_file(&title_path).unwrap();
 
-    // Oversized provider_threads.payload_json (> 64 MiB) causes sessions() to return Failed.
+    // Oversized provider_threads.payload_json (> limit) causes sessions() to return Failed.
     let mapping_path = tmp.path().join("big_mapping.sqlite");
     {
         let conn = seed_single_session_db(&mapping_path, false, "codex", "sess-1");
         conn.execute(
             "UPDATE orchestration_v2_projection_provider_threads
-             SET payload_json = zeroblob(67108865)
+             SET payload_json = zeroblob(4097)
              WHERE provider_thread_id = 'pt1'",
             [],
         )
@@ -2211,12 +2421,12 @@ fn budget_caps_oversized_thread_title_mapping_and_message_id() {
     }
     let reader = TimedT3Reader::open("big_mapping", &mapping_path).unwrap();
     assert_eq!(
-        reader.sessions("big_mapping").err(),
+        reader.sessions_with_limit("big_mapping", LIMIT).err(),
         Some(T3Unavailable::Failed)
     );
     fs::remove_file(&mapping_path).unwrap();
 
-    // Oversized message_id (> 64 MiB) causes messages() to return a single unreadable sentinel,
+    // Oversized message_id (> limit) causes messages() to return a single unreadable sentinel,
     // both on an own thread and on an unplaced thread.
     let mid_path = tmp.path().join("big_mid.sqlite");
     {
@@ -2224,7 +2434,7 @@ fn budget_caps_oversized_thread_title_mapping_and_message_id() {
         conn.execute(
             "INSERT INTO orchestration_v2_projection_messages
                  (message_id, thread_id, role, created_at, updated_at, payload_json)
-             VALUES (CAST(zeroblob(67108865) AS TEXT), 't1', 'user',
+             VALUES (CAST(zeroblob(4097) AS TEXT), 't1', 'user',
                      '2026-12-23T01:03:00.000Z', '', ?1)",
             [user_msg_json("user", "web", "ok")],
         )
@@ -2234,7 +2444,7 @@ fn budget_caps_oversized_thread_title_mapping_and_message_id() {
     let sessions = sessions_with(&["t1"], &[]);
     assert_eq!(
         reader
-            .messages("big_mid own", &sessions, &[&sessions.sessions[0]])
+            .messages_with_limit("big_mid own", &sessions, &[&sessions.sessions[0]], LIMIT)
             .unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
     );
@@ -2247,7 +2457,7 @@ fn budget_caps_oversized_thread_title_mapping_and_message_id() {
     let unplaced_sessions = sessions_with(&[], &["t1"]);
     assert_eq!(
         reader
-            .messages("big_mid unplaced", &unplaced_sessions, &[])
+            .messages_with_limit("big_mid unplaced", &unplaced_sessions, &[], LIMIT)
             .unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
     );
@@ -2942,14 +3152,13 @@ fn duplicate_message_id_rows_are_all_returned_regardless_of_insert_order() {
 #[test]
 fn corrupted_missing_wrong_type_and_oversized_payloads_return_within_200ms() {
     let tmp = TempDir::new().unwrap();
+    // 256 KiB stays fast in unoptimized debug builds; 4 MiB is verified in
+    // `perf_oversized_4mib_payloads_under_200ms`.
     let oversized_valid = format!(
         r#"{{"createdBy":"user","creationSource":"web","text":"big","blob":"{}"}}"#,
-        "x".repeat(4 * 1024 * 1024)
+        "x".repeat(256 * 1024)
     );
-    let oversized_broken = format!(
-        r#"{{"createdBy":"user","blob":"{}"#,
-        "y".repeat(4 * 1024 * 1024)
-    );
+    let oversized_broken = format!(r#"{{"createdBy":"user","blob":"{}"#, "y".repeat(256 * 1024));
     let cases = [
         ("corrupt_json", "{broken", true),
         (
@@ -3238,7 +3447,7 @@ fn query_plans_use_t3_message_indexes() {
         let plan: Vec<String> = if has_limit {
             statement
                 .query_map(
-                    params!["[]", i64::try_from(MAX_SESSION_BYTES).unwrap()],
+                    params!["{}", i64::try_from(MAX_SESSION_BYTES).unwrap()],
                     |r| r.get(3),
                 )
                 .unwrap()
@@ -3475,13 +3684,14 @@ fn perf_sessions_3900_valid_and_3900_broken_mappings() {
         tx.commit().unwrap();
     }
 
-    let reader = T3Reader::open(&path).unwrap();
+    let reader = TimedT3Reader::open("perf 3900 mappings", &path).unwrap();
     let start = Instant::now();
-    let result = reader.sessions().unwrap();
+    let result = reader.0.sessions().unwrap();
     let elapsed = start.elapsed();
 
     assert_eq!(result.sessions.len(), VALID);
     assert_eq!(result.unplaced_thread_ids.len(), BROKEN);
+    assert!(result.unplaced_thread_ids.windows(2).all(|w| w[0] < w[1]));
     let total_ids: usize = result
         .sessions
         .iter()
@@ -3490,12 +3700,393 @@ fn perf_sessions_3900_valid_and_3900_broken_mappings() {
         + result.unplaced_thread_ids.len();
     assert_eq!(total_ids, VALID + BROKEN);
     eprintln!(
-        "perf_sessions_3900_valid_and_3900_broken_mappings: elapsed={elapsed:?}, sessions={}, unplaced={}, total_ids={total_ids}",
+        "perf_sessions_3900_valid_and_3900_broken_mappings: first_call={elapsed:?}, sessions={}, unplaced={}, total_ids={total_ids}",
         result.sessions.len(),
         result.unplaced_thread_ids.len()
     );
     assert!(
         elapsed < Duration::from_millis(200),
-        "sessions() took {elapsed:?} (>= 200ms)"
+        "first sessions() call took {elapsed:?} (>= 200ms)"
     );
+    let second = reader.sessions("perf 3900 mappings").unwrap();
+    assert_eq!(second, result);
+}
+
+#[test]
+fn sessions_sharing_one_thread_share_title_and_workspace_root_allocation() {
+    const SESSIONS: usize = 256;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("shared_1mib_title.sqlite");
+    let big_title = "x".repeat(1 << 20);
+    let big_root = format!("/work/{}", "y".repeat(4096));
+    {
+        let conn = create_t3_db(&path, false);
+        insert_t3_project(&conn, "p1", &big_root, None);
+        insert_t3_thread(
+            &conn,
+            "t_shared",
+            "p1",
+            &big_title,
+            None,
+            "2026-12-23T01:00:00.000Z",
+            None,
+            None,
+            &lineage_json(None, None),
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..SESSIONS {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("pt_{i}"),
+                Some("t_shared"),
+                Some("claudeAgent"),
+                &strong_ref_json("claudeAgent", &format!("s-{i:03}")),
+            );
+        }
+        tx.commit().unwrap();
+    }
+
+    let reader = TimedT3Reader::open("shared 1 mib title", &path).unwrap();
+    let result = reader.sessions("shared 1 mib title").unwrap();
+    assert_eq!(result.sessions.len(), SESSIONS);
+    let first_title = result.sessions[0].title.as_ref().unwrap();
+    let first_root = result.sessions[0].workspace_root.as_ref().unwrap();
+    assert_eq!(first_title.len(), 1 << 20);
+    assert_eq!(first_root.as_ref(), big_root);
+    for sess in &result.sessions[1..] {
+        assert!(
+            Arc::ptr_eq(sess.title.as_ref().unwrap(), first_title),
+            "session {} duplicated title allocation",
+            sess.native_session_id
+        );
+        assert!(
+            Arc::ptr_eq(sess.workspace_root.as_ref().unwrap(), first_root),
+            "session {} duplicated workspace_root allocation",
+            sess.native_session_id
+        );
+    }
+}
+
+#[test]
+#[ignore = "1 MiB shared title across 256 sessions release benchmark"]
+fn perf_sessions_shared_1mib_title_256_sessions() {
+    const SESSIONS: usize = 256;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("perf_shared_1mib_title.sqlite");
+    let big_title = "x".repeat(1 << 20);
+    let big_root = format!("/work/{}", "y".repeat(4096));
+    {
+        let conn = create_t3_db(&path, false);
+        insert_t3_project(&conn, "p1", &big_root, None);
+        insert_t3_thread(
+            &conn,
+            "t_shared",
+            "p1",
+            &big_title,
+            None,
+            "2026-12-23T01:00:00.000Z",
+            None,
+            None,
+            &lineage_json(None, None),
+        );
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..SESSIONS {
+            insert_t3_provider_thread(
+                &tx,
+                &format!("pt_{i}"),
+                Some("t_shared"),
+                Some("claudeAgent"),
+                &strong_ref_json("claudeAgent", &format!("s-{i:03}")),
+            );
+        }
+        tx.commit().unwrap();
+    }
+
+    let reader = T3Reader::open(&path).unwrap();
+    let start = Instant::now();
+    let result = reader.sessions().unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(result.sessions.len(), SESSIONS);
+    let first_title = result.sessions[0].title.as_ref().unwrap();
+    let first_root = result.sessions[0].workspace_root.as_ref().unwrap();
+    for sess in &result.sessions[1..] {
+        assert!(Arc::ptr_eq(sess.title.as_ref().unwrap(), first_title));
+        assert!(Arc::ptr_eq(
+            sess.workspace_root.as_ref().unwrap(),
+            first_root
+        ));
+    }
+    eprintln!(
+        "perf_sessions_shared_1mib_title_256_sessions: elapsed={elapsed:?}, sessions={}, title_bytes={}",
+        result.sessions.len(),
+        first_title.len()
+    );
+    assert!(elapsed < Duration::from_millis(200), "took {elapsed:?}");
+}
+
+#[test]
+#[ignore = "64 MiB default budget cap release benchmark"]
+#[allow(clippy::too_many_lines)]
+fn perf_budget_caps_64mib_default_limit() {
+    assert_eq!(MAX_SESSION_BYTES, 64 * 1024 * 1024);
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Oversized thread title (64 MiB + 1 byte) via default `sessions()`.
+    let title_path = tmp.path().join("perf_big_title.sqlite");
+    {
+        let conn = seed_single_session_db(&title_path, false, "codex", "sess-1");
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET title = CAST(zeroblob(67108865) AS TEXT)
+             WHERE thread_id = 't1'",
+            [],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("perf 64mib title", &title_path).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(reader.0.sessions().err(), Some(T3Unavailable::Failed));
+    let title_elapsed = t0.elapsed();
+    assert!(
+        title_elapsed < Duration::from_millis(200),
+        "64 MiB title first call took {title_elapsed:?}"
+    );
+    fs::remove_file(&title_path).unwrap();
+
+    // 2. Oversized provider_threads.payload_json (64 MiB + 1 byte) via default `sessions()`.
+    let mapping_path = tmp.path().join("perf_big_mapping.sqlite");
+    {
+        let conn = seed_single_session_db(&mapping_path, false, "codex", "sess-1");
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads
+             SET payload_json = zeroblob(67108865)
+             WHERE provider_thread_id = 'pt1'",
+            [],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("perf 64mib mapping", &mapping_path).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(reader.0.sessions().err(), Some(T3Unavailable::Failed));
+    let mapping_elapsed = t0.elapsed();
+    assert!(
+        mapping_elapsed < Duration::from_millis(200),
+        "64 MiB mapping first call took {mapping_elapsed:?}"
+    );
+    fs::remove_file(&mapping_path).unwrap();
+
+    // 3. Oversized message_id (64 MiB + 1 byte) via default `messages()` (own & unplaced).
+    let mid_path = tmp.path().join("perf_big_mid.sqlite");
+    {
+        let conn = seed_single_session_db(&mid_path, false, "codex", "sess-1");
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES (CAST(zeroblob(67108865) AS TEXT), 't1', 'user',
+                     '2026-12-23T01:03:00.000Z', '', ?1)",
+            [user_msg_json("user", "web", "ok")],
+        )
+        .unwrap();
+    }
+    let reader = TimedT3Reader::open("perf 64mib mid", &mid_path).unwrap();
+    let sessions = sessions_with(&["t1"], &[]);
+    let t0 = Instant::now();
+    assert_eq!(
+        reader
+            .0
+            .messages(&sessions, &[&sessions.sessions[0]])
+            .unwrap(),
+        vec![T3Message::unreadable(String::new(), None)]
+    );
+    let mid_own_elapsed = t0.elapsed();
+    assert!(
+        mid_own_elapsed < Duration::from_millis(200),
+        "64 MiB mid own first call took {mid_own_elapsed:?}"
+    );
+    assert_eq!(
+        reader
+            .message_count("perf 64mib mid own", &sessions, &[&sessions.sessions[0]])
+            .unwrap(),
+        2
+    );
+    let unplaced_sessions = sessions_with(&[], &["t1"]);
+    let t0 = Instant::now();
+    assert_eq!(
+        reader.0.messages(&unplaced_sessions, &[]).unwrap(),
+        vec![T3Message::unreadable(String::new(), None)]
+    );
+    let mid_unplaced_elapsed = t0.elapsed();
+    assert!(
+        mid_unplaced_elapsed < Duration::from_millis(200),
+        "64 MiB mid unplaced first call took {mid_unplaced_elapsed:?}"
+    );
+    assert_eq!(
+        reader
+            .message_count("perf 64mib mid unplaced", &unplaced_sessions, &[])
+            .unwrap(),
+        2
+    );
+    fs::remove_file(&mid_path).unwrap();
+
+    // 4. 64 MiB valid UTF-8, invalid UTF-8, and BLOB payloads via default `messages()`.
+    let uid = "12345678-1234-4321-8123-456789abcdef";
+    let raw_cases = [
+        (
+            "valid_text",
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
+                     replace(hex(zeroblob(33554432)), '00', 'xx'))",
+        ),
+        (
+            "invalid_utf8_text",
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
+                     CAST(x'ff' || zeroblob(67108863) AS TEXT))",
+        ),
+        (
+            "blob",
+            "INSERT INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't2', 'user', '1970-01-01T01:00:00.000Z', '',
+                     zeroblob(67108864))",
+        ),
+    ];
+    for (label, insert_sql) in raw_cases {
+        let path = tmp.path().join(format!("perf_64mib_{label}.sqlite"));
+        {
+            let conn = create_t3_db(&path, false);
+            insert_t3_provider_thread(
+                &conn,
+                "pt1",
+                Some("t1"),
+                Some("claudeAgent"),
+                &strong_ref_json("claudeAgent", uid),
+            );
+            insert_t3_provider_thread(
+                &conn,
+                "pt2",
+                Some("t2"),
+                Some("claudeAgent"),
+                &strong_ref_json("claudeAgent", uid),
+            );
+            insert_t3_message(
+                &conn,
+                "m1",
+                "t1",
+                "user",
+                "1970-01-01T00:00:00.000Z",
+                &user_msg_json("user", "web", "hello"),
+            );
+            conn.execute(insert_sql, []).unwrap();
+        }
+        let reader = TimedT3Reader::open(label, &path).unwrap();
+        let sessions = reader.sessions(label).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(
+            reader
+                .0
+                .messages(&sessions, &[&sessions.sessions[0]])
+                .unwrap(),
+            vec![T3Message::unreadable(String::new(), None)],
+            "{label}"
+        );
+        let raw_elapsed = t0.elapsed();
+        assert!(
+            raw_elapsed < Duration::from_millis(200),
+            "64 MiB {label} first call took {raw_elapsed:?}"
+        );
+        assert_eq!(
+            reader
+                .message_count(label, &sessions, &[&sessions.sessions[0]])
+                .unwrap(),
+            2
+        );
+        fs::remove_file(&path).unwrap();
+    }
+
+    // 5. Exact 64 MiB boundary (fits at `MAX_SESSION_BYTES`, caps at `MAX_SESSION_BYTES + 1`).
+    let exact_path = tmp.path().join("perf_64mib_exact.sqlite");
+    let conn = seed_single_session_db(&exact_path, false, "codex", "sess-1");
+    let first_payload = user_msg_json("user", "web", "hello").len();
+    let ts_len = "2026-12-23T01:02:03.456Z".len();
+    let max_m2_payload =
+        MAX_SESSION_BYTES - (2 + 2 + ts_len + first_payload + 64) - (2 + 2 + ts_len + 64);
+    let fill = |len: usize| {
+        conn.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_messages
+                 (message_id, thread_id, role, created_at, updated_at, payload_json)
+             VALUES ('m2', 't1', 'user', '2026-12-23T01:02:03.456Z', '', ?1)",
+            ["x".repeat(len)],
+        )
+        .unwrap();
+    };
+    let sessions = sessions_with(&["t1"], &[]);
+    let own = [&sessions.sessions[0]];
+    fill(max_m2_payload);
+    let reader = TimedT3Reader::open("perf 64mib exact", &exact_path).unwrap();
+    assert_eq!(reader.0.messages(&sessions, &own).unwrap().len(), 2);
+    fill(max_m2_payload + 1);
+    let t0 = Instant::now();
+    assert_eq!(
+        reader.0.messages(&sessions, &own).unwrap(),
+        [T3Message::unreadable(String::new(), None)]
+    );
+    let over_elapsed = t0.elapsed();
+    assert!(
+        over_elapsed < Duration::from_millis(200),
+        "64 MiB + 1 first call took {over_elapsed:?}"
+    );
+    eprintln!(
+        "perf_budget_caps_64mib_default_limit: title={title_elapsed:?}, mapping={mapping_elapsed:?}, mid_own={mid_own_elapsed:?}, mid_unplaced={mid_unplaced_elapsed:?}, over_exact={over_elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "4 MiB valid and broken JSON payload release benchmark"]
+fn perf_oversized_4mib_payloads_under_200ms() {
+    let tmp = TempDir::new().unwrap();
+    let oversized_valid = format!(
+        r#"{{"createdBy":"user","creationSource":"web","text":"big","blob":"{}"}}"#,
+        "x".repeat(4 * 1024 * 1024)
+    );
+    let oversized_broken = format!(
+        r#"{{"createdBy":"user","blob":"{}"#,
+        "y".repeat(4 * 1024 * 1024)
+    );
+    for (label, payload, expect_unreadable) in [
+        ("oversized_valid_4mib", oversized_valid.as_str(), false),
+        ("oversized_broken_4mib", oversized_broken.as_str(), true),
+    ] {
+        let path = tmp.path().join(format!("{label}.sqlite"));
+        let conn = create_t3_db(&path, true);
+        insert_t3_message(
+            &conn,
+            "m_target",
+            "t1",
+            "user",
+            "2026-12-23T01:02:03.456Z",
+            payload,
+        );
+        drop(conn);
+
+        let reader = TimedT3Reader::open(label, &path).unwrap();
+        let sessions = sessions_with(&["t1"], &[]);
+        let own = [&sessions.sessions[0]];
+        let t0 = Instant::now();
+        let msgs = reader.0.messages(&sessions, &own).unwrap();
+        let elapsed = t0.elapsed();
+        eprintln!("perf_oversized_4mib_payloads_under_200ms {label}: first_call={elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "{label}: first call took {elapsed:?}"
+        );
+        assert_eq!(msgs.len(), 1);
+        if expect_unreadable {
+            assert_eq!(msgs[0].text, None);
+        } else {
+            assert_eq!(msgs[0].text.as_deref(), Some("big"));
+        }
+    }
 }

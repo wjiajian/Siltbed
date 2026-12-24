@@ -309,12 +309,6 @@ impl EvidenceStampSet {
     }
 }
 
-/// Combine the stamp of the bound reading with the stamps of all readings of a message that
-/// evidence depends on. A single distinct stamp stands for itself.
-pub fn evidence_stamp_of_all(bound: &[u8; 32], stamps: &BTreeSet<[u8; 32]>) -> [u8; 32] {
-    EvidenceStampSet::from_stamps(stamps).stamp_for(bound)
-}
-
 /// SHA-256 of arbitrary bytes.
 pub fn sha256(input: &[u8]) -> [u8; 32] {
     Sha256::digest(input).into()
@@ -561,23 +555,18 @@ mod tests {
         assert_ne!(s1, s3);
 
         let only_s1 = BTreeSet::from([s1]);
-        assert_eq!(evidence_stamp_of_all(&s1, &only_s1), s1);
+        assert_eq!(EvidenceStampSet::from_stamps(&only_s1).stamp_for(&s1), s1);
 
         let pair = BTreeSet::from([s1, s3]);
-        let bound_s1 = evidence_stamp_of_all(&s1, &pair);
-        let bound_s3 = evidence_stamp_of_all(&s3, &pair);
+        let bound_s1 = EvidenceStampSet::from_stamps(&pair).stamp_for(&s1);
+        let bound_s3 = EvidenceStampSet::from_stamps(&pair).stamp_for(&s3);
         assert_ne!(bound_s1, bound_s3);
         assert_ne!(bound_s1, s1);
         assert_ne!(bound_s3, s3);
 
-        let triple = BTreeSet::from([s1, s2, s3]);
-        assert_ne!(evidence_stamp_of_all(&s1, &triple), bound_s1);
-
-        let set = EvidenceStampSet::from_stamps(&triple);
-        assert_eq!(set.stamp_for(&s1), evidence_stamp_of_all(&s1, &triple));
-        assert_eq!(set.stamp_for(&s2), evidence_stamp_of_all(&s2, &triple));
-        assert_ne!(set.stamp_for(&s1), set.stamp_for(&s2));
-        assert_eq!(EvidenceStampSet::from_stamps(&only_s1).stamp_for(&s1), s1);
+        let triple = EvidenceStampSet::from_stamps(&BTreeSet::from([s1, s2, s3]));
+        assert_ne!(triple.stamp_for(&s1), bound_s1);
+        assert_ne!(triple.stamp_for(&s1), triple.stamp_for(&s2));
     }
 
     #[test]

@@ -249,125 +249,200 @@ fn strip_once_streaming(text: &str, boundaries: &mut [(usize, bool)]) -> Option<
     out
 }
 
-struct SpanBuilder<'a> {
-    text: &'a str,
-    spans: Vec<QuotedSpan>,
-    bytes: usize,
-    chars: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdAttr<'a> {
+    None,
+    Valid(&'a str),
+    Invalid,
 }
 
-impl<'a> SpanBuilder<'a> {
-    const fn new(text: &'a str) -> Self {
-        Self {
-            text,
-            spans: Vec::new(),
-            bytes: 0,
-            chars: 0,
-        }
-    }
+#[derive(Clone, Copy)]
+enum OpenBlock<'a> {
+    Closed,
+    Nested { start: usize, depth: usize },
+    Keyed { start: usize, id: &'a str },
+    Unclosable { start: usize },
+}
 
-    fn cap_to_end(&mut self) {
-        self.chars += self.text[self.bytes..].chars().count();
-        self.bytes = self.text.len();
-        if let Some(last) = self.spans.last_mut() {
-            last.char_end = self.chars;
-        }
-    }
-
-    fn would_exceed_cap(&self, start: usize) -> bool {
-        self.spans.len() == MAX_QUOTED_SPANS && start > self.bytes
-    }
-
-    /// Merge `range` into `spans`. Returns `true` when the [`MAX_QUOTED_SPANS`] cap is exceeded
-    /// and the rest of `text` has been folded into the 1024th span.
-    fn push(&mut self, range: Range<usize>) -> bool {
-        if range.start >= range.end {
-            return false;
-        }
-        if !self.spans.is_empty() && range.start <= self.bytes {
-            let to = range.end.max(self.bytes);
-            self.chars += self.text[self.bytes..to].chars().count();
-            self.bytes = to;
-            if let Some(last) = self.spans.last_mut() {
-                last.char_end = self.chars;
+impl OpenBlock<'_> {
+    const fn start(&self) -> Option<usize> {
+        match *self {
+            Self::Closed => None,
+            Self::Nested { start, .. } | Self::Keyed { start, .. } | Self::Unclosable { start } => {
+                Some(start)
             }
-            return false;
         }
-        if self.spans.len() == MAX_QUOTED_SPANS {
-            self.cap_to_end();
-            return true;
-        }
-        let char_start = self.chars + self.text[self.bytes..range.start].chars().count();
-        self.chars = char_start + self.text[range.start..range.end].chars().count();
-        self.bytes = range.end;
-        self.spans.push(QuotedSpan::new(char_start, self.chars));
-        false
     }
 }
 
-/// The parts of `text` inside the given tags, each from its opening tag to the matching closing
-/// tag, merged on the fly into disjoint character spans. A block that is never closed runs to the
-/// end of the text, and once more than [`MAX_QUOTED_SPANS`] disjoint spans occur, everything from
-/// the start of the 1024th span to the end of `text` is folded into it (§3.12).
+#[derive(Clone, Copy)]
+struct TagState<'a> {
+    open: OpenBlock<'a>,
+    /// Byte offset of the first opening tag of this name seen so far.
+    first_open: Option<usize>,
+    /// Retroactive start offset locked in on the first stray close of this name.
+    stray_start: Option<usize>,
+}
+
+impl TagState<'_> {
+    const fn new() -> Self {
+        Self {
+            open: OpenBlock::Closed,
+            first_open: None,
+            stray_start: None,
+        }
+    }
+}
+
+/// Maintains at most [`MAX_QUOTED_SPANS`] sorted, disjoint, non-adjacent byte ranges while
+/// scanning tags from left to right.
+struct RangeMerger {
+    spans: Vec<Range<usize>>,
+    /// Set when a range fell strictly past `spans[MAX_QUOTED_SPANS - 1].end` and has not been
+    /// absorbed by a later wider range (such as a retroactive stray close or outer tag closing).
+    capped: bool,
+}
+
+impl RangeMerger {
+    const fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            capped: false,
+        }
+    }
+
+    /// Merge `range` into `spans`. Callers supply ranges in non-decreasing `range.end` order so
+    /// any range overlapping or touching `spans[k]` absorbs `spans[k..]` and any capped tail.
+    fn push(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let k = self.spans.partition_point(|s| s.end < range.start);
+        if let Some(first) = self.spans.get(k) {
+            let merged_start = first.start.min(range.start);
+            self.spans.truncate(k);
+            self.spans.push(merged_start..range.end);
+            self.capped = false;
+        } else if self.spans.len() < MAX_QUOTED_SPANS {
+            self.spans.push(range);
+        } else {
+            self.capped = true;
+        }
+    }
+
+    fn finish(mut self, text: &str) -> Vec<QuotedSpan> {
+        if self.capped
+            && let Some(last) = self.spans.last_mut()
+        {
+            last.end = text.len();
+        }
+        let mut out = Vec::with_capacity(self.spans.len());
+        let (mut bytes, mut chars) = (0usize, 0usize);
+        for range in self.spans {
+            chars += text
+                .get(bytes..range.start)
+                .map_or(0, |s| s.chars().count());
+            let char_start = chars;
+            chars += text
+                .get(range.start..range.end)
+                .map_or(0, |s| s.chars().count());
+            bytes = range.end;
+            out.push(QuotedSpan::new(char_start, chars));
+        }
+        out
+    }
+}
+
+/// The parts of `text` inside the given tags, merged on the fly into at most
+/// [`MAX_QUOTED_SPANS`] disjoint character spans (`VENDOR_FORMATS.md` §0, §3.12):
+/// - An opening tag with a valid `id` is closed only by a same-name closing tag with the exact
+///   same `id`; same-name tags in between are content; an unreadable `id` never closes.
+/// - An opening tag without `id` uses same-name nesting depth.
+/// - An unclosed block runs to the end of `text`.
+/// - A stray closing tag (no open block of that name) retroactively covers from the first prior
+///   opening tag of that name (or byte 0 if none) through the last stray closing tag, even if
+///   the 1024-span cap was reached earlier.
 pub(crate) fn tag_blocks(text: &str, names: &[&str]) -> Vec<QuotedSpan> {
     if names.is_empty() || !text.contains('<') {
         return Vec::new();
     }
-    // How deeply each tag is nested in itself; a merged block stays open while any depth is > 0.
-    let mut depths = vec![0usize; names.len()];
-    let mut total_depth = 0usize;
-    let mut open_start: Option<usize> = None;
-    let mut builder = SpanBuilder::new(text);
+    let mut states = vec![TagState::new(); names.len()];
+    let mut merger = RangeMerger::new();
 
     for Tag { name, kind, range } in find_tags(text, names) {
+        let Some(st) = states.get_mut(name) else {
+            continue;
+        };
         match kind {
-            TagKind::Open => {
-                if total_depth == 0 {
-                    if builder.would_exceed_cap(range.start) {
-                        builder.cap_to_end();
-                        return builder.spans;
-                    }
-                    open_start = Some(range.start);
+            TagKind::Open(id) => match &mut st.open {
+                OpenBlock::Closed => {
+                    st.first_open.get_or_insert(range.start);
+                    st.open = match id {
+                        IdAttr::None => OpenBlock::Nested {
+                            start: range.start,
+                            depth: 1,
+                        },
+                        IdAttr::Valid(val) => OpenBlock::Keyed {
+                            start: range.start,
+                            id: val,
+                        },
+                        IdAttr::Invalid => OpenBlock::Unclosable { start: range.start },
+                    };
                 }
-                depths[name] += 1;
-                total_depth += 1;
-            }
+                OpenBlock::Nested { depth, .. } => *depth += 1,
+                OpenBlock::Keyed { .. } | OpenBlock::Unclosable { .. } => {}
+            },
             TagKind::Empty => {
-                if total_depth == 0 && builder.push(range) {
-                    return builder.spans;
+                if matches!(st.open, OpenBlock::Closed) {
+                    merger.push(range);
                 }
             }
-            TagKind::Close if depths[name] == 0 => {}
-            TagKind::Close => {
-                depths[name] -= 1;
-                total_depth -= 1;
-                if total_depth == 0
-                    && let Some(start) = open_start.take()
-                    && builder.push(start..range.end)
-                {
-                    return builder.spans;
+            TagKind::Close(close_id) => match &mut st.open {
+                OpenBlock::Closed => {
+                    let start = *st
+                        .stray_start
+                        .get_or_insert_with(|| st.first_open.unwrap_or(0));
+                    merger.push(start..range.end);
                 }
-            }
+                OpenBlock::Nested { start, depth } => {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        let open_start = *start;
+                        st.open = OpenBlock::Closed;
+                        merger.push(open_start..range.end);
+                    }
+                }
+                OpenBlock::Keyed { start, id } => {
+                    if close_id == IdAttr::Valid(id) {
+                        let open_start = *start;
+                        st.open = OpenBlock::Closed;
+                        merger.push(open_start..range.end);
+                    }
+                }
+                OpenBlock::Unclosable { .. } => {}
+            },
         }
     }
-    if let Some(start) = open_start.take() {
-        let _ = builder.push(start..text.len());
+    for st in &states {
+        if let Some(start) = st.open.start() {
+            merger.push(start..text.len());
+        }
     }
-    builder.spans
+    merger.finish(text)
 }
 
-struct Tag {
+struct Tag<'a> {
     /// Which of the names it has.
     name: usize,
-    kind: TagKind,
+    kind: TagKind<'a>,
     range: Range<usize>,
 }
 
 #[derive(Clone, Copy)]
-enum TagKind {
-    Open,
+enum TagKind<'a> {
+    Open(IdAttr<'a>),
     Empty,
-    Close,
+    Close(IdAttr<'a>),
 }
 
 /// Iterator yielding all tags in `text` with one of the `names`, in order, without allocating.
@@ -377,14 +452,16 @@ struct TagIter<'a> {
     at: usize,
 }
 
-impl Iterator for TagIter<'_> {
-    type Item = Tag;
+impl<'a> Iterator for TagIter<'a> {
+    type Item = Tag<'a>;
 
-    fn next(&mut self) -> Option<Tag> {
+    fn next(&mut self) -> Option<Tag<'a>> {
         if self.names.is_empty() {
             return None;
         }
-        while let Some(found) = self.text[self.at..].find('<') {
+        while let Some(rest) = self.text.get(self.at..)
+            && let Some(found) = rest.find('<')
+        {
             let start = self.at + found;
             self.at = start + 1;
             if let Some((name, kind, end)) = tag_at(self.text, start, self.names) {
@@ -406,10 +483,116 @@ fn find_tags<'a>(text: &'a str, names: &'a [&'a str]) -> TagIter<'a> {
     TagIter { text, names, at: 0 }
 }
 
+/// Extract the `id` attribute from the attribute slice of an opening or closing tag.
+///
+/// Empty, duplicate, wrong-case, `<`-containing, or syntactically malformed attributes fail
+/// closed as [`IdAttr::Invalid`].
+fn parse_id_attr(attrs: &str) -> IdAttr<'_> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    let mut found: Option<&str> = None;
+    while i < bytes.len() {
+        while let Some(c) = attrs.get(i..).and_then(|s| s.chars().next()) {
+            if !c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while let Some(&b) = bytes.get(i) {
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')) {
+                break;
+            }
+            i += 1;
+        }
+        if i == name_start {
+            return IdAttr::Invalid;
+        }
+        let Some(attr_name) = attrs.get(name_start..i) else {
+            return IdAttr::Invalid;
+        };
+        while let Some(c) = attrs.get(i..).and_then(|s| s.chars().next()) {
+            if !c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let value = if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while let Some(c) = attrs.get(i..).and_then(|s| s.chars().next()) {
+                if !c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            let Some(&first_val_byte) = bytes.get(i) else {
+                return IdAttr::Invalid;
+            };
+            if matches!(first_val_byte, b'"' | b'\'') {
+                let quote = first_val_byte as char;
+                i += 1;
+                let val_start = i;
+                let Some(rel_end) = attrs.get(i..).and_then(|s| s.find(quote)) else {
+                    return IdAttr::Invalid;
+                };
+                let Some(val) = attrs.get(val_start..i + rel_end) else {
+                    return IdAttr::Invalid;
+                };
+                i += rel_end + 1;
+                if let Some(next_ch) = attrs.get(i..).and_then(|s| s.chars().next())
+                    && !next_ch.is_whitespace()
+                {
+                    return IdAttr::Invalid;
+                }
+                Some(val)
+            } else {
+                let val_start = i;
+                while let Some(c) = attrs.get(i..).and_then(|s| s.chars().next()) {
+                    if c.is_whitespace() || matches!(c, '"' | '\'' | '=' | '<' | '>' | '`') {
+                        break;
+                    }
+                    i += c.len_utf8();
+                }
+                if i == val_start {
+                    return IdAttr::Invalid;
+                }
+                if let Some(next_ch) = attrs.get(i..).and_then(|s| s.chars().next())
+                    && !next_ch.is_whitespace()
+                {
+                    return IdAttr::Invalid;
+                }
+                attrs.get(val_start..i)
+            }
+        } else {
+            None
+        };
+
+        if attr_name == "id" {
+            if found.is_some() {
+                return IdAttr::Invalid;
+            }
+            match value {
+                Some(v) if !v.is_empty() && !v.contains('<') => found = Some(v),
+                _ => return IdAttr::Invalid,
+            }
+        } else if attr_name.eq_ignore_ascii_case("id") {
+            return IdAttr::Invalid;
+        }
+    }
+    match found {
+        Some(v) => IdAttr::Valid(v),
+        None => IdAttr::None,
+    }
+}
+
 /// The tag starting with the `<` at `start`: which of `names` it is, and where it ends. An opening
-/// tag that breaks off ends with the text.
-fn tag_at(text: &str, start: usize, names: &[&str]) -> Option<(usize, TagKind, usize)> {
-    let inside = &text[start + 1..];
+/// tag that breaks off ends with the text. Closing tags may carry attributes (such as `id`), must
+/// terminate at `>`, and never cross `<` so scanning stays strictly linear.
+fn tag_at<'a>(text: &'a str, start: usize, names: &[&str]) -> Option<(usize, TagKind<'a>, usize)> {
+    let inside = text.get(start + 1..)?;
     let (inside, is_closing) = inside
         .strip_prefix('/')
         .map_or((inside, false), |rest| (rest, true));
@@ -423,8 +606,24 @@ fn tag_at(text: &str, start: usize, names: &[&str]) -> Option<(usize, TagKind, u
     let (name, rest) = inside.split_at(name_len);
     let name = names.iter().position(|known| *known == name)?;
     if is_closing {
-        let after = rest.trim_start().strip_prefix('>')?;
-        return Some((name, TagKind::Close, text.len() - after.len()));
+        if !rest.starts_with(|c: char| c == '>' || c.is_whitespace()) {
+            return None;
+        }
+        let mut quote = None;
+        for (at, c) in rest.char_indices() {
+            if c == '<' {
+                return None;
+            }
+            if quote.is_some() {
+                quote = quote.filter(|q| *q != c);
+            } else if matches!(c, '"' | '\'') {
+                quote = Some(c);
+            } else if c == '>' {
+                let id = rest.get(..at).map_or(IdAttr::Invalid, parse_id_attr);
+                return Some((name, TagKind::Close(id), text.len() - rest.len() + at + 1));
+            }
+        }
+        return None;
     }
     if !rest.starts_with(|c: char| c == '>' || c.is_whitespace()) && !rest.starts_with("/>") {
         return None;
@@ -437,16 +636,18 @@ fn tag_at(text: &str, start: usize, names: &[&str]) -> Option<(usize, TagKind, u
         } else if matches!(c, '"' | '\'') {
             quote = Some(c);
         } else if c == '>' {
+            let end = text.len() - rest.len() + at + 1;
             let kind = if before == '/' {
                 TagKind::Empty
             } else {
-                TagKind::Open
+                let id = rest.get(..at).map_or(IdAttr::Invalid, parse_id_attr);
+                TagKind::Open(id)
             };
-            return Some((name, kind, text.len() - rest.len() + at + 1));
+            return Some((name, kind, end));
         }
         before = c;
     }
-    Some((name, TagKind::Open, text.len()))
+    Some((name, TagKind::Open(IdAttr::Invalid), text.len()))
 }
 
 /// Cut `text` to at most `max_bytes` without splitting a character, releasing excess capacity so
@@ -689,24 +890,26 @@ mod tests {
             let around = format!("\u{4f60}<{text} {text}!");
             assert_eq!(blocks(&around), [text, text], "{text}");
         }
-        for unclosed in [
-            "<note>x</other></side-note>",
-            "<note>",
-            "<note a=\"b>c</note>",
-        ] {
+        for unclosed in ["<note>x</other>", "<note>", "<note a=\"b>c</note>"] {
             let text = format!("<{unclosed} !");
             assert_eq!(blocks(&text), [&text[1..]], "{unclosed}");
+        }
+        // Stray `</side-note>` with no prior `<side-note>` pulls the start back to byte 0.
+        assert_eq!(
+            blocks("<<note>x</other></side-note> !"),
+            ["<<note>x</other></side-note> !"]
+        );
+        for stray in ["</note>", "note>x</note>"] {
+            assert_eq!(blocks(stray), [stray], "{stray}");
         }
         for text in [
             "",
             "<",
-            "</note>",
             "<notes>x</notes>",
             "< note>x",
             "<note",
             "<note.x>",
             "<Note>x",
-            "note>x</note>",
             "<other note>x",
         ] {
             assert_eq!(blocks(text), [""; 0], "{text}");
@@ -1028,58 +1231,223 @@ mod tests {
         );
     }
 
-    /// Independent reference implementation of the per-tag outermost-interval union algorithm,
-    /// followed by the 1024-span cap, for differential testing against streaming [`tag_blocks`].
+    /// Independent reference implementation written directly from `VENDOR_FORMATS.md` §0 and
+    /// §3.12: collects all tags up front, evaluates each tag name independently to produce raw
+    /// byte ranges (including retroactive stray-close coverage), unions all ranges, and applies
+    /// the 1024-span cap at the end.
     fn reference_tag_blocks(text: &str, names: &[&str]) -> Vec<QuotedSpan> {
-        let mut open = vec![(0usize, 0usize); names.len()];
-        let mut ranges = Vec::new();
-        for Tag { name, kind, range } in find_tags(text, names) {
-            let (depth, start) = &mut open[name];
-            match kind {
-                TagKind::Open => {
-                    if *depth == 0 {
-                        *start = range.start;
+        let all_tags: Vec<Tag<'_>> = find_tags(text, names).collect();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+
+        for target in 0..names.len() {
+            let mut first_open: Option<usize> = None;
+            let mut stray_range: Option<Range<usize>> = None;
+            // `None` = closed; `Some((start, mode))` where mode is `None` (unkeyed depth),
+            // `Some(Some(id))` (keyed), or `Some(None)` (unreadable id -> unclosable).
+            let mut open: Option<(usize, Result<usize, Option<&str>>)> = None;
+
+            for tag in all_tags.iter().filter(|t| t.name == target) {
+                match tag.kind {
+                    TagKind::Open(id) => match &mut open {
+                        None => {
+                            if first_open.is_none() {
+                                first_open = Some(tag.range.start);
+                            }
+                            let mode = match id {
+                                IdAttr::None => Ok(1),
+                                IdAttr::Valid(v) => Err(Some(v)),
+                                IdAttr::Invalid => Err(None),
+                            };
+                            open = Some((tag.range.start, mode));
+                        }
+                        Some((_, Ok(depth))) => *depth += 1,
+                        Some((_, Err(_))) => {}
+                    },
+                    TagKind::Empty => {
+                        if open.is_none() {
+                            ranges.push(tag.range.clone());
+                        }
                     }
-                    *depth += 1;
-                }
-                TagKind::Empty => ranges.push(range),
-                TagKind::Close if *depth == 0 => {}
-                TagKind::Close => {
-                    *depth -= 1;
-                    if *depth == 0 {
-                        ranges.push(*start..range.end);
-                    }
+                    TagKind::Close(cid) => match &mut open {
+                        None => match &mut stray_range {
+                            None => {
+                                let start = first_open.unwrap_or(0);
+                                stray_range = Some(start..tag.range.end);
+                            }
+                            Some(r) => r.end = tag.range.end,
+                        },
+                        Some((start, Ok(depth))) => {
+                            *depth -= 1;
+                            if *depth == 0 {
+                                ranges.push(*start..tag.range.end);
+                                open = None;
+                            }
+                        }
+                        Some((start, Err(Some(expected)))) => {
+                            if cid == IdAttr::Valid(expected) {
+                                ranges.push(*start..tag.range.end);
+                                open = None;
+                            }
+                        }
+                        Some((_, Err(None))) => {}
+                    },
                 }
             }
-        }
-        for (depth, start) in open {
-            if depth > 0 {
+            if let Some((start, _)) = open {
                 ranges.push(start..text.len());
             }
+            if let Some(stray) = stray_range {
+                ranges.push(stray);
+            }
         }
+
         ranges.sort_unstable_by_key(|r| r.start);
-        let mut spans: Vec<QuotedSpan> = Vec::new();
-        let (mut bytes, mut chars) = (0usize, 0usize);
+        let mut merged: Vec<Range<usize>> = Vec::new();
         for range in ranges {
-            let apart = range.start > bytes || spans.is_empty();
-            let from = range.start.max(bytes);
-            let to = range.end.max(from);
-            let char_start = chars + text[bytes..from].chars().count();
-            bytes = to;
-            chars = char_start + text[from..to].chars().count();
-            match spans.last_mut() {
-                Some(last) if !apart => last.char_end = chars,
-                _ => spans.push(QuotedSpan::new(char_start, chars)),
+            if range.start >= range.end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
             }
         }
-        if spans.len() > MAX_QUOTED_SPANS {
-            let total_chars = text.chars().count();
-            spans.truncate(MAX_QUOTED_SPANS);
-            if let Some(last) = spans.last_mut() {
-                last.char_end = total_chars;
+        if merged.len() > MAX_QUOTED_SPANS {
+            merged.truncate(MAX_QUOTED_SPANS);
+            if let Some(last) = merged.last_mut() {
+                last.end = text.len();
             }
+        }
+        let mut spans = Vec::with_capacity(merged.len());
+        let (mut bytes, mut chars) = (0usize, 0usize);
+        for range in merged {
+            chars += text[bytes..range.start].chars().count();
+            let char_start = chars;
+            chars += text[range.start..range.end].chars().count();
+            bytes = range.end;
+            spans.push(QuotedSpan::new(char_start, chars));
         }
         spans
+    }
+
+    #[test]
+    fn tag_blocks_id_pairing_stray_close_and_cap_retroactive_merge() {
+        let blocks = |text: &str, names: &[&str]| -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            tag_blocks(text, names)
+                .iter()
+                .map(|span| chars[span.char_start..span.char_end].iter().collect())
+                .collect()
+        };
+
+        // Matching keyed open/close leaves surrounding and intermediate user text free.
+        assert_eq!(
+            blocks(
+                "u0 <note id=\"1\">a </note> <note> b</note id=\"1\"> u1 <note id='2'>c</note id='2'> u2",
+                &["note"]
+            ),
+            vec![
+                "<note id=\"1\">a </note> <note> b</note id=\"1\">",
+                "<note id='2'>c</note id='2'>",
+            ]
+        );
+        // Unquoted `id` values and whitespace around `=` match identically.
+        assert_eq!(
+            blocks("u0 <note id = abc>x</note id=abc> u1", &["note"]),
+            vec!["<note id = abc>x</note id=abc>"]
+        );
+        // Mismatched or missing close `id`, or unreadable open `id`, runs to EOF.
+        for unclosed in [
+            "u <note id=\"1\">a</note> tail",
+            "u <note id=\"1\">a</note id=\"2\"> tail",
+            "u <note id=\"\">a</note id=\"\"> tail",
+            "u <note id>a</note id> tail",
+            "u <note id=\"1\" id=\"1\">a</note id=\"1\"> tail",
+            "u <note ID=\"1\">a</note ID=\"1\"> tail",
+            "u <note id=\"1\"x>a</note id=\"1\"> tail",
+            "u <note id=\"a<b\">a</note id=\"a<b\"> tail",
+        ] {
+            assert_eq!(
+                blocks(unclosed, &["note"]),
+                vec![&unclosed[2..]],
+                "{unclosed}"
+            );
+        }
+
+        // Stray closing tag without prior open covers from start of text; with prior open covers
+        // from first open; stray close both before and after open covers from byte 0 to last stray.
+        assert_eq!(
+            blocks("secret </note> tail", &["note"]),
+            vec!["secret </note>"]
+        );
+        assert_eq!(
+            blocks("a </note> b <note>x</note> c", &["note"]),
+            vec!["a </note>", "<note>x</note>"]
+        );
+        assert_eq!(
+            blocks("a <note>x</note> mid </note> c", &["note"]),
+            vec!["<note>x</note> mid </note>"]
+        );
+        assert_eq!(
+            blocks("a </note> b <note>x</note> c </note> d", &["note"]),
+            vec!["a </note> b <note>x</note> c </note>"]
+        );
+        // Self-closing `<note/>` is not an opening tag, so a later stray close covers from byte 0.
+        assert_eq!(
+            blocks("prefix <note/> mid </note> tail", &["note"]),
+            vec!["prefix <note/> mid </note>"]
+        );
+
+        // Stray close after > 1024 disjoint spans still scans to EOF and merges retroactively.
+        let many_a = "<a/> ".repeat(1_025);
+        let retro_no_open = format!("pre {many_a}</b> tail");
+        assert_eq!(
+            blocks(&retro_no_open, &["a", "b"]),
+            vec![format!("pre {many_a}</b>")]
+        );
+        assert_eq!(
+            tag_blocks(&retro_no_open, &["a", "b"]),
+            reference_tag_blocks(&retro_no_open, &["a", "b"])
+        );
+
+        let retro_from_mid = format!("{}<b>x</b> {}</b> tail", "<a/> ".repeat(500), many_a);
+        let mid_spans = tag_blocks(&retro_from_mid, &["a", "b"]);
+        assert_eq!(mid_spans.len(), 501);
+        assert_eq!(
+            mid_spans,
+            reference_tag_blocks(&retro_from_mid, &["a", "b"])
+        );
+
+        // Stray close whose `first_open` is past the 1024th span keeps the 1024-span cap to EOF.
+        let retro_after_cap = format!("{many_a}<b>x</b> mid </b> tail");
+        let after_cap_spans = tag_blocks(&retro_after_cap, &["a", "b"]);
+        assert_eq!(after_cap_spans.len(), MAX_QUOTED_SPANS);
+        assert_eq!(
+            after_cap_spans,
+            reference_tag_blocks(&retro_after_cap, &["a", "b"])
+        );
+
+        // `join_blocks` splitting an `id` inside open or close tags still pairs them.
+        let keyed_whole = "u0 <note id=\"k123\">pasted </note> body</note id=\"k123\"> u1";
+        let want = blocks(keyed_whole, &["note"]);
+        assert_eq!(
+            want,
+            vec!["<note id=\"k123\">pasted </note> body</note id=\"k123\">"]
+        );
+        for (cut, _) in keyed_whole.char_indices() {
+            let joined = join_blocks(
+                vec![keyed_whole[..cut].to_owned(), keyed_whole[cut..].to_owned()],
+                &["note"],
+            );
+            let got: Vec<String> = blocks(&joined, &["note"])
+                .into_iter()
+                .map(|s| s.replace('\n', ""))
+                .collect();
+            assert_eq!(got, want, "cut={cut} joined={joined:?}");
+        }
     }
 
     #[test]
@@ -1090,16 +1458,33 @@ mod tests {
             "</a>",
             "<a/>",
             "<a x='>'>",
+            "<a id=\"1\">",
+            "</a id=\"1\">",
+            "<a id=\"2\">",
+            "</a id=\"2\">",
+            "<a id='1'>",
+            "</a id=1>",
+            "<a id=\"\">",
+            "<a id>",
+            "<a id=\"1\" id=\"1\">",
+            "<a ID=\"1\">",
+            "<a id=\"1\"x>",
             "<b-c>",
             "</b-c  >",
             "<b-c/>",
+            "<b-c id=\"k\">",
+            "</b-c id=\"k\">",
+            "</b-c id=\"m\">",
             "<SKILL>",
             "</SKILL>",
             "<SKILL/>",
+            "<SKILL id=\"s\">",
+            "</SKILL id=\"s\">",
             "<SKILL",
             "<",
             ">",
             "</a",
+            "</a <a/>",
             "<other>",
             " ",
             "x",
@@ -1115,7 +1500,7 @@ mod tests {
             state
         };
 
-        for seed in 0..2_000 {
+        for seed in 0..3_000 {
             let len = usize::try_from(next() % 48).unwrap() + 1;
             let mut text = String::new();
             for _ in 0..len {
@@ -1129,12 +1514,23 @@ mod tests {
             );
         }
 
-        // Also compare above the 1024-span cap with random open/empty/close interleaving.
-        for seed in 0..8 {
+        // Also compare above the 1024-span cap with random open/empty/close/id interleaving,
+        // including stray closes appearing past the 1024th span.
+        let cap_tokens: &[&str] = &[
+            "<a/> ",
+            "<b-c/> ",
+            "<a>x</a> ",
+            "<b-c id=\"1\">x</b-c id=\"1\"> ",
+            "</a> ",
+            "</b-c> ",
+            "</SKILL> ",
+            "<SKILL>x</SKILL> ",
+        ];
+        for seed in 0..16 {
             let mut text = String::new();
             for _ in 0..2_600 {
-                let idx = usize::try_from(next() % (TOKENS.len() as u64)).unwrap();
-                text.push_str(TOKENS[idx]);
+                let idx = usize::try_from(next() % (cap_tokens.len() as u64)).unwrap();
+                text.push_str(cap_tokens[idx]);
             }
             let got = tag_blocks(&text, NAMES);
             let want = reference_tag_blocks(&text, NAMES);
@@ -1163,7 +1559,11 @@ mod tests {
         );
         assert!(t1.elapsed() < Duration::from_secs(1));
 
-        for frag in ["<note".repeat(200_000), "<".repeat(500_000)] {
+        for frag in [
+            "<note".repeat(200_000),
+            "<".repeat(500_000),
+            format!("</note {}", "a=\"</note b=' \" c=' \" ' ".repeat(50_000)),
+        ] {
             let t = Instant::now();
             assert_eq!(tag_blocks(&frag, &["note"]), Vec::<QuotedSpan>::new());
             assert!(t.elapsed() < Duration::from_secs(1));

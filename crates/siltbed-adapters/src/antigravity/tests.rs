@@ -17,7 +17,8 @@ use super::*;
 use crate::json::{MAX_COLLECTION_ELEMENTS, MAX_SHORT_FIELD_CHARS};
 use crate::reader::MAX_LINE_BYTES;
 use crate::testkit::{
-    assert_interruptions_change_nothing, assert_tags_hide_text_however_split, read_all, read_from,
+    assert_interruptions_change_nothing, assert_tags_hide_text_however_split,
+    passes_for_words_of_the_user, read_all, read_from,
 };
 use crate::{DiscoveredSource, ParseLimits, SourceState, TranscriptAdapter, VendorHomes};
 
@@ -1153,6 +1154,39 @@ fn tags_are_found_however_the_blocks_split_them() {
     for cut in 0..wrapped.len() {
         let event = read(&[&wrapped[..cut], &wrapped[cut..]]);
         assert_eq!((event.text.trim(), event.quoted_spans), ("x", vec![]));
+    }
+
+    // Antigravity shares `tag_blocks` pairing rules (keyed `id`, stray close, split `id`).
+    let rule = "Always run unit tests before committing.";
+    let read_req = |blocks: &[&str]| {
+        let around = [&["<USER_REQUEST>"], blocks, &["</USER_REQUEST>"]];
+        read(&around.concat())
+    };
+    assert!(passes_for_words_of_the_user(
+        &read_req(&[&format!(
+            "<SKILL id=\"s1\">a</SKILL id=\"s1\">\n\n{rule}\n\n<SKILL id=\"s2\">b</SKILL id=\"s2\">"
+        )]),
+        rule
+    ));
+    for (label, body) in [
+        (
+            "stray_close",
+            format!("<SKILL>a </SKILL>\n\n{rule}\n\nend</SKILL>"),
+        ),
+        (
+            "keyed_close_then_open",
+            format!("<SKILL id=\"s1\">a </SKILL>\n\n{rule}\n\n<SKILL> b</SKILL id=\"s1\">"),
+        ),
+        (
+            "keyed_mismatched_id",
+            format!("<service id=\"s1\">a</service id=\"s2\">\n\n{rule}"),
+        ),
+    ] {
+        let ev = read_req(&[&body]);
+        assert!(
+            !passes_for_words_of_the_user(&ev, rule),
+            "antigravity {label} must not promote"
+        );
     }
 }
 
