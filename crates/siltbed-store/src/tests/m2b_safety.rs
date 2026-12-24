@@ -18,8 +18,9 @@ use super::m2a_ingest::{ingest_by_session, make_cursor, make_event, make_session
 use super::m2b_search_followup::{create_proj, ingest_one, unwrap_ok};
 use super::{base_project_req, unwrap_written};
 use crate::backup::{
-    FsOp, RemoveBackupsResult, RestoreFault, remove_all_backups_except, restore_backup_with_fault,
-    set_fail_hard_link, set_fs_crash_before, start_fs_recording, take_fs_recording,
+    FsOp, RemoveBackupsResult, RestoreFault, reconcile_quarantine, remove_all_backups_except,
+    restore_backup_with_fault, set_fail_hard_link, set_fs_crash_before, start_fs_recording,
+    take_fs_recording,
 };
 use crate::maintenance::{CleanupStep, finish_purge_failing_at};
 use crate::truth::{open_connection, open_probe};
@@ -49,7 +50,7 @@ fn lookup_event_id(truth: &TruthStore, provider: &str, dedupe_key: &str) -> Even
 /// A store in a directory of its own, with an index that is up to date.
 pub(super) struct Home {
     _dir: tempfile::TempDir,
-    paths: SiltbedPaths,
+    pub(super) paths: SiltbedPaths,
     pub(super) truth: TruthStore,
     index: IndexStore,
     project: ProjectId,
@@ -73,7 +74,7 @@ impl Home {
         home
     }
 
-    fn with_secret() -> (Self, EventId) {
+    pub(super) fn with_secret() -> (Self, EventId) {
         let mut home = Self::new();
         let event = home.say("secret", &format!("Remember {SECRET} for me"));
         home.catch_up();
@@ -107,12 +108,12 @@ impl Home {
         outcome
     }
 
-    fn purge(&mut self, event: EventId) {
+    pub(super) fn purge(&mut self, event: EventId) {
         let outcome = self.truth.purge(&PurgeTarget::Event(event), 3_000).unwrap();
         assert!(matches!(outcome, PurgeOutcome::Purged(_)));
     }
 
-    fn finish(&mut self, now_ms: i64) -> crate::PurgeCleanupReport {
+    pub(super) fn finish(&mut self, now_ms: i64) -> crate::PurgeCleanupReport {
         finish_purge(&mut self.truth, &mut self.index, &self.paths, now_ms).unwrap()
     }
 
@@ -729,7 +730,10 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
         })
         .expect("expected the quarantine directory to lose its final name");
     let temp_name = undone_dir.file_name().unwrap().to_str().unwrap();
-    assert!(temp_name.starts_with(".store-4000-"), "{temp_name}");
+    assert!(
+        temp_name.starts_with(".undo-") && temp_name.ends_with("-store-4000"),
+        "{temp_name}"
+    );
     let temp_copy = match rollback_ops.last() {
         Some(FsOp::RemoveFile(path)) => path.clone(),
         other => panic!("expected the staged copy to go last, got {other:?}"),
@@ -843,8 +847,8 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
         "reconcile must fsync root before and after removing leftover sidecars"
     );
 
-    // 5. Reconcile undoing a quarantine that never got its final name: fsync(root) before the
-    //    first link is removed.
+    // 5. Reconcile undoing a quarantine that never got its final name: fsync(root), then
+    //    fsync(quarantine/) before the first link is removed.
     let fx_undo = store_with_a_purge_in_its_wal();
     let before_rename = full_q_ops
         .iter()
@@ -859,32 +863,56 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
     TruthStore::open_or_init(&fx_undo.paths).unwrap();
     let undo_ops = take_fs_recording();
     assert_eq!(undo_ops[0], FsOp::FsyncDir(fx_undo.paths.root().into()));
-    assert!(matches!(undo_ops[1], FsOp::RemoveFile(_)), "{undo_ops:?}");
+    assert_eq!(undo_ops[1], FsOp::FsyncDir(fx_undo.paths.quarantine_dir()));
+    assert!(matches!(undo_ops[2], FsOp::RemoveFile(_)), "{undo_ops:?}");
 
-    // 6. A brand-new store arrives only after the removal of the old files is on the disk, and a
-    //    new directory only counts once its parent is synced.
+    // 6. A brand-new store arrives only after its parent and root are synced, and a backup syncs
+    //    both root and backups/ before reporting success.
     let fx_new = store_with_a_purge_in_its_wal();
     TruthStore::quarantine(&fx_new.paths, 4_200).unwrap();
     start_fs_recording();
     let fresh = TruthStore::init_new(&fx_new.paths).unwrap();
     let root = fx_new.paths.root().to_path_buf();
-    assert_eq!(take_fs_recording(), vec![FsOp::FsyncDir(root.clone())]);
+    let root_parent = root.parent().unwrap().to_path_buf();
+    assert_eq!(
+        take_fs_recording(),
+        vec![
+            FsOp::FsyncDir(root_parent.clone()),
+            FsOp::FsyncDir(root.clone())
+        ]
+    );
     fs::remove_dir_all(fx_new.paths.backups_dir()).unwrap();
     start_fs_recording();
     create_backup(&fresh, &fx_new.paths, 6_000).unwrap();
-    assert_eq!(take_fs_recording(), vec![FsOp::FsyncDir(root)]);
+    assert_eq!(
+        take_fs_recording(),
+        vec![
+            FsOp::FsyncDir(root_parent),
+            FsOp::FsyncDir(root),
+            FsOp::FsyncDir(fx_new.paths.backups_dir()),
+        ]
+    );
 }
 
 #[test]
 fn m2b_03_unreadable_quarantine_fails_without_changes_and_fast_path_skips_it() {
-    // 1. Steady state (store.db exists with nlink == 1): open_or_init takes the 1-stat fast path
-    //    and succeeds even when quarantine/ is chmod 000.
+    // 1. Steady state (store.db exists with nlink == 1): open_or_init checks quarantine/ for
+    //    `.undo-...` directories (propagating unreadable quarantine/) without inspecting inside
+    //    unrelated finished quarantine subdirectories.
     {
         let fx = store_with_a_purge_in_its_wal();
-        fs::set_permissions(fx.paths.quarantine_dir(), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(
+            &fx.existing_quarantine_dir,
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
         let opened = TruthStore::open_or_init(&fx.paths);
-        fs::set_permissions(fx.paths.quarantine_dir(), fs::Permissions::from_mode(0o700)).unwrap();
-        let truth = opened.expect("nlink == 1 fast path must not inspect quarantine/");
+        fs::set_permissions(
+            &fx.existing_quarantine_dir,
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let truth = opened.expect("nlink == 1 fast path must not inspect finished subdirs");
         assert_eq!(count_events(&truth), 0);
         assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(3_000));
     }
@@ -2068,4 +2096,259 @@ fn found_behind(count: usize) -> usize {
 fn m2b_search_looks_at_exactly_a_thousand_documents_of_a_layer() {
     assert_eq!(found_behind(999), 1);
     assert_eq!(found_behind(1_000), 0);
+}
+
+#[test]
+fn undo_quarantine_finishes_when_root_store_has_single_link() {
+    // 1. Interrupted undo after store.db link was already unlinked (root nlink == 1):
+    //    must still rename `.undo-<uuid>-<orig>` back to `<orig>` preserving user files.
+    {
+        let home = Home::new();
+        let qroot = home.paths.quarantine_dir();
+        fs::create_dir(&qroot).unwrap();
+        let undo_dir = qroot.join(".undo-0123456789abcdef0123456789abcdef-store-4000-2");
+        fs::create_dir(&undo_dir).unwrap();
+        fs::write(undo_dir.join("user-note.txt"), b"keep-me").unwrap();
+
+        let truth = TruthStore::open_or_init(&home.paths).unwrap();
+        drop(truth);
+        assert!(!undo_dir.exists(), "undo dir must be renamed back");
+        assert_eq!(
+            fs::read(qroot.join("store-4000-2").join("user-note.txt")).unwrap(),
+            b"keep-me"
+        );
+    }
+
+    // 2. If original name is already occupied, choose the next free `-<n>` without overwriting it.
+    {
+        let home = Home::new();
+        let qroot = home.paths.quarantine_dir();
+        fs::create_dir(&qroot).unwrap();
+        let occupied = qroot.join("store-4000");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("existing.txt"), b"do-not-overwrite").unwrap();
+        let undo_dir = qroot.join(".undo-0123456789abcdef0123456789abcdef-store-4000");
+        fs::create_dir(&undo_dir).unwrap();
+        fs::write(undo_dir.join("user-note.txt"), b"keep-me").unwrap();
+
+        let _ = TruthStore::open_or_init(&home.paths).unwrap();
+        assert!(!undo_dir.exists());
+        assert_eq!(
+            fs::read(occupied.join("existing.txt")).unwrap(),
+            b"do-not-overwrite"
+        );
+        assert_eq!(
+            fs::read(qroot.join("store-4000-1").join("user-note.txt")).unwrap(),
+            b"keep-me"
+        );
+    }
+
+    // 3. Empty `.undo-...` dir with root nlink == 1 is removed cleanly.
+    {
+        let home = Home::new();
+        let qroot = home.paths.quarantine_dir();
+        fs::create_dir(&qroot).unwrap();
+        let undo_dir = qroot.join(".undo-0123456789abcdef0123456789abcdef-store-4000");
+        fs::create_dir(&undo_dir).unwrap();
+
+        let _ = TruthStore::open_or_init(&home.paths).unwrap();
+        assert!(!undo_dir.exists());
+        assert!(!qroot.join("store-4000").exists());
+    }
+
+    // 4. When root has NO store.db, `.undo-...` containing store.db is left untouched because it
+    //    may be the only copy left; `.undo-...` without store.db is still finished.
+    {
+        let fx = store_with_a_purge_in_its_wal();
+        let (paths, root) = (&fx.paths, fx.paths.root());
+        let undo_with_store = paths
+            .quarantine_dir()
+            .join(".undo-0123456789abcdef0123456789abcdef-store-4000");
+        fs::create_dir(&undo_with_store).unwrap();
+        for name in ["store.db", "store.db-wal", "store.db-shm"] {
+            fs::hard_link(root.join(name), undo_with_store.join(name)).unwrap();
+        }
+        fs::remove_file(paths.store_db()).unwrap();
+
+        let undo_note_only = paths
+            .quarantine_dir()
+            .join(".undo-fedcba9876543210fedcba9876543210-store-5000");
+        fs::create_dir(&undo_note_only).unwrap();
+        fs::write(undo_note_only.join("note.txt"), b"alone").unwrap();
+
+        assert_eq!(reconcile_quarantine(paths).unwrap(), None);
+        for name in ["store.db", "store.db-wal", "store.db-shm"] {
+            assert!(undo_with_store.join(name).exists(), "{name}");
+        }
+        assert!(!paths.quarantine_dir().join("store-4000").exists());
+        assert!(!undo_note_only.exists());
+        assert_eq!(
+            fs::read(paths.quarantine_dir().join("store-5000").join("note.txt")).unwrap(),
+            b"alone"
+        );
+    }
+
+    // 5. When quarantine/ exists and is unreadable, open_or_init propagates the error even if
+    //    root store.db has nlink == 1, because it must check for `.undo-...` directories.
+    {
+        let fx = store_with_a_purge_in_its_wal();
+        fs::set_permissions(fx.paths.quarantine_dir(), fs::Permissions::from_mode(0o000)).unwrap();
+        let res = TruthStore::open_or_init(&fx.paths);
+        fs::set_permissions(fx.paths.quarantine_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(res, Err(StoreError::Io(_))));
+    }
+}
+
+#[test]
+fn undo_quarantine_keeps_undo_name_if_store_db_remains_and_blocks_restore() {
+    let mut home = Home::new();
+    let backup = home.back_up(1_000).path;
+    let qroot = home.paths.quarantine_dir();
+    fs::create_dir(&qroot).unwrap();
+
+    // `.undo-...` contains a separate unlinked copy of store.db alongside a user file.
+    let undo_dir = qroot.join(".undo-0123456789abcdef0123456789abcdef-store-4000");
+    fs::create_dir(&undo_dir).unwrap();
+    fs::copy(&backup, undo_dir.join("store.db")).unwrap();
+    fs::write(undo_dir.join("user-note.txt"), b"keep-me").unwrap();
+
+    // Reconcile must NOT rename it back to formal `store-4000` while `store.db` is still inside.
+    let _ = TruthStore::open_or_init(&home.paths).unwrap();
+    assert!(
+        undo_dir.exists(),
+        "undo dir with store.db must not become formal"
+    );
+    assert!(!qroot.join("store-4000").exists());
+    assert_eq!(
+        fs::read(undo_dir.join("user-note.txt")).unwrap(),
+        b"keep-me"
+    );
+
+    // Restoring from an `.undo-...` directory must be rejected (both directly and via symlink).
+    let target = tempfile::tempdir().unwrap();
+    let direct = restore_backup(
+        &SiltbedPaths::from_root(target.path()),
+        &undo_dir.join("store.db"),
+        5_000,
+    );
+    assert!(
+        matches!(
+            direct,
+            Err(StoreError::StoreCorrupt {
+                reason: "backup_in_unfinished_quarantine"
+            })
+        ),
+        "{direct:?}"
+    );
+    let alias_holder = tempfile::tempdir().unwrap();
+    let alias = alias_holder.path().join("alias");
+    std::os::unix::fs::symlink(&undo_dir, &alias).unwrap();
+    let via_alias = restore_backup(
+        &SiltbedPaths::from_root(target.path()),
+        &alias.join("store.db"),
+        5_000,
+    );
+    assert!(
+        matches!(
+            via_alias,
+            Err(StoreError::StoreCorrupt {
+                reason: "backup_in_unfinished_quarantine"
+            })
+        ),
+        "{via_alias:?}"
+    );
+
+    // Purge cleanup report still lists `.undo-...` among quarantine entries.
+    let id = home.say("to-purge", SECRET);
+    home.catch_up();
+    home.purge(id);
+    let report = home.finish(6_000);
+    assert!(report.complete, "{report:?}");
+    assert!(
+        report.quarantine_entries.contains(&undo_dir),
+        "quarantine_entries missed undo dir: {:?}",
+        report.quarantine_entries
+    );
+}
+
+#[test]
+fn retry_after_kill_syncs_root_parent_and_backups_parent() {
+    // 1. Root directory created by a killed prior attempt before syncing its parent:
+    //    retrying `open_or_init` must sync the parent directory of `root` as well as `root`.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("root");
+        fs::create_dir(&root).unwrap();
+
+        start_fs_recording();
+        let _truth = TruthStore::open_or_init(&SiltbedPaths::from_root(&root)).unwrap();
+        let ops = take_fs_recording();
+        assert!(
+            ops.contains(&FsOp::FsyncDir(outer.path().to_path_buf())),
+            "retrying open_or_init on existing root must sync parent dir: {ops:?}"
+        );
+        assert!(
+            ops.contains(&FsOp::FsyncDir(root.clone())),
+            "open_or_init must sync root dir: {ops:?}"
+        );
+    }
+
+    // 2. Multi-level root where an intermediate dir already existed from a killed prior attempt:
+    //    `create_private_dir_recursive` must sync the parent of that existing stopping dir,
+    //    and ignore `PermissionDenied` when that ancestor's parent cannot be opened.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let mid = outer.path().join("mid");
+        fs::create_dir(&mid).unwrap();
+        let leaf = mid.join("leaf");
+
+        start_fs_recording();
+        let _truth = TruthStore::open_or_init(&SiltbedPaths::from_root(&leaf)).unwrap();
+        let ops = take_fs_recording();
+        assert!(
+            ops.contains(&FsOp::FsyncDir(outer.path().to_path_buf())),
+            "must sync parent of stopping existing dir `mid`: {ops:?}"
+        );
+        assert!(
+            ops.contains(&FsOp::FsyncDir(mid.clone())),
+            "must sync `mid` after creating `leaf`: {ops:?}"
+        );
+
+        // Execute-only outer dir (PermissionDenied on open) must not block creating `mid/leaf`.
+        let restricted = tempfile::tempdir().unwrap();
+        let restricted_mid = restricted.path().join("mid");
+        fs::create_dir(&restricted_mid).unwrap();
+        fs::set_permissions(restricted.path(), fs::Permissions::from_mode(0o111)).unwrap();
+        let created =
+            TruthStore::open_or_init(&SiltbedPaths::from_root(restricted_mid.join("leaf")));
+        fs::set_permissions(restricted.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            created.is_ok(),
+            "PermissionDenied on ancestor sync must be ignored: {:?}",
+            created.err()
+        );
+    }
+
+    // 3. `backups/` created by a killed prior attempt before syncing `root`:
+    //    retrying `create_backup` must still sync `root` (and `backups/`) before reporting success.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("root");
+        let paths = SiltbedPaths::from_root(&root);
+        let truth = TruthStore::open_or_init(&paths).unwrap();
+        fs::create_dir(paths.backups_dir()).unwrap();
+
+        start_fs_recording();
+        let outcome = create_backup(&truth, &paths, 5_000).unwrap();
+        let ops = take_fs_recording();
+        assert!(matches!(outcome, BackupOutcome::Created(_)));
+        assert!(
+            ops.contains(&FsOp::FsyncDir(root)),
+            "create_backup with pre-existing backups/ must still sync root: {ops:?}"
+        );
+        assert!(
+            ops.contains(&FsOp::FsyncDir(paths.backups_dir())),
+            "create_backup must sync backups/: {ops:?}"
+        );
+    }
 }

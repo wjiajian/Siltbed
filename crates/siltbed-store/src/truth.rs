@@ -15,9 +15,10 @@ use uuid::Uuid;
 
 use crate::backup::{
     create_private_empty_file, ensure_private_dir, has_sqlite_magic_header, op_fsync_dir,
-    parse_backup_filename, quarantine_store_files, reconcile_quarantine, safe_remove_regular_file,
-    same_file_identity, set_file_mode_0600, sqlite_immutable_uri, validate_existing_dir,
-    validate_regular_file_in_dir, verify_required_meta,
+    op_fsync_dir_if_accessible, parent_dir, parse_backup_filename, quarantine_store_files,
+    reconcile_quarantine, safe_remove_regular_file, same_file_identity, set_file_mode_0600,
+    sqlite_immutable_uri, validate_existing_dir, validate_regular_file_in_dir,
+    verify_required_meta,
 };
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
@@ -284,7 +285,12 @@ impl TruthStore {
         reuse_existing_empty_file: bool,
     ) -> Result<Self, StoreError> {
         let root = paths.root();
-        ensure_private_dir(root, "root_dir")?;
+        let created_root = ensure_private_dir(root, "root_dir")?;
+        // Even when `root` already existed (e.g. from a killed prior attempt), ensure its entry
+        // in its parent directory has reached disk before initializing the store.
+        if !created_root && let Some(parent) = parent_dir(root) {
+            op_fsync_dir_if_accessible(parent)?;
+        }
         // An old WAL that has just been removed must not come back next to the new store after a
         // power failure.
         op_fsync_dir(root)?;

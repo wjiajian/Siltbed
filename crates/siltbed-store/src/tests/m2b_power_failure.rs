@@ -6,10 +6,10 @@
 //! selection of the others. A killed process leaves all changes in place, but the ones that were not
 //! synced can still be lost to a power failure during a later call.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use siltbed_core::paths::SiltbedPaths;
 
@@ -18,7 +18,7 @@ use crate::backup::{
     FsOp, RestoreFault, reconcile_quarantine, restore_backup_with_fault, start_fs_recording,
     take_fs_recording, verify_backup_file,
 };
-use crate::{StoreError, TruthStore, restore_backup};
+use crate::{StoreError, TruthStore, create_backup, restore_backup};
 
 /// How many calls may be cut off one after the other.
 const CUT_OFFS: usize = 2;
@@ -83,6 +83,11 @@ struct Files(Vec<(&'static str, Vec<u8>)>);
 
 impl Files {
     fn add(&mut self, label: &'static str, bytes: Vec<u8>) -> usize {
+        if let Some(id) = self.0.iter().position(|(existing_label, existing_bytes)| {
+            *existing_label == label && *existing_bytes == bytes
+        }) {
+            return id;
+        }
         self.0.push((label, bytes));
         self.0.len() - 1
     }
@@ -92,6 +97,10 @@ impl Files {
             Entry::Dir(_) => "dir",
             Entry::File(file) => self.0[file].0,
         }
+    }
+
+    fn bytes(&self, file: usize) -> &[u8] {
+        &self.0[file].1
     }
 }
 
@@ -194,6 +203,17 @@ impl Volume {
                 .collect();
         }
         volumes
+    }
+
+    /// All directories reachable from the data root via [`Volume::walk`].
+    fn reachable_dirs(&self) -> Vec<(PathBuf, usize)> {
+        let mut dirs = vec![(PathBuf::new(), 0)];
+        self.walk(&mut |path, entry| {
+            if let Entry::Dir(id) = entry {
+                dirs.push((path.to_path_buf(), id));
+            }
+        });
+        dirs
     }
 
     /// Call `visit` with the path of everything in this volume, directories first.
@@ -384,19 +404,175 @@ fn assert_nothing_deleted(store: &TruthStore, backup: &Backup, context: &str) {
     }
 }
 
-fn check(volume: &Volume, files: &Files, backup: &Backup, untouched: &[String], context: &str) {
+/// Identity and post-purge invariants of the old store used to verify materialized file groups.
+struct OldStoreExpected {
+    store_id: String,
+    tombstones: i64,
+    pending: Option<i64>,
+}
+
+impl OldStoreExpected {
+    fn from_paths(paths: &SiltbedPaths) -> Self {
+        // Copy into an isolated directory before opening so we do not checkpoint or modify the
+        // fixture's live WAL/SHM files.
+        let copy = tempfile::tempdir().unwrap();
+        for name in ["store.db", "store.db-wal", "store.db-shm"] {
+            let src = paths.root().join(name);
+            if src.exists() {
+                fs::copy(&src, copy.path().join(name)).unwrap();
+            }
+        }
+        let store = TruthStore::open_or_init(&SiltbedPaths::from_root(copy.path())).unwrap();
+        let store_id = store.store_id().unwrap();
+        let tombstones: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM tombstones", [], |row| row.get(0))
+            .unwrap();
+        assert!(tombstones >= 1, "expected purged tombstones in old store");
+        let pending = store.purge_cleanup_pending().unwrap();
+        assert_eq!(pending, Some(3_000));
+        assert_eq!(count_events(&store), 0);
+        Self {
+            store_id,
+            tombstones,
+            pending,
+        }
+    }
+}
+
+type GroupKey = (usize, Option<usize>, Option<usize>);
+type VerificationCache = HashMap<GroupKey, bool>;
+
+/// Materialize one directory's `(store.db, store.db-wal, store.db-shm)` group into a real temp
+/// directory and verify with SQLite that it is the intact old store with tombstones and pending
+/// cleanup flag intact. Results are cached by file-content identity.
+fn verify_old_store_group(
+    names: &Names,
+    files: &Files,
+    expected: &OldStoreExpected,
+    cache: &mut VerificationCache,
+) -> bool {
+    let Some(Entry::File(main_id)) = names.get("store.db").copied() else {
+        return false;
+    };
+    let wal_id = match names.get("store.db-wal").copied() {
+        Some(Entry::File(id)) => Some(id),
+        _ => None,
+    };
+    let shm_id = match names.get("store.db-shm").copied() {
+        Some(Entry::File(id)) => Some(id),
+        _ => None,
+    };
+    let key = (main_id, wal_id, shm_id);
+    if let Some(&result) = cache.get(&key) {
+        return result;
+    }
+
+    let ok = (|| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("store.db"), files.bytes(main_id)).unwrap();
+        if let Some(id) = wal_id {
+            fs::write(dir.path().join("store.db-wal"), files.bytes(id)).unwrap();
+        }
+        if let Some(id) = shm_id {
+            fs::write(dir.path().join("store.db-shm"), files.bytes(id)).unwrap();
+        }
+        let Ok(store) = TruthStore::open_or_init(&SiltbedPaths::from_root(dir.path())) else {
+            return false;
+        };
+        let Ok(store_id) = store.store_id() else {
+            return false;
+        };
+        if store_id != expected.store_id {
+            return false;
+        }
+        if count_events(&store) != 0 {
+            return false;
+        }
+        let tombstones: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM tombstones", [], |row| row.get(0))
+            .unwrap_or(-1);
+        if tombstones != expected.tombstones {
+            return false;
+        }
+        store.purge_cleanup_pending().ok().flatten() == expected.pending
+    })();
+    cache.insert(key, ok);
+    ok
+}
+
+fn is_formal_quarantine_rel_path(path: &Path) -> bool {
+    if path.parent() != Some(Path::new("quarantine")) {
+        return false;
+    }
+    let Some(rest) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("store-"))
+    else {
+        return false;
+    };
+    let (ts, num) = rest.split_once('-').unwrap_or((rest, "0"));
+    !ts.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_reachable_intact_old_store(
+    volume: &Volume,
+    files: &Files,
+    expected: &OldStoreExpected,
+    cache: &mut VerificationCache,
+) -> bool {
+    volume.reachable_dirs().into_iter().any(|(_, dir_id)| {
+        let names = volume.dirs[dir_id].now();
+        verify_old_store_group(&names, files, expected, cache)
+    })
+}
+
+struct CheckSpec<'a> {
+    backup: &'a Backup,
+    expected: &'a OldStoreExpected,
+    untouched: &'a [String],
+    user_note_after_reconcile: Option<(&'a str, &'a [u8])>,
+}
+
+fn check(
+    volume: &Volume,
+    files: &Files,
+    spec: &CheckSpec<'_>,
+    cache: &mut VerificationCache,
+    context: &str,
+) {
     let description = volume.describe(files);
-    for line in untouched {
+    for line in spec.untouched {
         assert!(description.contains(line), "{context}\nlost {line}");
     }
 
-    // The old store is somewhere, and in one piece.
-    let is_in_one_piece = volume.dirs.iter().any(|dir| {
-        let names = dir.now();
-        let label = |name| names.get(name).map(|entry| files.label(*entry));
-        label("store.db") == Some(MAIN) && label("store.db-wal") == Some(WAL)
-    });
-    assert!(is_in_one_piece, "{context}");
+    // Only directories reachable from the data root count; unreachable dirs in `volume.dirs` do not.
+    assert!(
+        has_reachable_intact_old_store(volume, files, spec.expected, cache),
+        "{context}\nno reachable intact old store in {description:?}"
+    );
+
+    // Every reachable formal quarantine directory holding our old `store.db` must hold its WAL too.
+    for (rel_path, dir_id) in volume.reachable_dirs() {
+        if !is_formal_quarantine_rel_path(&rel_path) {
+            continue;
+        }
+        let names = volume.dirs[dir_id].now();
+        if names
+            .get("store.db")
+            .is_some_and(|entry| files.label(*entry) == MAIN)
+        {
+            assert!(
+                verify_old_store_group(&names, files, spec.expected, cache),
+                "{context}\nformal quarantine dir {rel_path:?} holds incomplete store.db: {description:?}"
+            );
+        }
+    }
 
     let materialize = || {
         let dir = tempfile::tempdir().unwrap();
@@ -405,9 +581,22 @@ fn check(volume: &Volume, files: &Files, backup: &Backup, untouched: &[String], 
         (dir, paths)
     };
 
+    if let Some((rel_note, expected_bytes)) = spec.user_note_after_reconcile {
+        let (_dir, paths) = materialize();
+        reconcile_quarantine(&paths).unwrap();
+        let note_path = paths.root().join(rel_note);
+        assert_eq!(
+            fs::read(&note_path).unwrap_or_else(|err| panic!(
+                "{context}\nmissing user note at {rel_note} after reconcile: {err}\nstate={description:?}"
+            )),
+            expected_bytes,
+            "{context}"
+        );
+    }
+
     let (_dir, paths) = materialize();
     match TruthStore::open_or_init(&paths) {
-        Ok(store) => assert_nothing_deleted(&store, backup, context),
+        Ok(store) => assert_nothing_deleted(&store, spec.backup, context),
         Err(StoreError::StoreMissing) => assert!(!paths.store_db().exists(), "{context}"),
         Err(error) => panic!("{context}\nopen: {error:?}"),
     }
@@ -430,15 +619,29 @@ fn check(volume: &Volume, files: &Files, backup: &Backup, untouched: &[String], 
         let other = SiltbedPaths::from_root(other.path());
         if restore_backup(&other, candidate, 5_000).is_ok() {
             let store = TruthStore::open_or_init(&other).unwrap();
-            assert_nothing_deleted(&store, backup, context);
+            assert_nothing_deleted(&store, spec.backup, context);
         }
     }
 }
 
 /// Go through all states that up to `cut_offs` calls in a row can leave.
-fn explore(start: &Volume, files: &mut Files, untouched: &[String], cut_offs: usize) -> usize {
+fn explore(
+    start: &Volume,
+    files: &mut Files,
+    expected: &OldStoreExpected,
+    untouched: &[String],
+    user_note_after_reconcile: Option<(&str, &[u8])>,
+    cut_offs: usize,
+) -> usize {
     let backup = backup_of_another_store();
-    check(start, files, &backup, untouched, "at the start");
+    let spec = CheckSpec {
+        backup: &backup,
+        expected,
+        untouched,
+        user_note_after_reconcile,
+    };
+    let mut cache = VerificationCache::new();
+    check(start, files, &spec, &mut cache, "at the start");
     let mut checked = BTreeSet::from([start.describe(files)]);
     let mut seen = BTreeSet::from([start.describe_with_pending(files)]);
     let mut states = vec![(start.clone(), String::new())];
@@ -471,7 +674,7 @@ fn explore(start: &Volume, files: &mut Files, untouched: &[String], cut_offs: us
                                 "{history}\n{action:?} ends after {done} of {ops:#?} ({choice})"
                             );
                             if checked.insert(state.describe(files)) {
-                                check(&state, files, &backup, untouched, &context);
+                                check(&state, files, &spec, &mut cache, &context);
                             }
                             next.push((state, context));
                         }
@@ -484,9 +687,9 @@ fn explore(start: &Volume, files: &mut Files, untouched: &[String], cut_offs: us
                 let mut found = Vec::new();
                 Volume::read_from(root, &mut Files::default())
                     .walk(&mut |path, _| found.push(path.to_path_buf()));
-                let mut expected = Vec::new();
-                volume.walk(&mut |path, _| expected.push(path.to_path_buf()));
-                assert_eq!(found, expected, "{history}\n{action:?}");
+                let mut expected_paths = Vec::new();
+                volume.walk(&mut |path, _| expected_paths.push(path.to_path_buf()));
+                assert_eq!(found, expected_paths, "{history}\n{action:?}");
             }
         }
         states = next;
@@ -497,6 +700,7 @@ fn explore(start: &Volume, files: &mut Files, untouched: &[String], cut_offs: us
 #[test]
 fn m2b_03_no_series_of_power_failures_brings_deleted_text_back() {
     let fixture = store_with_a_purge_in_its_wal();
+    let expected = OldStoreExpected::from_paths(&fixture.paths);
     fs::remove_dir_all(fixture.paths.backups_dir()).unwrap();
     fs::write(fixture.paths.index_db(), b"an old index").unwrap();
     fs::write(fixture.paths.index_db_wal(), b"and its log").unwrap();
@@ -506,13 +710,14 @@ fn m2b_03_no_series_of_power_failures_brings_deleted_text_back() {
     untouched.retain(|line| line.starts_with("quarantine/store-1000/"));
     assert_eq!(untouched.len(), 2);
 
-    let states = explore(&start, &mut files, &untouched, CUT_OFFS);
+    let states = explore(&start, &mut files, &expected, &untouched, None, CUT_OFFS);
     assert!(states > 300, "only {states} states");
 }
 
 #[test]
 fn m2b_22_links_that_someone_else_made_stay_through_all_failures() {
     let fixture = store_with_a_purge_in_its_wal();
+    let expected = OldStoreExpected::from_paths(&fixture.paths);
     fs::remove_dir_all(fixture.paths.backups_dir()).unwrap();
     for name in ["manual", "store-old", "store-7-", ".store-7-copy"] {
         let dir = fixture.paths.quarantine_dir().join(name);
@@ -526,7 +731,256 @@ fn m2b_22_links_that_someone_else_made_stay_through_all_failures() {
     untouched.retain(|line| line.starts_with("quarantine/"));
     assert_eq!(untouched.len(), 15);
 
-    explore(&start, &mut files, &untouched, 1);
+    explore(&start, &mut files, &expected, &untouched, None, 1);
+}
+
+#[test]
+fn unreachable_directory_is_not_counted_as_intact_old_store() {
+    let fixture = store_with_a_purge_in_its_wal();
+    let expected = OldStoreExpected::from_paths(&fixture.paths);
+    fs::remove_dir_all(fixture.paths.backups_dir()).unwrap();
+    let mut files = Files::default();
+    let mut volume = Volume::read_from(fixture.paths.root(), &mut files);
+    let root = fixture.paths.root();
+
+    start_fs_recording();
+    TruthStore::quarantine(&fixture.paths, 4_000).unwrap();
+    let ops = take_fs_recording();
+    for op in ops {
+        // Simulate missing `fsync(quarantine/)` so quarantine dir creation/rename can be lost.
+        if op != FsOp::FsyncDir(fixture.paths.quarantine_dir()) {
+            volume.replay(&op, root, 0);
+        }
+    }
+
+    let lost_state = volume
+        .after_a_power_failure()
+        .into_iter()
+        .find(|v| !v.describe(&files).iter().any(|line| line.contains(MAIN)))
+        .expect("expected a power-failure state where old main is unreachable");
+    let mut cache = VerificationCache::new();
+    assert!(
+        !has_reachable_intact_old_store(&lost_state, &files, &expected, &mut cache),
+        "unreachable directory in volume.dirs must not satisfy intact old store check"
+    );
+}
+
+#[test]
+fn undo_quarantine_kill_retry_power_failure_and_user_note_recovery() {
+    let fixture = store_with_a_purge_in_its_wal();
+    let expected = OldStoreExpected::from_paths(&fixture.paths);
+    fs::remove_dir_all(fixture.paths.backups_dir()).unwrap();
+    let root = fixture.paths.root();
+    let qdir = fixture.paths.quarantine_dir().join("store-4000-1");
+    fs::create_dir(&qdir).unwrap();
+    for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        fs::hard_link(root.join(name), qdir.join(name)).unwrap();
+    }
+    fs::write(qdir.join("user-note.txt"), b"keep-me").unwrap();
+
+    let mut files = Files::default();
+    let mut vol = Volume::read_from(root, &mut files);
+
+    // First attempt: killed immediately after renaming formal dir to `.undo-...` before fsync.
+    start_fs_recording();
+    reconcile_quarantine(&fixture.paths).unwrap();
+    let ops = take_fs_recording();
+    let mut renamed_to = None;
+    for op in &ops {
+        vol.replay(op, root, 0);
+        if let FsOp::Rename { to, .. } = op {
+            renamed_to = Some(to.clone());
+            break;
+        }
+    }
+    let renamed_name = renamed_to
+        .expect("expected rename during undo")
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        renamed_name.starts_with(".undo-") && renamed_name.ends_with("-store-4000-1"),
+        "expected `.undo-<uuid>-store-4000-1`, got {renamed_name}"
+    );
+
+    // Second attempt on the killed state: must sync quarantine/ BEFORE unlinking any link,
+    // and must return user-note.txt to `quarantine/store-4000-1/user-note.txt`.
+    let retry_dir = tempfile::tempdir().unwrap();
+    vol.write_to(retry_dir.path(), &files);
+    let retry_paths = SiltbedPaths::from_root(retry_dir.path());
+    start_fs_recording();
+    reconcile_quarantine(&retry_paths).unwrap();
+    let retry_ops = take_fs_recording();
+
+    let first_remove = retry_ops
+        .iter()
+        .position(|op| matches!(op, FsOp::RemoveFile(_)))
+        .expect("expected link removals on retry");
+    let first_q_sync = retry_ops
+        .iter()
+        .position(|op| *op == FsOp::FsyncDir(retry_paths.quarantine_dir()))
+        .expect("expected quarantine/ fsync on retry");
+    assert!(
+        first_q_sync < first_remove,
+        "retry must fsync quarantine/ before removing any link: {retry_ops:#?}"
+    );
+
+    // Replay retry up to right before unlinking `store.db` and simulate power failure:
+    // formal directory `quarantine/store-4000-1` must never appear with `store.db` but no WAL.
+    for op in &retry_ops {
+        if matches!(op, FsOp::RemoveFile(p) if p.ends_with("store.db")) {
+            break;
+        }
+        vol.replay(op, retry_dir.path(), 0);
+    }
+    let formal = Path::new("quarantine/store-4000-1");
+    let mut cache = VerificationCache::new();
+    for state in vol.after_a_power_failure() {
+        if let Some(dir_id) = state.dir(formal) {
+            let names = state.dirs[dir_id].now();
+            if names.contains_key("store.db") {
+                assert!(
+                    verify_old_store_group(&names, &files, &expected, &mut cache),
+                    "power failure left formal dir without WAL: {:?}",
+                    state.describe(&files)
+                );
+            }
+        }
+    }
+
+    // After the retry completes, the user file is back at its original path with exact content.
+    assert_eq!(
+        fs::read(retry_paths.root().join(formal).join("user-note.txt")).unwrap(),
+        b"keep-me"
+    );
+    assert!(!retry_paths.root().join(formal).join("store.db").exists());
+}
+
+#[test]
+fn undo_quarantine_with_user_note_preserves_file_and_formal_integrity() {
+    let fixture = store_with_a_purge_in_its_wal();
+    let expected = OldStoreExpected::from_paths(&fixture.paths);
+    fs::remove_dir_all(fixture.paths.backups_dir()).unwrap();
+    let root = fixture.paths.root();
+    let qdir = fixture.paths.quarantine_dir().join("store-4000");
+    fs::create_dir(&qdir).unwrap();
+    for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        fs::hard_link(root.join(name), qdir.join(name)).unwrap();
+    }
+    fs::write(qdir.join("user-note.txt"), b"keep-me").unwrap();
+
+    let mut files = Files::default();
+    let start = Volume::read_from(root, &mut files);
+    let mut untouched = start.describe(&files);
+    untouched.retain(|line| line.starts_with("quarantine/store-1000/"));
+    assert_eq!(untouched.len(), 2);
+
+    let states = explore(
+        &start,
+        &mut files,
+        &expected,
+        &untouched,
+        Some(("quarantine/store-4000/user-note.txt", b"keep-me")),
+        CUT_OFFS,
+    );
+    assert!(states > 50, "only {states} states");
+}
+
+#[test]
+fn kill_retry_then_power_failure_keeps_created_dirs_and_deleted_restore_temp() {
+    // 1. Root dir created, killed before syncing parent, retry succeeds, then power failure:
+    //    `root` must survive in its parent directory.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let mut files = Files::default();
+        let mut vol = Volume::read_from(outer.path(), &mut files);
+        let root = outer.path().join("root");
+        fs::create_dir(&root).unwrap();
+        vol.replay(&FsOp::CreateDir(root.clone()), outer.path(), 0);
+
+        start_fs_recording();
+        let _ = TruthStore::open_or_init(&SiltbedPaths::from_root(&root)).unwrap();
+        let ops = take_fs_recording();
+        for op in &ops {
+            if matches!(op, FsOp::FsyncDir(p) if p.starts_with(outer.path())) {
+                vol.replay(op, outer.path(), 0);
+            }
+        }
+        for state in vol.after_a_power_failure() {
+            assert!(
+                state.dir(Path::new("root")).is_some(),
+                "power failure after retry lost root dir: {:?}",
+                state.describe(&files)
+            );
+        }
+    }
+
+    // 2. `backups/` created, killed before syncing `root`, retry `create_backup` succeeds, then
+    //    power failure: `backups/` must survive in `root`.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("root");
+        let paths = SiltbedPaths::from_root(&root);
+        let truth = TruthStore::open_or_init(&paths).unwrap();
+        let mut files = Files::default();
+        let mut vol = Volume::read_from(&root, &mut files);
+        fs::create_dir(paths.backups_dir()).unwrap();
+        vol.replay(&FsOp::CreateDir(paths.backups_dir()), &root, 0);
+
+        start_fs_recording();
+        let outcome = create_backup(&truth, &paths, 5_000).unwrap();
+        assert!(matches!(outcome, crate::BackupOutcome::Created(_)));
+        let ops = take_fs_recording();
+        for op in &ops {
+            if matches!(op, FsOp::FsyncDir(p) if p.starts_with(&root)) {
+                vol.replay(op, &root, 0);
+            }
+        }
+        for state in vol.after_a_power_failure() {
+            assert!(
+                state.dir(Path::new("backups")).is_some(),
+                "power failure after backup retry lost backups/ dir: {:?}",
+                state.describe(&files)
+            );
+        }
+    }
+
+    // 3. Restore temp file deleted in a killed `finish_purge`, retry `finish_purge` succeeds, then
+    //    power failure: the deleted restore temp file must NOT reappear.
+    {
+        let (mut home, id) = Home::with_secret();
+        let b = home.back_up(1_000);
+        let tmp_name = ".store-restore-0123456789abcdef0123456789abcdef.db.tmp";
+        let tmp_path = home.paths.root().join(tmp_name);
+        fs::copy(&b.path, &tmp_path).unwrap();
+        home.purge(id);
+
+        let root = home.paths.root().to_path_buf();
+        let mut files = Files::default();
+        let mut vol = Volume::read_from(&root, &mut files);
+        // Prior process removed the temp file and died before syncing `root`.
+        fs::remove_file(&tmp_path).unwrap();
+        vol.replay(&FsOp::RemoveFile(tmp_path), &root, 0);
+
+        start_fs_recording();
+        let report = home.finish(6_000);
+        assert!(report.complete, "{report:?}");
+        let ops = take_fs_recording();
+        for op in &ops {
+            if matches!(op, FsOp::FsyncDir(p) if p == &root) {
+                vol.replay(op, &root, 0);
+            }
+        }
+        for state in vol.after_a_power_failure() {
+            assert!(
+                state.entry(Path::new(tmp_name)).is_none(),
+                "power failure after finish_purge retry resurrected deleted restore temp file: {:?}",
+                state.describe(&files)
+            );
+        }
+    }
 }
 
 #[test]

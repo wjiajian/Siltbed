@@ -318,7 +318,7 @@ pub(crate) fn clear_pending_in_backup(
     verify_backup_file(&tmp_path, None, None)?;
     fs::rename(&tmp_path, &backup.path)?;
     guard.disarm();
-    fsync_dir(&dir)
+    op_fsync_dir(&dir)
 }
 
 #[cfg(test)]
@@ -350,9 +350,13 @@ fn create_backup_inner(
     let expected_version = truth.schema_version()?;
     let expected_store_id = truth.store_id()?;
 
-    ensure_private_dir(paths.root(), "root_dir")?;
+    let _ = ensure_private_dir(paths.root(), "root_dir")?;
     let backups_dir = paths.backups_dir();
-    ensure_private_dir(&backups_dir, "backups_dir")?;
+    let created_backups = ensure_private_dir(&backups_dir, "backups_dir")?;
+    if !created_backups {
+        // Even when `backups/` already existed, a killed prior attempt may not have synced `root`.
+        op_fsync_dir(paths.root())?;
+    }
 
     let tmp_name = format_backup_temp_filename(now_ms)?;
     let tmp_path = backups_dir.join(&tmp_name);
@@ -407,7 +411,7 @@ fn create_backup_inner(
 
     fs::rename(&tmp_path, &final_path)?;
     guard.disarm();
-    fsync_dir(&backups_dir)?;
+    op_fsync_dir(&backups_dir)?;
 
     let meta =
         validate_regular_file_in_dir(&backups_dir, &final_path, &final_name, "backup_target")?
@@ -514,8 +518,8 @@ pub fn rotate_backups(
         }
     }
 
-    if !deleted.is_empty() {
-        fsync_dir(&backups_dir)?;
+    if validate_existing_dir(&backups_dir, "backups_dir")? {
+        op_fsync_dir(&backups_dir)?;
     }
 
     Ok(RotateBackupsReport { kept, deleted })
@@ -567,7 +571,7 @@ fn restore_backup_inner(
     };
     let (verified, previous_epoch, new_epoch) = validate_restore_inputs_and_epoch(paths, backup)?;
 
-    ensure_private_dir(root, "root_dir")?;
+    let _ = ensure_private_dir(root, "root_dir")?;
 
     // Stage the backup into a 0600 temp file in root and bump store_epoch before
     // moving the existing store aside, so staging errors leave the old store untouched.
@@ -826,14 +830,14 @@ pub(crate) fn quarantine_store_files(
     Ok(target_dir)
 }
 
-/// Reconcile any interrupted hard-link quarantine or rollback (§3.11).
+/// Reconcile any interrupted hard-link quarantine, undo, or rollback (§3.11).
 ///
 /// Called at the start of `open_or_init`, `init_new`, `quarantine`, and `restore_backup`.
-/// In the common steady state (`store.db` exists with link count 1), performs a single `stat`
-/// and never inspects `quarantine/`. Any error other than `NotFound` is propagated without
-/// modifying any files.
+/// Always finishes any `.undo-...` directory regardless of `store.db`'s link count (checking
+/// `quarantine/` if it exists, propagating read errors without side effects). When `store.db` has
+/// link count 1 and no `.undo-...` directories exist, finished quarantine subdirectories are not
+/// inspected.
 pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBuf>, StoreError> {
-    let root = paths.root();
     let root_store_meta = match fs::symlink_metadata(paths.store_db()) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -841,40 +845,77 @@ pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBu
                     context: "store_db",
                 });
             }
-            #[cfg(unix)]
-            if meta.nlink() == 1 {
-                return Ok(None);
-            }
             Some(meta)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(StoreError::Io(err)),
     };
 
-    let quarantine_dir = paths.quarantine_dir();
-
-    if let Some(store_meta) = root_store_meta {
-        // Root still has `store.db` (and its hard link appears inside quarantine/): quarantine did
-        // not complete (or rollback already restored store.db). Root is authoritative; remove only
-        // the matching hard links from quarantine/ and any directories that become empty. Someone
-        // else's directory with a link to the store in it is none of our business.
-        if !validate_existing_dir(&quarantine_dir, "quarantine_dir")? {
-            return Ok(None);
+    match root_store_meta {
+        Some(store_meta) => {
+            reconcile_quarantine_with_root_store(paths, &store_meta)?;
+            Ok(None)
         }
-        let matching_dirs = find_dirs_linking_file(&quarantine_dir, STORE_DB_NAME, &store_meta)?;
-        if !matching_dirs.is_empty() {
-            // A rollback may just have put `store.db` back. If that never reached the disk, its
-            // link in quarantine/ would be the only one.
-            op_fsync_dir(root)?;
-        }
-        for qdir in matching_dirs {
-            undo_quarantine_dir(&qdir, root, &quarantine_dir)?;
-        }
-        return Ok(None);
+        None => reconcile_quarantine_without_root_store(paths),
     }
+}
 
-    // Root has no `store.db`. If `-wal` or `-shm` remain, check whether they are hard links to a
-    // quarantined group.
+fn reconcile_quarantine_with_root_store(
+    paths: &SiltbedPaths,
+    store_meta: &fs::Metadata,
+) -> Result<(), StoreError> {
+    let root = paths.root();
+    let quarantine_dir = paths.quarantine_dir();
+    if !validate_existing_dir(&quarantine_dir, "quarantine_dir")? {
+        return Ok(());
+    }
+    let own_dirs = list_own_quarantine_dirs(&quarantine_dir)?;
+    #[cfg(unix)]
+    let has_extra_links = store_meta.nlink() > 1;
+    #[cfg(not(unix))]
+    let has_extra_links = true;
+
+    // Inspect all candidates before modifying anything so a permission error on any
+    // subdirectory aborts cleanly with zero side effects.
+    let mut to_undo: Vec<PathBuf> = Vec::new();
+    let mut links_root_file = false;
+    for qdir in own_dirs {
+        let is_undo = undo_quarantine_original_name(&qdir).is_some();
+        if !is_undo && !has_extra_links {
+            continue;
+        }
+        let links_main = match fs::symlink_metadata(qdir.join(STORE_DB_NAME)) {
+            Ok(qmeta) => {
+                !qmeta.file_type().is_symlink()
+                    && qmeta.file_type().is_file()
+                    && same_file_meta(store_meta, &qmeta)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        if links_main || is_undo {
+            if links_main || dir_links_any_store_file(&qdir, root)? {
+                links_root_file = true;
+            }
+            to_undo.push(qdir);
+        }
+    }
+    if links_root_file {
+        // A rollback may just have put `store.db` back. If that never reached the disk, its
+        // link in quarantine/ would be the only one.
+        op_fsync_dir(root)?;
+    }
+    for qdir in to_undo {
+        undo_quarantine_dir(&qdir, root, &quarantine_dir)?;
+    }
+    Ok(())
+}
+
+fn reconcile_quarantine_without_root_store(
+    paths: &SiltbedPaths,
+) -> Result<Option<PathBuf>, StoreError> {
+    let root = paths.root();
+    let quarantine_dir = paths.quarantine_dir();
     let mut root_sidecars: Vec<(&'static str, fs::Metadata)> = Vec::new();
     for name in STORE_SIDECAR_NAMES {
         if let Some(meta) =
@@ -882,9 +923,6 @@ pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBu
         {
             root_sidecars.push((name, meta));
         }
-    }
-    if root_sidecars.is_empty() {
-        return Ok(None);
     }
     if !validate_existing_dir(&quarantine_dir, "quarantine_dir")? {
         return Ok(None);
@@ -895,6 +933,22 @@ pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBu
     let mut final_matches: Vec<(PathBuf, Vec<&'static str>)> = Vec::new();
     let mut temp_matches: Vec<PathBuf> = Vec::new();
     for qdir in list_own_quarantine_dirs(&quarantine_dir)? {
+        if undo_quarantine_original_name(&qdir).is_some() {
+            // Without a root `store.db`, leave an `.undo-...` dir containing `store.db` untouched
+            // because it may be the only copy left; finish any `.undo-...` dir without `store.db`.
+            match fs::symlink_metadata(qdir.join(STORE_DB_NAME)) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    temp_matches.push(qdir);
+                    continue;
+                }
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+
+        if root_sidecars.is_empty() {
+            continue;
+        }
         let mut matched_names = Vec::new();
         for &(name, ref rmeta) in &root_sidecars {
             match fs::symlink_metadata(qdir.join(name)) {
@@ -913,12 +967,18 @@ pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBu
         if matched_names.is_empty() {
             continue;
         }
-        if !is_unfinished_quarantine(&qdir) {
+        if is_unfinished_quarantine(&qdir) {
+            // Otherwise that is the only `store.db` left, and must keep its WAL.
+            match fs::symlink_metadata(qdir.join(STORE_DB_NAME)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    temp_matches.push(qdir);
+                }
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        } else {
             final_matches.push((qdir, matched_names));
-        } else if fs::symlink_metadata(qdir.join(STORE_DB_NAME)).is_err() {
-            temp_matches.push(qdir);
         }
-        // Otherwise that is the only `store.db` left, and must keep its WAL.
     }
 
     for temp_dir in temp_matches {
@@ -940,6 +1000,15 @@ pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBu
     }
     op_fsync_dir(root)?;
     Ok(final_matches.into_iter().next().map(|(qdir, _)| qdir))
+}
+
+fn dir_links_any_store_file(qdir: &Path, root: &Path) -> Result<bool, StoreError> {
+    for name in STORE_FILE_NAMES {
+        if same_file_identity(&qdir.join(name), &root.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ensure_quarantine_root(root: &Path, quarantine_root: &Path) -> Result<bool, StoreError> {
@@ -972,53 +1041,102 @@ fn unfinished_quarantine_dirname(timestamp: &str) -> String {
     format!(".store-{timestamp}-{}", Uuid::now_v7().simple())
 }
 
-/// Whether `dir` is named like a quarantine directory that is still being filled or taken apart.
-fn is_unfinished_quarantine(dir: &Path) -> bool {
-    dir.file_name()
-        .and_then(|name| name.to_str()?.strip_prefix(".store-")?.split_once('-'))
+fn undo_quarantine_dirname(original_name: &str) -> String {
+    format!(".undo-{}-{original_name}", Uuid::now_v7().simple())
+}
+
+fn is_new_quarantine_temp_name(name: &str) -> bool {
+    name.strip_prefix(".store-")
+        .and_then(|rest| rest.split_once('-'))
         .is_some_and(|(timestamp, id)| is_all_digits(timestamp) && is_simple_uuid(id))
 }
 
-/// The timestamp in `store-<timestamp>` or `store-<timestamp>-<number>`, the names of finished
-/// quarantine directories.
-fn finished_quarantine_timestamp(dir: &Path) -> Option<&str> {
-    let rest = dir.file_name()?.to_str()?.strip_prefix("store-")?;
-    let (timestamp, number) = rest.split_once('-').unwrap_or((rest, "0"));
-    (is_all_digits(timestamp) && is_all_digits(number)).then_some(timestamp)
+/// Extract `<orig>` from `.undo-<32-hex-uuid>-<orig>` when `<orig>` is a valid finished
+/// quarantine directory name (`store-<digits>[-<digits>]`).
+fn undo_quarantine_original_name(dir: &Path) -> Option<&str> {
+    let name = dir.file_name()?.to_str()?;
+    let rest = name.strip_prefix(".undo-")?;
+    let (id, original) = rest.split_once('-')?;
+    (is_simple_uuid(id) && parse_finished_quarantine(original).is_some()).then_some(original)
+}
+
+/// Whether `dir` is named like a quarantine directory that is still being filled (`.store-...`)
+/// or taken apart (`.undo-...`).
+fn is_unfinished_quarantine(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    is_new_quarantine_temp_name(name) || undo_quarantine_original_name(dir).is_some()
+}
+
+/// Parse a finished quarantine directory name: `store-<digits>` or `store-<digits>-<digits>`.
+fn parse_finished_quarantine(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix("store-")?;
+    match rest.split_once('-') {
+        Some((timestamp, suffix)) => {
+            (is_all_digits(timestamp) && is_all_digits(suffix)).then_some((timestamp, Some(suffix)))
+        }
+        None => is_all_digits(rest).then_some((rest, None)),
+    }
+}
+
+fn finished_quarantine_name(dir: &Path) -> Option<&str> {
+    let name = dir.file_name()?.to_str()?;
+    parse_finished_quarantine(name).map(|_| name)
 }
 
 fn is_all_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn rename_to_unique_quarantine_dir(
-    quarantine_root: &Path,
-    temp_dir: &Path,
-    now_ms: i64,
-) -> Result<PathBuf, StoreError> {
-    for suffix in 0u32..1000 {
-        let name = if suffix == 0 {
-            format!("store-{now_ms}")
-        } else {
-            format!("store-{now_ms}-{suffix}")
-        };
-        let candidate = quarantine_root.join(&name);
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => continue,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(StoreError::Io(err)),
+fn try_rename_dir_no_replace(from: &Path, to: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(to) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+    match op_rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::DirectoryNotEmpty
+                    | io::ErrorKind::IsADirectory
+                    | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
         }
-        match op_rename(temp_dir, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::AlreadyExists
-                        | io::ErrorKind::DirectoryNotEmpty
-                        | io::ErrorKind::IsADirectory
-                        | io::ErrorKind::NotADirectory
-                ) => {}
-            Err(err) => return Err(StoreError::Io(err)),
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
+/// Rename `src` inside `quarantine_root` to `preferred_name` if free, or to the next free
+/// `store-<ts>-<n>` without overwriting any existing entry.
+fn rename_to_free_quarantine_dir(
+    quarantine_root: &Path,
+    src: &Path,
+    preferred_name: &str,
+) -> Result<PathBuf, StoreError> {
+    let (ts, existing_suffix) =
+        parse_finished_quarantine(preferred_name).ok_or(StoreError::UnsafePath {
+            context: "quarantine_dir_name",
+        })?;
+    let preferred = quarantine_root.join(preferred_name);
+    if try_rename_dir_no_replace(src, &preferred)? {
+        return Ok(preferred);
+    }
+    let base = existing_suffix
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    for step in 1u64..1000 {
+        let Some(suffix) = base.checked_add(step) else {
+            break;
+        };
+        let candidate = quarantine_root.join(format!("store-{ts}-{suffix}"));
+        if try_rename_dir_no_replace(src, &candidate)? {
+            return Ok(candidate);
         }
     }
     Err(StoreError::Io(io::Error::new(
@@ -1027,12 +1145,20 @@ fn rename_to_unique_quarantine_dir(
     )))
 }
 
+fn rename_to_unique_quarantine_dir(
+    quarantine_root: &Path,
+    temp_dir: &Path,
+    now_ms: i64,
+) -> Result<PathBuf, StoreError> {
+    rename_to_free_quarantine_dir(quarantine_root, temp_dir, &format!("store-{now_ms}"))
+}
+
 /// The directories in `quarantine_dir` that have a name only Siltbed gives.
 fn list_own_quarantine_dirs(quarantine_dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
     let mut dirs = Vec::new();
     for entry in fs::read_dir(quarantine_dir)? {
         let path = entry?.path();
-        if finished_quarantine_timestamp(&path).is_none() && !is_unfinished_quarantine(&path) {
+        if finished_quarantine_name(&path).is_none() && !is_unfinished_quarantine(&path) {
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {
@@ -1048,44 +1174,25 @@ fn list_own_quarantine_dirs(quarantine_dir: &Path) -> Result<Vec<PathBuf>, Store
     Ok(dirs)
 }
 
-fn find_dirs_linking_file(
-    quarantine_dir: &Path,
-    file_name: &str,
-    root_meta: &fs::Metadata,
-) -> Result<Vec<PathBuf>, StoreError> {
-    let mut matched = Vec::new();
-    for qdir in list_own_quarantine_dirs(quarantine_dir)? {
-        match fs::symlink_metadata(qdir.join(file_name)) {
-            Ok(qmeta) => {
-                if !qmeta.file_type().is_symlink()
-                    && qmeta.file_type().is_file()
-                    && same_file_meta(root_meta, &qmeta)
-                {
-                    matched.push(qdir);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(StoreError::Io(err)),
-        }
-    }
-    Ok(matched)
-}
-
 /// Remove only the files in `qdir` that are hard links to the same `(dev, ino)` files in `root`,
 /// unlinking sidecars before `store.db` so `root/store.db` stays at `nlink >= 2` while any sidecar
-/// link remains. Removes the directory only if it becomes empty.
+/// link remains. Removes the directory if empty; otherwise restores `.undo-...` back to its
+/// original name (or next free `-<n>`) only when `store.db` is no longer present inside it.
 fn undo_quarantine_dir(
     finished_or_not: &Path,
     root: &Path,
     quarantine_root: &Path,
 ) -> Result<(), StoreError> {
-    // Nobody may take what is left in between for a whole store.
-    let renamed = finished_quarantine_timestamp(finished_or_not)
-        .map(|timestamp| quarantine_root.join(unfinished_quarantine_dirname(timestamp)));
+    // Move formal quarantine dirs to `.undo-<uuid>-<orig>` so nobody mistakes a partially
+    // dismantled directory for a complete store, while preserving the original name across retries.
+    let renamed = finished_quarantine_name(finished_or_not)
+        .map(|orig| quarantine_root.join(undo_quarantine_dirname(orig)));
     if let Some(renamed) = &renamed {
         op_rename(finished_or_not, renamed)?;
-        op_fsync_dir(quarantine_root)?;
     }
+    // Always sync `quarantine/` before unlinking any link, even if this call did not rename:
+    // a killed earlier attempt may have renamed without syncing yet.
+    op_fsync_dir(quarantine_root)?;
     let qdir = renamed.as_deref().unwrap_or(finished_or_not);
 
     let mut removed_sidecar = false;
@@ -1111,13 +1218,23 @@ fn undo_quarantine_dir(
         op_fsync_dir(quarantine_root)?;
         return Ok(());
     }
-    if removed_main {
+
+    let has_store_db = match fs::symlink_metadata(qdir.join(STORE_DB_NAME)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+
+    if let Some(original_name) = undo_quarantine_original_name(qdir)
+        && !has_store_db
+    {
+        // Sync `qdir` unconditionally before restoring a formal name so an earlier unsynced
+        // unlink of `store.db` cannot resurrect it under the formal name after power failure.
         op_fsync_dir(qdir)?;
-    }
-    if renamed.is_some() {
-        // Someone put another file there, and shall find it again.
-        op_rename(qdir, finished_or_not)?;
+        rename_to_free_quarantine_dir(quarantine_root, qdir, original_name)?;
         op_fsync_dir(quarantine_root)?;
+    } else if removed_main {
+        op_fsync_dir(qdir)?;
     }
     Ok(())
 }
@@ -1215,13 +1332,19 @@ pub(crate) fn cleanup_backup_temp_files(paths: &SiltbedPaths) -> Result<Vec<Stri
 }
 
 fn remove_temp_files(dir: &Path, is_temp: fn(&str) -> bool) -> Result<Vec<String>, StoreError> {
+    if !validate_existing_dir(dir, "data_dir")? {
+        return Ok(Vec::new());
+    }
     let names = file_names(dir, is_temp)?;
     for name in &names {
-        fs::remove_file(dir.join(name))?;
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
     }
-    if !names.is_empty() {
-        fsync_dir(dir)?;
-    }
+    // Always sync an existing directory so deletions from a killed prior attempt reach disk.
+    op_fsync_dir(dir)?;
     Ok(names)
 }
 
@@ -1242,11 +1365,17 @@ pub(crate) fn remove_all_backups_except(
 }
 
 fn remove_files(dir: &Path, is_wanted: impl Fn(&str) -> bool, out: &mut RemoveBackupsResult) {
+    let Ok(exists) = validate_existing_dir(dir, "data_dir") else {
+        out.failed.push(dir.display().to_string());
+        return;
+    };
+    if !exists {
+        return;
+    }
     let Ok(names) = file_names(dir, is_wanted) else {
         out.failed.push(dir.display().to_string());
         return;
     };
-    let before = out.deleted.len();
     for name in names {
         match fs::remove_file(dir.join(&name)) {
             Ok(()) => out.deleted.push(name),
@@ -1254,7 +1383,9 @@ fn remove_files(dir: &Path, is_wanted: impl Fn(&str) -> bool, out: &mut RemoveBa
             Err(_) => out.failed.push(name),
         }
     }
-    if out.deleted.len() > before && fsync_dir(dir).is_err() {
+    // Always sync an existing directory so deletions from a killed prior attempt reach disk
+    // before cleanup reports success or clears `purge_cleanup_pending`.
+    if op_fsync_dir(dir).is_err() {
         out.failed.push(dir.display().to_string());
     }
 }
@@ -1566,29 +1697,54 @@ pub(crate) fn sqlite_immutable_uri(path: &Path) -> Result<String, StoreError> {
     Ok(uri)
 }
 
+pub(crate) fn parent_dir(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
+        other => other,
+    }
+}
+
+pub(crate) fn op_fsync_dir_if_accessible(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        let file = match File::open(dir) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        #[cfg(test)]
+        trace_fs_op(FsOp::FsyncDir(dir.to_path_buf()));
+        sync_all(&file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// Ensure `dir` exists as a real directory (not a symlink) and is inaccessible to group/other.
 /// Preserves existing owner bits so read-only directories (e.g. 0500) are not unlocked.
-pub(crate) fn ensure_private_dir(dir: &Path, context: &'static str) -> Result<(), StoreError> {
+/// Returns `Ok(true)` if this call created `dir`, or `Ok(false)` if it already existed.
+pub(crate) fn ensure_private_dir(dir: &Path, context: &'static str) -> Result<bool, StoreError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 return Err(StoreError::UnsafePath { context });
             }
             tighten_dir_group_other_bits(dir, &meta)?;
-            Ok(())
+            Ok(false)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            create_private_dir_recursive(dir, context)
+            create_private_dir_recursive(dir, context)?;
+            Ok(true)
         }
         Err(err) => Err(StoreError::Io(err)),
     }
 }
 
 fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(), StoreError> {
-    let parent = dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = parent_dir(dir).unwrap_or(Path::new("."));
     match fs::symlink_metadata(parent) {
         Ok(meta) => {
             // Allow OS-level system symlinks (e.g. /var -> /private/var on macOS)
@@ -1602,6 +1758,12 @@ fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(),
                     }
                     Err(err) => return Err(StoreError::Io(err)),
                 }
+            }
+            // The existing directory where recursion stops may have been created by a killed
+            // prior attempt before its own parent was synced; tolerate `PermissionDenied` on an
+            // ancestor we do not own.
+            if let Some(grandparent) = parent_dir(parent) {
+                op_fsync_dir_if_accessible(grandparent)?;
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1625,7 +1787,7 @@ fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(),
                 return Err(StoreError::UnsafePath { context });
             }
             tighten_dir_group_other_bits(dir, &meta)?;
-            Ok(())
+            op_fsync_dir(parent)
         }
         Err(err) => Err(StoreError::Io(err)),
     }
