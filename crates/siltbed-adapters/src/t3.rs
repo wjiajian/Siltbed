@@ -2142,7 +2142,45 @@ mod tests {
                 events.push(ev);
             }
         }
+        if author_rules_follow_parser(seed) {
+            for ev in &mut events {
+                ev.author_rule_version = ev.parser_version;
+            }
+        }
         (msgs, events)
+    }
+
+    /// Whether a newer parser in this case also has newer author rules, as it must if transcripts
+    /// come to name other authors. In the other cases it breaks that rule.
+    fn author_rules_follow_parser(seed: usize) -> bool {
+        seed % 4 < 2
+    }
+
+    /// The stores are the same, except that a verdict of T3 Code outlasts a newer parser that takes
+    /// a message for the words of the user without having newer author rules.
+    fn count_outlasting_verdicts(seed: usize, gradual: &SimStore, one_shot: &SimStore) -> usize {
+        assert!(gradual.0.keys().eq(one_shot.0.keys()), "seed {seed}");
+        let mut outlasting = 0;
+        for (key, want) in &one_shot.0 {
+            let got = &gradual.0[key];
+            if got == want {
+                continue;
+            }
+            assert!(
+                !author_rules_follow_parser(seed)
+                    && want.author.basis == "origin_human"
+                    && is_t3_verdict(&got.author.basis),
+                "seed {seed}: gradual store diverged from one-shot at {key}: {got:?} {want:?}"
+            );
+            let but_for_the_author = Claim {
+                author: want.author.clone(),
+                t3_quoted_spans: want.t3_quoted_spans.clone(),
+                ..got.clone()
+            };
+            assert_eq!(&but_for_the_author, want, "seed {seed}: {key}");
+            outlasting += 1;
+        }
+        outlasting
     }
 
     fn only<T: Clone>(items: &[T], is_present: &[bool]) -> Vec<T> {
@@ -2188,6 +2226,7 @@ mod tests {
         human_to_unmatched: usize,
         revoked_by_detach: usize,
         version_and_cid_changed: usize,
+        outlasting_verdicts: usize,
     }
 
     fn build_arrival_actions(
@@ -2309,10 +2348,7 @@ mod tests {
         attribute_and_verify_ref(&mut one_shot_ev, &final_msgs);
         one_shot_store.merge_batch(&one_shot_ev);
         assert_store_one_to_one_human(&one_shot_store, &base_events, &final_msgs);
-        assert_eq!(
-            sim_store, one_shot_store,
-            "seed {seed}: gradual store diverged from one-shot"
-        );
+        stats.outlasting_verdicts += count_outlasting_verdicts(seed, &sim_store, &one_shot_store);
 
         for Claim { author: st, .. } in one_shot_store.0.values() {
             if st.kind == AuthorKind::Human {
@@ -2342,8 +2378,9 @@ mod tests {
                 && s.in_conflict > 50
                 && s.human_to_unmatched > 50
                 && s.revoked_by_detach > 50
-                && s.version_and_cid_changed > 200,
-            "insufficient coverage: human={} ambig={} down={} up={} dup={} mem={} in_conflict={} human_to_unmatched={} revoked_by_detach={} version_and_cid_changed={}",
+                && s.version_and_cid_changed > 200
+                && s.outlasting_verdicts > 0,
+            "insufficient coverage: human={} ambig={} down={} up={} dup={} mem={} in_conflict={} human_to_unmatched={} revoked_by_detach={} version_and_cid_changed={} outlasting_verdicts={}",
             s.human,
             s.ambig,
             s.down,
@@ -2354,6 +2391,7 @@ mod tests {
             s.human_to_unmatched,
             s.revoked_by_detach,
             s.version_and_cid_changed,
+            s.outlasting_verdicts,
         );
     }
 

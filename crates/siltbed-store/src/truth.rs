@@ -104,6 +104,7 @@ pub struct StoreIdentity {
 pub struct TruthStore {
     conn: Connection,
     redactor_override: Option<RedactorConfig>,
+    pub(crate) pending_verify: Option<crate::verify::PendingVerification>,
 }
 
 impl TruthStore {
@@ -231,6 +232,7 @@ impl TruthStore {
         Ok(Self {
             conn,
             redactor_override: None,
+            pending_verify: None,
         })
     }
 
@@ -283,6 +285,7 @@ impl TruthStore {
         Ok(Self {
             conn,
             redactor_override: None,
+            pending_verify: None,
         })
     }
 
@@ -393,6 +396,7 @@ impl TruthStore {
         Ok(Self {
             conn,
             redactor_override: None,
+            pending_verify: None,
         })
     }
 

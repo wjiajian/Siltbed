@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use siltbed_core::claims::is_content_conflict;
-use siltbed_core::hash::{evidence_stamp, evidence_stamp_of_all};
+use siltbed_core::hash::{EvidenceStampSet, evidence_stamp};
 use siltbed_core::ingest::is_author_pending;
 use siltbed_core::model::{AuthorKind, QuotedSpan, Scope, TranscriptRole, merge_quoted_spans};
 use siltbed_core::quote::{locate_quote, normalize_quote};
@@ -77,13 +77,28 @@ impl Reading {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static STAMP_HASH_INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_stamp_hash_inputs() -> usize {
+    STAMP_HASH_INPUTS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn record_stamp_hash_inputs(n: usize) {
+    STAMP_HASH_INPUTS.with(|c| c.set(c.get().saturating_add(n)));
+}
+
 /// The readings of a message that a quote was found in, all of them as the words of the user.
 #[derive(Debug, Clone)]
 pub(crate) struct Testimony {
     /// Never empty. Distinct by `Reading::stamp`; readings with an in-time event come first.
     pub readings: Vec<Reading>,
-    /// All distinct individual stamps across `readings`.
-    stamps: BTreeSet<[u8; 32]>,
+    /// Precomputed digest over all distinct stamps across `readings` so `stamp_for` is O(1).
+    stamp_set: EvidenceStampSet,
 }
 
 impl Testimony {
@@ -93,10 +108,20 @@ impl Testimony {
             .find(|reading| reading.contains_event(event_id))
     }
 
-    /// Evidence stamp when bound to `reading`: covers both the bound reading and all distinct
-    /// readings so switching the bound reading to another existing text triggers re-location.
+    /// The qualifying reading whose combined stamp matches `stored_stamp`, regardless of which
+    /// `event_id` row `memory_evidence` currently points to (§3.9).
+    pub(crate) fn reading_matching_stamp(&self, stored_stamp: &[u8]) -> Option<&Reading> {
+        self.readings
+            .iter()
+            .find(|reading| self.stamp_for(reading).as_slice() == stored_stamp)
+    }
+
+    /// Evidence stamp when bound to `reading`: O(1) combination of the bound reading and the
+    /// precomputed digest of all distinct readings (§3.9).
     pub(crate) fn stamp_for(&self, reading: &Reading) -> [u8; 32] {
-        evidence_stamp_of_all(&reading.stamp, &self.stamps)
+        #[cfg(test)]
+        record_stamp_hash_inputs(1);
+        self.stamp_set.stamp_for(&reading.stamp)
     }
 }
 
@@ -383,9 +408,12 @@ pub(crate) fn examine_message(
         .iter()
         .map(|reading| reading.stamp)
         .collect();
+    #[cfg(test)]
+    record_stamp_hash_inputs(stamps.len());
+    let stamp_set = EvidenceStampSet::from_stamps(&stamps);
     Ok(Ok(Testimony {
         readings: builder.readings,
-        stamps,
+        stamp_set,
     }))
 }
 
@@ -440,11 +468,11 @@ pub(crate) fn message_of_event(
     Ok(message)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum CandidateSearchResult {
     None,
-    /// An event of the only message that will do.
-    Unique(String),
+    /// The only qualifying message and its already-examined testimony.
+    Unique(Testimony),
     Multiple,
 }
 
@@ -511,7 +539,7 @@ pub(crate) fn find_candidate_events(
         statement.query(params![provider, from_ms, until_ms, project_id])?
     };
 
-    let mut found = CandidateSearchResult::None;
+    let mut found: Option<Testimony> = None;
     let mut examined: HashSet<String> = HashSet::new();
     while let Some(row) = rows.next()? {
         let dedupe_key = row_str(row, 1, "events.dedupe_key")?;
@@ -523,72 +551,90 @@ pub(crate) fn find_candidate_events(
             continue;
         }
         let dedupe_key = dedupe_key.to_string();
-        if examine_message(conn, origin, (provider, &dedupe_key), Some(quote))?.is_ok() {
-            if found != CandidateSearchResult::None {
+        if let Ok(testimony) = examine_message(conn, origin, (provider, &dedupe_key), Some(quote))?
+        {
+            if found.is_some() {
                 return Ok(CandidateSearchResult::Multiple);
             }
-            found = CandidateSearchResult::Unique(row.get(0)?);
+            found = Some(testimony);
         }
         examined.insert(dedupe_key);
     }
-    Ok(found)
+    Ok(match found {
+        Some(testimony) => CandidateSearchResult::Unique(testimony),
+        None => CandidateSearchResult::None,
+    })
 }
 
-/// Evidence that was once bound to the message, however it was read then.
+/// Matched evidence bound to any reading of the message.
 pub(crate) const BOUND_EVIDENCE_SQL: &str = "
-SELECT version_id, ord
-FROM memory_evidence
-WHERE event_id IN (SELECT id FROM events WHERE provider = ?1 AND dedupe_key = ?2)
-  AND source_state <> 'purged'
-  AND (version_id, ord) > (?3, ?4)
-ORDER BY version_id ASC, ord ASC
-LIMIT ?5
-";
-
-/// Evidence without a valid binding that the message may prove: the inverse of the two queries for
-/// candidate events, with separate `CROSS JOIN` subqueries for known vs unknown sessions so SQLite
-/// never scans `ix_sessions_project`.
-pub(crate) const RETRY_EVIDENCE_SQL: &str = "
-SELECT DISTINCT e.version_id, e.ord
+SELECT e.version_id, e.ord
 FROM events ev
-JOIN memory_versions mv
-  ON mv.provider = ev.provider
- AND mv.recorded_at >= ev.occurred_at - ?7
- AND mv.recorded_at <= ev.occurred_at + ?6
-JOIN memory_evidence e ON e.version_id = mv.id
-JOIN memories m ON m.id = mv.memory_id
+CROSS JOIN memory_evidence e ON e.event_id = ev.id
 WHERE ev.provider = ?1
   AND ev.dedupe_key = ?2
-  AND ev.role = 'user'
-  AND ev.author_kind = 'human'
+  AND e.source_state = 'matched'
+";
+
+/// Overall timestamp span of qualifying human readings for one message, used to bound
+/// `RETRY_EVIDENCE_SQL` via `ix_mv_provider_recorded` once instead of per reading (§3.9).
+pub(crate) const MESSAGE_HUMAN_TIME_RANGE_SQL: &str = "
+SELECT MIN(occurred_at), MAX(occurred_at)
+FROM events
+WHERE provider = ?1
+  AND dedupe_key = ?2
+  AND role = 'user'
+  AND author_kind = 'human'
+  AND occurred_at IS NOT NULL
+";
+
+/// Evidence without a valid binding that the message may prove: scans `ix_mv_provider_recorded`
+/// once over the combined message window, filters `source_state` immediately so already-matched
+/// rows never touch `events`, and checks message readings via `EXISTS` only for retryable rows.
+pub(crate) const RETRY_EVIDENCE_SQL: &str = "
+SELECT e.version_id, e.ord
+FROM memory_versions mv
+CROSS JOIN memory_evidence e ON e.version_id = mv.id
+CROSS JOIN memories m ON m.id = mv.memory_id
+WHERE mv.provider = ?1
+  AND mv.recorded_at >= ?3
+  AND mv.recorded_at <= ?4
   AND e.source_state IN ('pending', 'unmatched', 'stale')
-  AND (e.version_id, e.ord) > (?3, ?4)
   AND m.archived_at IS NULL
   AND m.superseded_by IS NULL
   AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
-  AND (
-      (mv.native_session_id IS NOT NULL AND EXISTS (
-          SELECT 1
-          FROM sessions s
-          CROSS JOIN session_events se
-            ON se.session_id = s.id AND se.event_id = ev.id
-          WHERE s.provider = ev.provider
-            AND s.native_session_id = mv.native_session_id
-            AND s.project_id IS CASE m.scope WHEN 'project' THEN m.project_id
-                                             ELSE mv.origin_project_id END
-      ))
-      OR
-      (mv.native_session_id IS NULL AND EXISTS (
-          SELECT 1
-          FROM session_events se
-          CROSS JOIN sessions s ON s.id = se.session_id
-          WHERE se.event_id = ev.id
-            AND s.provider = ev.provider
-            AND s.project_id IS NOT NULL
-            AND s.project_id = CASE m.scope WHEN 'project' THEN m.project_id
-                                            ELSE mv.origin_project_id END
-      ))
+  AND EXISTS (
+      SELECT 1
+      FROM events ev
+      WHERE ev.provider = ?1
+        AND ev.dedupe_key = ?2
+        AND ev.role = 'user'
+        AND ev.author_kind = 'human'
+        AND ev.occurred_at IS NOT NULL
+        AND mv.recorded_at >= ev.occurred_at - ?6
+        AND mv.recorded_at <= ev.occurred_at + ?5
+        AND (
+            (mv.native_session_id IS NOT NULL AND EXISTS (
+                SELECT 1
+                FROM sessions s
+                CROSS JOIN session_events se
+                  ON se.session_id = s.id AND se.event_id = ev.id
+                WHERE s.provider = ev.provider
+                  AND s.native_session_id = mv.native_session_id
+                  AND s.project_id IS CASE m.scope WHEN 'project' THEN m.project_id
+                                                   ELSE mv.origin_project_id END
+            ))
+            OR
+            (mv.native_session_id IS NULL AND EXISTS (
+                SELECT 1
+                FROM session_events se
+                CROSS JOIN sessions s ON s.id = se.session_id
+                WHERE se.event_id = ev.id
+                  AND s.provider = ev.provider
+                  AND s.project_id IS NOT NULL
+                  AND s.project_id = CASE m.scope WHEN 'project' THEN m.project_id
+                                                  ELSE mv.origin_project_id END
+            ))
+        )
   )
-ORDER BY e.version_id ASC, e.ord ASC
-LIMIT ?5
 ";

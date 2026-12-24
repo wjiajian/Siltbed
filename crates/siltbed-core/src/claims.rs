@@ -110,23 +110,26 @@ impl Claim {
         match new.versions.compare(self.versions) {
             Ordering::Less => Merged::Outdated,
             Ordering::Greater => {
-                // Not consulting T3 Code on this pass (still pending) is no reason to forget a
-                // prior verdict.
-                let keeps_author = is_same_text
+                // When only the parser or redactor upgraded (content, time, and author_rule
+                // unchanged), keep a prior T3 verdict in play and settle it against the new
+                // author using the normal weight rules so declaration order cannot erase it (§3.8).
+                let keep_t3_in_play = is_same_text
                     && new.versions.author_rule == self.versions.author_rule
-                    && new.author.weight() == Weight::Pending
                     && self.author.weight() == Weight::T3Verdict;
                 let old = std::mem::replace(self, new);
-                if keeps_author {
-                    self.author = old.author;
-                    self.t3_quoted_spans = old.t3_quoted_spans;
+                if keep_t3_in_play {
+                    let new_author = std::mem::replace(&mut self.author, old.author);
+                    let new_t3_spans =
+                        std::mem::replace(&mut self.t3_quoted_spans, old.t3_quoted_spans);
+                    self.settle_author(new_author, new_t3_spans);
                 } else if !is_t3_verdict(&self.author.basis) {
                     self.t3_quoted_spans.clear();
                 }
                 Merged::Replaced
             }
             Ordering::Equal if is_same_text => {
-                self.settle_author(new.author, &new.quoted_spans, new.t3_quoted_spans);
+                self.quote_also(&new.quoted_spans);
+                self.settle_author(new.author, new.t3_quoted_spans);
                 Merged::Agreed
             }
             Ordering::Equal => {
@@ -144,18 +147,12 @@ impl Claim {
         }
     }
 
-    /// Decide who wrote a text and update both span sets when the same rules judge it once more.
+    /// Decide who wrote a text and update `t3_quoted_spans` under the normal weight hierarchy.
     ///
-    /// Transcript-marked `quoted_spans` always union regardless of author, so a T3 verdict never
-    /// erases pasted ranges and replaying any order changes nothing. `t3_quoted_spans` belongs
-    /// strictly to a T3 verdict and is replaced whenever the author changes.
-    fn settle_author(
-        &mut self,
-        author: Author,
-        quoted_spans: &[QuotedSpan],
-        t3_quoted_spans: Vec<QuotedSpan>,
-    ) {
-        self.quote_also(quoted_spans);
+    /// `t3_quoted_spans` belongs strictly to a T3 verdict and is replaced whenever the author
+    /// changes. Transcript-marked `quoted_spans` are handled by callers (unioned under equal
+    /// versions, replaced on parser upgrade).
+    fn settle_author(&mut self, author: Author, t3_quoted_spans: Vec<QuotedSpan>) {
         let (old, new) = (self.author.weight(), author.weight());
         let is_taken = new > old || (new == old && new == Weight::T3Verdict);
         if is_taken {
@@ -170,5 +167,180 @@ impl Claim {
 
     fn quote_also(&mut self, spans: &[QuotedSpan]) {
         self.quoted_spans = merge_quoted_spans(&[self.quoted_spans.as_slice(), spans].concat());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_claim(
+        author: (AuthorKind, OriginKind, &str),
+        quoted: &[QuotedSpan],
+        t3_quoted: &[QuotedSpan],
+        versions: (i64, i64, i64),
+    ) -> Claim {
+        Claim {
+            content_hash: [7u8; 32],
+            occurred_at: Some(1_800),
+            author: Author {
+                kind: author.0,
+                origin: author.1,
+                basis: author.2.to_string(),
+            },
+            quoted_spans: quoted.to_vec(),
+            t3_quoted_spans: t3_quoted.to_vec(),
+            versions: Versions {
+                parser: versions.0,
+                author_rule: versions.1,
+                redactor: versions.2,
+            },
+        }
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, head.clone());
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parser_upgrade_keeps_t3_verdict_and_is_order_independent() {
+        let old_authors = [
+            (AuthorKind::Unknown, OriginKind::Unknown, "sdk_unattributed"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_unattributed"),
+            (AuthorKind::Human, OriginKind::Direct, "origin_human"),
+            (AuthorKind::Agent, OriginKind::Delegated, "t3_agent"),
+            (AuthorKind::Human, OriginKind::Direct, "t3_user_web"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_ambiguous"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched"),
+            (AuthorKind::Harness, OriginKind::Unknown, "is_meta"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "content_conflict"),
+        ];
+        let new_pool = [
+            (
+                (AuthorKind::Unknown, OriginKind::Unknown, "sdk_unattributed"),
+                vec![QuotedSpan::new(0, 2)],
+                vec![],
+            ),
+            (
+                (AuthorKind::Human, OriginKind::Direct, "origin_human"),
+                vec![QuotedSpan::new(2, 4)],
+                vec![],
+            ),
+            (
+                (AuthorKind::Harness, OriginKind::Unknown, "is_meta"),
+                vec![QuotedSpan::new(4, 6)],
+                vec![],
+            ),
+            (
+                (AuthorKind::Human, OriginKind::Direct, "t3_user_web"),
+                vec![QuotedSpan::new(6, 8)],
+                vec![QuotedSpan::new(10, 14)],
+            ),
+            (
+                (AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched"),
+                vec![QuotedSpan::new(8, 10)],
+                vec![QuotedSpan::new(12, 16)],
+            ),
+        ];
+        let version_upgrades = [(2, 1, 1), (1, 2, 1), (1, 1, 2)];
+
+        for old_a in old_authors {
+            let old_t3_spans = if is_t3_verdict(old_a.2) {
+                vec![QuotedSpan::new(20, 25)]
+            } else {
+                vec![]
+            };
+            let base = make_claim(old_a, &[QuotedSpan::new(0, 1)], &old_t3_spans, (1, 1, 1));
+
+            for ver in version_upgrades {
+                // All 2-element and 3-element subsets without two distinct T3 verdicts
+                // (T3 vs T3 intentionally takes the later verdict).
+                for i in 0..new_pool.len() {
+                    for j in i + 1..new_pool.len() {
+                        let subsets: Vec<Vec<usize>> = std::iter::once(vec![i, j])
+                            .chain((j + 1..new_pool.len()).map(|k| vec![i, j, k]))
+                            .collect();
+                        for subset in subsets {
+                            let t3_count = subset
+                                .iter()
+                                .filter(|&&idx| is_t3_verdict(new_pool[idx].0.2))
+                                .count();
+                            if t3_count > 1 {
+                                continue;
+                            }
+                            let claims: Vec<Claim> = subset
+                                .iter()
+                                .map(|&idx| {
+                                    make_claim(
+                                        new_pool[idx].0,
+                                        &new_pool[idx].1,
+                                        &new_pool[idx].2,
+                                        ver,
+                                    )
+                                })
+                                .collect();
+
+                            let mut expected: Option<Claim> = None;
+                            for perm in permutations(&claims) {
+                                let mut settled = base.clone();
+                                for c in &perm {
+                                    settled.merge(c.clone());
+                                }
+                                // Replaying the same sequence changes nothing.
+                                let before_replay = settled.clone();
+                                for c in &perm {
+                                    settled.merge(c.clone());
+                                }
+                                assert_eq!(
+                                    settled, before_replay,
+                                    "replay changed state for old={old_a:?} ver={ver:?} perm={perm:?}"
+                                );
+                                if let Some(ref exp) = expected {
+                                    assert_eq!(
+                                        &settled, exp,
+                                        "order changed state for old={old_a:?} ver={ver:?}"
+                                    );
+                                } else {
+                                    expected = Some(settled);
+                                }
+                            }
+                            // Specifically check parser/redactor upgrade with same author_rule:
+                            // prior T3 verdict beats pending and transcript-human.
+                            if is_t3_verdict(old_a.2) && ver.1 == 1 {
+                                let has_stronger = subset.iter().any(|&idx| {
+                                    let (kind, _, basis) = new_pool[idx].0;
+                                    is_t3_verdict(basis)
+                                        || (!is_author_pending(basis) && kind != AuthorKind::Human)
+                                });
+                                let exp = expected.as_ref().unwrap();
+                                if !has_stronger {
+                                    assert_eq!(
+                                        exp.author, base.author,
+                                        "old={old_a:?} ver={ver:?}"
+                                    );
+                                    assert_eq!(
+                                        exp.t3_quoted_spans, old_t3_spans,
+                                        "old={old_a:?} ver={ver:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

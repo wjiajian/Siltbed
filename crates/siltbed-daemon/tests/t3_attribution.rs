@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::json;
 use siltbed_adapters::t3::attribute;
 use siltbed_adapters::{ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter, VendorHomes};
-use siltbed_core::ids::{ProjectId, VersionId};
+use siltbed_core::ids::ProjectId;
 use siltbed_core::ingest::{
     EventReading, NormalizedEvent, SourceCursor, derive_event_id, event_content_hash,
 };
@@ -22,7 +22,7 @@ use siltbed_core::trust::WriteActor;
 use siltbed_store::{
     BootstrapQuery, EnsureProjectOutcome, IndexStore, IngestBatch, IngestOutcome, IngestReport,
     ProjectIdentity, RecallHitItem, RecallOutcome, RecallRequest, RememberOutcome, RememberRequest,
-    SessionInput, TruthStore, VerifyBatchReport, VerifyScope, recall,
+    SessionInput, TruthStore, recall,
 };
 use tempfile::TempDir;
 
@@ -103,7 +103,7 @@ impl StoreEnv {
         }
     }
 
-    fn remember_phrase(&mut self, recorded_at: i64) -> VersionId {
+    fn remember_phrase(&mut self, recorded_at: i64) {
         let req = RememberRequest {
             actor: WriteActor::Agent,
             scope: Scope::Project,
@@ -133,13 +133,23 @@ impl StoreEnv {
             allow_global_policy_override: false,
         };
         match self.truth.remember(&req, recorded_at).unwrap() {
-            RememberOutcome::Written { state, .. } => state.version_id,
+            RememberOutcome::Written { .. } => {}
             other => panic!("unexpected remember outcome: {other:?}"),
         }
     }
 
-    fn verify(&mut self, scope: &VerifyScope, now_ms: i64) -> VerifyBatchReport {
-        self.truth.verify_evidence(scope, None, now_ms, 10).unwrap()
+    /// Verify everything since the last call, like the end of a round, and return how much was
+    /// `(promoted, revoked)`.
+    fn verify(&mut self, now_ms: i64) -> (usize, usize) {
+        let (mut promoted, mut revoked) = (0, 0);
+        loop {
+            let progress = self.truth.verify_changed_events(now_ms).unwrap();
+            promoted += progress.report.promoted;
+            revoked += progress.report.revoked;
+            if !progress.more {
+                return (promoted, revoked);
+            }
+        }
     }
 
     fn bootstrap_bases(&self, now_ms: i64) -> Vec<EffectiveBasis> {
@@ -319,13 +329,8 @@ fn run_case_a_one_shot(
         all[1..].to_vec(),
         later_ts + 2_000,
     );
-    let ver = one_shot.remember_phrase(base_ts + 10_000);
-    assert_eq!(
-        one_shot
-            .verify(&VerifyScope::Version(ver), later_ts + 3_000)
-            .promoted,
-        0
-    );
+    one_shot.remember_phrase(base_ts + 10_000);
+    assert_eq!(one_shot.verify(later_ts + 3_000), (0, 0));
     assert_eq!(
         one_shot.bootstrap_bases(later_ts + 4_000),
         Vec::<EffectiveBasis>::new()
@@ -343,22 +348,14 @@ fn assert_case_a_repromotes(
     attribute(&mut step3, records);
     assert_eq!(step3[1].author_basis, "t3_user_web");
     assert_eq!(step3[2].author_basis, "t3_user_web");
-    let rep = gradual.ingest(
+    gradual.ingest(
         "/src-v2",
         Some(cursor(20)),
         cursor(20),
         step3[1..].to_vec(),
         later_ts + 6_000,
     );
-    assert_eq!(
-        gradual
-            .verify(
-                &VerifyScope::Events(rep.affected_event_ids),
-                later_ts + 7_000
-            )
-            .promoted,
-        1
-    );
+    assert_eq!(gradual.verify(later_ts + 7_000), (1, 0));
     assert_eq!(
         gradual.bootstrap_bases(later_ts + 8_000),
         vec![EffectiveBasis::HumanVerbatim]
@@ -414,13 +411,8 @@ fn parser_upgrade_dropping_client_id_revokes_prior_human_verdict_and_memory() {
 
     // Memory recorded 10s after `k1`: window `[base_ts + 10s - 24h, base_ts + 130s]` includes `k1`
     // and excludes `k2` (`base_ts + 180s`).
-    let m1_ver = gradual.remember_phrase(base_ts + 10_000);
-    assert_eq!(
-        gradual
-            .verify(&VerifyScope::Version(m1_ver), base_ts + 11_000)
-            .promoted,
-        1
-    );
+    gradual.remember_phrase(base_ts + 10_000);
+    assert_eq!(gradual.verify(base_ts + 11_000), (1, 0));
     assert_eq!(
         gradual.bootstrap_bases(base_ts + 12_000),
         vec![EffectiveBasis::HumanVerbatim]
@@ -440,22 +432,14 @@ fn parser_upgrade_dropping_client_id_revokes_prior_human_verdict_and_memory() {
     assert_eq!(step2[1].author_basis, "t3_unmatched");
     assert_eq!(step2[2].author_basis, "t3_user_web");
 
-    let step2_rep = gradual.ingest(
+    gradual.ingest(
         "/src-v2",
         Some(cursor(20)),
         cursor(20),
         step2[1..].to_vec(),
         later_ts + 2_000,
     );
-    assert_eq!(
-        gradual
-            .verify(
-                &VerifyScope::Events(step2_rep.affected_event_ids),
-                later_ts + 3_000,
-            )
-            .revoked,
-        1
-    );
+    assert_eq!(gradual.verify(later_ts + 3_000), (0, 1));
     assert_eq!(
         gradual.bootstrap_bases(later_ts + 4_000),
         Vec::<EffectiveBasis>::new()
@@ -552,13 +536,8 @@ fn run_case_b_one_shot(
         attributed,
         base_ts + 10_000,
     );
-    let ver = one_shot.remember_phrase(base_ts + 5_000);
-    assert_eq!(
-        one_shot
-            .verify(&VerifyScope::Version(ver), base_ts + 11_000)
-            .promoted,
-        0
-    );
+    one_shot.remember_phrase(base_ts + 5_000);
+    assert_eq!(one_shot.verify(base_ts + 11_000), (0, 0));
     assert_eq!(
         one_shot.bootstrap_bases(base_ts + 12_000),
         Vec::<EffectiveBasis>::new()
@@ -578,22 +557,14 @@ fn assert_case_b_restores(
     attribute(&mut step3, initial_msgs);
     assert_eq!(step3[0].author_basis, "t3_user_web");
     assert_eq!(step3[0].t3_quoted_spans, expected_t3_spans);
-    let rep = gradual.ingest(
+    gradual.ingest(
         locator,
         Some(cursor(100)),
         cursor(100),
         step3,
         base_ts + 20_000,
     );
-    assert_eq!(
-        gradual
-            .verify(
-                &VerifyScope::Events(rep.affected_event_ids),
-                base_ts + 21_000
-            )
-            .promoted,
-        1
-    );
+    assert_eq!(gradual.verify(base_ts + 21_000), (1, 0));
     assert_eq!(
         gradual.bootstrap_bases(base_ts + 22_000),
         vec![EffectiveBasis::HumanVerbatim]
@@ -649,13 +620,8 @@ fn run_moved_thread_scenario(
         base_ts + 2_000,
     );
 
-    let mem_ver = gradual.remember_phrase(base_ts + 5_000);
-    assert_eq!(
-        gradual
-            .verify(&VerifyScope::Version(mem_ver), base_ts + 6_000)
-            .promoted,
-        1
-    );
+    gradual.remember_phrase(base_ts + 5_000);
+    assert_eq!(gradual.verify(base_ts + 6_000), (1, 0));
     assert_eq!(
         gradual.bootstrap_bases(base_ts + 7_000),
         vec![EffectiveBasis::HumanVerbatim]
@@ -666,22 +632,14 @@ fn run_moved_thread_scenario(
     assert_eq!(step2[0].author_kind, AuthorKind::Unknown);
     assert_eq!(step2[0].author_basis, "t3_unmatched");
     assert_eq!(step2[0].t3_quoted_spans, Vec::<QuotedSpan>::new());
-    let step2_rep = gradual.ingest(
+    gradual.ingest(
         &locator,
         Some(cursor(100)),
         cursor(100),
         step2,
         base_ts + 10_000,
     );
-    assert_eq!(
-        gradual
-            .verify(
-                &VerifyScope::Events(step2_rep.affected_event_ids),
-                base_ts + 11_000,
-            )
-            .revoked,
-        1
-    );
+    assert_eq!(gradual.verify(base_ts + 11_000), (0, 1));
     assert_eq!(
         gradual.bootstrap_bases(base_ts + 12_000),
         Vec::<EffectiveBasis>::new()

@@ -13,6 +13,7 @@ use siltbed_core::ingest::{IngestIssue, SourceCursor, ToolAction, derive_session
 use siltbed_core::model::{RefKind, Scope};
 use siltbed_core::trust::WriteActor;
 
+use super::m2a_boundaries::{drain_verify, verified};
 use super::m2a_ingest::{
     full_snapshot, make_cursor, make_event, make_session, scan_dir_for_needle, unwrap_resolved,
 };
@@ -20,7 +21,7 @@ use super::{approve_head, base_project_req, insert_project, total_changes, unwra
 use crate::{
     IngestBatch, IngestOutcome, MemoryRefInput, ProjectIdentity, PurgeOutcome, PurgePlanOutcome,
     PurgeTarget, RememberOutcome, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
-    SupersedeDecision, TruthStore, VerifyScope,
+    SupersedeDecision, TruthStore,
 };
 
 fn create_proj(store: &mut TruthStore, name: Option<&str>, cwd: &str, now_ms: i64) -> ProjectId {
@@ -267,26 +268,14 @@ fn setup_session_fork_purge_fixture(store: &mut TruthStore) -> ForkFixture {
     req_a.native_session_id = Some("s-parent".into());
     req_a.quote = Some(q_del.into());
     let (m_verb, v_verb, _) = unwrap_written(store.remember(&req_a, 10_000).unwrap());
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_verb), None, 10_050, 10)
-            .unwrap()
-            .promoted,
-        1
-    );
+    assert_eq!(verified(store, &v_verb, 10_050).promoted, 1);
 
     let mut req_b = base_project_req(pid.as_str(), "App B", "Summary B without verbatim text");
     req_b.native_session_id = Some("s-parent".into());
     req_b.quote = Some(q_del.into());
     let (m_app, v_app, _) = unwrap_written(store.remember(&req_b, 10_100).unwrap());
     approve_head(store, &m_app, &v_app, 10_150);
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_app.clone()), None, 10_160, 10)
-            .unwrap()
-            .matched_not_promoted,
-        1
-    );
+    assert_eq!(verified(store, &v_app, 10_160).matched_not_promoted, 1);
 
     let mut req_c = base_project_req(pid.as_str(), "Pending C", "Summary C");
     req_c.native_session_id = Some("nonexistent-sess".into());
@@ -297,13 +286,7 @@ fn setup_session_fork_purge_fixture(store: &mut TruthStore) -> ForkFixture {
     req_d.native_session_id = Some("s-other".into());
     req_d.quote = Some(q_shared.into());
     let (m_elsewhere, v_elsewhere, _) = unwrap_written(store.remember(&req_d, 10_300).unwrap());
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_elsewhere.clone()), None, 10_350, 10)
-            .unwrap()
-            .promoted,
-        1
-    );
+    assert_eq!(verified(store, &v_elsewhere, 10_350).promoted, 1);
 
     ForkFixture {
         b1,
@@ -705,13 +688,7 @@ fn seed_byte_residue_memories(
     req_v.native_session_id = Some("s-byte".into());
     req_v.quote = Some(s_event_text.into());
     let (_, v_v, _) = unwrap_written(store.remember(&req_v, 10_000).unwrap());
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_v), None, 10_050, 10)
-            .unwrap()
-            .promoted,
-        1
-    );
+    assert_eq!(verified(store, &v_v, 10_050).promoted, 1);
 
     let mut unapproved_global = base_project_req(
         pid.as_str(),
@@ -840,13 +817,7 @@ fn m2a_purge_single_event_purges_stale_bound_evidence_and_blocks_rescan() {
     req.quote = Some(q.into());
     let (mid, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
     approve_head(&mut store, &mid, &vid, 10_050);
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(vid.clone()), None, 10_060, 10)
-            .unwrap()
-            .matched_not_promoted,
-        1
-    );
+    assert_eq!(verified(&mut store, &vid, 10_060).matched_not_promoted, 1);
 
     let mut ev_mut = make_event(
         "claude_code",
@@ -869,13 +840,7 @@ fn m2a_purge_single_event_purges_stale_bound_evidence_and_blocks_rescan() {
         IngestOutcome::Applied(_)
     ));
     let eid = super::event_id(&store, "dk-stale");
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Events(vec![eid.clone()]), None, 10_150, 10)
-            .unwrap()
-            .stale,
-        1
-    );
+    assert_eq!(drain_verify(&mut store, 10_150).stale, 1);
 
     // Now purge the event itself -> even though evidence is `stale` and quote no longer in event text,
     // clue 1 (`event_id` preserved on `stale`) purges it and clears `quote`!

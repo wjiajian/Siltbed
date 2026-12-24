@@ -452,17 +452,24 @@ fn delete_issues_of_sessions(
 
 /// Delete the issues of a session from all its sources, and return how many there were. They
 /// describe structure only, but a field name may still repeat a word of a deleted text.
+pub(crate) const DELETE_SESSION_ISSUES_SQL: &str = "
+DELETE FROM ingest_issues
+WHERE native_session_id = ?2
+  AND native_session_id IS NOT NULL
+  AND EXISTS (
+      SELECT 1 FROM sources s
+      WHERE s.id = ingest_issues.source_id
+        AND s.provider = ?1
+  )
+";
+
 pub(crate) fn delete_issues_of_session(
     tx: &Transaction<'_>,
     provider: &str,
     native_session_id: &str,
 ) -> Result<usize, StoreError> {
     let deleted = tx
-        .prepare_cached(
-            "DELETE FROM ingest_issues
-             WHERE native_session_id = ?2
-               AND source_id IN (SELECT id FROM sources WHERE provider = ?1)",
-        )?
+        .prepare_cached(DELETE_SESSION_ISSUES_SQL)?
         .execute(params![provider, native_session_id])?;
     Ok(deleted)
 }
@@ -730,7 +737,12 @@ SELECT s.title IS NOT NULL
     OR EXISTS (
         SELECT 1 FROM ingest_issues i
         WHERE i.native_session_id = s.native_session_id
-          AND i.source_id IN (SELECT id FROM sources WHERE provider = s.provider)
+          AND i.native_session_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM sources src
+              WHERE src.id = i.source_id
+                AND src.provider = s.provider
+          )
     )
 FROM sessions s
 WHERE s.id = ?1

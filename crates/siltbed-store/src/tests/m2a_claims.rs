@@ -5,20 +5,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 use siltbed_core::claims::is_content_conflict;
-use siltbed_core::ids::{EventId, VersionId};
+use siltbed_core::ids::{EventId, MemoryId, ProjectId, VersionId};
 use siltbed_core::ingest::{NormalizedEvent, derive_session_id};
 use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, merge_quoted_spans};
+use siltbed_core::trust::WriteActor;
 
 use super::m2a_boundaries::{
-    PHRASE, assert_replay_changes_nothing, batch, count, ingest, scalar, store_with_projects,
-    verified,
+    PHRASE, assert_replay_changes_nothing, batch, count, drain_verify, ingest, scalar,
+    store_with_projects, verified,
 };
 use super::m2a_ingest::{full_snapshot, make_cursor, make_session, scan_dir_for_needle};
 use super::randomized::XorShift64;
 use super::{base_project_req, dump_rows, event_id, insert_project, total_changes, unwrap_written};
 use crate::{
-    IngestBatch, IngestOutcome, InvalidBatchReason, PurgeOutcome, PurgeTarget, TruthStore,
-    VerifyScope, count_events_sharing_text,
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, IngestBatch, IngestOutcome, InvalidBatchReason,
+    PurgeOutcome, PurgePlan, PurgePlanOutcome, PurgeTarget, RestoreOutcome, RevokeOutcome,
+    TruthStore, count_events_sharing_text,
 };
 
 pub(super) type Change = fn(&mut IngestBatch);
@@ -183,7 +185,7 @@ fn a_session_that_takes_the_author_back_loses_its_evidence() {
     let sources = [("s1", "p1"), ("s2", "p2")].map(|(session, project)| {
         batch(&format!("/{session}"), session, project, &[("k", PHRASE)])
     });
-    let versions = sources.each_ref().map(|source| {
+    let _versions = sources.each_ref().map(|source| {
         ingest(&mut store, source, 1_900);
         let session = &source.sessions[0];
         let project = session.project_id.as_ref().unwrap();
@@ -193,14 +195,14 @@ fn a_session_that_takes_the_author_back_loses_its_evidence() {
             Some(&session.native_session_id),
         )
     });
-    for version in &versions {
-        assert_eq!(verified(&mut store, version, 2_100).promoted, 1);
-    }
+    assert_eq!(drain_verify(&mut store, 2_100).promoted, 2);
 
-    let report = ingest(&mut store, &reread(&sources[1], as_harness), 2_200);
-    let scope = VerifyScope::Events(report.affected_event_ids);
-    let report = store.verify_evidence(&scope, None, 2_201, 10).unwrap();
-    assert_eq!((report.processed, report.revoked), (2, 1));
+    ingest(&mut store, &reread(&sources[1], as_harness), 2_200);
+    let report = drain_verify(&mut store, 2_201);
+    assert_eq!(
+        (report.still_valid, report.revoked, report.stale),
+        (1, 1, 1)
+    );
     let effective = "SELECT group_concat(project_id) FROM memories
                      WHERE effective_basis = 'human_verbatim'";
     assert_eq!(scalar(&store, effective), "p1");
@@ -236,7 +238,7 @@ fn evidence_stays_valid_while_a_message_is_read_anew() {
 type ClaimSide = (&'static str, usize, usize);
 type ClaimCase = (ClaimSide, ClaimSide, (i64, i64), ClaimSide);
 
-const CLAIM_TRANSITION_CASES: [ClaimCase; 39] = [
+const CLAIM_TRANSITION_CASES: [ClaimCase; 43] = [
     // T3 Code is heard of late: transcript spans union, T3 spans come from the T3 verdict.
     (("pending", 2, 0), ("t3", 0, 5), (1, 1), ("t3", 2, 5)),
     (("pending", 2, 0), ("t3", 3, 4), (1, 1), ("t3", 3, 4)),
@@ -279,11 +281,26 @@ const CLAIM_TRANSITION_CASES: [ClaimCase; 39] = [
         ("t3 unmatched", 1, 0),
     ),
     // T3 unavailable on a later pass: same versions keep T3 author + T3 spans and union
-    // transcript spans; newer parser (same author rules) keeps T3 author + T3 spans and takes
-    // the newer parser's transcript spans; newer author rules replace everything.
+    // transcript spans; newer parser (same author rules) compares prior T3 against new author
+    // via the normal weight rules while taking the newer parser's transcript spans; newer
+    // author rules replace everything.
     (("t3", 0, 4), ("pending", 0, 0), (1, 1), ("t3", 0, 4)),
     (("t3", 0, 4), ("pending", 5, 0), (1, 1), ("t3", 5, 4)),
     (("t3", 3, 4), ("pending", 1, 0), (2, 1), ("t3", 1, 4)),
+    (
+        ("t3 agent", 3, 4),
+        ("human", 1, 0),
+        (2, 1),
+        ("t3 agent", 1, 4),
+    ),
+    (("t3", 3, 4), ("human", 1, 0), (2, 1), ("t3", 1, 4)),
+    (
+        ("t3 agent", 3, 4),
+        ("harness", 1, 0),
+        (2, 1),
+        ("harness", 1, 0),
+    ),
+    (("t3 agent", 3, 4), ("t3", 1, 2), (2, 1), ("t3", 1, 2)),
     (("t3", 3, 4), ("pending", 0, 0), (1, 2), ("pending", 0, 0)),
     (("human", 3, 0), ("pending", 0, 0), (1, 1), ("human", 3, 0)),
     (
@@ -505,12 +522,11 @@ fn quoting_the_same_characters_in_pieces_is_no_other_reading() {
 fn an_event_is_not_tried_as_evidence_for_another_session() {
     let mut store = store_with_projects(&["p1"]);
     remember_quote(&mut store, "p1", Some("s1"));
+    let _ = drain_verify(&mut store, 2_001);
     for (session, processed) in [("s2", 0), ("s1", 1)] {
         let source = batch(&format!("/{session}"), session, "p1", &[(session, PHRASE)]);
-        let new = ingest(&mut store, &source, 2_100).affected_event_ids;
-        let report = store
-            .verify_evidence(&VerifyScope::Events(new), None, 2_200, 10)
-            .unwrap();
+        ingest(&mut store, &source, 2_100);
+        let report = drain_verify(&mut store, 2_200);
         assert_eq!((report.processed, report.promoted), (processed, processed));
     }
 }
@@ -726,7 +742,10 @@ impl Claim {
         if is_newer {
             let is_same_question = says_the_same && self.author_rules == new.author_rules;
             let old = std::mem::replace(self, new.clone());
-            if is_same_question && new.is_pending() && old.is_from_t3() {
+            if is_same_question
+                && old.is_from_t3()
+                && (new.is_pending() || (new.is_human() && !new.is_from_t3()))
+            {
                 self.author = old.author;
                 self.t3_quoted = old.t3_quoted;
             } else if !self.is_from_t3() {
@@ -758,14 +777,6 @@ impl Claim {
             };
         }
         false
-    }
-
-    fn is_evidence(&self) -> bool {
-        self.is_human()
-            && self.quoted.is_empty()
-            && self.t3_quoted.is_empty()
-            && self.occurred_at == Some(1_800)
-            && self.text.starts_with("Always")
     }
 }
 
@@ -905,57 +916,247 @@ fn held(store: &TruthStore) -> (BTreeMap<(String, String), Claim>, Vec<String>) 
     (stored_claims(store), dump_rows(store.connection(), issues))
 }
 
-/// Ingest a batch in pieces of random sizes, returning all affected event IDs across pieces.
-fn ingest_in_pieces(
-    store: &mut TruthStore,
-    whole: &IngestBatch,
-    rng: &mut XorShift64,
-) -> Vec<EventId> {
-    let mut piece = whole.clone();
+/// Split a batch into pieces of random sizes (`1..=2` events per piece) with chained cursors.
+fn split_into_pieces(whole: &IngestBatch, rng: &mut XorShift64) -> Vec<IngestBatch> {
     let mut left = whole.events.clone();
     let mut cursor = None;
-    let mut affected = Vec::new();
+    let mut pieces = Vec::new();
     for at in 1.. {
         let rest = left.split_off((1 + rng.next_usize(2)).min(left.len()));
+        let mut piece = whole.clone();
         piece.events = std::mem::replace(&mut left, rest);
         piece.expected_cursor = cursor;
         piece.next_cursor = make_cursor(at);
         cursor = Some(piece.next_cursor.clone());
-        let report = ingest(store, &piece, 2_100);
-        affected.extend(report.affected_event_ids);
+        pieces.push(piece);
         if left.is_empty() {
-            return affected;
+            return pieces;
         }
     }
     unreachable!()
 }
 
-/// Snapshot of `memories` and `memory_evidence` (all columns except timestamps) for comparing
-/// whole-round vs split-round verification.
-fn memory_and_evidence_state(store: &TruthStore) -> (Vec<String>, Vec<String>) {
-    let conn = store.connection();
-    let memories = dump_rows(
-        conn,
-        "SELECT id, scope, project_id, lifecycle, topic_key, head_version_id, head_state,
-                effective_version_id, effective_basis, superseded_by,
-                pinned_at IS NOT NULL, archived_at IS NOT NULL
-         FROM memories ORDER BY id",
-    );
-    let evidence = dump_rows(
-        conn,
-        "SELECT version_id, ord, quote, event_id, source_state, hex(evidence_stamp),
-                span_start, span_end, denial_reasons, gate_version,
-                stale_reviewed_at IS NOT NULL
-         FROM memory_evidence ORDER BY version_id, ord",
-    );
-    (memories, evidence)
+/// Bidirectional logical-ID mapping so dynamically created memories/versions (which receive
+/// distinct `UUIDv7` values in `whole` and `split`) can be compared strictly without dropping unknown IDs.
+#[derive(Clone, Default)]
+struct LogicalIdMap {
+    mem_to_logical: BTreeMap<String, String>,
+    logical_to_mem: BTreeMap<String, String>,
+    ver_to_logical: BTreeMap<String, String>,
 }
 
-fn event_ids(store: &TruthStore) -> Vec<String> {
-    let mut stmt = store
-        .connection()
-        .prepare("SELECT id FROM events ORDER BY id")
+impl LogicalIdMap {
+    fn register_memory(&mut self, logical: &str, mem_id: &str) {
+        self.mem_to_logical
+            .insert(mem_id.to_string(), logical.to_string());
+        self.logical_to_mem
+            .insert(logical.to_string(), mem_id.to_string());
+    }
+
+    fn register_version(&mut self, logical: &str, ver_id: &str) {
+        self.ver_to_logical
+            .insert(ver_id.to_string(), logical.to_string());
+    }
+
+    fn mem_logical(&self, mem_id: &str) -> String {
+        self.mem_to_logical
+            .get(mem_id)
+            .unwrap_or_else(|| panic!("unmapped memory id {mem_id}"))
+            .clone()
+    }
+
+    fn opt_mem_logical(&self, mem_id: Option<&str>) -> Option<String> {
+        mem_id.map(|id| self.mem_logical(id))
+    }
+
+    fn ver_logical(&self, ver_id: &str) -> String {
+        self.ver_to_logical
+            .get(ver_id)
+            .unwrap_or_else(|| panic!("unmapped version id {ver_id}"))
+            .clone()
+    }
+
+    fn opt_ver_logical(&self, ver_id: Option<&str>) -> Option<String> {
+        ver_id.map(|id| self.ver_logical(id))
+    }
+
+    fn mem_id(&self, logical: &str) -> MemoryId {
+        MemoryId::from_raw(
+            self.logical_to_mem
+                .get(logical)
+                .unwrap_or_else(|| panic!("unknown logical memory {logical}"))
+                .clone(),
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedPurgePlan {
+    sessions_to_delete: usize,
+    events_to_delete: usize,
+    memories_to_delete: usize,
+    projects_to_scrub: usize,
+    sessions_to_scrub_text: usize,
+    deleted_memories: Vec<(String, String, bool)>,
+    superseded_to_archive: Vec<String>,
+    retained_memories: Vec<(String, String)>,
+}
+
+fn normalize_purge_plan(plan: PurgePlan, ids: &LogicalIdMap) -> NormalizedPurgePlan {
+    let mut deleted_memories: Vec<(String, String, bool)> = plan
+        .deleted_memories
+        .into_iter()
+        .map(|n| {
+            (
+                ids.mem_logical(n.memory_id.as_str()),
+                format!("{:?}", n.reason),
+                n.pinned,
+            )
+        })
+        .collect();
+    deleted_memories.sort();
+    let mut superseded_to_archive: Vec<String> = plan
+        .superseded_to_archive
+        .into_iter()
+        .map(|id| ids.mem_logical(id.as_str()))
+        .collect();
+    superseded_to_archive.sort();
+    let mut retained_memories: Vec<(String, String)> = plan
+        .retained_memories
+        .into_iter()
+        .map(|n| {
+            (
+                ids.mem_logical(n.memory_id.as_str()),
+                format!("{:?}", n.reason),
+            )
+        })
+        .collect();
+    retained_memories.sort();
+    NormalizedPurgePlan {
+        sessions_to_delete: plan.sessions_to_delete,
+        events_to_delete: plan.events_to_delete,
+        memories_to_delete: plan.memories_to_delete,
+        projects_to_scrub: plan.projects_to_scrub,
+        sessions_to_scrub_text: plan.sessions_to_scrub_text,
+        deleted_memories,
+        superseded_to_archive,
+        retained_memories,
+    }
+}
+
+fn normalize_purge_outcome(
+    outcome: PurgePlanOutcome,
+    ids: &LogicalIdMap,
+) -> Option<NormalizedPurgePlan> {
+    match outcome {
+        PurgePlanOutcome::Planned(plan) => Some(normalize_purge_plan(plan, ids)),
+        PurgePlanOutcome::NotFound => None,
+    }
+}
+
+/// Snapshot of `memories` and `memory_evidence` normalized by logical IDs for comparing
+/// whole-round vs split-round verification:
+/// - `matched` evidence compares every column verbatim (including `event_id`);
+/// - non-`matched` evidence compares the message `(provider, dedupe_key)` of `event_id` rather than
+///   raw `event_id`, since invalidated bindings may retain different readings of the same message.
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedStoreMemoryState {
+    memories: Vec<String>,
+    evidence: Vec<String>,
+}
+
+fn normalized_memory_and_evidence_state(
+    store: &TruthStore,
+    ids: &LogicalIdMap,
+) -> NormalizedStoreMemoryState {
+    let conn = store.connection();
+    let mut mem_stmt = conn
+        .prepare(
+            "SELECT id, scope, project_id, lifecycle, topic_key, head_version_id, head_state,
+                    effective_version_id, effective_basis, superseded_by,
+                    pinned_at IS NOT NULL, archived_at IS NOT NULL
+             FROM memories",
+        )
         .unwrap();
+    let mut memories: Vec<String> = mem_stmt
+        .query_map([], |r| {
+            let id: String = r.get(0)?;
+            let scope: String = r.get(1)?;
+            let project_id: Option<String> = r.get(2)?;
+            let lifecycle: String = r.get(3)?;
+            let topic_key: Option<String> = r.get(4)?;
+            let head_vid: String = r.get(5)?;
+            let head_state: String = r.get(6)?;
+            let eff_vid: Option<String> = r.get(7)?;
+            let eff_basis: Option<String> = r.get(8)?;
+            let sup_by: Option<String> = r.get(9)?;
+            let pinned: i64 = r.get(10)?;
+            let archived: i64 = r.get(11)?;
+            Ok(format!(
+                "{}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}",
+                ids.mem_logical(&id),
+                scope,
+                project_id,
+                lifecycle,
+                topic_key,
+                ids.ver_logical(&head_vid),
+                head_state,
+                ids.opt_ver_logical(eff_vid.as_deref()),
+                eff_basis,
+                ids.opt_mem_logical(sup_by.as_deref()),
+                pinned,
+                archived
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    memories.sort();
+
+    let mut ev_stmt = conn
+        .prepare(
+            "SELECT e.version_id, e.ord, e.quote, e.event_id, ev.provider, ev.dedupe_key,
+                    e.source_state, hex(e.evidence_stamp), e.span_start, e.span_end,
+                    e.denial_reasons, e.gate_version, e.stale_reviewed_at IS NOT NULL
+             FROM memory_evidence e
+             LEFT JOIN events ev ON ev.id = e.event_id",
+        )
+        .unwrap();
+    let mut evidence: Vec<String> = ev_stmt
+        .query_map([], |r| {
+            let vid: String = r.get(0)?;
+            let ord: i64 = r.get(1)?;
+            let quote: Option<String> = r.get(2)?;
+            let event_id: Option<String> = r.get(3)?;
+            let ev_provider: Option<String> = r.get(4)?;
+            let ev_key: Option<String> = r.get(5)?;
+            let state: String = r.get(6)?;
+            let stamp: Option<String> = r.get(7)?;
+            let span_start: Option<i64> = r.get(8)?;
+            let span_end: Option<i64> = r.get(9)?;
+            let denials: Option<String> = r.get(10)?;
+            let gate_ver: Option<i64> = r.get(11)?;
+            let stale_rev: i64 = r.get(12)?;
+            let bound_ref = if state == "matched" {
+                format!("eid:{event_id:?}")
+            } else {
+                format!("msg:{ev_provider:?}/{ev_key:?}")
+            };
+            Ok(format!(
+                "{}|{ord}|{quote:?}|{bound_ref}|{state}|{stamp:?}|{span_start:?}|{span_end:?}|{denials:?}|{gate_ver:?}|{stale_rev}",
+                ids.ver_logical(&vid)
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    evidence.sort();
+
+    NormalizedStoreMemoryState { memories, evidence }
+}
+
+fn query_ids(store: &TruthStore, sql: &str) -> Vec<String> {
+    let mut stmt = store.connection().prepare(sql).unwrap();
     stmt.query_map([], |r| r.get::<_, String>(0))
         .unwrap()
         .map(Result::unwrap)
@@ -964,76 +1165,378 @@ fn event_ids(store: &TruthStore) -> Vec<String> {
 
 fn assert_purge_plans_match(
     whole: &TruthStore,
+    whole_ids: &LogicalIdMap,
     split: &TruthStore,
+    split_ids: &LogicalIdMap,
     sessions: &[(&str, &str)],
     context: &str,
 ) {
-    let ids = event_ids(whole);
-    assert_eq!(ids, event_ids(split), "{context}: events differ");
-    for id in ids {
+    // 1. All events (every existing event must be Planned).
+    let ev_ids = query_ids(whole, "SELECT id FROM events ORDER BY id");
+    assert_eq!(
+        ev_ids,
+        query_ids(split, "SELECT id FROM events ORDER BY id"),
+        "{context}: events differ"
+    );
+    for id in ev_ids {
         let target = PurgeTarget::Event(EventId::from_raw(id.clone()));
-        let whole_plan = whole.plan_purge(&target).unwrap();
+        let whole_plan = normalize_purge_outcome(whole.plan_purge(&target).unwrap(), whole_ids);
+        let split_plan = normalize_purge_outcome(split.plan_purge(&target).unwrap(), split_ids);
         assert!(
-            matches!(whole_plan, crate::PurgePlanOutcome::Planned(_)),
+            whole_plan.is_some(),
             "{context}: expected Planned for event {id}"
         );
         assert_eq!(
-            whole_plan,
-            split.plan_purge(&target).unwrap(),
+            whole_plan, split_plan,
             "{context}: plan_purge(Event({id})) differs"
         );
     }
+
+    // 2. All existing sessions (must be Planned) plus fixed session set.
+    let existing_sessions: BTreeSet<String> =
+        query_ids(whole, "SELECT id FROM sessions ORDER BY id")
+            .into_iter()
+            .collect();
+    let split_sessions: BTreeSet<String> = query_ids(split, "SELECT id FROM sessions ORDER BY id")
+        .into_iter()
+        .collect();
+    assert_eq!(
+        existing_sessions, split_sessions,
+        "{context}: sessions differ"
+    );
     for (session, _) in sessions {
-        let target = PurgeTarget::Session(derive_session_id("claude_code", session));
+        let sid = derive_session_id("claude_code", session);
+        let target = PurgeTarget::Session(sid.clone());
+        let whole_plan = normalize_purge_outcome(whole.plan_purge(&target).unwrap(), whole_ids);
+        let split_plan = normalize_purge_outcome(split.plan_purge(&target).unwrap(), split_ids);
+        if existing_sessions.contains(sid.as_str()) {
+            assert!(
+                whole_plan.is_some(),
+                "{context}: expected Planned for existing session {session}"
+            );
+        }
         assert_eq!(
-            whole.plan_purge(&target).unwrap(),
-            split.plan_purge(&target).unwrap(),
+            whole_plan, split_plan,
             "{context}: plan_purge(Session({session})) differs"
+        );
+    }
+
+    // 3. Both projects (both exist and must be Planned).
+    for project in ["p0", "p1"] {
+        let target = PurgeTarget::Project(ProjectId::from_raw(project));
+        let whole_plan = normalize_purge_outcome(whole.plan_purge(&target).unwrap(), whole_ids);
+        let split_plan = normalize_purge_outcome(split.plan_purge(&target).unwrap(), split_ids);
+        assert!(
+            whole_plan.is_some(),
+            "{context}: expected Planned for project {project}"
+        );
+        assert_eq!(
+            whole_plan, split_plan,
+            "{context}: plan_purge(Project({project})) differs"
+        );
+    }
+
+    // 4. Every memory in the store (every existing memory must be Planned).
+    let whole_mems: BTreeSet<String> = query_ids(whole, "SELECT id FROM memories")
+        .into_iter()
+        .map(|id| whole_ids.mem_logical(&id))
+        .collect();
+    let split_mems: BTreeSet<String> = query_ids(split, "SELECT id FROM memories")
+        .into_iter()
+        .map(|id| split_ids.mem_logical(&id))
+        .collect();
+    assert_eq!(whole_mems, split_mems, "{context}: memory sets differ");
+    for logical in whole_mems {
+        let whole_plan = normalize_purge_outcome(
+            whole
+                .plan_purge(&PurgeTarget::Memory(whole_ids.mem_id(&logical)))
+                .unwrap(),
+            whole_ids,
+        );
+        let split_plan = normalize_purge_outcome(
+            split
+                .plan_purge(&PurgeTarget::Memory(split_ids.mem_id(&logical)))
+                .unwrap(),
+            split_ids,
+        );
+        assert!(
+            whole_plan.is_some(),
+            "{context}: expected Planned for memory {logical}"
+        );
+        assert_eq!(
+            whole_plan, split_plan,
+            "{context}: plan_purge(Memory({logical})) differs"
         );
     }
 }
 
-type MemoryOwner = (Option<&'static str>, &'static str, &'static str);
-type TrackedMemories = BTreeMap<String, MemoryOwner>;
+/// Independent signature of one qualifying reading for stamp-based validity (§3.9):
+/// `(key, text, author_kind_str, all_quoted_spans)`.
+type ModelReadingSig = (&'static str, String, &'static str, Vec<(usize, usize)>);
 
-fn expected_proven_owners(
-    sessions: &[(&'static str, &'static str)],
-    said: &BTreeMap<(String, String), Claim>,
-    memories: &TrackedMemories,
-) -> BTreeSet<MemoryOwner> {
-    let is_proven = |(session, project, key): &MemoryOwner| {
-        let claims: Vec<&Claim> = sessions
-            .iter()
-            .filter(|(name, of)| of == project && session.is_none_or(|own| own == *name))
-            .filter_map(|(name, _)| said.get(&(name.to_string(), (*key).to_string())))
-            .collect();
-        if claims
-            .iter()
-            .any(|claim| is_content_conflict(&claim.author.2))
-        {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModelBasis {
+    None,
+    HumanVerbatim,
+    HumanApproved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModelEvState {
+    NoQuote,
+    Pending,
+    Matched {
+        key: &'static str,
+        readings: BTreeSet<ModelReadingSig>,
+    },
+    Stale,
+    Ambiguous,
+}
+
+/// Independent reference model of a single memory (never calls store or gate code).
+#[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+struct ModelMemory {
+    project: &'static str,
+    session: Option<&'static str>,
+    body: String,
+    quote: Option<String>,
+    basis: ModelBasis,
+    head_is_effective: bool,
+    human_revoked_head: bool,
+    archived: bool,
+    superseded: bool,
+    ev_state: ModelEvState,
+}
+
+impl ModelMemory {
+    fn is_active(&self) -> bool {
+        !self.archived && !self.superseded
+    }
+
+    /// Independent §3.1 text gate check for this test's ASCII domain.
+    fn passes_text_gate(&self, readings: &BTreeSet<ModelReadingSig>) -> bool {
+        let Some(quote) = self.quote.as_deref() else {
+            return false;
+        };
+        let alnum_chars = quote.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum_chars < 8 || self.body != quote {
             return false;
         }
-        let relevant: Vec<&Claim> = claims
-            .into_iter()
-            .filter(|claim| claim.text.starts_with("Always") && !claim.is_pending())
-            .collect();
-        relevant.iter().any(|claim| claim.is_evidence())
-            && relevant.iter().all(|claim| {
-                claim.is_human() && claim.quoted.is_empty() && claim.t3_quoted.is_empty()
+        !readings.is_empty()
+            && readings.iter().all(|(_, text, author, quoted)| {
+                *author == AuthorKind::Human.as_str()
+                    && quoted.is_empty()
+                    && text.starts_with("Always")
+                    && text == quote
             })
+    }
+
+    fn can_promote(&self, readings: &BTreeSet<ModelReadingSig>) -> bool {
+        self.is_active()
+            && !self.head_is_effective
+            && self.basis == ModelBasis::None
+            && !self.human_revoked_head
+            && self.passes_text_gate(readings)
+    }
+}
+
+/// Independent message examination matching §3.9: returns the qualifying reading signatures
+/// of `key` for `(session, project, quote)`, or `None` if disqualified.
+fn model_examine_message(
+    sessions: &[(&'static str, &'static str)],
+    said: &BTreeMap<(String, String), Claim>,
+    session: Option<&'static str>,
+    project: &'static str,
+    key: &'static str,
+    quote: &str,
+) -> Option<BTreeSet<ModelReadingSig>> {
+    let claims: Vec<&Claim> = sessions
+        .iter()
+        .filter(|(name, of)| *of == project && session.is_none_or(|own| own == *name))
+        .filter_map(|(name, _)| said.get(&(name.to_string(), key.to_string())))
+        .collect();
+    if claims.is_empty() || claims.iter().any(|c| is_content_conflict(&c.author.2)) {
+        return None;
+    }
+    if session.is_some() {
+        let claim = claims[0];
+        if claim.author.0 != AuthorKind::Human
+            || claim.occurred_at != Some(1_800)
+            || !claim.text.contains(quote)
+        {
+            return None;
+        }
+        let all_quoted: Vec<(usize, usize)> =
+            merge_quoted_spans(&[claim.quoted.clone(), claim.t3_quoted.clone()].concat())
+                .into_iter()
+                .map(|s| (s.char_start, s.char_end))
+                .collect();
+        let mut set = BTreeSet::new();
+        set.insert((key, claim.text.clone(), claim.author.0.as_str(), all_quoted));
+        return Some(set);
+    }
+
+    // Unknown session: every non-pending reading containing `quote` must be `human`, and at least
+    // one must lie in the `[recorded_at - 24h, +2min]` time window (`occurred_at == Some(1_800)`).
+    let relevant: Vec<&Claim> = claims
+        .into_iter()
+        .filter(|c| !c.is_pending() && c.text.contains(quote))
+        .collect();
+    if relevant.is_empty()
+        || relevant.iter().any(|c| c.author.0 != AuthorKind::Human)
+        || !relevant.iter().any(|c| c.occurred_at == Some(1_800))
+    {
+        return None;
+    }
+    let set: BTreeSet<ModelReadingSig> = relevant
+        .into_iter()
+        .map(|c| {
+            let all_quoted: Vec<(usize, usize)> =
+                merge_quoted_spans(&[c.quoted.clone(), c.t3_quoted.clone()].concat())
+                    .into_iter()
+                    .map(|s| (s.char_start, s.char_end))
+                    .collect();
+            (key, c.text.clone(), c.author.0.as_str(), all_quoted)
+        })
+        .collect();
+    Some(set)
+}
+
+fn model_find_candidates(
+    sessions: &[(&'static str, &'static str)],
+    said: &BTreeMap<(String, String), Claim>,
+    mem: &ModelMemory,
+) -> Vec<(&'static str, BTreeSet<ModelReadingSig>)> {
+    let Some(quote) = mem.quote.as_deref() else {
+        return Vec::new();
     };
-    memories
-        .values()
-        .copied()
-        .filter(|owner| is_proven(owner))
+    ["k0", "k1"]
+        .into_iter()
+        .filter_map(|key| {
+            model_examine_message(sessions, said, mem.session, mem.project, key, quote)
+                .map(|readings| (key, readings))
+        })
         .collect()
 }
 
+fn model_verify_memory(
+    sessions: &[(&'static str, &'static str)],
+    said: &BTreeMap<(String, String), Claim>,
+    mem: &mut ModelMemory,
+) {
+    match mem.ev_state.clone() {
+        ModelEvState::NoQuote | ModelEvState::Ambiguous => {}
+        ModelEvState::Pending | ModelEvState::Stale => {
+            if !mem.is_active() {
+                return;
+            }
+            let candidates = model_find_candidates(sessions, said, mem);
+            match candidates.len() {
+                0 => {}
+                1 => {
+                    let (key, readings) = candidates.into_iter().next().unwrap();
+                    if mem.can_promote(&readings) {
+                        mem.basis = ModelBasis::HumanVerbatim;
+                        mem.head_is_effective = true;
+                    }
+                    mem.ev_state = ModelEvState::Matched { key, readings };
+                }
+                _ => {
+                    mem.ev_state = ModelEvState::Ambiguous;
+                }
+            }
+        }
+        ModelEvState::Matched {
+            key,
+            readings: old_readings,
+        } => {
+            let Some(quote) = mem.quote.as_deref() else {
+                return;
+            };
+            let current =
+                model_examine_message(sessions, said, mem.session, mem.project, key, quote);
+            if let Some(new_readings) = current {
+                if new_readings == old_readings {
+                    // StillValid (stamp matches): never re-runs the promotion gate.
+                    return;
+                }
+                let active_verbatim =
+                    mem.head_is_effective && mem.basis == ModelBasis::HumanVerbatim;
+                if active_verbatim && !mem.passes_text_gate(&new_readings) {
+                    // Stamp changed and active verbatim fails §3.1 text gate -> invalidated.
+                    model_handle_invalidation(sessions, said, mem);
+                } else {
+                    if mem.can_promote(&new_readings) {
+                        mem.basis = ModelBasis::HumanVerbatim;
+                        mem.head_is_effective = true;
+                    }
+                    mem.ev_state = ModelEvState::Matched {
+                        key,
+                        readings: new_readings,
+                    };
+                }
+            } else {
+                model_handle_invalidation(sessions, said, mem);
+            }
+        }
+    }
+}
+
+fn model_handle_invalidation(
+    sessions: &[(&'static str, &'static str)],
+    said: &BTreeMap<(String, String), Claim>,
+    mem: &mut ModelMemory,
+) {
+    let active_verbatim = mem.head_is_effective && mem.basis == ModelBasis::HumanVerbatim;
+    if mem.is_active() {
+        let candidates = model_find_candidates(sessions, said, mem);
+        match candidates.len() {
+            1 => {
+                let (key, readings) = candidates.into_iter().next().unwrap();
+                if active_verbatim {
+                    if !mem.passes_text_gate(&readings) {
+                        mem.basis = ModelBasis::None;
+                        mem.head_is_effective = false;
+                    }
+                } else if mem.can_promote(&readings) {
+                    mem.basis = ModelBasis::HumanVerbatim;
+                    mem.head_is_effective = true;
+                }
+                mem.ev_state = ModelEvState::Matched { key, readings };
+                return;
+            }
+            n if n >= 2 => {
+                if active_verbatim {
+                    mem.basis = ModelBasis::None;
+                    mem.head_is_effective = false;
+                }
+                mem.ev_state = ModelEvState::Ambiguous;
+                return;
+            }
+            _ => {}
+        }
+    }
+    if active_verbatim {
+        mem.basis = ModelBasis::None;
+        mem.head_is_effective = false;
+    }
+    mem.ev_state = ModelEvState::Stale;
+}
+
+struct SeedState {
+    ids: LogicalIdMap,
+    model: BTreeMap<String, ModelMemory>,
+    initial_said: BTreeMap<(String, String), Claim>,
+}
+
+#[allow(clippy::too_many_lines)]
 fn seed_claims_db(
     seed_path: &std::path::Path,
     sessions: &[(&'static str, &'static str)],
-) -> TrackedMemories {
-    let mut memories = BTreeMap::new();
+) -> SeedState {
+    let mut ids = LogicalIdMap::default();
+    let mut model = BTreeMap::new();
     let mut seed_store = TruthStore::open(seed_path).unwrap();
     seed_store
         .connection()
@@ -1041,21 +1544,92 @@ fn seed_claims_db(
         .unwrap();
     insert_project(&seed_store, "p0");
     insert_project(&seed_store, "p1");
+
+    // 3c (created first so only `init:stale` binds to `k_seed` before it is cleared):
+    // `stale` memory retaining an old `event_id` binding to a cleared seed event.
+    {
+        let words = "Always keep the k0 marker in every report".to_string();
+        let mut seed_ev = batch("/seed", "s1", "p0", &[("k_seed", &words)]);
+        seed_ev.events[0].vendor_meta = json!({"note": 0});
+        ingest(&mut seed_store, &seed_ev, 1_900);
+        let mut req = base_project_req("p0", "Stale with old binding", &words);
+        req.native_session_id = Some("s1".into());
+        req.quote = Some(words.clone());
+        let (mid, v1, _) = unwrap_written(seed_store.remember(&req, 2_016).unwrap());
+        assert_eq!(drain_verify(&mut seed_store, 2_017).promoted, 1);
+
+        let cleared = reread(&seed_ev, |b| {
+            set_versions(b, 2, 1);
+            // Contains none of `"k0"`, `"k1"`, or `"in"`.
+            b.events[0].text = "Placeholder removed.".into();
+        });
+        ingest(&mut seed_store, &cleared, 2_018);
+        assert_eq!(drain_verify(&mut seed_store, 2_019).stale, 1);
+        assert_eq!(
+            scalar(
+                &seed_store,
+                &format!(
+                    "SELECT source_state || ':' || (event_id IS NOT NULL)
+                     FROM memory_evidence WHERE version_id = '{}'",
+                    v1.as_str()
+                )
+            ),
+            "stale:1"
+        );
+        let logical = "init:stale";
+        ids.register_memory(logical, mid.as_str());
+        ids.register_version("init:stale:v1", v1.as_str());
+        model.insert(
+            logical.into(),
+            ModelMemory {
+                project: "p0",
+                session: Some("s1"),
+                body: words.clone(),
+                quote: Some(words),
+                basis: ModelBasis::None,
+                head_is_effective: false,
+                human_revoked_head: false,
+                archived: false,
+                superseded: false,
+                ev_state: ModelEvState::Stale,
+            },
+        );
+    }
+
+    // 1. Original 12 memories across known/unknown sessions and both keys.
     let named = sessions
         .iter()
         .map(|&(session, project)| (Some(session), project));
-    for (session, project) in named.chain([(None, "p0"), (None, "p1")]) {
+    for (idx, (session, project)) in named.chain([(None, "p0"), (None, "p1")]).enumerate() {
         for key in ["k0", "k1"] {
             let words = format!("Always keep the {key} marker in every report");
             let mut request = base_project_req(project, "Policy", &words);
             request.native_session_id = session.map(Into::into);
-            request.quote = Some(words);
-            let (memory, _, _) = unwrap_written(seed_store.remember(&request, 2_000).unwrap());
-            memories.insert(memory.as_str().to_string(), (session, project, key));
+            request.quote = Some(words.clone());
+            let (memory, ver, _) = unwrap_written(seed_store.remember(&request, 2_000).unwrap());
+            let logical = format!("base:{idx}:{key}");
+            ids.register_memory(&logical, memory.as_str());
+            ids.register_version(&format!("{logical}:v1"), ver.as_str());
+            model.insert(
+                logical,
+                ModelMemory {
+                    project,
+                    session,
+                    body: words.clone(),
+                    quote: Some(words),
+                    basis: ModelBasis::None,
+                    head_is_effective: false,
+                    human_revoked_head: false,
+                    archived: false,
+                    superseded: false,
+                    ev_state: ModelEvState::Pending,
+                },
+            );
         }
     }
-    // Additional memories spanning known/unknown sessions, short 2-3 char quotes,
-    // and titles/bodies that match or differ from transcript text.
+
+    // 2. Additional 6 memories spanning short quotes and bodies/titles differing from transcript,
+    // ALL tracked inside the independent reference model.
     for (idx, (session, project, title, body, quote)) in [
         (
             Some("s0"),
@@ -1106,28 +1680,500 @@ fn seed_claims_db(
         let mut request = base_project_req(project, title, body);
         request.native_session_id = session.map(Into::into);
         request.quote = Some(quote.into());
-        unwrap_written(
+        let (memory, ver, _) = unwrap_written(
             seed_store
                 .remember(&request, 2_001 + i64::try_from(idx).unwrap())
                 .unwrap(),
         );
+        let logical = format!("extra:{idx}");
+        ids.register_memory(&logical, memory.as_str());
+        ids.register_version(&format!("{logical}:v1"), ver.as_str());
+        model.insert(
+            logical,
+            ModelMemory {
+                project,
+                session,
+                body: body.into(),
+                quote: Some(quote.into()),
+                basis: ModelBasis::None,
+                head_is_effective: false,
+                human_revoked_head: false,
+                archived: false,
+                superseded: false,
+                ev_state: ModelEvState::Pending,
+            },
+        );
     }
+
+    // 3a. Initial state: protected `human_approved` v1 with a new `proposed` v2 quoting `k0`.
+    {
+        let v1_req = base_project_req("p0", "Protected baseline", "Baseline policy for p0.");
+        let (mid, v1, _) = unwrap_written(seed_store.remember(&v1_req, 2_010).unwrap());
+        let v1_hash = version_content_hash(&seed_store, &v1);
+        assert!(matches!(
+            seed_store
+                .approve(&mid, &v1, &v1_hash, None, Some("baseline approved"), 2_011)
+                .unwrap(),
+            ApproveOutcome::Approved { .. }
+        ));
+        let words = "Always keep the k0 marker in every report".to_string();
+        let mut v2_req = base_project_req("p0", "Protected proposed head", &words);
+        v2_req.memory_id = Some(mid.clone());
+        v2_req.expected_version = Some(v1.clone());
+        v2_req.native_session_id = None;
+        v2_req.quote = Some(words.clone());
+        let (_, v2, _) = unwrap_written(seed_store.remember(&v2_req, 2_012).unwrap());
+        let logical = "init:protected";
+        ids.register_memory(logical, mid.as_str());
+        ids.register_version("init:protected:v1", v1.as_str());
+        ids.register_version("init:protected:v2", v2.as_str());
+        model.insert(
+            logical.into(),
+            ModelMemory {
+                project: "p0",
+                session: None,
+                body: words.clone(),
+                quote: Some(words),
+                basis: ModelBasis::HumanApproved,
+                head_is_effective: false,
+                human_revoked_head: false,
+                archived: false,
+                superseded: false,
+                ev_state: ModelEvState::Pending,
+            },
+        );
+    }
+
+    // 3b. Initial state: version previously revoked by a human (permanently barred from auto-promotion).
+    {
+        let words = "Always keep the k1 marker in every report".to_string();
+        let mut req = base_project_req("p0", "Human revoked policy", &words);
+        req.native_session_id = Some("s0".into());
+        req.quote = Some(words.clone());
+        let (mid, v1, _) = unwrap_written(seed_store.remember(&req, 2_013).unwrap());
+        let v1_hash = version_content_hash(&seed_store, &v1);
+        assert!(matches!(
+            seed_store
+                .approve(
+                    &mid,
+                    &v1,
+                    &v1_hash,
+                    None,
+                    Some("approve before revoke"),
+                    2_014
+                )
+                .unwrap(),
+            ApproveOutcome::Approved { .. }
+        ));
+        assert!(matches!(
+            seed_store
+                .revoke(&mid, Some("human revoked"), 2_015)
+                .unwrap(),
+            RevokeOutcome::Revoked { .. }
+        ));
+        let logical = "init:revoked";
+        ids.register_memory(logical, mid.as_str());
+        ids.register_version("init:revoked:v1", v1.as_str());
+        model.insert(
+            logical.into(),
+            ModelMemory {
+                project: "p0",
+                session: Some("s0"),
+                body: words.clone(),
+                quote: Some(words),
+                basis: ModelBasis::None,
+                head_is_effective: false,
+                human_revoked_head: true,
+                archived: false,
+                superseded: false,
+                ev_state: ModelEvState::Pending,
+            },
+        );
+    }
+
+    // 3d. Initial state: superseded memory (cannot promote while superseded; recovers if restored).
+    {
+        let words = "Always keep the k1 marker in every report".to_string();
+        let mut req = base_project_req("p1", "Superseded target", &words);
+        req.native_session_id = Some("s2".into());
+        req.quote = Some(words.clone());
+        let (sup_mid, sup_v1, _) = unwrap_written(seed_store.remember(&req, 2_020).unwrap());
+
+        let mut rep_req = base_project_req("p1", "Superseder", "Replacement policy for p1.");
+        rep_req.supersedes_memory_id = Some(sup_mid.clone());
+        let (rep_mid, rep_v1, _) = unwrap_written(seed_store.remember(&rep_req, 2_021).unwrap());
+
+        ids.register_memory("init:superseded", sup_mid.as_str());
+        ids.register_version("init:superseded:v1", sup_v1.as_str());
+        model.insert(
+            "init:superseded".into(),
+            ModelMemory {
+                project: "p1",
+                session: Some("s2"),
+                body: words.clone(),
+                quote: Some(words),
+                basis: ModelBasis::None,
+                head_is_effective: false,
+                human_revoked_head: false,
+                archived: false,
+                superseded: true,
+                ev_state: ModelEvState::Pending,
+            },
+        );
+        ids.register_memory("init:superseder", rep_mid.as_str());
+        ids.register_version("init:superseder:v1", rep_v1.as_str());
+        model.insert(
+            "init:superseder".into(),
+            ModelMemory {
+                project: "p1",
+                session: None,
+                body: "Replacement policy for p1.".into(),
+                quote: None,
+                basis: ModelBasis::None,
+                head_is_effective: false,
+                human_revoked_head: false,
+                archived: false,
+                superseded: false,
+                ev_state: ModelEvState::NoQuote,
+            },
+        );
+    }
+
+    // Catch up `verified_seq` past all seed writes so step 0 starts cleanly between rounds.
+    let _ = drain_verify(&mut seed_store, 2_030);
+    let initial_said = stored_claims(&seed_store);
     seed_store.checkpoint_wal_truncate().unwrap();
-    memories
+    SeedState {
+        ids,
+        model,
+        initial_said,
+    }
+}
+
+fn version_content_hash(store: &TruthStore, vid: &VersionId) -> [u8; 32] {
+    let bytes: Vec<u8> = store
+        .connection()
+        .query_row(
+            "SELECT content_hash FROM memory_versions WHERE id = ?1",
+            [vid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    bytes.try_into().unwrap()
+}
+
+fn head_version_and_hash(store: &TruthStore, mid: &MemoryId) -> (VersionId, [u8; 32]) {
+    let (vid, bytes): (String, Vec<u8>) = store
+        .connection()
+        .query_row(
+            "SELECT m.head_version_id, mv.content_hash
+             FROM memories m
+             JOIN memory_versions mv ON mv.id = m.head_version_id
+             WHERE m.id = ?1",
+            [mid.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (VersionId::from_raw(vid), bytes.try_into().unwrap())
+}
+
+fn has_unverified_event_upserts(store: &TruthStore) -> bool {
+    let vseq: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COALESCE((SELECT value FROM meta WHERE key = 'verified_seq'), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    count(
+        store,
+        &format!(
+            "SELECT count(*) FROM change_log WHERE seq > {vseq} AND entity = 'event' AND op = 'upsert'"
+        ),
+    ) > 0
+}
+
+#[derive(Clone, Debug)]
+enum RandomOp {
+    Remember {
+        logical: String,
+        project: &'static str,
+        session: Option<&'static str>,
+        title: String,
+        body: String,
+        quote: String,
+    },
+    Approve(String),
+    Revoke(String),
+    Archive(String),
+    Restore(String),
+}
+
+#[derive(Default)]
+struct OpCounts {
+    remembers: usize,
+    remembers_immediate: usize,
+    remembers_deferred: usize,
+    approves: usize,
+    revokes: usize,
+    archives: usize,
+    restores: usize,
+}
+
+fn pick_random_op(
+    rng: &mut XorShift64,
+    step: usize,
+    sessions: &[(&'static str, &'static str)],
+    model: &BTreeMap<String, ModelMemory>,
+) -> Option<RandomOp> {
+    match rng.next_usize(10) {
+        0 | 1 => {
+            let owners: [(Option<&'static str>, &'static str); 6] = [
+                (Some(sessions[0].0), sessions[0].1),
+                (Some(sessions[1].0), sessions[1].1),
+                (Some(sessions[2].0), sessions[2].1),
+                (Some(sessions[3].0), sessions[3].1),
+                (None, "p0"),
+                (None, "p1"),
+            ];
+            let (session, project) = owners[rng.next_usize(owners.len())];
+            let key = ["k0", "k1"][rng.next_usize(2)];
+            let full = format!("Always keep the {key} marker in every report");
+            let (body, quote) = match rng.next_usize(4) {
+                0 => ("Independent dynamic body.".to_string(), full),
+                1 => (full, "in".to_string()),
+                _ => (full.clone(), full),
+            };
+            Some(RandomOp::Remember {
+                logical: format!("dyn:{step}"),
+                project,
+                session,
+                title: format!("Dynamic policy {step}"),
+                body,
+                quote,
+            })
+        }
+        2 => {
+            let eligible: Vec<&String> = model
+                .iter()
+                .filter(|(_, m)| {
+                    m.is_active() && !(m.head_is_effective && m.basis == ModelBasis::HumanApproved)
+                })
+                .map(|(id, _)| id)
+                .collect();
+            eligible
+                .get(rng.next_usize(eligible.len().max(1)))
+                .map(|id| RandomOp::Approve((*id).clone()))
+        }
+        3 => {
+            let eligible: Vec<&String> = model
+                .iter()
+                .filter(|(_, m)| m.basis != ModelBasis::None)
+                .map(|(id, _)| id)
+                .collect();
+            eligible
+                .get(rng.next_usize(eligible.len().max(1)))
+                .map(|id| RandomOp::Revoke((*id).clone()))
+        }
+        4 => {
+            let eligible: Vec<&String> = model
+                .iter()
+                .filter(|(_, m)| !m.archived)
+                .map(|(id, _)| id)
+                .collect();
+            eligible
+                .get(rng.next_usize(eligible.len().max(1)))
+                .map(|id| RandomOp::Archive((*id).clone()))
+        }
+        5 => {
+            let eligible: Vec<&String> = model
+                .iter()
+                .filter(|(_, m)| m.archived || m.superseded)
+                .map(|(id, _)| id)
+                .collect();
+            eligible
+                .get(rng.next_usize(eligible.len().max(1)))
+                .map(|id| RandomOp::Restore((*id).clone()))
+        }
+        _ => None,
+    }
+}
+
+fn apply_op_to_store(
+    store: &mut TruthStore,
+    ids: &mut LogicalIdMap,
+    op: &RandomOp,
+    now_ms: i64,
+    expect_deferred: bool,
+) -> usize {
+    match op {
+        RandomOp::Remember {
+            logical,
+            project,
+            session,
+            title,
+            body,
+            quote,
+        } => {
+            let mut req = base_project_req(project, title, body);
+            req.native_session_id = session.map(Into::into);
+            req.quote = Some(quote.clone());
+            let (mid, vid, _) = unwrap_written(store.remember(&req, now_ms).unwrap());
+            ids.register_memory(logical, mid.as_str());
+            ids.register_version(&format!("{logical}:v1"), vid.as_str());
+            let verify_out = store.verify_written_version(&vid, now_ms).unwrap();
+            assert_eq!(
+                verify_out.is_none(),
+                expect_deferred,
+                "verify_written_version deferral mismatch for {logical}"
+            );
+            verify_out.map_or(0, |r| r.promoted)
+        }
+        RandomOp::Approve(logical) => {
+            let mid = ids.mem_id(logical);
+            let (head_vid, hash) = head_version_and_hash(store, &mid);
+            assert!(
+                matches!(
+                    store
+                        .approve(&mid, &head_vid, &hash, None, Some("random approve"), now_ms)
+                        .unwrap(),
+                    ApproveOutcome::Approved { .. }
+                ),
+                "approve failed on {logical}"
+            );
+            0
+        }
+        RandomOp::Revoke(logical) => {
+            let mid = ids.mem_id(logical);
+            assert!(
+                matches!(
+                    store.revoke(&mid, Some("random revoke"), now_ms).unwrap(),
+                    RevokeOutcome::Revoked { .. }
+                ),
+                "revoke failed on {logical}"
+            );
+            0
+        }
+        RandomOp::Archive(logical) => {
+            let mid = ids.mem_id(logical);
+            assert!(
+                matches!(
+                    store
+                        .archive(
+                            &ArchiveRequest {
+                                memory_id: mid,
+                                expected_version: None,
+                                actor: WriteActor::Human,
+                                reason: "random archive".into(),
+                            },
+                            now_ms,
+                        )
+                        .unwrap(),
+                    ArchiveOutcome::Archived { .. }
+                ),
+                "archive failed on {logical}"
+            );
+            0
+        }
+        RandomOp::Restore(logical) => {
+            let mid = ids.mem_id(logical);
+            assert!(
+                matches!(
+                    store.restore(&mid, Some("random restore"), now_ms).unwrap(),
+                    RestoreOutcome::Restored { .. }
+                ),
+                "restore failed on {logical}"
+            );
+            0
+        }
+    }
+}
+
+fn apply_op_to_model(
+    sessions: &[(&'static str, &'static str)],
+    said_at_op: &BTreeMap<(String, String), Claim>,
+    model: &mut BTreeMap<String, ModelMemory>,
+    op: &RandomOp,
+    immediate_verify: bool,
+    counts: &mut OpCounts,
+) {
+    match op {
+        RandomOp::Remember {
+            logical,
+            project,
+            session,
+            body,
+            quote,
+            ..
+        } => {
+            counts.remembers += 1;
+            if immediate_verify {
+                counts.remembers_immediate += 1;
+            } else {
+                counts.remembers_deferred += 1;
+            }
+            let mut mem = ModelMemory {
+                project,
+                session: *session,
+                body: body.clone(),
+                quote: Some(quote.clone()),
+                basis: ModelBasis::None,
+                head_is_effective: false,
+                human_revoked_head: false,
+                archived: false,
+                superseded: false,
+                ev_state: ModelEvState::Pending,
+            };
+            if immediate_verify {
+                model_verify_memory(sessions, said_at_op, &mut mem);
+            }
+            model.insert(logical.clone(), mem);
+        }
+        RandomOp::Approve(logical) => {
+            counts.approves += 1;
+            let mem = model.get_mut(logical).unwrap();
+            mem.basis = ModelBasis::HumanApproved;
+            mem.head_is_effective = true;
+        }
+        RandomOp::Revoke(logical) => {
+            counts.revokes += 1;
+            let mem = model.get_mut(logical).unwrap();
+            if mem.head_is_effective {
+                mem.human_revoked_head = true;
+            }
+            mem.basis = ModelBasis::None;
+            mem.head_is_effective = false;
+        }
+        RandomOp::Archive(logical) => {
+            counts.archives += 1;
+            model.get_mut(logical).unwrap().archived = true;
+        }
+        RandomOp::Restore(logical) => {
+            counts.restores += 1;
+            let mem = model.get_mut(logical).unwrap();
+            mem.archived = false;
+            mem.superseded = false;
+        }
+    }
 }
 
 /// Any sequence of sessions contradicting each other and themselves in every way: each session must
 /// be left with what it said itself, however its transcript was split; repeating a batch must
-/// change nothing; and a memory is active exactly while the session it names says so, or all that
-/// it may come from if it names none.
+/// change nothing; every existing target's purge plan matches between whole and split; and the
+/// complete active `human_verbatim` set matches an independent reference model covering every
+/// memory (including short quotes, independent bodies, protected/revoked/stale/superseded initial
+/// states, and mid-round memory operations).
 #[test]
+#[allow(clippy::too_many_lines)]
 fn contradicting_claims_settle_at_once() {
     let sessions = [("s0", "p0"), ("s1", "p0"), ("s2", "p1"), ("s3", "p1")];
     let (mut conflicts, mut promotions, mut revocations) = (0, 0, 0);
+    let mut op_counts = OpCounts::default();
     let dir = tempfile::tempdir().unwrap();
     let seed_path = dir.path().join("seed.db");
-    let memories = seed_claims_db(&seed_path, &sessions);
-    for seed in 1..=60_u64 {
+    let seed_state = seed_claims_db(&seed_path, &sessions);
+    for seed in 1..=30_u64 {
         let mut rng = XorShift64(seed * 0x9E37_79B9);
         let whole_path = dir.path().join(format!("whole-{seed}.db"));
         let split_path = dir.path().join(format!("split-{seed}.db"));
@@ -1141,7 +2187,11 @@ fn contradicting_claims_settle_at_once() {
             conn.pragma_update(None, "synchronous", "OFF").unwrap();
             conn.pragma_update(None, "journal_mode", "MEMORY").unwrap();
         }
-        let mut said: BTreeMap<(String, String), Claim> = BTreeMap::new();
+        let mut whole_ids = seed_state.ids.clone();
+        let mut split_ids = seed_state.ids.clone();
+        let mut model = seed_state.model.clone();
+        let mut said = seed_state.initial_said.clone();
+
         for step in 0..40 {
             let name = format!("seed {seed} step {step}");
             let (session, project) = sessions[rng.next_usize(4)];
@@ -1151,7 +2201,34 @@ fn contradicting_claims_settle_at_once() {
             let mut source = batch_of_claims(&format!("/{step}"), session, project, &claims);
             set_versions(&mut source, versions[0], versions[1]);
 
-            let report = ingest(&mut store, &source, 2_100);
+            let pieces = split_into_pieces(&source, &mut rng);
+            let op = pick_random_op(&mut rng, step, &sessions, &model);
+            let op_now = 2_120 + i64::try_from(step).unwrap();
+
+            // Split store runs piece 1, then optional op between pieces, then remaining pieces.
+            let _ = ingest(&mut split_store, &pieces[0], 2_100);
+            let piece1_had_event_change = has_unverified_event_upserts(&split_store);
+            if let Some(op) = op.as_ref() {
+                apply_op_to_store(
+                    &mut split_store,
+                    &mut split_ids,
+                    op,
+                    op_now,
+                    piece1_had_event_change,
+                );
+            }
+            for piece in &pieces[1..] {
+                let _ = ingest(&mut split_store, piece, 2_100);
+            }
+
+            // Whole store runs op BEFORE whole batch when piece 1 changed no events (equivalent
+            // to running between rounds), and AFTER whole batch (before verify) otherwise.
+            if !piece1_had_event_change && let Some(op) = op.as_ref() {
+                promotions += apply_op_to_store(&mut store, &mut whole_ids, op, op_now, false);
+                apply_op_to_model(&sessions, &said, &mut model, op, true, &mut op_counts);
+            }
+
+            let _report = ingest(&mut store, &source, 2_100);
             for (key, claim) in claims {
                 let owner = (session.to_string(), key.to_string());
                 let Some(known) = said.get_mut(&owner) else {
@@ -1169,47 +2246,182 @@ fn contradicting_claims_settle_at_once() {
                     assert_eq!(count(&store, &is_recorded), 1, "{name}");
                 }
             }
+            if piece1_had_event_change && let Some(op) = op.as_ref() {
+                promotions += apply_op_to_store(&mut store, &mut whole_ids, op, op_now, true);
+                apply_op_to_model(&sessions, &said, &mut model, op, false, &mut op_counts);
+            }
+
             assert_eq!(stored_claims(&store), said, "{name}");
-            let split_affected = ingest_in_pieces(&mut split_store, &source, &mut rng);
             assert_eq!(held(&split_store), held(&store), "{name}");
             let orphans = "SELECT count(*) FROM events
                            WHERE id NOT IN (SELECT event_id FROM session_events)";
             assert_eq!(count(&store, orphans), 0, "{name}");
             assert_replay_changes_nothing(&mut store, &source, 2_101);
 
-            let scope = VerifyScope::Events(report.affected_event_ids);
-            let report = store.verify_evidence(&scope, None, 2_200, 200).unwrap();
-            assert!(report.next.is_none());
+            let report = drain_verify(&mut store, 2_200);
             promotions += report.promoted;
             revocations += report.revoked;
 
-            let split_scope = VerifyScope::Events(split_affected);
-            let split_report = split_store
-                .verify_evidence(&split_scope, None, 2_200, 200)
-                .unwrap();
-            assert!(split_report.next.is_none());
+            let _split_report = drain_verify(&mut split_store, 2_200);
+
+            // Fixed-point invariant: re-verifying all events and memories must be strictly zero writes.
+            for (label, s) in [("whole", &mut store), ("split", &mut split_store)] {
+                let before = total_changes(s);
+                let idle = s.verify_changed_events(2_200).unwrap();
+                assert!(
+                    !idle.more,
+                    "{name} ({label}): verify_changed_events not idle"
+                );
+                assert_eq!(total_changes(s), before, "{name} ({label}): idle wrote");
+                let _ = s.verify_all_events_and_memories(2_200).unwrap();
+                assert_eq!(
+                    total_changes(s),
+                    before,
+                    "{name} ({label}): verify_all_events_and_memories wrote"
+                );
+            }
 
             assert_eq!(
-                memory_and_evidence_state(&split_store),
-                memory_and_evidence_state(&store),
+                normalized_memory_and_evidence_state(&split_store, &split_ids),
+                normalized_memory_and_evidence_state(&store, &whole_ids),
                 "{name}: memories or memory_evidence diverged between whole and split"
             );
-            assert_purge_plans_match(&store, &split_store, &sessions, &name);
+            assert_purge_plans_match(
+                &store,
+                &whole_ids,
+                &split_store,
+                &split_ids,
+                &sessions,
+                &name,
+            );
 
-            let active = "SELECT json_group_array(id) FROM memories
-                          WHERE effective_basis = 'human_verbatim'";
-            let active: Vec<String> = serde_json::from_str(&scalar(&store, active)).unwrap();
-            let active: BTreeSet<_> = active
+            for mem in model.values_mut() {
+                model_verify_memory(&sessions, &said, mem);
+            }
+
+            // Compare the COMPLETE active `human_verbatim` ID set (never filter_map/drop unknown IDs).
+            let active_raw: Vec<String> = serde_json::from_str(&scalar(
+                &store,
+                "SELECT json_group_array(id) FROM memories
+                 WHERE effective_basis = 'human_verbatim'",
+            ))
+            .unwrap();
+            let active: BTreeSet<String> = active_raw
                 .iter()
-                .filter_map(|id| memories.get(id).copied())
+                .map(|id| whole_ids.mem_logical(id))
                 .collect();
-            let proven = expected_proven_owners(&sessions, &said, &memories);
-            assert_eq!(active, proven, "{name}");
+            let expected: BTreeSet<String> = model
+                .iter()
+                .filter(|(_, m)| m.basis == ModelBasis::HumanVerbatim)
+                .map(|(logical, _)| logical.clone())
+                .collect();
+            assert_eq!(active, expected, "{name}: human_verbatim set mismatch");
+
+            // Also verify the complete `human_approved` set matches the independent model.
+            let approved_raw: Vec<String> = serde_json::from_str(&scalar(
+                &store,
+                "SELECT json_group_array(id) FROM memories
+                 WHERE effective_basis = 'human_approved'",
+            ))
+            .unwrap();
+            let approved: BTreeSet<String> = approved_raw
+                .iter()
+                .map(|id| whole_ids.mem_logical(id))
+                .collect();
+            let expected_approved: BTreeSet<String> = model
+                .iter()
+                .filter(|(_, m)| m.basis == ModelBasis::HumanApproved)
+                .map(|(logical, _)| logical.clone())
+                .collect();
+            assert_eq!(
+                approved, expected_approved,
+                "{name}: human_approved set mismatch"
+            );
         }
     }
-    assert!(conflicts > 200, "{conflicts}");
+    assert!(conflicts > 80, "too few conflicts: {conflicts}");
     assert!(
-        promotions > 200 && revocations > 100,
-        "{promotions} {revocations}"
+        promotions > 100 && revocations > 50,
+        "too few promotions/revocations: {promotions} {revocations}"
     );
+    assert!(
+        op_counts.remembers_immediate > 0
+            && op_counts.remembers_deferred > 0
+            && op_counts.approves > 20
+            && op_counts.revokes > 20
+            && op_counts.archives > 20
+            && op_counts.restores > 20,
+        "under-exercised random ops: remembers={}/{}/{}, approves={}, revokes={}, archives={}, restores={}",
+        op_counts.remembers,
+        op_counts.remembers_immediate,
+        op_counts.remembers_deferred,
+        op_counts.approves,
+        op_counts.revokes,
+        op_counts.archives,
+        op_counts.restores
+    );
+}
+
+#[test]
+fn parser_upgrade_preserves_t3_verdict_regardless_of_claim_order_and_batching() {
+    for (old_kind, old_origin, old_basis) in [
+        (AuthorKind::Agent, OriginKind::Delegated, "t3_agent"),
+        (AuthorKind::Unknown, OriginKind::Unknown, "t3_unmatched"),
+    ] {
+        for split in [false, true] {
+            for human_first in [false, true] {
+                let name = format!("{old_basis} split={split} human_first={human_first}");
+                let mut store = store_with_projects(&["p1"]);
+                let mut old = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+                old.events[0].author_kind = old_kind;
+                old.events[0].origin_kind = old_origin;
+                old.events[0].author_basis = old_basis.into();
+                old.events[0].t3_quoted_spans = vec![QuotedSpan::new(0, 6)];
+                ingest(&mut store, &old, 1_900);
+                let v = remember_quote(&mut store, "p1", Some("s1"));
+                assert_eq!(verified(&mut store, &v, 2_000).promoted, 0, "{name}");
+
+                let mut new = batch("/a", "s1", "p1", &[("k", PHRASE), ("k", PHRASE)]);
+                as_unknown(&mut new);
+                new.events[0].vendor_meta = json!({"promptSource": "sdk"});
+                new.events[1].vendor_meta = json!({"origin": "human"});
+                set_versions(&mut new, 2, 1);
+                if human_first {
+                    new.events.reverse();
+                }
+                new.expected_cursor = Some(old.next_cursor.clone());
+                new.next_cursor.byte_offset = 20;
+
+                if split {
+                    let mut p1 = new.clone();
+                    let second_ev = p1.events.pop().unwrap();
+                    p1.next_cursor.byte_offset = 15;
+                    ingest(&mut store, &p1, 2_100);
+                    let mut p2 = new.clone();
+                    p2.expected_cursor = Some(p1.next_cursor);
+                    p2.events = vec![second_ev];
+                    ingest(&mut store, &p2, 2_101);
+                } else {
+                    ingest(&mut store, &new, 2_100);
+                }
+                let report = drain_verify(&mut store, 2_200);
+                assert_eq!(report.promoted, 0, "{name}");
+                assert_eq!(
+                    scalar(
+                        &store,
+                        "SELECT author_kind || '/' || author_basis || '/' || t3_quoted_spans FROM events"
+                    ),
+                    format!(
+                        "{}/{}/[{{\"char_start\":0,\"char_end\":6}}]",
+                        old_kind.as_str(),
+                        old_basis
+                    ),
+                    "{name}"
+                );
+                if !split {
+                    assert_replay_changes_nothing(&mut store, &new, 2_250);
+                }
+            }
+        }
+    }
 }

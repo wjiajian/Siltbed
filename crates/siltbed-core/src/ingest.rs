@@ -344,17 +344,18 @@ pub fn event_content_hash(
 /// Returns both the userinfo-stripped pre-normalization string and the canonical alias so callers
 /// can check secret redaction on both forms (§3.8).
 pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ALIAS_PATH_BYTES
-        || trimmed
+    // Reject any leading/trailing/internal whitespace or control chars without trimming,
+    // because filesystem directory names may end in spaces and trimming would merge repos (§3.8).
+    if raw.is_empty()
+        || raw.len() > MAX_ALIAS_PATH_BYTES
+        || raw
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#'))
     {
         return None;
     }
 
-    if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+    if let Some((scheme_raw, rest)) = raw.split_once("://") {
         let scheme = scheme_raw.to_ascii_lowercase();
         if rest.contains("://") {
             return None;
@@ -387,7 +388,7 @@ pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
     }
 
     // SCP-like syntax: `[user@]host:path` (only when `:` precedes any `/`).
-    if let Some((left, path_part)) = split_scp_locator(trimmed)
+    if let Some((left, path_part)) = split_scp_locator(raw)
         && !left.contains('/')
         && !is_windows_drive_prefix(left)
     {
@@ -1106,5 +1107,52 @@ mod tests {
             normalize_git_remote("ssh://alice@host/srv/garden"),
             normalize_git_remote("ssh://alice@host/srv/garden.git")
         );
+    }
+
+    #[test]
+    fn git_remote_rejects_leading_trailing_and_unicode_whitespace_while_paths_keep_spaces() {
+        for raw in [
+            " file:///tmp/garden",
+            "file:///tmp/garden ",
+            "file:///tmp/garden\t",
+            "\tfile:///tmp/garden",
+            "file:///tmp/garden\n",
+            "\nhttps://github.com/org/garden",
+            "https://github.com/org/garden ",
+            " git@github.com:org/garden.git",
+            "git@github.com:org/garden.git ",
+            "file:///tmp/garden\u{3000}",
+            "\u{3000}file:///tmp/garden",
+            "file:///tmp/garden\u{00A0}",
+            "\u{00A0}https://github.com/org/garden",
+            "file:///tmp/garden\r",
+        ] {
+            assert_eq!(normalize_git_remote(raw), None, "must reject {raw:?}");
+        }
+
+        // Filesystem path aliases preserve spaces verbatim and never collapse distinct dirs.
+        assert_eq!(
+            normalize_alias_path("/tmp/garden "),
+            Some("/tmp/garden ".into())
+        );
+        assert_eq!(
+            normalize_alias_path("/tmp/garden /"),
+            Some("/tmp/garden ".into())
+        );
+        assert_ne!(
+            normalize_alias_path("/tmp/garden"),
+            normalize_alias_path("/tmp/garden ")
+        );
+        assert_eq!(
+            resolve_git_common_dir("/tmp/garden /.git", None),
+            Some("/tmp/garden /.git".into())
+        );
+        assert_eq!(
+            resolve_git_common_dir(".git", Some("/tmp/garden ")),
+            Some("/tmp/garden /.git".into())
+        );
+        assert!(!path_matches_prefix("/tmp/garden ", "/tmp/garden"));
+        assert!(!path_matches_prefix("/tmp/garden", "/tmp/garden "));
+        assert!(path_matches_prefix("/tmp/garden /sub", "/tmp/garden "));
     }
 }

@@ -1,54 +1,49 @@
-//! Automatic evidence verification driver (`TruthStore::verify_evidence`) per §3.9.
+//! Automatic evidence verification driver (§3.9, §3.13).
 //!
-//! Deliberately reuses the existing M1 transactional verification entries
-//! (`TruthStore::recheck_evidence` and `TruthStore::apply_evidence_verification`) so
-//! all binding validation, §3.1 gate evaluation, and atomic `human_verbatim` revocation
-//! stay in a single authoritative implementation. Each evidence row commits in its own
-//! transaction.
+//! Exposes strictly three public entry points on [`TruthStore`]:
+//! - [`TruthStore::verify_written_version`]: immediate check after writing a memory, deferred
+//!   (returning `None` with zero writes) whenever `change_log` still holds unverified
+//!   `event/upsert` entries so mid-round writes never lock in partial transcripts.
+//! - [`TruthStore::verify_changed_events`]: end-of-round incremental driver advancing
+//!   `meta.verified_seq` in segments of up to 200 distinct `event/upsert` entries (plus all
+//!   `memory/upsert` entries in the same span), enumerating each segment's task list once in
+//!   memory and processing up to 100 evidence rows per call.
+//! - [`TruthStore::sweep_evidence`]: periodic sweep over `pending` evidence rows, deferred while
+//!   unverified `event/upsert` entries exist, and the sole entry point that ages >= 24h `pending`
+//!   rows to `unmatched`.
+//!
+//! All binding classification, §3.1 gate evaluation, and atomic `human_verbatim` revocation stay
+//! in `memory.rs` (`verify_evidence_row_auto`, sharing the exact commit paths of
+//! `recheck_evidence` and `apply_evidence_verification`), with one transaction per evidence row.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use siltbed_core::ids::{EventId, VersionId};
-use siltbed_core::model::{HeadState, Scope, SourceState};
+use siltbed_core::ids::VersionId;
+use siltbed_core::model::SourceState;
 
+use crate::StoreError;
 use crate::evidence::{
-    BOUND_EVIDENCE_SQL, CandidateSearchResult, EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS,
-    QuoteOrigin, RETRY_EVIDENCE_SQL, find_candidate_events, message_of_event,
+    BOUND_EVIDENCE_SQL, EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS,
+    MESSAGE_HUMAN_TIME_RANGE_SQL, RETRY_EVIDENCE_SQL, message_of_event,
 };
-use crate::memory::{BindingCheckSummary, check_evidence_binding_readonly};
+use crate::memory::AutoVerifyRowOutcome;
 use crate::truth::TruthStore;
-use crate::types::{
-    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
-    VerifyEvidenceOutcome,
-};
-use crate::{StoreError, parse_stored};
+use crate::types::{RecheckEvidenceOutcome, VerifyEvidenceOutcome};
 
-/// Scope selector for [`TruthStore::verify_evidence`] (§3.9).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerifyScope {
-    /// Immediate check for all non-purged evidence rows on a single memory version.
-    Version(VersionId),
-    /// Incremental check after a collection round finishes (all sources read to the end and
-    /// attribution committed) or after session-project assignment: rechecks evidence bound to the
-    /// messages of `event_ids`, however they were read, and searches candidates for matching
-    /// `pending` / `unmatched` / `stale` evidence rows. Callers should pass events changed during
-    /// the round together (in groups of at most 200) instead of verifying mid-round, so batch
-    /// cuts never alter bindings, promotion, or purge scope (§3.9, §3.13).
-    Events(Vec<EventId>),
-    /// Periodic sweep of all eligible `pending` evidence rows, transitioning those
-    /// >= 24 hours old with zero candidates to `unmatched`.
-    Sweep,
-}
+const VERIFIED_SEQ_META_KEY: &str = "verified_seq";
+const VERIFY_SEGMENT_MAX_EVENTS: usize = 200;
+const VERIFY_PAGE_LIMIT: usize = 100;
 
-/// Where a page of [`TruthStore::verify_evidence`] ended; pass it back to get the next page.
+/// Where a page of [`TruthStore::sweep_evidence`] ended; pass it back to continue paging.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VerifyPosition {
     version_id: String,
     ord: i64,
 }
 
-/// Summary counters returned by [`TruthStore::verify_evidence`] (§3.9).
+/// Summary counters returned by verification entry points (§3.9).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyBatchReport {
     pub processed: usize,
@@ -62,58 +57,30 @@ pub struct VerifyBatchReport {
     pub stale: usize,
     pub revoked: usize,
     pub unchanged: usize,
-    /// Set when evidence remains beyond this page.
+    /// Set by [`TruthStore::sweep_evidence`] when more `pending` rows remain beyond this page.
     pub next: Option<VerifyPosition>,
+}
+
+/// Result of one page of [`TruthStore::verify_changed_events`] (§3.9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyProgress {
+    /// `true` if more evidence rows in the current segment or later `change_log` rows remain.
+    pub more: bool,
+    pub report: VerifyBatchReport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskTrigger {
-    VersionCheck,
     BoundEventChanged,
-    CandidateEventArrived,
-    PeriodicSweep,
+    CandidateSearch,
 }
 
 impl TaskTrigger {
     const fn merge(self, other: Self) -> Self {
-        // BoundEventChanged carries the strictest semantics (rechecks existing binding
-        // even for ambiguous / archived / dismissed rows).
         match (self, other) {
             (Self::BoundEventChanged, _) | (_, Self::BoundEventChanged) => Self::BoundEventChanged,
-            (Self::VersionCheck, _) | (_, Self::VersionCheck) => Self::VersionCheck,
-            (Self::CandidateEventArrived, _) | (_, Self::CandidateEventArrived) => {
-                Self::CandidateEventArrived
-            }
-            (Self::PeriodicSweep, Self::PeriodicSweep) => Self::PeriodicSweep,
+            (Self::CandidateSearch, Self::CandidateSearch) => Self::CandidateSearch,
         }
-    }
-}
-
-struct EvidenceTargetInfo {
-    version_id: String,
-    ord: i64,
-    quote: Option<String>,
-    source_state: SourceState,
-    scope: Scope,
-    project_id: Option<String>,
-    origin_project_id: Option<String>,
-    provider: Option<String>,
-    native_session_id: Option<String>,
-    recorded_at: i64,
-    search_eligible: bool,
-}
-
-impl EvidenceTargetInfo {
-    fn find_candidates(&self, conn: &Connection) -> Result<CandidateSearchResult, StoreError> {
-        let origin = QuoteOrigin {
-            scope: self.scope,
-            project_id: self.project_id.as_deref(),
-            origin_project_id: self.origin_project_id.as_deref(),
-            provider: self.provider.as_deref(),
-            native_session_id: self.native_session_id.as_deref(),
-            recorded_at: self.recorded_at,
-        };
-        find_candidate_events(conn, &origin, self.quote.as_deref())
     }
 }
 
@@ -122,187 +89,449 @@ struct VerificationTask {
     trigger: TaskTrigger,
 }
 
+/// In-memory task queue for the current `change_log` segment being drained by
+/// [`TruthStore::verify_changed_events`], enumerated once per segment (§3.9).
+pub(crate) struct PendingVerification {
+    base_verified_seq: i64,
+    segment_end_seq: i64,
+    tasks: VecDeque<VerificationTask>,
+}
+
+/// SQL kept `pub(crate)` for `EXPLAIN QUERY PLAN` tests.
+pub(crate) const HAS_UNVERIFIED_EVENT_CHANGES_SQL: &str = "
+SELECT 1
+FROM change_log
+WHERE seq > ?1
+  AND entity = 'event'
+  AND op = 'upsert'
+LIMIT 1
+";
+
+const HAS_MORE_CHANGE_LOG_SQL: &str = "
+SELECT 1
+FROM change_log
+WHERE seq > ?1
+LIMIT 1
+";
+
+/// SQL kept `pub(crate)` for `EXPLAIN QUERY PLAN` tests.
+pub(crate) const MEMORY_UPSERT_EVIDENCE_SQL: &str = "
+SELECT e.version_id, e.ord
+FROM memories m
+CROSS JOIN memory_versions mv ON mv.memory_id = m.id
+CROSS JOIN memory_evidence e ON e.version_id = mv.id
+WHERE m.id = ?1
+  AND m.archived_at IS NULL
+  AND m.superseded_by IS NULL
+  AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
+  AND e.source_state IN ('pending', 'unmatched', 'stale')
+";
+
+/// SQL kept `pub(crate)` for §4 M2a `EXPLAIN QUERY PLAN` tests.
+pub(crate) const SWEEP_PENDING_SQL: &str = "
+SELECT e.version_id, e.ord
+FROM memory_evidence e
+JOIN memory_versions mv ON mv.id = e.version_id
+JOIN memories m ON m.id = mv.memory_id
+WHERE e.source_state = 'pending'
+  AND (e.version_id, e.ord) > (?1, ?2)
+  AND m.archived_at IS NULL
+  AND m.superseded_by IS NULL
+  AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
+ORDER BY e.version_id ASC, e.ord ASC
+LIMIT ?3
+";
+
 impl TruthStore {
-    /// Enumerate evidence rows matching `scope`, locate candidates using indexed time-window
-    /// queries, and invoke `recheck_evidence` / `apply_evidence_verification` (one transaction
-    /// per evidence row) for up to `limit` rows (at least 1) following `after` (§3.9, §3.13).
+    /// Immediately verify all non-purged evidence rows of a newly written memory version (§3.9).
     ///
-    /// `VerifyScope::Version` runs once when a memory is written; `VerifyScope::Events` runs
-    /// after a collection round finishes rather than mid-round so splitting transcripts into
-    /// batches cannot change the final outcome. Checking a row often leaves it in scope, so
-    /// callers page with [`VerifyBatchReport::next`]; starting over would return the same rows
-    /// again.
-    pub fn verify_evidence(
+    /// Returns `Ok(None)` with zero writes whenever `change_log` contains any `event/upsert`
+    /// beyond `meta.verified_seq`, deferring verification to end-of-round
+    /// [`TruthStore::verify_changed_events`]. Because `TruthStore` is owned exclusively by the
+    /// single writer thread (`&mut self`), no event write can interleave between this check and
+    /// the subsequent per-row transactions. Never ages `pending` rows to `unmatched`.
+    pub fn verify_written_version(
         &mut self,
-        scope: &VerifyScope,
+        version_id: &VersionId,
+        now_ms: i64,
+    ) -> Result<Option<VerifyBatchReport>, StoreError> {
+        if has_unverified_event_changes(self.connection())? {
+            return Ok(None);
+        }
+
+        let positions: Vec<VerifyPosition> = {
+            let mut stmt = self.connection().prepare_cached(
+                "SELECT version_id, ord
+                 FROM memory_evidence
+                 WHERE version_id = ?1 AND source_state <> 'purged'
+                 ORDER BY ord ASC",
+            )?;
+            let rows = stmt.query_map(params![version_id.as_str()], position_from_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut report = VerifyBatchReport::default();
+        for at in positions {
+            self.run_single_task(&at, false, false, now_ms, &mut report)?;
+        }
+        Ok(Some(report))
+    }
+
+    /// Incrementally verify evidence affected by `change_log` entries after `meta.verified_seq`
+    /// (§3.9, §3.13). Call repeatedly at the end of a collection round until `more == false`.
+    ///
+    /// Each segment covers up to 200 distinct `event/upsert` IDs plus all `memory/upsert` IDs
+    /// encountered in the same `seq` span. The segment's task list is enumerated once in
+    /// `(version_id, ord)` order and stored in memory; each call processes at most 100 rows and
+    /// advances `meta.verified_seq` only after the entire segment completes. Zero writes occur
+    /// when no `change_log` rows follow `meta.verified_seq`. Never ages `pending` to `unmatched`.
+    pub fn verify_changed_events(&mut self, now_ms: i64) -> Result<VerifyProgress, StoreError> {
+        let verified_seq = read_verified_seq(self.connection())?;
+        if self
+            .pending_verify
+            .as_ref()
+            .is_some_and(|pending| pending.base_verified_seq != verified_seq)
+        {
+            self.pending_verify = None;
+        }
+
+        let mut pending = if let Some(pending) = self.pending_verify.take() {
+            pending
+        } else {
+            let Some(segment) = read_next_change_segment(self.connection(), verified_seq)? else {
+                return Ok(VerifyProgress::default());
+            };
+            let tasks =
+                collect_segment_tasks(self.connection(), &segment.event_ids, &segment.memory_ids)?;
+            PendingVerification {
+                base_verified_seq: verified_seq,
+                segment_end_seq: segment.end_seq,
+                tasks,
+            }
+        };
+
+        let mut report = VerifyBatchReport::default();
+        for _ in 0..VERIFY_PAGE_LIMIT {
+            let Some(task) = pending.tasks.pop_front() else {
+                break;
+            };
+            let search_on_invalidation = task.trigger == TaskTrigger::BoundEventChanged;
+            self.run_single_task(&task.at, search_on_invalidation, false, now_ms, &mut report)?;
+        }
+
+        if pending.tasks.is_empty() {
+            advance_verified_seq(self, pending.segment_end_seq)?;
+            let more = has_more_change_log(self.connection(), pending.segment_end_seq)?;
+            Ok(VerifyProgress { more, report })
+        } else {
+            self.pending_verify = Some(pending);
+            Ok(VerifyProgress { more: true, report })
+        }
+    }
+
+    /// Periodic sweep of eligible `pending` evidence rows (§3.9), paging after `after` for up to
+    /// `limit` rows (at least 1).
+    ///
+    /// Returns `Ok(None)` with zero writes whenever unverified `event/upsert` entries exist in
+    /// `change_log` beyond `meta.verified_seq` (safe without an outer lock because `TruthStore`
+    /// is exclusively owned by the single writer thread). This is the only entry point that
+    /// transitions `pending` evidence aged >= 24h with zero candidates to `unmatched`.
+    pub fn sweep_evidence(
+        &mut self,
         after: Option<&VerifyPosition>,
         now_ms: i64,
         limit: usize,
-    ) -> Result<VerifyBatchReport, StoreError> {
-        let (tasks, next) =
-            collect_verification_tasks(self.connection(), scope, after, limit.max(1))?;
+    ) -> Result<Option<VerifyBatchReport>, StoreError> {
+        if has_unverified_event_changes(self.connection())? {
+            return Ok(None);
+        }
+
+        let page_limit = limit.max(1);
+        let (after_vid, after_ord) =
+            after.map_or(("", -1), |pos| (pos.version_id.as_str(), pos.ord));
+        let fetch_limit = i64::try_from(page_limit.saturating_add(1)).unwrap_or(i64::MAX);
+
+        let mut positions: Vec<VerifyPosition> = {
+            let mut stmt = self.connection().prepare_cached(SWEEP_PENDING_SQL)?;
+            let rows = stmt.query_map(
+                params![after_vid, after_ord, fetch_limit],
+                position_from_row,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let has_more = positions.len() > page_limit;
+        if has_more {
+            positions.truncate(page_limit);
+        }
+        let next = if has_more {
+            positions.last().cloned()
+        } else {
+            None
+        };
+
         let mut report = VerifyBatchReport {
             next,
             ..VerifyBatchReport::default()
         };
-
-        for task in tasks {
-            let Some(info) = load_evidence_target_info(self.connection(), &task.at)? else {
-                continue;
-            };
-            if info.source_state == SourceState::Purged {
-                continue;
-            }
-            report.processed += 1;
-            self.process_single_evidence_task(&info, task.trigger, now_ms, &mut report)?;
+        for at in positions {
+            self.run_single_task(&at, false, true, now_ms, &mut report)?;
         }
+        Ok(Some(report))
+    }
 
+    /// Test-only helper running the exact segment enumeration and verification over every current
+    /// event and memory without modifying `meta.verified_seq`, to assert the zero-write fixed-point
+    /// invariant (§3.9, §4 M2a).
+    #[cfg(test)]
+    pub(crate) fn verify_all_events_and_memories(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<VerifyBatchReport, StoreError> {
+        let event_ids: Vec<String> = {
+            let mut stmt = self
+                .connection()
+                .prepare("SELECT id FROM events ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let memory_ids: Vec<String> = {
+            let mut stmt = self
+                .connection()
+                .prepare("SELECT id FROM memories ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let tasks = collect_segment_tasks(self.connection(), &event_ids, &memory_ids)?;
+        let mut report = VerifyBatchReport::default();
+        for task in tasks {
+            let search_on_invalidation = task.trigger == TaskTrigger::BoundEventChanged;
+            self.run_single_task(&task.at, search_on_invalidation, false, now_ms, &mut report)?;
+        }
         Ok(report)
     }
 
-    fn process_single_evidence_task(
+    fn run_single_task(
         &mut self,
-        info: &EvidenceTargetInfo,
-        trigger: TaskTrigger,
+        at: &VerifyPosition,
+        search_on_invalidation: bool,
+        allow_age_out: bool,
         now_ms: i64,
         report: &mut VerifyBatchReport,
     ) -> Result<(), StoreError> {
-        let vid = VersionId::from_raw(info.version_id.clone());
-
-        match info.source_state {
-            SourceState::Purged => {
+        let outcome = self.verify_evidence_row_auto(
+            &at.version_id,
+            at.ord,
+            search_on_invalidation,
+            allow_age_out,
+            now_ms,
+        )?;
+        match outcome {
+            AutoVerifyRowOutcome::Skipped => {}
+            AutoVerifyRowOutcome::Recheck(res) => {
+                report.processed += 1;
+                record_recheck_outcome(&res, report);
+            }
+            AutoVerifyRowOutcome::Verify(res) => {
+                report.processed += 1;
+                record_verify_outcome(&res, report);
+            }
+            AutoVerifyRowOutcome::Pending => {
+                report.processed += 1;
+                report.pending += 1;
+            }
+            AutoVerifyRowOutcome::Unchanged => {
+                report.processed += 1;
                 report.unchanged += 1;
-                return Ok(());
             }
-            SourceState::Matched => {
-                return self.reverify_matched_evidence_task(info, trigger, vid, now_ms, report);
-            }
-            SourceState::Ambiguous => {
-                // §3.9: `ambiguous` is NOT automatically retried unless its bound event changed.
-                if trigger != TaskTrigger::BoundEventChanged || !info.search_eligible {
-                    report.unchanged += 1;
-                    return Ok(());
-                }
-            }
-            SourceState::Pending | SourceState::Unmatched | SourceState::Stale => {
-                if !info.search_eligible {
-                    report.unchanged += 1;
-                    return Ok(());
-                }
-            }
-        }
-
-        match info.find_candidates(self.connection())? {
-            CandidateSearchResult::Unique(event_id) => {
-                let outcome = self.apply_evidence_verification(
-                    &ApplyEvidenceVerificationRequest {
-                        version_id: vid,
-                        ord: info.ord,
-                        outcome: EvidenceMatchInput::Matched {
-                            event_id: EventId::from_raw(event_id),
-                        },
-                    },
-                    now_ms,
-                )?;
-                record_verify_outcome(&outcome, report);
-            }
-            CandidateSearchResult::Multiple => {
-                let outcome = self.apply_evidence_verification(
-                    &ApplyEvidenceVerificationRequest {
-                        version_id: vid,
-                        ord: info.ord,
-                        outcome: EvidenceMatchInput::Ambiguous,
-                    },
-                    now_ms,
-                )?;
-                record_verify_outcome(&outcome, report);
-            }
-            CandidateSearchResult::None => {
-                // §3.9 / M2A-13: overflow when adding 24h means the window has NOT elapsed.
-                let aged_out = info
-                    .recorded_at
-                    .checked_add(EVIDENCE_WINDOW_BEFORE_MS)
-                    .is_some_and(|deadline| now_ms >= deadline);
-                if info.source_state == SourceState::Pending && aged_out {
-                    let outcome = self.apply_evidence_verification(
-                        &ApplyEvidenceVerificationRequest {
-                            version_id: vid,
-                            ord: info.ord,
-                            outcome: EvidenceMatchInput::Unmatched,
-                        },
-                        now_ms,
-                    )?;
-                    record_verify_outcome(&outcome, report);
-                } else if info.source_state == SourceState::Pending {
-                    report.pending += 1;
-                } else {
-                    report.unchanged += 1;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn reverify_matched_evidence_task(
-        &mut self,
-        info: &EvidenceTargetInfo,
-        trigger: TaskTrigger,
-        vid: VersionId,
-        now_ms: i64,
-        report: &mut VerifyBatchReport,
-    ) -> Result<(), StoreError> {
-        // Check the existing binding read-only first so still-valid or refreshable bindings skip
-        // candidate search completely; search only when the binding is genuinely invalidated (§3.9).
-        match check_evidence_binding_readonly(self.connection(), &info.version_id, info.ord)? {
-            BindingCheckSummary::StillValid => {
-                report.still_valid += 1;
-                return Ok(());
-            }
-            BindingCheckSummary::NeedsRefresh | BindingCheckSummary::Other => {
-                let outcome = self.recheck_evidence(&vid, info.ord, now_ms)?;
-                record_recheck_outcome(&outcome, report);
-                return Ok(());
-            }
-            BindingCheckSummary::Invalidated => {}
-        }
-        if trigger == TaskTrigger::BoundEventChanged && info.search_eligible {
-            match info.find_candidates(self.connection())? {
-                CandidateSearchResult::Unique(event_id) => {
-                    let outcome = self.apply_evidence_verification(
-                        &ApplyEvidenceVerificationRequest {
-                            version_id: vid,
-                            ord: info.ord,
-                            outcome: EvidenceMatchInput::Matched {
-                                event_id: EventId::from_raw(event_id),
-                            },
-                        },
-                        now_ms,
-                    )?;
-                    record_verify_outcome(&outcome, report);
-                }
-                CandidateSearchResult::Multiple => {
-                    let outcome = self.apply_evidence_verification(
-                        &ApplyEvidenceVerificationRequest {
-                            version_id: vid,
-                            ord: info.ord,
-                            outcome: EvidenceMatchInput::Ambiguous,
-                        },
-                        now_ms,
-                    )?;
-                    record_verify_outcome(&outcome, report);
-                }
-                CandidateSearchResult::None => {
-                    let outcome = self.recheck_evidence(&vid, info.ord, now_ms)?;
-                    record_recheck_outcome(&outcome, report);
-                }
-            }
-        } else {
-            let outcome = self.recheck_evidence(&vid, info.ord, now_ms)?;
-            record_recheck_outcome(&outcome, report);
         }
         Ok(())
     }
+}
+
+/// Read `meta.verified_seq`, falling back to `0` if missing or malformed (non-integer, negative,
+/// or greater than `MAX(change_log.seq)`), because re-verifying from 0 is an idempotent no-op.
+fn read_verified_seq(conn: &Connection) -> Result<i64, StoreError> {
+    let raw: Option<Value> = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+        .query_row(params![VERIFIED_SEQ_META_KEY], |r| r.get(0))
+        .optional()?;
+    let Some(Value::Integer(seq)) = raw else {
+        return Ok(0);
+    };
+    if seq <= 0 {
+        return Ok(0);
+    }
+    let max_seq: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM change_log")?
+        .query_row([], |r| r.get(0))?;
+    if seq > max_seq {
+        return Ok(0);
+    }
+    Ok(seq)
+}
+
+fn has_unverified_event_changes(conn: &Connection) -> Result<bool, StoreError> {
+    let verified_seq = read_verified_seq(conn)?;
+    let found: Option<i64> = conn
+        .prepare_cached(HAS_UNVERIFIED_EVENT_CHANGES_SQL)?
+        .query_row(params![verified_seq], |r| r.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn has_more_change_log(conn: &Connection, after_seq: i64) -> Result<bool, StoreError> {
+    let found: Option<i64> = conn
+        .prepare_cached(HAS_MORE_CHANGE_LOG_SQL)?
+        .query_row(params![after_seq], |r| r.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn advance_verified_seq(store: &mut TruthStore, seq: i64) -> Result<(), StoreError> {
+    let tx = store.write_tx()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![VERIFIED_SEQ_META_KEY, seq],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+struct ChangeSegment {
+    end_seq: i64,
+    event_ids: Vec<String>,
+    memory_ids: Vec<String>,
+}
+
+fn read_next_change_segment(
+    conn: &Connection,
+    after_seq: i64,
+) -> Result<Option<ChangeSegment>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT seq, entity, entity_id, op
+         FROM change_log
+         WHERE seq > ?1
+         ORDER BY seq ASC",
+    )?;
+    let mut rows = stmt.query(params![after_seq])?;
+
+    let mut end_seq: Option<i64> = None;
+    let mut event_ids: BTreeSet<String> = BTreeSet::new();
+    let mut memory_ids: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(row) = rows.next()? {
+        let seq: i64 = row.get(0)?;
+        let entity: String = row.get(1)?;
+        let entity_id: String = row.get(2)?;
+        let op: String = row.get(3)?;
+
+        if entity == "event" && op == "upsert" {
+            if !event_ids.contains(&entity_id) && event_ids.len() >= VERIFY_SEGMENT_MAX_EVENTS {
+                break;
+            }
+            event_ids.insert(entity_id);
+        } else if entity == "memory" && op == "upsert" {
+            memory_ids.insert(entity_id);
+        }
+        end_seq = Some(seq);
+    }
+
+    Ok(end_seq.map(|end_seq| ChangeSegment {
+        end_seq,
+        event_ids: event_ids.into_iter().collect(),
+        memory_ids: memory_ids.into_iter().collect(),
+    }))
+}
+
+/// Enumerate the complete deduplicated task list for one `change_log` segment in `(version_id, ord)`
+/// order, visiting each message and each memory once (§3.9).
+fn collect_segment_tasks(
+    conn: &Connection,
+    event_ids: &[String],
+    memory_ids: &[String],
+) -> Result<VecDeque<VerificationTask>, StoreError> {
+    let mut tasks: BTreeMap<VerifyPosition, TaskTrigger> = BTreeMap::new();
+    let mut add = |at: VerifyPosition, trigger: TaskTrigger| {
+        tasks
+            .entry(at)
+            .and_modify(|known| *known = known.merge(trigger))
+            .or_insert(trigger);
+    };
+
+    let mut messages: BTreeSet<(String, String)> = BTreeSet::new();
+    for event_id in event_ids {
+        messages.extend(message_of_event(conn, event_id)?);
+    }
+
+    let mut bound_stmt = conn.prepare_cached(BOUND_EVIDENCE_SQL)?;
+    let mut time_range_stmt = conn.prepare_cached(MESSAGE_HUMAN_TIME_RANGE_SQL)?;
+    let mut retry_stmt = conn.prepare_cached(RETRY_EVIDENCE_SQL)?;
+
+    for (provider, dedupe_key) in &messages {
+        for at in bound_stmt.query_map(params![provider, dedupe_key], position_from_row)? {
+            add(at?, TaskTrigger::BoundEventChanged);
+        }
+
+        let (min_occ, max_occ): (Option<i64>, Option<i64>) = time_range_stmt
+            .query_row(params![provider, dedupe_key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        if let (Some(min_occ), Some(max_occ)) = (min_occ, max_occ) {
+            let min_recorded = min_occ.saturating_sub(EVIDENCE_WINDOW_AFTER_MS);
+            let max_recorded = max_occ.saturating_add(EVIDENCE_WINDOW_BEFORE_MS);
+            for at in retry_stmt.query_map(
+                params![
+                    provider,
+                    dedupe_key,
+                    min_recorded,
+                    max_recorded,
+                    EVIDENCE_WINDOW_BEFORE_MS,
+                    EVIDENCE_WINDOW_AFTER_MS,
+                ],
+                position_from_row,
+            )? {
+                add(at?, TaskTrigger::CandidateSearch);
+            }
+        }
+    }
+
+    if !memory_ids.is_empty() {
+        let mut mem_stmt = conn.prepare_cached(MEMORY_UPSERT_EVIDENCE_SQL)?;
+        for memory_id in memory_ids {
+            for at in mem_stmt.query_map(params![memory_id], position_from_row)? {
+                add(at?, TaskTrigger::CandidateSearch);
+            }
+        }
+    }
+
+    Ok(tasks
+        .into_iter()
+        .map(|(at, trigger)| VerificationTask { at, trigger })
+        .collect())
+}
+
+fn position_from_row(row: &Row<'_>) -> rusqlite::Result<VerifyPosition> {
+    Ok(VerifyPosition {
+        version_id: row.get(0)?,
+        ord: row.get(1)?,
+    })
 }
 
 fn record_recheck_outcome(outcome: &RecheckEvidenceOutcome, report: &mut VerifyBatchReport) {
@@ -369,217 +598,4 @@ fn record_verify_outcome(outcome: &VerifyEvidenceOutcome, report: &mut VerifyBat
             report.unchanged += 1;
         }
     }
-}
-
-/// SQL kept `pub(crate)` for §4 M2a `EXPLAIN QUERY PLAN` tests.
-pub(crate) const SWEEP_PENDING_SQL: &str = "
-SELECT e.version_id, e.ord
-FROM memory_evidence e
-JOIN memory_versions mv ON mv.id = e.version_id
-JOIN memories m ON m.id = mv.memory_id
-WHERE e.source_state = 'pending'
-  AND (e.version_id, e.ord) > (?1, ?2)
-  AND m.archived_at IS NULL
-  AND m.superseded_by IS NULL
-  AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
-ORDER BY e.version_id ASC, e.ord ASC
-LIMIT ?3
-";
-
-/// The first `limit` tasks after `after` in `(version_id, ord)` order, and where the page ended
-/// if more remain.
-fn collect_verification_tasks(
-    conn: &Connection,
-    scope: &VerifyScope,
-    after: Option<&VerifyPosition>,
-    limit: usize,
-) -> Result<(Vec<VerificationTask>, Option<VerifyPosition>), StoreError> {
-    let mut page = TaskPage {
-        after,
-        limit,
-        tasks: BTreeMap::new(),
-        has_more: false,
-    };
-    match scope {
-        VerifyScope::Version(version_id) => {
-            let mut stmt = conn.prepare(
-                "SELECT version_id, ord
-                 FROM memory_evidence
-                 WHERE version_id = ?1 AND source_state <> 'purged'",
-            )?;
-            for at in stmt.query_map(params![version_id.as_str()], position_from_row)? {
-                page.add(at?, TaskTrigger::VersionCheck);
-            }
-        }
-        VerifyScope::Events(event_ids) => {
-            collect_tasks_for_events(conn, event_ids, &mut page)?;
-        }
-        VerifyScope::Sweep => {
-            let (version_id, ord, fetch_limit) = page.sql_range();
-            let mut stmt = conn.prepare(SWEEP_PENDING_SQL)?;
-            for at in stmt.query_map(params![version_id, ord, fetch_limit], position_from_row)? {
-                page.add(at?, TaskTrigger::PeriodicSweep);
-            }
-        }
-    }
-
-    let tasks: Vec<VerificationTask> = page
-        .tasks
-        .into_iter()
-        .map(|(at, trigger)| VerificationTask { at, trigger })
-        .collect();
-    let next = tasks.last().filter(|_| page.has_more);
-    let next = next.map(|task| task.at.clone());
-    Ok((tasks, next))
-}
-
-/// The first `limit` tasks after `after`, whatever order they are found in.
-struct TaskPage<'a> {
-    after: Option<&'a VerifyPosition>,
-    limit: usize,
-    tasks: BTreeMap<VerifyPosition, TaskTrigger>,
-    has_more: bool,
-}
-
-impl<'a> TaskPage<'a> {
-    /// The position to read after and the most rows to read: one more than fit, to know of it.
-    fn sql_range(&self) -> (&'a str, i64, i64) {
-        let (version_id, ord) = self.after.map_or(("", 0), |at| (&at.version_id, at.ord));
-        let rows = i64::try_from(self.limit.saturating_add(1)).unwrap_or(i64::MAX);
-        (version_id, ord, rows)
-    }
-
-    fn add(&mut self, at: VerifyPosition, trigger: TaskTrigger) {
-        if self.after.is_some_and(|after| at <= *after) {
-            return;
-        }
-        self.tasks
-            .entry(at)
-            .and_modify(|known| *known = known.merge(trigger))
-            .or_insert(trigger);
-        if self.tasks.len() > self.limit {
-            self.tasks.pop_last();
-            self.has_more = true;
-        }
-    }
-}
-
-fn position_from_row(row: &Row<'_>) -> rusqlite::Result<VerifyPosition> {
-    Ok(VerifyPosition {
-        version_id: row.get(0)?,
-        ord: row.get(1)?,
-    })
-}
-
-fn collect_tasks_for_events(
-    conn: &Connection,
-    event_ids: &[EventId],
-    page: &mut TaskPage<'_>,
-) -> Result<(), StoreError> {
-    let (version_id, ord, rows) = page.sql_range();
-    let mut messages: BTreeSet<(String, String)> = BTreeSet::new();
-    for event_id in event_ids {
-        messages.extend(message_of_event(conn, event_id.as_str())?);
-    }
-    let mut bound = conn.prepare(BOUND_EVIDENCE_SQL)?;
-    let mut retried = conn.prepare(RETRY_EVIDENCE_SQL)?;
-    for (provider, dedupe_key) in &messages {
-        let bound = bound.query_map(
-            params![provider, dedupe_key, version_id, ord, rows],
-            position_from_row,
-        )?;
-        for at in bound {
-            page.add(at?, TaskTrigger::BoundEventChanged);
-        }
-        let retried = retried.query_map(
-            params![
-                provider,
-                dedupe_key,
-                version_id,
-                ord,
-                rows,
-                EVIDENCE_WINDOW_BEFORE_MS,
-                EVIDENCE_WINDOW_AFTER_MS
-            ],
-            position_from_row,
-        )?;
-        for at in retried {
-            page.add(at?, TaskTrigger::CandidateEventArrived);
-        }
-    }
-    Ok(())
-}
-
-fn load_evidence_target_info(
-    conn: &Connection,
-    VerifyPosition { version_id, ord }: &VerifyPosition,
-) -> Result<Option<EvidenceTargetInfo>, StoreError> {
-    let raw = conn
-        .query_row(
-            "SELECT e.quote, e.source_state,
-                    m.scope, m.project_id, m.head_version_id, m.head_state,
-                    m.archived_at, m.superseded_by,
-                    mv.origin_project_id, mv.provider, mv.native_session_id, mv.recorded_at
-             FROM memory_evidence e
-             JOIN memory_versions mv ON mv.id = e.version_id
-             JOIN memories m ON m.id = mv.memory_id
-             WHERE e.version_id = ?1 AND e.ord = ?2",
-            params![version_id, ord],
-            |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
-            },
-        )
-        .optional()?;
-
-    let Some((
-        quote,
-        state_s,
-        scope_s,
-        project_id,
-        head_vid,
-        head_state_s,
-        archived_at,
-        superseded_by,
-        origin_project_id,
-        provider,
-        native_session_id,
-        recorded_at,
-    )) = raw
-    else {
-        return Ok(None);
-    };
-
-    let source_state = parse_stored::<SourceState>(&state_s, "memory_evidence.source_state")?;
-    let scope = parse_stored::<Scope>(&scope_s, "memories.scope")?;
-    let head_state = parse_stored::<HeadState>(&head_state_s, "memories.head_state")?;
-
-    let is_dismissed_head = &head_vid == version_id && head_state == HeadState::Dismissed;
-    let search_eligible = archived_at.is_none() && superseded_by.is_none() && !is_dismissed_head;
-
-    Ok(Some(EvidenceTargetInfo {
-        version_id: version_id.clone(),
-        ord: *ord,
-        quote,
-        source_state,
-        scope,
-        project_id,
-        origin_project_id,
-        provider,
-        native_session_id,
-        recorded_at,
-        search_eligible,
-    }))
 }

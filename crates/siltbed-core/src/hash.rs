@@ -16,6 +16,7 @@ const DOMAIN_DEDUPE_HASH: &str = "siltbed:dedupe_hash:v1";
 const DOMAIN_IDEMPOTENCY_KEY: &str = "siltbed:idempotency_key:v1";
 const DOMAIN_IDEMPOTENCY_REQ: &str = "siltbed:idempotency_req:v1";
 const DOMAIN_EVIDENCE_STAMP: &str = "siltbed:evidence_stamp:v1";
+const DOMAIN_EVIDENCE_STAMP_ALL: &str = "siltbed:evidence_stamp_all:v1";
 const DOMAIN_EVIDENCE_STAMP_SET: &str = "siltbed:evidence_stamp_set:v1";
 const DOMAIN_TOMBSTONE_SESSION: &str = "siltbed:tombstone:session:v1";
 const DOMAIN_TOMBSTONE_EVENT: &str = "siltbed:tombstone:event:v1";
@@ -268,19 +269,50 @@ pub fn evidence_stamp(
     h.finalize()
 }
 
+/// Precomputed digest over all distinct reading stamps of a message (§3.9).
+///
+/// Computing this once per message makes combining with any individual bound reading O(1),
+/// while a single distinct reading still stands for its own stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceStampSet {
+    single: Option<[u8; 32]>,
+    all_digest: [u8; 32],
+}
+
+impl EvidenceStampSet {
+    /// Summarize all distinct individual reading stamps once in O(N).
+    pub fn from_stamps(stamps: &BTreeSet<[u8; 32]>) -> Self {
+        let single = (stamps.len() == 1)
+            .then(|| stamps.first().copied())
+            .flatten();
+        let mut h = CanonicalHasher::new(DOMAIN_EVIDENCE_STAMP_ALL);
+        h.update_list_len(stamps.len());
+        for stamp in stamps {
+            h.update_bytes(stamp);
+        }
+        Self {
+            single,
+            all_digest: h.finalize(),
+        }
+    }
+
+    /// Combine `bound` with the precomputed set digest in O(1).
+    /// A single distinct stamp matching `bound` stands for itself.
+    pub fn stamp_for(&self, bound: &[u8; 32]) -> [u8; 32] {
+        if self.single.as_ref() == Some(bound) {
+            return *bound;
+        }
+        let mut h = CanonicalHasher::new(DOMAIN_EVIDENCE_STAMP_SET);
+        h.update_bytes(bound);
+        h.update_bytes(&self.all_digest);
+        h.finalize()
+    }
+}
+
 /// Combine the stamp of the bound reading with the stamps of all readings of a message that
 /// evidence depends on. A single distinct stamp stands for itself.
 pub fn evidence_stamp_of_all(bound: &[u8; 32], stamps: &BTreeSet<[u8; 32]>) -> [u8; 32] {
-    if stamps.len() == 1 && stamps.first() == Some(bound) {
-        return *bound;
-    }
-    let mut h = CanonicalHasher::new(DOMAIN_EVIDENCE_STAMP_SET);
-    h.update_bytes(bound);
-    h.update_list_len(stamps.len());
-    for stamp in stamps {
-        h.update_bytes(stamp);
-    }
-    h.finalize()
+    EvidenceStampSet::from_stamps(stamps).stamp_for(bound)
 }
 
 /// SHA-256 of arbitrary bytes.
@@ -540,6 +572,12 @@ mod tests {
 
         let triple = BTreeSet::from([s1, s2, s3]);
         assert_ne!(evidence_stamp_of_all(&s1, &triple), bound_s1);
+
+        let set = EvidenceStampSet::from_stamps(&triple);
+        assert_eq!(set.stamp_for(&s1), evidence_stamp_of_all(&s1, &triple));
+        assert_eq!(set.stamp_for(&s2), evidence_stamp_of_all(&s2, &triple));
+        assert_ne!(set.stamp_for(&s1), set.stamp_for(&s2));
+        assert_eq!(EvidenceStampSet::from_stamps(&only_s1).stamp_for(&s1), s1);
     }
 
     #[test]

@@ -19,8 +19,8 @@ use super::{approve_head, base_project_req, unwrap_written};
 use crate::maintenance::{CleanupStep, finish_purge_failing_at};
 use crate::{
     BackupOutcome, CleanupStepStatus, IndexStore, IngestBatch, ProjectIdentity, PurgeOutcome,
-    PurgeTarget, RetainedMemoryReason, TruthStore, VerifyScope, count_events_sharing_text,
-    create_backup, finish_purge, list_backups, restore_backup,
+    PurgeTarget, RetainedMemoryReason, TruthStore, count_events_sharing_text, create_backup,
+    finish_purge, list_backups, restore_backup,
 };
 
 struct ModeGuard {
@@ -139,12 +139,9 @@ fn setup_residue_fixture(
     let mut r_verb = base_project_req(pid.as_str(), "Verbatim rule", purged_text);
     r_verb.native_session_id = Some("s-del".into());
     r_verb.quote = Some(purged_text.into());
-    let (_, v_verb, _) = unwrap_written(truth.remember(&r_verb, 10_000).unwrap());
+    let (_, _v_verb, _) = unwrap_written(truth.remember(&r_verb, 10_000).unwrap());
     assert_eq!(
-        truth
-            .verify_evidence(&VerifyScope::Version(v_verb), None, 10_050, 10)
-            .unwrap()
-            .promoted,
+        truth.verify_changed_events(10_050).unwrap().report.promoted,
         1
     );
 
@@ -155,7 +152,8 @@ fn setup_residue_fixture(
     approve_head(truth, &m_ret, &v_ret, 10_150);
     assert_eq!(
         truth
-            .verify_evidence(&VerifyScope::Version(v_ret), None, 10_160, 10)
+            .verify_written_version(&v_ret, 10_160)
+            .unwrap()
             .unwrap()
             .matched_not_promoted,
         1

@@ -60,7 +60,7 @@ pub use types::{
     RevokeOutcome, SourceMismatchReason, SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome,
     ValidationFailure, VerifyEvidenceOutcome,
 };
-pub use verify::{VerifyBatchReport, VerifyPosition, VerifyScope};
+pub use verify::{VerifyBatchReport, VerifyPosition, VerifyProgress};
 
 use std::str::FromStr;
 

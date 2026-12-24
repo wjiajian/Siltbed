@@ -329,3 +329,136 @@ fn m2a_projects_merge_chain_depth_limit_and_cycle_detection() {
         })
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2a_projects_trailing_space_remote_and_path_aliases_stay_isolated() {
+    use crate::{PurgeOutcome, PurgeTarget};
+
+    let mut store = TruthStore::open_in_memory().unwrap();
+
+    // 1. Whitespace-padded remotes alone are rejected with zero writes.
+    let before = (full_snapshot(&store), total_changes(&store));
+    for bad_remote in [
+        "file:///repos/garden ",
+        " file:///repos/garden",
+        "file:///repos/garden\t",
+        "file:///repos/garden\n",
+        "file:///repos/garden\u{3000}",
+        "file:///repos/garden\u{00A0}",
+        "https://github.com/acme/garden ",
+    ] {
+        assert_eq!(
+            store
+                .ensure_project(
+                    &ProjectIdentity {
+                        git_remote: Some(bad_remote.into()),
+                        ..ProjectIdentity::default()
+                    },
+                    1_000,
+                )
+                .unwrap(),
+            EnsureProjectOutcome::InvalidIdentity,
+            "remote={bad_remote:?}"
+        );
+    }
+    assert_eq!((full_snapshot(&store), total_changes(&store)), before);
+
+    // 2. `garden` vs `garden ` with separate cwds become independent projects; purging one
+    //    never deletes sessions or events of the other.
+    let mut project_ids = Vec::new();
+    for (i, repo) in ["garden", "garden "].into_iter().enumerate() {
+        let resolved = unwrap_resolved(
+            store
+                .ensure_project(
+                    &ProjectIdentity {
+                        git_remote: Some(format!("file:///repos/{repo}")),
+                        cwd: Some(format!("/work/{i}")),
+                        ..ProjectIdentity::default()
+                    },
+                    1_100 + i64::try_from(i).unwrap(),
+                )
+                .unwrap(),
+        );
+        let sid = format!("s-remote-{i}");
+        let mut sess = make_session(&sid);
+        sess.project_id = Some(resolved.project_id.clone());
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/remote-{i}.jsonl"),
+            expected_cursor: None,
+            next_cursor: make_cursor(1),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![sess],
+            events: vec![make_event(
+                "claude_code",
+                &sid,
+                &format!("dk-remote-{i}"),
+                0,
+                &format!("history {i}"),
+            )],
+            issues: Vec::new(),
+        };
+        ingest_by_session(&mut store, &batch, 1_900);
+        project_ids.push(resolved.project_id);
+    }
+    assert_ne!(project_ids[0], project_ids[1]);
+    let PurgeOutcome::Purged(report) = store
+        .purge(&PurgeTarget::Project(project_ids[0].clone()), 2_000)
+        .unwrap()
+    else {
+        panic!("expected purge");
+    };
+    assert_eq!((report.sessions_deleted, report.events_deleted), (1, 1));
+    assert_eq!(
+        session_project(&store, "s-remote-1").as_deref(),
+        Some(project_ids[1].as_str())
+    );
+
+    // 3. Path aliases (`cwd`, `t3_workspace`, `git_common_dir`) differing only by a trailing
+    //    space stay separate projects and never merge.
+    for (label, id_a, id_b) in [
+        (
+            "cwd",
+            ProjectIdentity {
+                cwd: Some("/paths/garden".into()),
+                ..ProjectIdentity::default()
+            },
+            ProjectIdentity {
+                cwd: Some("/paths/garden ".into()),
+                ..ProjectIdentity::default()
+            },
+        ),
+        (
+            "t3_workspace",
+            ProjectIdentity {
+                t3_workspace: Some("/ws/garden".into()),
+                ..ProjectIdentity::default()
+            },
+            ProjectIdentity {
+                t3_workspace: Some("/ws/garden ".into()),
+                ..ProjectIdentity::default()
+            },
+        ),
+        (
+            "git_common_dir",
+            ProjectIdentity {
+                git_common_dir: Some("/bare/garden".into()),
+                ..ProjectIdentity::default()
+            },
+            ProjectIdentity {
+                git_common_dir: Some("/bare/garden ".into()),
+                ..ProjectIdentity::default()
+            },
+        ),
+    ] {
+        let pa = unwrap_resolved(store.ensure_project(&id_a, 3_000).unwrap()).project_id;
+        let pb = unwrap_resolved(store.ensure_project(&id_b, 3_001).unwrap()).project_id;
+        assert_ne!(pa, pb, "{label} trailing space merged distinct paths");
+    }
+    assert_ne!(
+        store.resolve_project_by_path("/paths/garden").unwrap(),
+        store.resolve_project_by_path("/paths/garden ").unwrap()
+    );
+}

@@ -7,11 +7,13 @@ use siltbed_core::ids::{EventId, MemoryId, ProjectId, VersionId};
 use siltbed_core::model::{AuthorKind, EffectiveBasis, HeadState, Lifecycle};
 use siltbed_core::trust::WriteActor;
 
+use super::m2a_boundaries::{PHRASE, batch, drain_verify, ingest, scalar, store_with_projects};
+use super::m2a_claims::{as_harness, remember_quote, reread};
 use super::m2a_ingest::{full_snapshot, make_cursor, make_event, make_session, unwrap_resolved};
-use super::{approve_head, base_project_req, total_changes, unwrap_written};
+use super::{approve_head, base_project_req, dump_rows, total_changes, unwrap_written};
 use crate::{
-    ArchiveRequest, IngestBatch, IngestOutcome, ProjectIdentity, PurgeOutcome, PurgeTarget,
-    TruthStore, VerifyScope,
+    ArchiveRequest, BootstrapQuery, IngestBatch, IngestOutcome, ProjectIdentity, PurgeOutcome,
+    PurgeTarget, TruthStore,
 };
 
 const HOUR_24_MS: i64 = 24 * 60 * 60 * 1_000;
@@ -107,8 +109,9 @@ fn m2a_verify_version_scope_pending_promote_and_repeat_noop() {
 
     let before_pending = (full_snapshot(&store), total_changes(&store));
     let rep_p = store
-        .verify_evidence(&VerifyScope::Version(v1.clone()), None, 10_100, 10)
-        .unwrap();
+        .verify_written_version(&v1, 10_100)
+        .unwrap()
+        .expect("no unverified events yet");
     assert_eq!(
         (
             rep_p.processed,
@@ -138,9 +141,12 @@ fn m2a_verify_version_scope_pending_promote_and_repeat_noop() {
             parser_version: 1,
         },
     );
-    let rep_ok = store
-        .verify_evidence(&VerifyScope::Version(v1.clone()), None, 10_200, 10)
-        .unwrap();
+    // While `eid1` is unverified, `verify_written_version` defers with zero writes.
+    let before_mid = (full_snapshot(&store), total_changes(&store));
+    assert_eq!(store.verify_written_version(&v1, 10_150).unwrap(), None);
+    assert_eq!((full_snapshot(&store), total_changes(&store)), before_mid);
+
+    let rep_ok = drain_verify(&mut store, 10_200);
     assert_eq!(rep_ok.promoted, 1);
     assert_eq!(
         evidence_state(&store, &v1),
@@ -157,8 +163,9 @@ fn m2a_verify_version_scope_pending_promote_and_repeat_noop() {
 
     let before_noop = (full_snapshot(&store), total_changes(&store));
     let rep_noop = store
-        .verify_evidence(&VerifyScope::Version(v1), None, 10_300, 10)
-        .unwrap();
+        .verify_written_version(&v1, 10_300)
+        .unwrap()
+        .expect("round is caught up");
     assert_eq!(rep_noop.still_valid, 1);
     assert_eq!((full_snapshot(&store), total_changes(&store)), before_noop);
 }
@@ -184,6 +191,7 @@ fn m2a_verify_version_scope_not_promoted_ambiguous_approved_and_handoff() {
             parser_version: 1,
         },
     );
+    let _ = drain_verify(&mut store, 9_600);
 
     // 1. Summary != quote -> MatchedNotPromoted.
     let mut req_mnp = base_project_req(pid.as_str(), "Not verbatim", "Always skip tests");
@@ -191,7 +199,8 @@ fn m2a_verify_version_scope_not_promoted_ambiguous_approved_and_handoff() {
     let (m_mnp, v_mnp, _) = unwrap_written(store.remember(&req_mnp, 10_500).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(v_mnp.clone()), None, 10_600, 10)
+            .verify_written_version(&v_mnp, 10_600)
+            .unwrap()
             .unwrap()
             .matched_not_promoted,
         1
@@ -218,12 +227,14 @@ fn m2a_verify_version_scope_not_promoted_ambiguous_approved_and_handoff() {
             },
         );
     }
+    let _ = drain_verify(&mut store, 9_800);
     let mut req_amb = base_project_req(pid.as_str(), "Ambiguous", q_dup);
     req_amb.quote = Some(q_dup.into());
     let (_, v_amb, _) = unwrap_written(store.remember(&req_amb, 10_700).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(v_amb.clone()), None, 10_800, 10)
+            .verify_written_version(&v_amb, 10_800)
+            .unwrap()
             .unwrap()
             .ambiguous,
         1
@@ -237,7 +248,8 @@ fn m2a_verify_version_scope_not_promoted_ambiguous_approved_and_handoff() {
     approve_head(&mut store, &m_app, &v_app, 10_950);
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(v_app.clone()), None, 11_000, 10)
+            .verify_written_version(&v_app, 11_000)
+            .unwrap()
             .unwrap()
             .matched_not_promoted,
         1
@@ -251,7 +263,8 @@ fn m2a_verify_version_scope_not_promoted_ambiguous_approved_and_handoff() {
     let (m_ho, v_ho, _) = unwrap_written(store.remember(&req_ho, 11_100).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(v_ho.clone()), None, 11_200, 10)
+            .verify_written_version(&v_ho, 11_200)
+            .unwrap()
             .unwrap()
             .matched_not_promoted,
         1
@@ -278,7 +291,8 @@ fn m2a_verify_sweep_24h_boundary_late_log_recovery_and_paging() {
     // 24h - 1 ms: stays pending with zero writes.
     let before_boundary = (full_snapshot(&store), total_changes(&store));
     let rep_just_before = store
-        .verify_evidence(&VerifyScope::Sweep, None, 10_000 + HOUR_24_MS - 1, 10)
+        .sweep_evidence(None, 10_000 + HOUR_24_MS - 1, 10)
+        .unwrap()
         .unwrap();
     assert_eq!(
         (
@@ -295,7 +309,8 @@ fn m2a_verify_sweep_24h_boundary_late_log_recovery_and_paging() {
     );
 
     let rep_page1 = store
-        .verify_evidence(&VerifyScope::Sweep, None, 10_000 + HOUR_24_MS, 1)
+        .sweep_evidence(None, 10_000 + HOUR_24_MS, 1)
+        .unwrap()
         .unwrap();
     assert_eq!(
         (
@@ -309,7 +324,8 @@ fn m2a_verify_sweep_24h_boundary_late_log_recovery_and_paging() {
     assert_eq!(evidence_state(&store, &v2).0, "pending");
 
     let rep_page2 = store
-        .verify_evidence(&VerifyScope::Sweep, None, 10_500 + HOUR_24_MS, 10)
+        .sweep_evidence(None, 10_500 + HOUR_24_MS, 10)
+        .unwrap()
         .unwrap();
     assert_eq!(
         (
@@ -337,14 +353,7 @@ fn m2a_verify_sweep_24h_boundary_late_log_recovery_and_paging() {
             parser_version: 1,
         },
     );
-    let rep_late = store
-        .verify_evidence(
-            &VerifyScope::Events(vec![late_eid.clone()]),
-            None,
-            10_000 + 2 * HOUR_24_MS,
-            10,
-        )
-        .unwrap();
+    let rep_late = drain_verify(&mut store, 10_000 + 2 * HOUR_24_MS);
     assert_eq!(rep_late.promoted, 1);
     assert_eq!(
         evidence_state(&store, &v1),
@@ -395,12 +404,10 @@ fn m2a_verify_unassigned_session_retries_after_backfill_and_bound_event_updates(
     let (mid, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
 
     // Session has project_id = NULL -> MUST stay pending (§3.9).
-    let before_cls = store
-        .verify_evidence(&VerifyScope::Version(vid.clone()), None, 10_100, 10)
-        .unwrap();
+    let before_cls = drain_verify(&mut store, 10_100);
     assert_eq!((before_cls.pending, before_cls.promoted), (1, 0));
 
-    // Register cwd alias -> backfills session -> Events(backfilled) promotes!
+    // Register cwd alias -> backfills session (logs event/upsert) -> verify_changed_events promotes!
     let bf = unwrap_resolved(
         store
             .ensure_project(
@@ -415,14 +422,11 @@ fn m2a_verify_unassigned_session_retries_after_backfill_and_bound_event_updates(
     );
     assert_eq!(bf.backfilled_sessions, 1);
     assert_eq!(bf.backfilled_event_ids, vec![eid.clone()]);
-    let backfilled = VerifyScope::Events(bf.backfilled_event_ids);
-    let promote_rep = store
-        .verify_evidence(&backfilled, None, 10_300, 10)
-        .unwrap();
+    let promote_rep = drain_verify(&mut store, 10_300);
     assert_eq!(promote_rep.promoted, 1);
 
     // Update bound event keeping sentence intact -> refreshed without revocation.
-    let eid = ingest_one(
+    let _eid = ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/unassigned.jsonl",
@@ -437,13 +441,11 @@ fn m2a_verify_unassigned_session_retries_after_backfill_and_bound_event_updates(
             parser_version: 2,
         },
     );
-    let refresh_rep = store
-        .verify_evidence(&VerifyScope::Events(vec![eid]), None, 10_400, 10)
-        .unwrap();
+    let refresh_rep = drain_verify(&mut store, 10_400);
     assert_eq!((refresh_rep.refreshed, refresh_rep.revoked), (1, 0));
 
     // Update bound event removing sentence -> stale & revoked!
-    let eid = ingest_one(
+    let _eid = ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/unassigned.jsonl",
@@ -458,9 +460,7 @@ fn m2a_verify_unassigned_session_retries_after_backfill_and_bound_event_updates(
             parser_version: 3,
         },
     );
-    let revoke_rep = store
-        .verify_evidence(&VerifyScope::Events(vec![eid]), None, 10_500, 10)
-        .unwrap();
+    let revoke_rep = drain_verify(&mut store, 10_500);
     assert_eq!((revoke_rep.stale, revoke_rep.revoked), (1, 1));
     assert_eq!(evidence_state(&store, &vid).0, "stale");
     assert_eq!(memory_effective(&store, &mid).0, None);
@@ -491,7 +491,7 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
     let (mid, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
     archive_human(&mut store, mid, 10_100);
 
-    let eid = ingest_one(
+    let _eid = ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/arch.jsonl",
@@ -506,13 +506,7 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
             parser_version: 1,
         },
     );
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Events(vec![eid]), None, 10_200, 10)
-            .unwrap()
-            .processed,
-        0
-    );
+    assert_eq!(drain_verify(&mut store, 10_200).processed, 0);
     assert_eq!(evidence_state(&store, &vid).0, "pending");
 
     let q2 = "记住，以后统一使用中文写提交说明。";
@@ -531,12 +525,14 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
             parser_version: 1,
         },
     );
+    let _ = drain_verify(&mut store, 10_250);
     let mut req2 = base_project_req(pid.as_str(), "Bound then archived", q2);
     req2.quote = Some(q2.into());
     let (mid2, vid2, _) = unwrap_written(store.remember(&req2, 10_300).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(vid2.clone()), None, 10_350, 10)
+            .verify_written_version(&vid2, 10_350)
+            .unwrap()
             .unwrap()
             .promoted,
         1
@@ -563,10 +559,7 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
         store.ingest_batch(&b_break, 10_500).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    let eid2 = super::event_id(&store, "dk-arch2");
-    let recheck = store
-        .verify_evidence(&VerifyScope::Events(vec![eid2]), None, 10_600, 10)
-        .unwrap();
+    let recheck = drain_verify(&mut store, 10_600);
     assert_eq!((recheck.stale, recheck.revoked), (1, 1));
     assert_eq!(evidence_state(&store, &vid2).0, "stale");
 }
@@ -597,18 +590,13 @@ fn m2a_verify_unknown_session_matches_by_project_and_ambiguous_never_auto_retrie
     req.native_session_id = None;
     req.quote = Some(q.into());
     let (_, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Events(vec![eid]), None, 10_100, 10)
-            .unwrap()
-            .promoted,
-        1
-    );
+    let _ = eid;
+    assert_eq!(drain_verify(&mut store, 10_100).promoted, 1);
     assert_eq!(evidence_state(&store, &vid).0, "matched");
 
-    // Ambiguous evidence does NOT auto-retry via Sweep, Version, or unrelated Events.
+    // Ambiguous evidence does NOT auto-retry via Sweep, Version, or Events.
     let q_amb = "Never deploy Friday evening without approval.";
-    let e_amb1 = ingest_one(
+    let _e_amb1 = ingest_one(
         &mut store,
         &OneEventSpec {
             locator: "/logs/ns.jsonl",
@@ -638,40 +626,40 @@ fn m2a_verify_unknown_session_matches_by_project_and_ambiguous_never_auto_retrie
             parser_version: 1,
         },
     );
+    let _ = drain_verify(&mut store, 9_800);
     let mut req_amb = base_project_req(pid.as_str(), "Amb", q_amb);
     req_amb.native_session_id = Some("any-session-id".into());
     req_amb.quote = Some(q_amb.into());
     let (_, vid_amb, _) = unwrap_written(store.remember(&req_amb, 10_200).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(vid_amb.clone()), None, 10_250, 10)
+            .verify_written_version(&vid_amb, 10_250)
+            .unwrap()
             .unwrap()
             .ambiguous,
         1
     );
+    // Advance verified_seq past the memory/upsert so subsequent no-op checks touch nothing.
+    let _ = drain_verify(&mut store, 10_260);
 
     let before_amb = (full_snapshot(&store), total_changes(&store));
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Sweep, None, 10_200 + HOUR_24_MS, 10)
+            .sweep_evidence(None, 10_200 + HOUR_24_MS, 10)
+            .unwrap()
             .unwrap()
             .processed,
         0
     );
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(vid_amb.clone()), None, 10_300, 10)
+            .verify_written_version(&vid_amb, 10_300)
+            .unwrap()
             .unwrap()
             .unchanged,
         1
     );
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Events(vec![e_amb1]), None, 10_350, 10)
-            .unwrap()
-            .processed,
-        0
-    );
+    assert_eq!(drain_verify(&mut store, 10_350).processed, 0);
     assert_eq!((full_snapshot(&store), total_changes(&store)), before_amb);
 
     // Under revised §3.10 (M2A-02), an unconfirmed ambiguous memory whose quote matches a purged
@@ -695,7 +683,7 @@ fn evidence_row_count(store: &TruthStore, vid: &VersionId) -> i64 {
 }
 
 #[test]
-fn m2a_verify_ambiguous_rechecks_when_bound_event_itself_changes() {
+fn m2a_verify_ambiguous_never_retries_even_when_bound_event_changes() {
     let mut store = TruthStore::open_in_memory().unwrap();
     let pid = create_dir_project(&mut store, "/repo/amb-rebind");
     let q = "Always validate SQLite version on startup.";
@@ -723,46 +711,43 @@ fn m2a_verify_ambiguous_rechecks_when_bound_event_itself_changes() {
         };
 
     ingest_ar(&mut store, "dk-ar1", q, 9_500, 1);
+    let _ = drain_verify(&mut store, 9_550);
     let mut req = base_project_req(pid.as_str(), "SQLite ver", q);
     req.quote = Some(q.into());
     let (mid, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(vid.clone()), None, 10_050, 10)
+            .verify_written_version(&vid, 10_050)
+            .unwrap()
             .unwrap()
             .promoted,
         1
     );
 
-    // Add two more events with same quote and mutate e1 so e1 breaks -> ambiguous (retaining event_id=e1).
-    let e2 = ingest_ar(&mut store, "dk-ar2", q, 9_600, 1);
+    // Add two more events with same quote and mutate e1 so `matched` binding breaks -> `ambiguous`
+    // (retaining event_id = e1) and atomically revokes `human_verbatim`.
+    let _e2 = ingest_ar(&mut store, "dk-ar2", q, 9_600, 1);
     let _ = ingest_ar(&mut store, "dk-ar3", q, 9_700, 1);
     let e1 = ingest_ar(&mut store, "dk-ar1", "Different content 1", 9_500, 2);
 
-    let r_amb = store
-        .verify_evidence(&VerifyScope::Events(vec![e1.clone()]), None, 10_100, 10)
-        .unwrap();
+    let r_amb = drain_verify(&mut store, 10_100);
     assert_eq!((r_amb.ambiguous, r_amb.revoked), (1, 1));
     assert_eq!(
         evidence_state(&store, &vid),
         ("ambiguous".into(), Some(e1.as_str().into()))
     );
 
-    // Remove quote from e3 so only e2 matches, then update bound e1 -> Events([e1]) re-checks ambiguous & promotes via e2.
+    // Even when candidates drop to 1 (e3 no longer matches) AND the previously bound event e1
+    // updates again, `ambiguous` does NOT auto-retry (§3.9).
     let _ = ingest_ar(&mut store, "dk-ar3", "No longer matching", 9_700, 2);
-    let e1 = ingest_ar(&mut store, "dk-ar1", "Still different content 1", 9_500, 3);
-    let r_rebound = store
-        .verify_evidence(&VerifyScope::Events(vec![e1]), None, 10_200, 10)
-        .unwrap();
-    assert_eq!(r_rebound.promoted, 1);
+    let e1_updated = ingest_ar(&mut store, "dk-ar1", "Still different content 1", 9_500, 3);
+    let r_stay = drain_verify(&mut store, 10_200);
+    assert_eq!((r_stay.promoted, r_stay.processed), (0, 0));
     assert_eq!(
         evidence_state(&store, &vid),
-        ("matched".into(), Some(e2.as_str().into()))
+        ("ambiguous".into(), Some(e1_updated.as_str().into()))
     );
-    assert_eq!(
-        memory_effective(&store, &mid).1.as_deref(),
-        Some("human_verbatim")
-    );
+    assert_eq!(memory_effective(&store, &mid).0, None);
 }
 
 /// Rows usually stay in scope after a check, so paging must move past them instead of returning
@@ -792,13 +777,14 @@ fn m2a_verify_paging_visits_every_row_once_and_ends() {
     for n in 0..5 {
         remember(&mut store, n, "Never seen anywhere in the logs.");
     }
-    let pages = |store: &mut TruthStore, scope: &VerifyScope, limit: usize| {
+    let sweep_pages = |store: &mut TruthStore, limit: usize| {
         let mut seen = Vec::new();
         let mut after = None;
         loop {
             let rep = store
-                .verify_evidence(scope, after.as_ref(), 20_000, limit)
-                .unwrap();
+                .sweep_evidence(after.as_ref(), 20_000, limit)
+                .unwrap()
+                .expect("no unverified events");
             seen.push(rep.processed);
             assert!(seen.len() <= 10, "paging does not end: {seen:?}");
             let Some(next) = rep.next else { return seen };
@@ -807,9 +793,9 @@ fn m2a_verify_paging_visits_every_row_once_and_ends() {
         }
     };
     // All rows stay `pending` within 24 hours, whatever the page size.
-    assert_eq!(pages(&mut store, &VerifyScope::Sweep, 2), [2, 2, 1]);
-    assert_eq!(pages(&mut store, &VerifyScope::Sweep, 5), [5]);
-    assert_eq!(pages(&mut store, &VerifyScope::Sweep, 0), [1; 5]);
+    assert_eq!(sweep_pages(&mut store, 2), [2, 2, 1]);
+    assert_eq!(sweep_pages(&mut store, 5), [5]);
+    assert_eq!(sweep_pages(&mut store, 0), [1; 5]);
 
     for n in 5..10 {
         remember(&mut store, n, quote);
@@ -833,9 +819,8 @@ fn m2a_verify_paging_visits_every_row_once_and_ends() {
         store.ingest_batch(&batch, 15_000).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    let scope = VerifyScope::Events(vec![super::event_id(&store, "dk-page")]);
-    // The event is a candidate for all ten rows; five of them match and stay bound to it.
-    assert_eq!(pages(&mut store, &scope, 3), [3, 3, 3, 1]);
+    let rep = drain_verify(&mut store, 20_000);
+    assert_eq!(rep.matched_not_promoted, 5);
     let matched: i64 = store
         .connection()
         .query_row(
@@ -845,5 +830,470 @@ fn m2a_verify_paging_visits_every_row_once_and_ends() {
         )
         .unwrap();
     assert_eq!(matched, 5);
-    assert_eq!(pages(&mut store, &scope, 3), [3, 3, 3, 1]);
+    // Remaining 5 rows stay `pending`; sweep pages through them cleanly.
+    assert_eq!(sweep_pages(&mut store, 2), [2, 2, 1]);
+}
+
+#[test]
+fn m2a_verify_mid_round_remember_deferred_prevents_early_promotion() {
+    let mut store = store_with_projects(&["p1"]);
+    let part = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+    let end = reread(&part, as_harness);
+    ingest(&mut store, &part, 1_900);
+
+    // Mid-round write: `verify_written_version` must defer with zero writes, and bootstrap
+    // must NOT render the memory.
+    let v = remember_quote(&mut store, "p1", Some("s1"));
+    let before = (full_snapshot(&store), total_changes(&store));
+    assert_eq!(store.verify_written_version(&v, 2_000).unwrap(), None);
+    assert_eq!((full_snapshot(&store), total_changes(&store)), before);
+    let query = BootstrapQuery {
+        project_id: Some(ProjectId::from_raw("p1")),
+    };
+    assert_eq!(
+        store
+            .query_bootstrap_candidates(&query, 2_050)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Second batch denies authorship; end-of-round verification leaves it `pending` with no binding.
+    ingest(&mut store, &end, 2_100);
+    let report = drain_verify(&mut store, 2_200);
+    assert_eq!((report.promoted, report.revoked, report.pending), (0, 0, 1));
+    assert_eq!(evidence_state(&store, &v), ("pending".into(), None));
+    assert_eq!(
+        store
+            .query_bootstrap_candidates(&query, 2_250)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn m2a_verify_four_write_timings_and_purge_scope_are_identical() {
+    // Covers both reviewer repro 2 cases (`short=true`: short quote "ok" + independent body;
+    // `short=false`: k & k2 both match, then k becomes harness) across all four write timings:
+    // 0 = before collection, 1 = after batch 1, 2 = after batch 2 before verify, 3 = after verify.
+    for short in [true, false] {
+        let mut results = Vec::new();
+        for timing in 0..4usize {
+            let mut store = store_with_projects(&["p1"]);
+            let quote = if short { "ok" } else { PHRASE };
+            let body = if short {
+                "Publish annual report on Friday"
+            } else {
+                PHRASE
+            };
+            let mut request = base_project_req("p1", "Policy", body);
+            request.native_session_id = Some("s1".into());
+            request.quote = Some(quote.into());
+
+            let mut part = batch("/a", "s1", "p1", &[("k", quote)]);
+            let end = reread(&part, as_harness);
+            if !short {
+                part.events
+                    .push(batch("/a", "s1", "p1", &[("k2", quote)]).events.remove(0));
+            }
+
+            let write_and_try = |store: &mut TruthStore, expected_deferred: bool| {
+                let (_, v, _) = unwrap_written(store.remember(&request, 2_000).unwrap());
+                let before = (full_snapshot(store), total_changes(store));
+                let res = store.verify_written_version(&v, 2_001).unwrap();
+                if expected_deferred {
+                    assert_eq!(res, None, "short={short} timing={timing}");
+                    assert_eq!(
+                        (full_snapshot(store), total_changes(store)),
+                        before,
+                        "deferred verify_written_version must perform zero writes"
+                    );
+                } else {
+                    assert!(res.is_some(), "short={short} timing={timing}");
+                }
+                v
+            };
+
+            let v = if timing == 0 {
+                let v = write_and_try(&mut store, false);
+                ingest(&mut store, &part, 1_900);
+                ingest(&mut store, &end, 2_100);
+                drain_verify(&mut store, 2_200);
+                v
+            } else if timing == 1 {
+                ingest(&mut store, &part, 1_900);
+                let v = write_and_try(&mut store, true);
+                ingest(&mut store, &end, 2_100);
+                drain_verify(&mut store, 2_200);
+                v
+            } else if timing == 2 {
+                ingest(&mut store, &part, 1_900);
+                ingest(&mut store, &end, 2_100);
+                let v = write_and_try(&mut store, true);
+                drain_verify(&mut store, 2_200);
+                v
+            } else {
+                ingest(&mut store, &part, 1_900);
+                ingest(&mut store, &end, 2_100);
+                drain_verify(&mut store, 2_200);
+                write_and_try(&mut store, false)
+            };
+
+            let ev_state = evidence_state(&store, &v);
+            let query = BootstrapQuery {
+                project_id: Some(ProjectId::from_raw("p1")),
+            };
+            let rendered = store
+                .query_bootstrap_candidates(&query, 2_250)
+                .unwrap()
+                .len();
+            let target = PurgeTarget::Event(super::event_id(&store, "k"));
+            let preview = store.plan_purge(&target).unwrap();
+            let PurgeOutcome::Purged(purged) = store.purge(&target, 2_300).unwrap() else {
+                panic!("expected purge");
+            };
+
+            if short {
+                assert_eq!(ev_state, ("pending".into(), None), "timing={timing}");
+                assert_eq!(purged.memories_deleted, 0, "timing={timing}");
+            } else {
+                assert_eq!(ev_state.0, "matched", "timing={timing}");
+                assert_eq!(rendered, 1, "timing={timing}");
+                assert_eq!(purged.memories_deleted, 0, "timing={timing}");
+            }
+            results.push((
+                ev_state,
+                rendered,
+                purged.memories_deleted,
+                format!("{preview:?}").contains("EvidenceBoundElsewhere"),
+            ));
+        }
+        for timing in 1..4 {
+            assert_eq!(
+                results[timing], results[0],
+                "short={short}: timing {timing} diverged from timing 0"
+            );
+        }
+    }
+}
+
+#[test]
+fn m2a_verify_mid_round_sweep_zero_writes_and_non_sweep_never_marks_unmatched() {
+    let mut store = store_with_projects(&["p1"]);
+    let mut req = base_project_req("p1", "Aged", "Always keep aged pending until sweep.");
+    req.native_session_id = Some("s1".into());
+    req.quote = Some("Always keep aged pending until sweep.".into());
+    let (_, vid, _) = unwrap_written(store.remember(&req, 10_000).unwrap());
+
+    // After 24h, `verify_written_version` and `verify_changed_events` must NOT mark `unmatched`.
+    let after_24h = 10_000 + HOUR_24_MS + 1_000;
+    let before = (full_snapshot(&store), total_changes(&store));
+    let w = store
+        .verify_written_version(&vid, after_24h)
+        .unwrap()
+        .unwrap();
+    assert_eq!((w.pending, w.unmatched), (1, 0));
+    assert_eq!((full_snapshot(&store), total_changes(&store)), before);
+
+    let c = drain_verify(&mut store, after_24h);
+    assert_eq!((c.pending, c.unmatched), (1, 0));
+    assert_eq!(evidence_state(&store, &vid).0, "pending");
+
+    // Ingest an unrelated event so there is an unverified `event/upsert`: BOTH `sweep_evidence`
+    // and `verify_written_version` must return `None` with zero writes!
+    ingest(
+        &mut store,
+        &batch("/u", "s-other", "p1", &[("k-u", "Unrelated text.")]),
+        after_24h,
+    );
+    let before_mid = (full_snapshot(&store), total_changes(&store));
+    assert_eq!(store.sweep_evidence(None, after_24h, 10).unwrap(), None);
+    assert_eq!(store.verify_written_version(&vid, after_24h).unwrap(), None);
+    assert_eq!((full_snapshot(&store), total_changes(&store)), before_mid);
+    assert_eq!(evidence_state(&store, &vid).0, "pending");
+
+    // Once the round finishes, `verify_changed_events` STILL keeps it `pending`; ONLY `sweep_evidence`
+    // transitions it to `unmatched`.
+    let _ = drain_verify(&mut store, after_24h);
+    assert_eq!(evidence_state(&store, &vid).0, "pending");
+    let sw = store.sweep_evidence(None, after_24h, 10).unwrap().unwrap();
+    assert_eq!(sw.unmatched, 1);
+    assert_eq!(evidence_state(&store, &vid).0, "unmatched");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2a_verify_reopen_after_every_page_matches_uninterrupted_and_skips_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed_path = dir.path().join("seed.db");
+    let phrase = "Always survive crashes between verification pages.";
+    {
+        let mut seed = TruthStore::open(&seed_path).unwrap();
+        super::insert_project(&seed, "p1");
+        // 220 distinct events (> 200 segment limit) + 135 memories matching event 0 (> 100 page limit).
+        for batch_idx in 0..2 {
+            let mut events = Vec::new();
+            for j in 0..110 {
+                let idx = batch_idx * 110 + j;
+                let text = if idx == 0 {
+                    phrase.to_string()
+                } else {
+                    format!("Background line {idx}.")
+                };
+                events.push((format!("k-{idx}"), text));
+            }
+            let pairs: Vec<(&str, &str)> = events
+                .iter()
+                .map(|(k, t)| (k.as_str(), t.as_str()))
+                .collect();
+            let mut b = batch(&format!("/log-{batch_idx}"), "s1", "p1", &pairs);
+            for (ord, ev) in b.events.iter_mut().enumerate() {
+                ev.ordinal = i64::try_from(batch_idx * 110 + ord).unwrap();
+            }
+            ingest(&mut seed, &b, 1_900);
+        }
+        for i in 0..135 {
+            let mut req = base_project_req("p1", &format!("Rule {i}"), phrase);
+            req.native_session_id = Some("s1".into());
+            req.quote = Some(phrase.into());
+            unwrap_written(seed.remember(&req, 2_000 + i).unwrap());
+        }
+        seed.checkpoint_wal_truncate().unwrap();
+    }
+
+    let clean_path = dir.path().join("clean.db");
+    std::fs::copy(&seed_path, &clean_path).unwrap();
+
+    // Uninterrupted drain across multiple pages (135 tasks > 100) and segments (220 events > 200).
+    let mut clean = TruthStore::open(&clean_path).unwrap();
+    let mut clean_pages = 0usize;
+    loop {
+        clean_pages += 1;
+        let prog = clean.verify_changed_events(2_500).unwrap();
+        if !prog.more {
+            break;
+        }
+    }
+    assert!(clean_pages >= 3, "expected multiple pages/segments");
+
+    let mem_sql =
+        "SELECT id, head_state, effective_version_id, effective_basis FROM memories ORDER BY id";
+    let ev_sql = "SELECT version_id, ord, event_id, source_state, hex(evidence_stamp), span_start, span_end FROM memory_evidence ORDER BY version_id, ord";
+    let clean_mems = dump_rows(clean.connection(), mem_sql);
+    let clean_evs = dump_rows(clean.connection(), ev_sql);
+    let clean_vseq = scalar(
+        &clean,
+        "SELECT CAST(value AS TEXT) FROM meta WHERE key = 'verified_seq'",
+    );
+
+    // Crash/reopen injection after EVERY page index `1..=clean_pages`:
+    // - After page 1 (100 of 135 tasks), `verified_seq` must NOT yet have advanced, so reopening
+    //   restarts the segment cleanly (re-checking the first 100 as no-ops) and finishes all 135.
+    // - Every crash point must converge to the exact same state as uninterrupted execution.
+    for crash_after_page in 1..=clean_pages {
+        let crash_path = dir.path().join(format!("crash-{crash_after_page}.db"));
+        std::fs::copy(&seed_path, &crash_path).unwrap();
+        {
+            let mut before_crash = TruthStore::open(&crash_path).unwrap();
+            for page_idx in 1..=crash_after_page {
+                let prog = before_crash.verify_changed_events(2_500).unwrap();
+                if page_idx == 1 {
+                    assert!(prog.more);
+                    assert_eq!(prog.report.processed, 100);
+                    // `verified_seq` must not advance before the 135-task segment finishes.
+                    assert_eq!(
+                        scalar(
+                            &before_crash,
+                            "SELECT COALESCE(MAX(CAST(value AS TEXT)), '') FROM meta WHERE key = 'verified_seq'"
+                        ),
+                        ""
+                    );
+                }
+            }
+        }
+        let mut reopened = TruthStore::open(&crash_path).unwrap();
+        let _ = drain_verify(&mut reopened, 2_500);
+        assert_eq!(
+            dump_rows(reopened.connection(), mem_sql),
+            clean_mems,
+            "crash_after_page={crash_after_page}"
+        );
+        assert_eq!(
+            dump_rows(reopened.connection(), ev_sql),
+            clean_evs,
+            "crash_after_page={crash_after_page}"
+        );
+        assert_eq!(
+            scalar(
+                &reopened,
+                "SELECT CAST(value AS TEXT) FROM meta WHERE key = 'verified_seq'"
+            ),
+            clean_vseq,
+            "crash_after_page={crash_after_page}"
+        );
+    }
+
+    // Multi-segment drop & reopen after EVERY call (when each segment fits in one page):
+    // 250 distinct events across 2 segments (200 + 50), dropping the connection after every call.
+    let seg_path = dir.path().join("segments.db");
+    {
+        let mut s = TruthStore::open(&seg_path).unwrap();
+        super::insert_project(&s, "p1");
+        for batch_idx in 0..2 {
+            let events: Vec<(String, String)> = (0..125)
+                .map(|j| {
+                    let idx = batch_idx * 125 + j;
+                    (
+                        format!("sk-{idx}"),
+                        if idx == 240 {
+                            phrase.to_string()
+                        } else {
+                            format!("Seg line {idx}.")
+                        },
+                    )
+                })
+                .collect();
+            let pairs: Vec<(&str, &str)> = events
+                .iter()
+                .map(|(k, t)| (k.as_str(), t.as_str()))
+                .collect();
+            let mut b = batch(&format!("/seg-{batch_idx}"), "s1", "p1", &pairs);
+            for (ord, ev) in b.events.iter_mut().enumerate() {
+                ev.ordinal = i64::try_from(batch_idx * 125 + ord).unwrap();
+            }
+            ingest(&mut s, &b, 1_900);
+        }
+        let mut req = base_project_req("p1", "Late seg rule", phrase);
+        req.native_session_id = Some("s1".into());
+        req.quote = Some(phrase.into());
+        unwrap_written(s.remember(&req, 2_000).unwrap());
+    }
+    let mut seg_calls = 0usize;
+    loop {
+        seg_calls += 1;
+        assert!(seg_calls <= 10, "multi-segment reopen did not converge");
+        let mut reopened = TruthStore::open(&seg_path).unwrap();
+        let prog = reopened.verify_changed_events(2_500).unwrap();
+        let more = prog.more;
+        drop(reopened);
+        if !more {
+            break;
+        }
+    }
+    assert!(seg_calls >= 2);
+    let seg_done = TruthStore::open(&seg_path).unwrap();
+    assert_eq!(
+        scalar(
+            &seg_done,
+            "SELECT effective_basis FROM memories WHERE effective_basis = 'human_verbatim'"
+        ),
+        "human_verbatim"
+    );
+
+    // Also verify deleting a queued memory between pages skips cleanly without error.
+    let del_path = dir.path().join("del.db");
+    std::fs::copy(&seed_path, &del_path).unwrap();
+    let mut del_store = TruthStore::open(&del_path).unwrap();
+    let first_page = del_store.verify_changed_events(2_500).unwrap();
+    assert!(first_page.more);
+    assert_eq!(first_page.report.processed, 100);
+    // Delete a memory that has not been processed yet (still `pending`).
+    let pending_mid: String = del_store
+        .connection()
+        .query_row(
+            "SELECT mv.memory_id
+             FROM memory_evidence e
+             JOIN memory_versions mv ON mv.id = e.version_id
+             WHERE e.source_state = 'pending'
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(matches!(
+        del_store
+            .purge(&PurgeTarget::Memory(MemoryId::from_raw(pending_mid)), 2_501)
+            .unwrap(),
+        PurgeOutcome::Purged(_)
+    ));
+    let _ = drain_verify(&mut del_store, 2_502);
+    let remaining_pending: i64 = del_store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM memory_evidence WHERE source_state = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_pending, 0);
+}
+
+#[test]
+fn m2a_verify_restore_rechecks_malformed_verified_seq_heals_and_idle_is_zero_writes() {
+    let mut store = store_with_projects(&["p1"]);
+    let q = "Always reverify restored memories cleanly.";
+    let mut req = base_project_req("p1", "Restored rule", q);
+    req.native_session_id = Some("s1".into());
+    req.quote = Some(q.into());
+    let (mid, vid, _) = unwrap_written(store.remember(&req, 2_000).unwrap());
+    archive_human(&mut store, mid.clone(), 2_010);
+
+    // Event arrives while archived -> skipped during verify_changed_events.
+    ingest(&mut store, &batch("/a", "s1", "p1", &[("k", q)]), 1_900);
+    assert_eq!(drain_verify(&mut store, 2_100).promoted, 0);
+    assert_eq!(evidence_state(&store, &vid).0, "pending");
+
+    // Restoring writes `memory/upsert`; `verify_changed_events` re-verifies and promotes it.
+    store.restore(&mid, None, 2_200).unwrap();
+    let rep = drain_verify(&mut store, 2_210);
+    assert_eq!(rep.promoted, 1);
+    assert_eq!(evidence_state(&store, &vid).0, "matched");
+    assert_eq!(
+        memory_effective(&store, &mid).1.as_deref(),
+        Some("human_verbatim")
+    );
+
+    // No new change_log rows -> zero writes!
+    let before_idle = (full_snapshot(&store), total_changes(&store));
+    let idle = store.verify_changed_events(2_220).unwrap();
+    assert!(!idle.more);
+    assert_eq!(idle.report.processed, 0);
+    assert_eq!((full_snapshot(&store), total_changes(&store)), before_idle);
+
+    // Full re-verify over all events and memories is also strictly zero writes.
+    let before_all = total_changes(&store);
+    let _ = store.verify_all_events_and_memories(2_225).unwrap();
+    assert_eq!(total_changes(&store), before_all);
+
+    // Malformed `meta.verified_seq` values (text, negative, ahead of max seq) are treated as 0,
+    // never fail or stall, perform no memory changes, and heal `meta.verified_seq`.
+    let max_seq: i64 = store
+        .connection()
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for bad_sql in [
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('verified_seq', 'not_an_int')",
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('verified_seq', -42)",
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('verified_seq', 999999999)",
+    ] {
+        store.connection().execute(bad_sql, []).unwrap();
+        let rep = drain_verify(&mut store, 2_230);
+        assert_eq!(
+            (rep.promoted, rep.revoked, rep.refreshed, rep.stale),
+            (0, 0, 0, 0),
+            "{bad_sql}"
+        );
+        let healed: i64 = store
+            .connection()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'verified_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(healed, max_seq, "{bad_sql}");
+    }
 }

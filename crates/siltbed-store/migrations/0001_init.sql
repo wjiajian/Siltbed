@@ -98,9 +98,11 @@ CREATE TABLE events (
 
 CREATE INDEX ix_events_key
 ON events(provider, dedupe_key, COALESCE(occurred_at, recorded_at) DESC);
+CREATE INDEX ix_events_key_id
+ON events(provider, dedupe_key, id);
 CREATE INDEX ix_events_time ON events(COALESCE(occurred_at, recorded_at) DESC, id);
 CREATE INDEX ix_events_verify_candidates
-ON events(provider, occurred_at)
+ON events(provider, occurred_at, id)
 WHERE role = 'user' AND author_kind = 'human' AND occurred_at IS NOT NULL;
 
 -- At most one event of each `(provider, dedupe_key)` per session: the way the session reads it now,

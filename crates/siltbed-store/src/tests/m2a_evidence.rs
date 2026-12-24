@@ -7,8 +7,8 @@ use siltbed_core::ingest::derive_session_id;
 use siltbed_core::model::{AuthorKind, QuotedSpan, Scope};
 
 use super::m2a_boundaries::{
-    PHRASE, assert_replay_changes_nothing, batch, count, ingest, scalar, store_with_projects,
-    verified,
+    PHRASE, assert_replay_changes_nothing, batch, count, drain_verify, ingest, scalar,
+    store_with_projects, verified,
 };
 use super::m2a_claims::{
     Change, as_harness, as_pasted, as_unknown, remember_quote, reread, set_versions,
@@ -18,7 +18,7 @@ use super::{base_project_req, dump_rows, event_id, total_changes, unwrap_written
 use crate::{
     ApplyEvidenceVerificationRequest, BootstrapQuery, EvidenceMatchInput, IngestBatch,
     ProjectIdentity, PurgeOutcome, PurgeTarget, SourceMismatchReason, TruthStore,
-    VerifyBatchReport, VerifyEvidenceOutcome, VerifyScope,
+    VerifyBatchReport, VerifyEvidenceOutcome,
 };
 
 fn ingest_and_verify(
@@ -26,9 +26,8 @@ fn ingest_and_verify(
     batch: &IngestBatch,
     now_ms: i64,
 ) -> VerifyBatchReport {
-    let changed = ingest(store, batch, now_ms).affected_event_ids;
-    let scope = VerifyScope::Events(changed);
-    store.verify_evidence(&scope, None, now_ms, 10).unwrap()
+    ingest(store, batch, now_ms);
+    drain_verify(store, now_ms)
 }
 
 fn is_rendered(store: &TruthStore, project: &str) -> bool {
@@ -76,9 +75,7 @@ fn evidence_follows_its_own_session_away_from_a_shared_reading() {
             );
             versions.push(remember_quote(&mut store, "p2", Some("s2")));
         }
-        for version in &versions {
-            assert_eq!(verified(&mut store, version, 2_100).promoted, 1);
-        }
+        assert_eq!(drain_verify(&mut store, 2_100).promoted, versions.len());
         let memory = scalar(&store, "SELECT id FROM memories WHERE project_id = 'p1'");
         store.pin(&MemoryId::from_raw(memory), None, 2_101).unwrap();
         // The user says the same once more: it is no longer the only message with the quote.
@@ -124,12 +121,17 @@ fn evidence_moves_to_a_reading_that_its_project_still_has() {
     assert_eq!(verified(&mut store, &version, 2_100).promoted, 1);
 
     // Only the session of the other project is left with the event that the evidence is bound to.
+    // The reading's stamp is unchanged, so rendering still works and verification repairs `event_id`
+    // as `still_valid` without re-running the gate (§3.9).
     let again = reread(&source, |batch| {
         set_versions(batch, 2, 1);
         batch.events[0].vendor_meta = json!({"model": "newer"});
     });
     let report = ingest_and_verify(&mut store, &again, 2_200);
-    assert_eq!((report.refreshed, report.revoked), (1, 0));
+    assert_eq!(
+        (report.still_valid, report.refreshed, report.revoked),
+        (1, 0, 0)
+    );
     assert_eq!(bound_to(&store, &version), read_by(&store, "s1"));
     assert!(is_rendered(&store, "p1"));
     assert_eq!(verified(&mut store, &version, 2_300).still_valid, 1);
@@ -254,8 +256,7 @@ fn every_session_the_words_may_come_from_has_to_agree() {
                 expected,
                 "{name}: before a check"
             );
-            let changed = VerifyScope::Events(vec![EventId::from_raw(read_by(&store, "s2"))]);
-            let report = store.verify_evidence(&changed, None, 2_201, 10).unwrap();
+            let report = drain_verify(&mut store, 2_201);
             assert_eq!(report.revoked, 1 - expected, "{name}");
             assert_eq!(is_rendered(&store, "p1"), expected == 1, "{name}");
 
@@ -323,6 +324,7 @@ fn words_from_nowhere_are_not_looked_for() {
         request.native_session_id = session.map(Into::into);
         request.quote = Some("ok".into());
         let (_, version, _) = unwrap_written(store.remember(&request, 2_000).unwrap());
+        let _ = drain_verify(&mut store, 2_001);
 
         // Neither the message that arrives nor a check of the memory binds them.
         let report = ingest_and_verify(&mut store, &source, 2_100);
@@ -464,7 +466,7 @@ fn content_conflict_in_another_session_revokes_evidence_regardless_of_order() {
         if reverse {
             b.events.reverse();
         }
-        let changed = ingest(&mut store, &b, 2_200).affected_event_ids;
+        let _changed = ingest(&mut store, &b, 2_200).affected_event_ids;
         // B's settled reading must become `unknown/content_conflict` regardless of order.
         let b_id = read_by(&store, "s2");
         let b_author = scalar(
@@ -475,9 +477,7 @@ fn content_conflict_in_another_session_revokes_evidence_regardless_of_order() {
         // Live bootstrap rendering already hides the memory before verification runs.
         assert_eq!(is_rendered_unchecked(&store), 0, "reverse={reverse}");
 
-        let report = store
-            .verify_evidence(&VerifyScope::Events(changed), None, 2_201, 10)
-            .unwrap();
+        let report = drain_verify(&mut store, 2_201);
         assert_eq!(report.revoked, 1, "reverse={reverse}");
         assert!(!is_rendered(&store, "p1"), "reverse={reverse}");
 
@@ -517,12 +517,35 @@ fn unknown_session_evidence_relocates_span_when_bound_reading_changes_to_another
     );
     assert!(is_rendered(&store, "p1"));
 
-    // Session A now reads the same text as C (`Intro. <PHRASE>`) with a valid timestamp.
+    // Session A now reads the same text as C (`Intro. <PHRASE>`) with a valid timestamp, while
+    // Session B still holds `PHRASE`: the stored stamp still matches B's reading, so verification
+    // only repairs `event_id` to B as `still_valid`.
     let again = reread(&a, |batch| {
+        set_versions(batch, 2, 1);
+        batch.events[0].text = alternate.clone();
+    });
+    let report = ingest_and_verify(&mut store, &again, 2_200);
+    assert_eq!(
+        (report.still_valid, report.refreshed, report.revoked),
+        (1, 0, 0)
+    );
+    assert_eq!(bound_to(&store, &version), read_by(&store, "s2"));
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT json_array(span_start, span_end) FROM memory_evidence"
+        ),
+        format!("[0,{phrase_len}]")
+    );
+    assert!(is_rendered(&store, "p1"));
+
+    // Once Session B also switches to `Intro. <PHRASE>`, the original reading disappears and the
+    // evidence refreshes and relocates its span to `Intro. <PHRASE>`.
+    let b_again = reread(&b, |batch| {
         set_versions(batch, 2, 1);
         batch.events[0].text = alternate;
     });
-    let report = ingest_and_verify(&mut store, &again, 2_200);
+    let report = ingest_and_verify(&mut store, &b_again, 2_250);
     assert_eq!((report.refreshed, report.revoked), (1, 0));
     let expected_start = "Intro. ".chars().count();
     let expected_end = expected_start + phrase_len;
@@ -546,13 +569,15 @@ fn unknown_session_evidence_relocates_span_when_bound_reading_changes_to_another
         set_versions(batch, 3, 1);
         batch.events[0].vendor_meta = json!({"model": "v3"});
     });
-    let changed = ingest(&mut store, &meta_only, 2_400).affected_event_ids;
+    ingest(&mut store, &meta_only, 2_400);
     let changes_before_meta = total_changes(&store);
-    let meta_report = store
-        .verify_evidence(&VerifyScope::Events(changed), None, 2_401, 10)
-        .unwrap();
+    let meta_report = drain_verify(&mut store, 2_401);
     assert_eq!((meta_report.still_valid, meta_report.refreshed), (1, 0));
-    assert_eq!(total_changes(&store), changes_before_meta);
+    // Only `meta.verified_seq` advances; zero memory/evidence writes occur.
+    assert_eq!(total_changes(&store), changes_before_meta + 1);
+    let changes_after = total_changes(&store);
+    assert_eq!(drain_verify(&mut store, 2_402).processed, 0);
+    assert_eq!(total_changes(&store), changes_after);
     assert!(is_rendered(&store, "p1"));
 }
 
@@ -592,14 +617,19 @@ fn unknown_session_evidence_checks_bound_reading_stamp_even_when_first_reading_u
             batch.events[0].text = alt.clone();
             batch.events[0].vendor_meta = json!({"attempt": attempt});
         });
-        let changed = ingest(&mut store, &again, 2_200).affected_event_ids;
+        ingest(&mut store, &again, 2_200);
         let new_bound = bound_to(&store, &version);
         if other_id < new_bound {
-            assert_eq!(is_rendered_unchecked(&store), 0);
-            let report = store
-                .verify_evidence(&VerifyScope::Events(changed), None, 2_201, 10)
-                .unwrap();
-            assert_eq!((report.refreshed, report.revoked), (1, 0));
+            // Even while `event_id` temporarily points to `Intro. X`, `X` still exists in the
+            // surviving session and matches `stored_stamp`, so rendering still uses `X` and
+            // verification repairs `event_id` back to `other_id` as `still_valid` (§3.9).
+            assert_eq!(is_rendered_unchecked(&store), 1);
+            let report = drain_verify(&mut store, 2_201);
+            assert_eq!(
+                (report.still_valid, report.refreshed, report.revoked),
+                (1, 0, 0)
+            );
+            assert_eq!(bound_to(&store, &version), other_id);
             assert!(is_rendered(&store, "p1"));
             verified_case = true;
             break;
@@ -636,11 +666,9 @@ fn t3_quoted_spans_block_promotion_and_rendering_just_like_transcript_spans() {
     let wrapped_again = reread(&cleared, |batch| {
         batch.events[0].t3_quoted_spans = vec![QuotedSpan::new(0, 6)];
     });
-    let changed = ingest(&mut store, &wrapped_again, 2_300).affected_event_ids;
+    ingest(&mut store, &wrapped_again, 2_300);
     assert_eq!(is_rendered_unchecked(&store), 0);
-    let report = store
-        .verify_evidence(&VerifyScope::Events(changed), None, 2_301, 10)
-        .unwrap();
+    let report = drain_verify(&mut store, 2_301);
     assert_eq!(report.revoked, 1);
     assert!(!is_rendered(&store, "p1"));
 }
@@ -689,23 +717,19 @@ fn splitting_a_round_and_verifying_once_at_end_matches_whole_round() {
         }
 
         // Whole-round ingest, then one end-of-round verify.
-        let whole_changed = ingest(&mut whole_store, &round, 2_100).affected_event_ids;
-        whole_store
-            .verify_evidence(&VerifyScope::Events(whole_changed), None, 2_200, 100)
-            .unwrap();
+        ingest(&mut whole_store, &round, 2_100);
+        drain_verify(&mut whole_store, 2_200);
 
         // Split-round ingest (after the second-to-last event), then one end-of-round verify.
         let mut first = round.clone();
         let last_event = first.events.pop().unwrap();
         first.next_cursor.byte_offset = 5;
-        let mut split_changed = ingest(&mut split_store, &first, 2_100).affected_event_ids;
+        ingest(&mut split_store, &first, 2_100);
         let mut second = round.clone();
         second.expected_cursor = Some(first.next_cursor);
         second.events = vec![last_event];
-        split_changed.extend(ingest(&mut split_store, &second, 2_101).affected_event_ids);
-        split_store
-            .verify_evidence(&VerifyScope::Events(split_changed), None, 2_200, 100)
-            .unwrap();
+        ingest(&mut split_store, &second, 2_101);
+        drain_verify(&mut split_store, 2_200);
 
         let memories_sql = "SELECT id, scope, project_id, lifecycle, topic_key, head_version_id,
                                    head_state, effective_version_id, effective_basis,
@@ -797,6 +821,244 @@ fn deleting_local_repo_leaves_sibling_dot_git_repo_intact() {
     assert_eq!(
         scalar(&store, "SELECT project_id FROM memories"),
         kept_project
+    );
+}
+
+#[test]
+fn same_project_split_repoint_keeps_proposed_and_repairs_event_id_without_gate() {
+    use siltbed_core::trust::WriteActor;
+
+    let mut states = Vec::new();
+    for split in [false, true] {
+        let mut store = store_with_projects(&["p1"]);
+        let a = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+        let mut b = batch("/b", "s2", "p1", &[("k", PHRASE)]);
+        as_unknown(&mut b);
+        ingest(&mut store, &a, 1_900);
+        ingest(&mut store, &b, 1_900);
+
+        let mut prev = base_project_req("p1", "Previous", "An earlier human note.");
+        prev.actor = WriteActor::Human;
+        let (mid, v1, _) = unwrap_written(store.remember(&prev, 1_950).unwrap());
+
+        let mut req = base_project_req("p1", "Policy", PHRASE);
+        req.memory_id = Some(mid.clone());
+        req.expected_version = Some(v1);
+        req.native_session_id = None;
+        req.quote = Some(PHRASE.into());
+        let (_, v2, _) = unwrap_written(store.remember(&req, 2_000).unwrap());
+        assert_eq!(verified(&mut store, &v2, 2_001).matched_not_promoted, 1);
+        store.revoke(&mid, None, 2_010).unwrap();
+
+        let both = reread(&a, |r| {
+            r.events.push(r.events[0].clone());
+            as_unknown(r);
+            set_versions(r, 2, 1);
+        });
+        if split {
+            let mut p = both.clone();
+            p.events.pop();
+            p.next_cursor.byte_offset = 15;
+            ingest(&mut store, &p, 2_100);
+            let mut q = both.clone();
+            q.events.remove(0);
+            q.expected_cursor = Some(p.next_cursor);
+            ingest(&mut store, &q, 2_101);
+        } else {
+            ingest(&mut store, &both, 2_101);
+        }
+        if split {
+            // Mid-round repoint left `event_id` on B while A still matches `stored_stamp`.
+            assert_eq!(bound_to(&store, &v2), read_by(&store, "s2"));
+        }
+
+        let cl_before: i64 = count(&store, "SELECT COALESCE(MAX(seq), 0) FROM change_log");
+        let report = drain_verify(&mut store, 2_200);
+        assert_eq!(
+            (report.still_valid, report.promoted, report.refreshed),
+            (1, 0, 0),
+            "split={split}"
+        );
+        if split {
+            assert!(
+                count(&store, "SELECT COALESCE(MAX(seq), 0) FROM change_log") > cl_before,
+                "repairing event_id must append change_log(memory)"
+            );
+        }
+        assert_eq!(
+            bound_to(&store, &v2),
+            read_by(&store, "s1"),
+            "split={split}"
+        );
+        assert_eq!(is_rendered_unchecked(&store), 0, "split={split}");
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT head_state || ':' || COALESCE(effective_basis, 'none') FROM memories"
+            ),
+            "proposed:none",
+            "split={split}"
+        );
+
+        let ev_cols = dump_rows(
+            store.connection(),
+            "SELECT ord, quote, event_id, source_state, hex(evidence_stamp),
+                    span_start, span_end, denial_reasons, gate_version, stale_reviewed_at
+             FROM memory_evidence ORDER BY ord",
+        );
+        states.push(ev_cols);
+
+        // Second check is strictly zero writes.
+        let before_repeat = total_changes(&store);
+        assert_eq!(verified(&mut store, &v2, 2_250).still_valid, 1);
+        assert_eq!(total_changes(&store), before_repeat, "split={split}");
+    }
+    assert_eq!(states[0], states[1]);
+}
+
+#[test]
+fn two_distinct_qualifying_readings_repointed_and_back_stays_valid_and_renders() {
+    let mut store = store_with_projects(&["p1"]);
+    let mut a = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+    a.events[0].vendor_meta = json!({"tag": "a"});
+    let mut b = batch("/b", "s2", "p1", &[("k", PHRASE)]);
+    b.events[0].vendor_meta = json!({"tag": "b"});
+    let alt = format!("Intro. {PHRASE}");
+    let mut c = batch("/c", "s3", "p1", &[("k", &alt)]);
+    c.events[0].occurred_at = None;
+    for source in [&a, &b, &c] {
+        ingest(&mut store, source, 1_900);
+    }
+
+    let version = remember_quote(&mut store, "p1", None);
+    assert_eq!(verified(&mut store, &version, 2_100).promoted, 1);
+    let phrase_len = PHRASE.chars().count();
+    let (owner_batch, survivor_session) = if bound_to(&store, &version) == read_by(&store, "s1") {
+        (&a, "s2")
+    } else {
+        (&b, "s1")
+    };
+
+    // Move the currently bound session to the other qualifying text `Intro. PHRASE`.
+    // The other session still holds `PHRASE`, so the stored stamp still belongs to `PHRASE`.
+    let moved = reread(owner_batch, |r| {
+        set_versions(r, 2, 1);
+        r.events[0].text = alt.clone();
+    });
+    ingest(&mut store, &moved, 2_200);
+    assert_ne!(
+        bound_to(&store, &version),
+        read_by(&store, survivor_session)
+    );
+
+    // Read-only rendering must still succeed from the stamp-matched reading with zero writes.
+    let changes_before_render = total_changes(&store);
+    assert_eq!(is_rendered_unchecked(&store), 1);
+    assert_eq!(total_changes(&store), changes_before_render);
+
+    // Verification repairs `event_id` to the surviving `PHRASE` reading without running the gate.
+    let report = drain_verify(&mut store, 2_201);
+    assert_eq!(
+        (report.still_valid, report.refreshed, report.revoked),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        bound_to(&store, &version),
+        read_by(&store, survivor_session)
+    );
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT json_array(span_start, span_end) FROM memory_evidence"
+        ),
+        format!("[0,{phrase_len}]")
+    );
+    assert!(is_rendered(&store, "p1"));
+
+    // Move the session back to `PHRASE`: still valid, no refresh, renders cleanly.
+    let back = reread(&moved, |r| {
+        set_versions(r, 3, 1);
+        r.events[0].text = PHRASE.into();
+    });
+    ingest(&mut store, &back, 2_300);
+    let report = drain_verify(&mut store, 2_301);
+    assert_eq!(
+        (report.still_valid, report.refreshed, report.revoked),
+        (1, 0, 0)
+    );
+    assert!(is_rendered(&store, "p1"));
+
+    // Now move BOTH `s1` and `s2` to `Intro. PHRASE` so the `PHRASE` reading disappears.
+    let back_owner = reread(&back, |r| {
+        set_versions(r, 4, 1);
+        r.events[0].text = alt.clone();
+    });
+    ingest(&mut store, &back_owner, 2_400);
+    let survivor_batch = if survivor_session == "s2" { &b } else { &a };
+    let move_survivor = reread(survivor_batch, |r| {
+        set_versions(r, 4, 1);
+        r.events[0].text = alt;
+    });
+    ingest(&mut store, &move_survivor, 2_401);
+    let report = drain_verify(&mut store, 2_402);
+    assert_eq!((report.refreshed, report.revoked), (1, 0));
+    let expected_start = "Intro. ".chars().count();
+    let expected_end = expected_start + phrase_len;
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT json_array(span_start, span_end) FROM memory_evidence"
+        ),
+        format!("[{expected_start},{expected_end}]")
+    );
+    assert!(is_rendered(&store, "p1"));
+}
+
+#[test]
+fn same_content_different_vendor_meta_repairs_event_id_as_still_valid_without_gate() {
+    use siltbed_core::trust::WriteActor;
+
+    let mut store = store_with_projects(&["p1", "p2"]);
+    let s1 = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+    let s2 = batch("/b", "s2", "p2", &[("k", PHRASE)]);
+    ingest(&mut store, &s1, 1_900);
+    ingest(&mut store, &s2, 1_900);
+
+    let mut prev = base_project_req("p1", "Protected", "Human approved rule.");
+    prev.actor = WriteActor::Human;
+    let (mid, v1, _) = unwrap_written(store.remember(&prev, 1_950).unwrap());
+
+    let mut req = base_project_req("p1", "Policy", PHRASE);
+    req.memory_id = Some(mid.clone());
+    req.expected_version = Some(v1);
+    req.native_session_id = None;
+    req.quote = Some(PHRASE.into());
+    let (_, v2, _) = unwrap_written(store.remember(&req, 2_000).unwrap());
+    assert_eq!(verified(&mut store, &v2, 2_001).matched_not_promoted, 1);
+    let denials_before = scalar(&store, "SELECT denial_reasons FROM memory_evidence");
+    store.revoke(&mid, None, 2_010).unwrap();
+
+    // `s1` updates only `vendor_meta`, while `s2` (in `p2`) keeps the old event row alive.
+    let updated = reread(&s1, |r| {
+        set_versions(r, 2, 1);
+        r.events[0].vendor_meta = json!({"model": "v2"});
+    });
+    ingest(&mut store, &updated, 2_100);
+    assert_eq!(bound_to(&store, &v2), read_by(&store, "s2"));
+
+    let report = drain_verify(&mut store, 2_200);
+    assert_eq!(
+        (report.still_valid, report.promoted, report.refreshed),
+        (1, 0, 0)
+    );
+    assert_eq!(bound_to(&store, &v2), read_by(&store, "s1"));
+    assert_eq!(
+        scalar(&store, "SELECT denial_reasons FROM memory_evidence"),
+        denials_before
+    );
+    assert_eq!(
+        scalar(&store, "SELECT head_state FROM memories"),
+        "proposed"
     );
 }
 

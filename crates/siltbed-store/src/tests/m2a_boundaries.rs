@@ -18,7 +18,7 @@ use super::{base_project_req, event_id, insert_project, total_changes, unwrap_wr
 use crate::{
     ArchiveOutcome, ArchiveRequest, IngestBatch, IngestOutcome, IngestReport, InvalidBatchReason,
     PurgeOutcome, PurgePlan, PurgePlanOutcome, PurgeTarget, RememberOutcome, RetainedMemoryReason,
-    SUPERSEDER_PURGED_REASON, TruthStore, VerifyBatchReport, VerifyScope,
+    SUPERSEDER_PURGED_REASON, TruthStore, VerifyBatchReport,
 };
 
 pub(super) const PHRASE: &str = "Always keep the orange blossom marker in every report";
@@ -238,9 +238,7 @@ fn a_binding_to_a_deleted_event_outweighs_a_valid_binding_elsewhere() {
     second.expected_version = Some(v1.clone());
     let (_, v2, _) = unwrap_written(store.remember(&second, 2_001).unwrap());
     for version in [v1, v2] {
-        store
-            .verify_evidence(&VerifyScope::Version(version), None, 2_010, 10)
-            .unwrap();
+        verified(&mut store, &version, 2_010);
     }
     let bound: i64 = store
         .connection()
@@ -452,14 +450,41 @@ pub(super) fn assert_replay_changes_nothing(
     assert_eq!((full_snapshot(store), total_changes(store)), before);
 }
 
+/// Drain `verify_changed_events` until `more == false`, summing counters across pages.
+pub(super) fn drain_verify(store: &mut TruthStore, now_ms: i64) -> VerifyBatchReport {
+    let mut total = VerifyBatchReport::default();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 500, "verify_changed_events did not converge");
+        let progress = store.verify_changed_events(now_ms).unwrap();
+        total.processed += progress.report.processed;
+        total.promoted += progress.report.promoted;
+        total.matched_not_promoted += progress.report.matched_not_promoted;
+        total.refreshed += progress.report.refreshed;
+        total.still_valid += progress.report.still_valid;
+        total.pending += progress.report.pending;
+        total.ambiguous += progress.report.ambiguous;
+        total.unmatched += progress.report.unmatched;
+        total.stale += progress.report.stale;
+        total.revoked += progress.report.revoked;
+        total.unchanged += progress.report.unchanged;
+        if !progress.more {
+            break;
+        }
+    }
+    total
+}
+
 pub(super) fn verified(
     store: &mut TruthStore,
     version: &VersionId,
     now_ms: i64,
 ) -> VerifyBatchReport {
-    store
-        .verify_evidence(&VerifyScope::Version(version.clone()), None, now_ms, 10)
-        .unwrap()
+    if let Some(report) = store.verify_written_version(version, now_ms).unwrap() {
+        return report;
+    }
+    drain_verify(store, now_ms)
 }
 
 #[test]

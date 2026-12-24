@@ -12,6 +12,7 @@ use siltbed_core::model::{Lifecycle, RefKind, Scope};
 use siltbed_core::redact::REDACTOR_VERSION;
 use siltbed_core::trust::WriteActor;
 
+use super::m2a_boundaries::{drain_verify, verified};
 use super::m2a_ingest::{
     full_snapshot, make_cursor, make_event, make_session, scan_dir_for_needle, unwrap_resolved,
 };
@@ -19,7 +20,7 @@ use super::{approve_head, base_project_req, insert_project, total_changes, unwra
 use crate::{
     ArchiveRequest, DeletedMemoryReason, EnsureProjectOutcome, IngestBatch, IngestOutcome,
     InvalidBatchReason, MemoryRefInput, ProjectIdentity, PurgeOutcome, PurgePlanOutcome,
-    PurgeTarget, RetainedMemoryReason, TruthStore, VerifyScope,
+    PurgeTarget, RetainedMemoryReason, TruthStore,
 };
 
 const SENTINEL_QU: &str = "Always use the unique sentinel orange blossom.";
@@ -70,9 +71,7 @@ fn m2a_01_a_session_with_other_words_never_gets_evidence_in_its_project() {
     req.native_session_id = Some("sess-2".into());
     req.quote = Some(SENTINEL_QU.into());
     let (_, vid, _) = unwrap_written(store.remember(&req, 2_000).unwrap());
-    let ver = store
-        .verify_evidence(&VerifyScope::Version(vid), None, 2_100, 10)
-        .unwrap();
+    let ver = verified(&mut store, &vid, 2_100);
     assert_eq!((ver.promoted, ver.pending), (0, 1));
 
     // The key is the message: whoever deletes the one session deletes it in the other as well, as
@@ -131,13 +130,7 @@ fn seed_m2a_02_world(store: &mut TruthStore) -> (EventId, Vec<MemoryId>) {
     r_pin.native_session_id = Some("sess-1".into());
     r_pin.quote = Some(SENTINEL_QU.into());
     let (m_pin, v_pin, _) = unwrap_written(store.remember(&r_pin, 2_020).unwrap());
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_pin), None, 2_025, 10)
-            .unwrap()
-            .promoted,
-        1
-    );
+    assert_eq!(verified(store, &v_pin, 2_025).promoted, 1);
     store.pin(&m_pin, None, 2_030).unwrap();
 
     // 4. Human-approved memory with quote + refs + pin reason -> retained as HumanConfirmedCopy!
@@ -165,13 +158,7 @@ fn seed_m2a_02_world(store: &mut TruthStore) -> (EventId, Vec<MemoryId>) {
     r_hyb2.native_session_id = Some("sess-1".into());
     r_hyb2.quote = Some(SENTINEL_QU.into());
     let (_, v_hyb2, _) = unwrap_written(store.remember(&r_hyb2, 2_075).unwrap());
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_hyb2), None, 2_080, 10)
-            .unwrap()
-            .promoted,
-        1
-    );
+    assert_eq!(verified(store, &v_hyb2, 2_080).promoted, 1);
     store.pin(&m_hyb, None, 2_085).unwrap();
 
     // 6. Unrelated project P2 memory with short word `"the"` -> untouched!
@@ -416,23 +403,11 @@ fn m2a_05_purge_verifies_elsewhere_binding_live_not_stale_db_state() {
     let (m_conf, v_conf, _) = unwrap_written(store.remember(&r_conf, 2_010).unwrap());
     approve_head(&mut store, &m_conf, &v_conf, 2_015);
 
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_unconf), None, 2_100, 10)
-            .unwrap()
-            .matched_not_promoted,
-        1
-    );
-    assert_eq!(
-        store
-            .verify_evidence(&VerifyScope::Version(v_conf.clone()), None, 2_100, 10)
-            .unwrap()
-            .matched_not_promoted,
-        1
-    );
+    assert_eq!(drain_verify(&mut store, 2_100).matched_not_promoted, 2);
+    let _ = v_unconf;
 
     // Mutate ev-a so it no longer contains SENTINEL_QU, and ingest ev-b containing SENTINEL_QU.
-    // Deliberately do NOT run verify_evidence yet so DB still says `source_state = 'matched'` on ev-a!
+    // Deliberately do NOT run verify_changed_events yet so DB still says `source_state = 'matched'` on ev-a!
     let mut ev_a_gone = b1.events[0].clone();
     ev_a_gone.text = "gone".into();
     ev_a_gone.parser_version = 2;
@@ -841,8 +816,9 @@ fn m2a_13_sweep_extreme_timestamp_overflow_does_not_prematurely_expire() {
     let (_, vid, _) = unwrap_written(store.remember(&req, i64::MAX - 1).unwrap());
 
     let rep = store
-        .verify_evidence(&VerifyScope::Sweep, None, i64::MAX, 10)
-        .unwrap();
+        .sweep_evidence(None, i64::MAX, 10)
+        .unwrap()
+        .expect("no unverified events");
     assert_eq!((rep.pending, rep.unmatched), (1, 0));
     let state: String = store
         .connection()
@@ -988,6 +964,8 @@ fn m2a_14_sweep_covers_promoted_matched_not_promoted_ambiguous_pending_and_unmat
         issues: Vec::new(),
     };
     unwrap_applied(store.ingest_batch(&b, 9_600).unwrap());
+    // Finish the event round first so `sweep_evidence` is not deferred by unverified events.
+    let _ = drain_verify(&mut store, 9_650);
 
     // 1. Promotable durable memory -> Sweep promotes!
     let mut r1 = base_project_req("p1", "Promo", q_promo);
@@ -1014,9 +992,7 @@ fn m2a_14_sweep_covers_promoted_matched_not_promoted_ambiguous_pending_and_unmat
     r4.quote = Some(q_miss.into());
     unwrap_written(store.remember(&r4, 10_030).unwrap());
 
-    let sw1 = store
-        .verify_evidence(&VerifyScope::Sweep, None, 10_500, 100)
-        .unwrap();
+    let sw1 = store.sweep_evidence(None, 10_500, 100).unwrap().unwrap();
     assert_eq!(
         (
             sw1.processed,
@@ -1030,19 +1006,20 @@ fn m2a_14_sweep_covers_promoted_matched_not_promoted_ambiguous_pending_and_unmat
     );
 
     let sw2 = store
-        .verify_evidence(&VerifyScope::Sweep, None, 10_030 + 86_400_000, 100)
+        .sweep_evidence(None, 10_030 + 86_400_000, 100)
+        .unwrap()
         .unwrap();
     assert_eq!((sw2.processed, sw2.unmatched), (1, 1));
 }
 
 #[test]
-fn m2a_14_version_scope_covers_unmatched_revoked_and_stale_outcomes() {
+fn m2a_14_version_scope_covers_pending_revoked_and_stale_outcomes() {
     let mut store = TruthStore::open_in_memory().unwrap();
     insert_project(&store, "p1");
 
     let q_verb = "Always verify WAL truncation in tests.";
     let q_app = "Always use strict allowlists on metadata.";
-    let q_exp = "Never present in logs so expires after 24h.";
+    let q_exp = "Never present in logs so only Sweep expires after 24h.";
 
     let mut s = make_session("s-vscope");
     s.project_id = Some(ProjectId::from_raw("p1"));
@@ -1064,21 +1041,23 @@ fn m2a_14_version_scope_covers_unmatched_revoked_and_stale_outcomes() {
         issues: Vec::new(),
     };
     let cur1 = unwrap_applied(store.ingest_batch(&b1, 9_600).unwrap()).cursor;
+    let _ = drain_verify(&mut store, 9_650);
 
-    // 1. Verbatim promoted -> event mutates -> Version scope revokes!
+    // 1. Verbatim promoted -> event mutates -> end-of-round verify revokes!
     let mut r_v = base_project_req("p1", "Verb", q_verb);
     r_v.native_session_id = Some("s-vscope".into());
     r_v.quote = Some(q_verb.into());
     let (_, v_verb, _) = unwrap_written(store.remember(&r_v, 10_000).unwrap());
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(v_verb.clone()), None, 10_050, 10)
+            .verify_written_version(&v_verb, 10_050)
+            .unwrap()
             .unwrap()
             .promoted,
         1
     );
 
-    // 2. Approved matched -> event mutates -> Version scope marks stale!
+    // 2. Approved matched -> event mutates -> end-of-round verify marks stale!
     let mut r_a = base_project_req("p1", "App", "Approved summary");
     r_a.native_session_id = Some("s-vscope".into());
     r_a.quote = Some(q_app.into());
@@ -1086,13 +1065,14 @@ fn m2a_14_version_scope_covers_unmatched_revoked_and_stale_outcomes() {
     approve_head(&mut store, &m_a, &v_app, 10_020);
     assert_eq!(
         store
-            .verify_evidence(&VerifyScope::Version(v_app.clone()), None, 10_050, 10)
+            .verify_written_version(&v_app, 10_050)
+            .unwrap()
             .unwrap()
             .matched_not_promoted,
         1
     );
 
-    // 3. Pending quote after 24h -> Version scope marks unmatched!
+    // 3. Pending quote after 24h -> `verify_written_version` keeps `pending`; Sweep marks `unmatched`.
     let mut r_e = base_project_req("p1", "Exp", q_exp);
     r_e.native_session_id = Some("s-vscope".into());
     r_e.quote = Some(q_exp.into());
@@ -1112,10 +1092,11 @@ fn m2a_14_version_scope_covers_unmatched_revoked_and_stale_outcomes() {
     };
     unwrap_applied(store.ingest_batch(&b2, 10_100).unwrap());
 
-    let rv = store
-        .verify_evidence(&VerifyScope::Version(v_verb.clone()), None, 10_200, 10)
-        .unwrap();
-    assert_eq!((rv.processed, rv.revoked), (1, 1));
+    // Mid-round: `verify_written_version` defers until `verify_changed_events` finishes.
+    assert_eq!(store.verify_written_version(&v_verb, 10_150).unwrap(), None);
+
+    let rep = drain_verify(&mut store, 10_200);
+    assert_eq!((rep.revoked, rep.stale), (1, 2));
     let verb_state: String = store
         .connection()
         .query_row(
@@ -1126,15 +1107,17 @@ fn m2a_14_version_scope_covers_unmatched_revoked_and_stale_outcomes() {
         .unwrap();
     assert_eq!(verb_state, "stale");
 
-    let ra = store
-        .verify_evidence(&VerifyScope::Version(v_app), None, 10_200, 10)
-        .unwrap();
-    assert_eq!(ra.stale, 1);
-
+    // Non-sweep entry keeps >= 24h pending as `pending`; Sweep marks `unmatched`.
     let re = store
-        .verify_evidence(&VerifyScope::Version(v_exp), None, 10_030 + 86_400_000, 10)
+        .verify_written_version(&v_exp, 10_030 + 86_400_000)
+        .unwrap()
         .unwrap();
-    assert_eq!(re.unmatched, 1);
+    assert_eq!((re.pending, re.unmatched), (1, 0));
+    let sw = store
+        .sweep_evidence(None, 10_030 + 86_400_000, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sw.unmatched, 1);
 }
 
 #[test]
@@ -1183,50 +1166,27 @@ fn m2a_14_events_scope_covers_all_reachable_outcomes() {
         issues: Vec::new(),
     };
     let rep = unwrap_applied(store.ingest_batch(&b, 10_050).unwrap());
-    let e_p = super::event_id(&store, "dk-ep");
-    let e_h = super::event_id(&store, "dk-eh");
     assert_eq!(rep.affected_event_ids.len(), 2);
 
-    // Paged Events scope (`limit = 2`) returns `next = Some(...)`, then second page completes.
-    let p1 = store
-        .verify_evidence(
-            &VerifyScope::Events(vec![e_p.clone(), e_h]),
-            None,
-            10_100,
-            2,
-        )
-        .unwrap();
-    assert_eq!(p1.processed, 2);
-    assert!(p1.next.is_some());
-
-    let p2 = store
-        .verify_evidence(
-            &VerifyScope::Events(vec![e_p.clone(), super::event_id(&store, "dk-eh")]),
-            p1.next.as_ref(),
-            10_100,
-            10,
-        )
-        .unwrap();
-    assert!(p2.next.is_none());
+    let done = drain_verify(&mut store, 10_100);
     assert_eq!(
-        (
-            p1.promoted + p2.promoted,
-            p1.matched_not_promoted + p2.matched_not_promoted,
-            p1.pending + p2.pending
-        ),
+        (done.promoted, done.matched_not_promoted, done.pending),
         (1, 1, 1)
     );
 
-    // Re-running Events([e_p]) on unchanged bound event reports `still_valid = 1`, and >= 24h expires `r_m`!
-    let p3 = store
-        .verify_evidence(
-            &VerifyScope::Events(vec![e_p]),
-            None,
-            10_020 + 86_400_000,
-            10,
-        )
+    // Re-verifying all events and memories is zero writes, and `sweep_evidence` expires `r_m` >= 24h.
+    let before_all = total_changes(&store);
+    let all = store
+        .verify_all_events_and_memories(10_020 + 86_400_000)
         .unwrap();
-    assert_eq!((p3.still_valid, p3.unmatched), (1, 1));
+    assert_eq!((all.still_valid, all.pending, all.unmatched), (2, 1, 0));
+    assert_eq!(total_changes(&store), before_all);
+
+    let sw = store
+        .sweep_evidence(None, 10_020 + 86_400_000, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sw.unmatched, 1);
 }
 
 fn seed_10k_events_1k_memories_project(store: &mut TruthStore) -> ProjectId {

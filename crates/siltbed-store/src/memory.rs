@@ -25,7 +25,10 @@ use siltbed_core::trust::{
     evaluate_archive_policy, evaluate_bootstrap_eligibility,
 };
 
-use crate::evidence::{QuoteOrigin, Testimony, examine_message, message_of_event};
+use crate::evidence::{
+    CandidateSearchResult, EVIDENCE_WINDOW_BEFORE_MS, QuoteOrigin, Reading, Testimony,
+    examine_message, find_candidate_events, message_of_event,
+};
 use crate::truth::{TruthStore, load_tombstone_hmac_key};
 use crate::types::{
     ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
@@ -455,37 +458,30 @@ impl TruthStore {
                     version_id: req.version_id.clone(),
                 });
             }
-            CurrentBindingStatus::StampChangedStillValid { verdict } => {
-                let Verdict {
-                    event_id,
-                    stamp,
-                    span,
-                    decision,
-                } = verdict;
-                let denial_json = serialize_denial_reasons(&decision.reasons)?;
-                update_matched_evidence(
-                    &tx,
-                    &MatchedEvidenceUpdate {
-                        version_id: &ver.id,
-                        ord: req.ord,
-                        event_id: &event_id,
-                        stamp: &stamp,
-                        span,
-                        denial_reasons_json: &denial_json,
-                        gate_version: decision.gate_version,
-                        checked_at: now_ms,
-                    },
+            CurrentBindingStatus::StillValidNeedsRepoint { preferred_event_id } => {
+                commit_repoint_event_id_tx(
+                    tx,
+                    &mem.id,
+                    &ver.id,
+                    req.ord,
+                    &preferred_event_id,
+                    now_ms,
                 )?;
-                if is_effective_verbatim {
-                    let commit_seq = append_change_log(&tx, "memory", &mem.id, "upsert")?;
-                    tx.commit()?;
-                    return Ok(VerifyEvidenceOutcome::RefreshedValid {
-                        memory_id: MemoryId::from_raw(mem.id),
-                        version_id: req.version_id.clone(),
-                        commit_seq,
-                    });
-                }
-                return finish_candidate_promotion_tx(tx, &mem, &ver, decision, now_ms);
+                return Ok(VerifyEvidenceOutcome::AlreadyMatchedValid {
+                    memory_id: MemoryId::from_raw(mem.id),
+                    version_id: req.version_id.clone(),
+                });
+            }
+            CurrentBindingStatus::StampChangedStillValid { verdict } => {
+                return commit_verify_stamp_refresh_tx(
+                    tx,
+                    &mem,
+                    &ver,
+                    req.ord,
+                    verdict,
+                    is_effective_verbatim,
+                    now_ms,
+                );
             }
             CurrentBindingStatus::Invalidated { .. }
             | CurrentBindingStatus::NeverBound
@@ -563,6 +559,13 @@ impl TruthStore {
                 memory_id: MemoryId::from_raw(mem.id),
                 version_id: version_id.clone(),
             }),
+            CurrentBindingStatus::StillValidNeedsRepoint { preferred_event_id } => {
+                commit_repoint_event_id_tx(tx, &mem.id, &ver.id, ord, &preferred_event_id, now_ms)?;
+                Ok(RecheckEvidenceOutcome::StillValid {
+                    memory_id: MemoryId::from_raw(mem.id),
+                    version_id: version_id.clone(),
+                })
+            }
             CurrentBindingStatus::NeverBound | CurrentBindingStatus::AlreadyInvalidated => {
                 Ok(RecheckEvidenceOutcome::NoChange {
                     memory_id: MemoryId::from_raw(mem.id),
@@ -2511,32 +2514,55 @@ fn apply_matched_evidence_tx(
         }
     };
 
+    apply_matched_testimony_tx(
+        tx,
+        mem,
+        ver,
+        ctx.ev_row,
+        ctx.ord,
+        &testimony,
+        is_effective_verbatim,
+        ctx.now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_matched_testimony_tx(
+    tx: Transaction<'_>,
+    mem: &MemoryRow,
+    ver: &VersionRow,
+    ev_row: &EvidenceRow,
+    ord: i64,
+    testimony: &Testimony,
+    is_effective_verbatim: bool,
+    now_ms: i64,
+) -> Result<VerifyEvidenceOutcome, StoreError> {
     let Verdict {
         event_id,
         stamp,
         span,
         decision,
-    } = put_to_gate(&tx, mem, ver, ctx.ev_row, &testimony, is_effective_verbatim)?;
+    } = put_to_gate(&tx, mem, ver, ev_row, testimony, is_effective_verbatim)?;
     let denial_json = serialize_denial_reasons(&decision.reasons)?;
     update_matched_evidence(
         &tx,
         &MatchedEvidenceUpdate {
             version_id: &ver.id,
-            ord: ctx.ord,
+            ord,
             event_id: &event_id,
             stamp: &stamp,
             span,
             denial_reasons_json: &denial_json,
             gate_version: decision.gate_version,
-            checked_at: ctx.now_ms,
+            checked_at: now_ms,
         },
     )?;
 
     if is_effective_verbatim {
-        return finish_reverify_verbatim_tx(tx, mem, ver, decision, ctx.now_ms);
+        return finish_reverify_verbatim_tx(tx, mem, ver, decision, now_ms);
     }
 
-    finish_candidate_promotion_tx(tx, mem, ver, decision, ctx.now_ms)
+    finish_candidate_promotion_tx(tx, mem, ver, decision, now_ms)
 }
 
 /// Live classification of an evidence row's current binding shared by BOTH
@@ -2544,9 +2570,13 @@ fn apply_matched_evidence_tx(
 enum CurrentBindingStatus {
     /// Never bound (`pending`).
     NeverBound,
-    /// `matched`, live event exists, stamp unchanged, and all §3.9 source constraints hold.
+    /// `matched`, live event exists, stamp matches a qualifying reading, and `event_id`
+    /// already equals that reading's preferred event ID.
     StillValid,
-    /// `matched`, live event exists, stamp or event changed, BUT §3.9 source constraints + quote
+    /// `matched`, stamp matches a qualifying reading, but `event_id` differs from its
+    /// preferred event ID (repair `event_id` and `checked_at` only; never re-run gate).
+    StillValidNeedsRepoint { preferred_event_id: String },
+    /// `matched`, live event exists, stamp changed, BUT §3.9 source constraints + quote
     /// still hold (and §3.1 text gate still passes if active `human_verbatim`).
     StampChangedStillValid { verdict: Verdict },
     /// Current binding is genuinely broken (deleted/source-drifted/quote-removed/verbatim-gate-failed).
@@ -2607,10 +2637,14 @@ fn classify_current_binding(
             else {
                 return Ok(broken());
             };
-            if let Some(bound_reading) = testimony.reading(bound_eid)
-                && testimony.stamp_for(bound_reading).as_slice() == stored_stamp
-            {
-                return Ok(CurrentBindingStatus::StillValid);
+            if let Some(matched_reading) = testimony.reading_matching_stamp(stored_stamp) {
+                let preferred = matched_reading.preferred_event_id();
+                if preferred == bound_eid {
+                    return Ok(CurrentBindingStatus::StillValid);
+                }
+                return Ok(CurrentBindingStatus::StillValidNeedsRepoint {
+                    preferred_event_id: preferred.to_string(),
+                });
             }
 
             // Fingerprint changed while source constraints + quote still hold (§3.9).
@@ -2643,6 +2677,28 @@ struct RecheckInvalidationArgs<'a> {
     is_effective_verbatim: bool,
     is_effective_approved: bool,
     now_ms: i64,
+}
+
+/// Repair `memory_evidence.event_id` (and `checked_at`) without re-running the promotion
+/// gate when a qualifying reading still matches the stored stamp (§3.9).
+fn commit_repoint_event_id_tx(
+    tx: Transaction<'_>,
+    mem_id: &str,
+    version_id: &str,
+    ord: i64,
+    preferred_event_id: &str,
+    now_ms: i64,
+) -> Result<i64, StoreError> {
+    tx.execute(
+        "UPDATE memory_evidence
+         SET event_id = ?1,
+             checked_at = ?2
+         WHERE version_id = ?3 AND ord = ?4",
+        params![preferred_event_id, now_ms, version_id, ord],
+    )?;
+    let commit_seq = append_change_log(&tx, "memory", mem_id, "upsert")?;
+    tx.commit()?;
+    Ok(commit_seq)
 }
 
 fn commit_recheck_refresh_tx(
@@ -2886,7 +2942,7 @@ fn put_to_gate(
     };
 
     let quote = ev_row.quote.as_deref();
-    let mut worst: Option<Verdict> = None;
+    let mut worst: Option<(&Reading, QuotedSpan, BootstrapDecision)> = None;
     for reading in &testimony.readings {
         let decision = evaluate_bootstrap_eligibility(&BootstrapCandidate {
             scope: mem.scope,
@@ -2909,22 +2965,27 @@ fn put_to_gate(
         let Some(span) = span.or_else(first_match) else {
             continue;
         };
-        let verdict = Verdict {
-            event_id: reading.preferred_event_id().to_string(),
-            stamp: testimony.stamp_for(reading),
-            span,
-            decision,
+        let against = |d: &BootstrapDecision| {
+            (
+                d.eligibility != BootstrapEligibility::Eligible(EffectiveBasis::HumanVerbatim),
+                d.reasons.len(),
+            )
         };
-        let against = |verdict: &Verdict| (!verdict.is_verbatim(), verdict.decision.reasons.len());
         if worst
             .as_ref()
-            .is_none_or(|worst| against(&verdict) > against(worst))
+            .is_none_or(|(_, _, prev)| against(&decision) > against(prev))
         {
-            worst = Some(verdict);
+            worst = Some((reading, span, decision));
         }
     }
-    worst.ok_or(StoreError::CorruptData {
+    let (reading, span, decision) = worst.ok_or(StoreError::CorruptData {
         context: "memory_evidence.quote",
+    })?;
+    Ok(Verdict {
+        event_id: reading.preferred_event_id().to_string(),
+        stamp: testimony.stamp_for(reading),
+        span,
+        decision,
     })
 }
 
@@ -3416,59 +3477,324 @@ pub(crate) fn blob_to_hash32(blob: &[u8], context: &'static str) -> Result<[u8; 
         .map_err(|_| StoreError::CorruptData { context })
 }
 
-/// Read-only summary of a `matched` binding used by `verify_evidence` to skip candidate search
-/// whenever the current binding still holds or only needs a refresh (§3.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BindingCheckSummary {
-    StillValid,
-    NeedsRefresh,
-    Invalidated,
-    Other,
+/// Result of verifying a single evidence row inside one `IMMEDIATE` transaction for the
+/// automatic verification driver (`verify.rs`).
+pub(crate) enum AutoVerifyRowOutcome {
+    /// Row disappeared or is already `purged`.
+    Skipped,
+    Recheck(RecheckEvidenceOutcome),
+    Verify(VerifyEvidenceOutcome),
+    Pending,
+    Unchanged,
 }
 
-/// Read-only binding check sharing `classify_current_binding`.
-pub(crate) fn check_evidence_binding_readonly(
-    conn: &Connection,
-    version_id: &str,
+impl TruthStore {
+    /// Verify one evidence row in a single `BEGIN IMMEDIATE` transaction, forwarding the
+    /// examined `Testimony` and `CurrentBindingStatus` directly to the commit step so the same
+    /// message is never re-read or re-examined twice (§3.9).
+    pub(crate) fn verify_evidence_row_auto(
+        &mut self,
+        version_id: &str,
+        ord: i64,
+        search_on_invalidation: bool,
+        allow_age_out: bool,
+        now_ms: i64,
+    ) -> Result<AutoVerifyRowOutcome, StoreError> {
+        let tx = self.write_tx()?;
+        let Some(ev_row) = load_evidence_row(&tx, version_id, ord)? else {
+            return Ok(AutoVerifyRowOutcome::Skipped);
+        };
+        if ev_row.source_state == SourceState::Purged {
+            return Ok(AutoVerifyRowOutcome::Skipped);
+        }
+        let Some(ver) = load_version(&tx, version_id)? else {
+            return Ok(AutoVerifyRowOutcome::Skipped);
+        };
+        let Some(mem) = load_memory(&tx, &ver.memory_id)? else {
+            return Ok(AutoVerifyRowOutcome::Skipped);
+        };
+
+        let ctx = AutoVerifyCtx {
+            mem: &mem,
+            ver: &ver,
+            ev_row: &ev_row,
+            ord,
+            search_on_invalidation,
+            allow_age_out,
+            now_ms,
+        };
+
+        match ev_row.source_state {
+            SourceState::Purged => Ok(AutoVerifyRowOutcome::Skipped),
+            // §3.9: `ambiguous` is never automatically retried; a human resolves it.
+            SourceState::Ambiguous => Ok(AutoVerifyRowOutcome::Unchanged),
+            SourceState::Matched => auto_verify_matched_row_tx(tx, &ctx),
+            SourceState::Pending | SourceState::Unmatched | SourceState::Stale => {
+                auto_verify_search_row_tx(tx, &ctx)
+            }
+        }
+    }
+}
+
+struct AutoVerifyCtx<'a> {
+    mem: &'a MemoryRow,
+    ver: &'a VersionRow,
+    ev_row: &'a EvidenceRow,
     ord: i64,
-) -> Result<BindingCheckSummary, StoreError> {
-    let Some(ev_row) = load_evidence_row(conn, version_id, ord)? else {
-        return Ok(BindingCheckSummary::Other);
-    };
-    let Some(ver) = load_version(conn, version_id)? else {
-        return Ok(BindingCheckSummary::Other);
-    };
-    let Some(mem) = load_memory(conn, &ver.memory_id)? else {
-        return Ok(BindingCheckSummary::Other);
-    };
-    let is_effective_verbatim = mem.effective_version_id.as_deref() == Some(ver.id.as_str())
-        && mem.effective_basis == Some(EffectiveBasis::HumanVerbatim);
-    Ok(
-        match classify_current_binding(conn, &mem, &ver, &ev_row, is_effective_verbatim)? {
-            CurrentBindingStatus::StillValid => BindingCheckSummary::StillValid,
-            CurrentBindingStatus::StampChangedStillValid { .. } => {
-                BindingCheckSummary::NeedsRefresh
-            }
-            CurrentBindingStatus::Invalidated { .. } => BindingCheckSummary::Invalidated,
-            CurrentBindingStatus::NeverBound | CurrentBindingStatus::AlreadyInvalidated => {
-                BindingCheckSummary::Other
-            }
+    search_on_invalidation: bool,
+    allow_age_out: bool,
+    now_ms: i64,
+}
+
+impl AutoVerifyCtx<'_> {
+    fn is_effective(&self) -> bool {
+        self.mem.effective_version_id.as_deref() == Some(self.ver.id.as_str())
+    }
+
+    fn is_effective_verbatim(&self) -> bool {
+        self.is_effective() && self.mem.effective_basis == Some(EffectiveBasis::HumanVerbatim)
+    }
+
+    fn is_effective_approved(&self) -> bool {
+        self.is_effective() && self.mem.effective_basis == Some(EffectiveBasis::HumanApproved)
+    }
+
+    fn search_eligible(&self) -> bool {
+        let is_dismissed_head =
+            self.mem.head_version_id == self.ver.id && self.mem.head_state == HeadState::Dismissed;
+        self.mem.archived_at.is_none() && self.mem.superseded_by.is_none() && !is_dismissed_head
+    }
+}
+
+fn commit_verify_stamp_refresh_tx(
+    tx: Transaction<'_>,
+    mem: &MemoryRow,
+    ver: &VersionRow,
+    ord: i64,
+    verdict: Verdict,
+    is_effective_verbatim: bool,
+    now_ms: i64,
+) -> Result<VerifyEvidenceOutcome, StoreError> {
+    let Verdict {
+        event_id,
+        stamp,
+        span,
+        decision,
+    } = verdict;
+    let denial_json = serialize_denial_reasons(&decision.reasons)?;
+    update_matched_evidence(
+        &tx,
+        &MatchedEvidenceUpdate {
+            version_id: &ver.id,
+            ord,
+            event_id: &event_id,
+            stamp: &stamp,
+            span,
+            denial_reasons_json: &denial_json,
+            gate_version: decision.gate_version,
+            checked_at: now_ms,
         },
-    )
+    )?;
+    if is_effective_verbatim {
+        let commit_seq = append_change_log(&tx, "memory", &mem.id, "upsert")?;
+        tx.commit()?;
+        return Ok(VerifyEvidenceOutcome::RefreshedValid {
+            memory_id: MemoryId::from_raw(mem.id.clone()),
+            version_id: VersionId::from_raw(ver.id.clone()),
+            commit_seq,
+        });
+    }
+    finish_candidate_promotion_tx(tx, mem, ver, decision, now_ms)
+}
+
+fn auto_verify_matched_row_tx(
+    tx: Transaction<'_>,
+    ctx: &AutoVerifyCtx<'_>,
+) -> Result<AutoVerifyRowOutcome, StoreError> {
+    let is_effective_verbatim = ctx.is_effective_verbatim();
+    match classify_current_binding(&tx, ctx.mem, ctx.ver, ctx.ev_row, is_effective_verbatim)? {
+        CurrentBindingStatus::StillValid => Ok(AutoVerifyRowOutcome::Recheck(
+            RecheckEvidenceOutcome::StillValid {
+                memory_id: MemoryId::from_raw(ctx.mem.id.clone()),
+                version_id: VersionId::from_raw(ctx.ver.id.clone()),
+            },
+        )),
+        CurrentBindingStatus::StillValidNeedsRepoint { preferred_event_id } => {
+            commit_repoint_event_id_tx(
+                tx,
+                &ctx.mem.id,
+                &ctx.ver.id,
+                ctx.ord,
+                &preferred_event_id,
+                ctx.now_ms,
+            )?;
+            Ok(AutoVerifyRowOutcome::Recheck(
+                RecheckEvidenceOutcome::StillValid {
+                    memory_id: MemoryId::from_raw(ctx.mem.id.clone()),
+                    version_id: VersionId::from_raw(ctx.ver.id.clone()),
+                },
+            ))
+        }
+        CurrentBindingStatus::StampChangedStillValid { verdict } => {
+            let out = commit_recheck_refresh_tx(
+                tx,
+                &RecheckRefreshArgs {
+                    mem: ctx.mem,
+                    ver: ctx.ver,
+                    ord: ctx.ord,
+                    verdict: &verdict,
+                    is_effective: ctx.is_effective(),
+                    now_ms: ctx.now_ms,
+                },
+            )?;
+            Ok(AutoVerifyRowOutcome::Recheck(out))
+        }
+        CurrentBindingStatus::Invalidated { denial_reasons } => {
+            if ctx.search_on_invalidation && ctx.search_eligible() {
+                match find_candidate_events(
+                    &tx,
+                    &ctx.ver.quote_origin(ctx.mem),
+                    ctx.ev_row.quote.as_deref(),
+                )? {
+                    CandidateSearchResult::Unique(testimony) => {
+                        let out = apply_matched_testimony_tx(
+                            tx,
+                            ctx.mem,
+                            ctx.ver,
+                            ctx.ev_row,
+                            ctx.ord,
+                            &testimony,
+                            is_effective_verbatim,
+                            ctx.now_ms,
+                        )?;
+                        return Ok(AutoVerifyRowOutcome::Verify(out));
+                    }
+                    CandidateSearchResult::Multiple => {
+                        let out = apply_non_match_evidence_tx(
+                            tx,
+                            ctx.mem,
+                            ctx.ver,
+                            ctx.ev_row,
+                            ctx.ord,
+                            SourceState::Ambiguous,
+                            ctx.now_ms,
+                        )?;
+                        return Ok(AutoVerifyRowOutcome::Verify(out));
+                    }
+                    CandidateSearchResult::None => {}
+                }
+            }
+            let out = commit_recheck_invalidation_tx(
+                tx,
+                &RecheckInvalidationArgs {
+                    mem: ctx.mem,
+                    ver: ctx.ver,
+                    ord: ctx.ord,
+                    denial_reasons: &denial_reasons,
+                    is_effective_verbatim,
+                    is_effective_approved: ctx.is_effective_approved(),
+                    now_ms: ctx.now_ms,
+                },
+            )?;
+            Ok(AutoVerifyRowOutcome::Recheck(out))
+        }
+        CurrentBindingStatus::NeverBound | CurrentBindingStatus::AlreadyInvalidated => {
+            Ok(AutoVerifyRowOutcome::Unchanged)
+        }
+    }
+}
+
+fn auto_verify_search_row_tx(
+    tx: Transaction<'_>,
+    ctx: &AutoVerifyCtx<'_>,
+) -> Result<AutoVerifyRowOutcome, StoreError> {
+    if !ctx.search_eligible() {
+        return Ok(AutoVerifyRowOutcome::Unchanged);
+    }
+    match find_candidate_events(
+        &tx,
+        &ctx.ver.quote_origin(ctx.mem),
+        ctx.ev_row.quote.as_deref(),
+    )? {
+        CandidateSearchResult::Unique(testimony) => {
+            let out = apply_matched_testimony_tx(
+                tx,
+                ctx.mem,
+                ctx.ver,
+                ctx.ev_row,
+                ctx.ord,
+                &testimony,
+                ctx.is_effective_verbatim(),
+                ctx.now_ms,
+            )?;
+            Ok(AutoVerifyRowOutcome::Verify(out))
+        }
+        CandidateSearchResult::Multiple => {
+            let out = apply_non_match_evidence_tx(
+                tx,
+                ctx.mem,
+                ctx.ver,
+                ctx.ev_row,
+                ctx.ord,
+                SourceState::Ambiguous,
+                ctx.now_ms,
+            )?;
+            Ok(AutoVerifyRowOutcome::Verify(out))
+        }
+        CandidateSearchResult::None => {
+            // §3.9: only periodic Sweep transitions >= 24h `pending` to `unmatched`;
+            // overflow on `recorded_at + 24h` means the window has not elapsed.
+            let aged_out = ctx.allow_age_out
+                && ctx
+                    .ver
+                    .recorded_at
+                    .checked_add(EVIDENCE_WINDOW_BEFORE_MS)
+                    .is_some_and(|deadline| ctx.now_ms >= deadline);
+            if ctx.ev_row.source_state == SourceState::Pending && aged_out {
+                let out = apply_non_match_evidence_tx(
+                    tx,
+                    ctx.mem,
+                    ctx.ver,
+                    ctx.ev_row,
+                    ctx.ord,
+                    SourceState::Unmatched,
+                    ctx.now_ms,
+                )?;
+                Ok(AutoVerifyRowOutcome::Verify(out))
+            } else if ctx.ev_row.source_state == SourceState::Pending {
+                Ok(AutoVerifyRowOutcome::Pending)
+            } else {
+                Ok(AutoVerifyRowOutcome::Unchanged)
+            }
+        }
+    }
 }
 
 /// Live §3.9 binding check reused by `purge` (`EvidenceBoundElsewhere`): returns
 /// `true` iff `(version_id, ord)` is currently `matched` on a live event whose source
 /// constraints, time window, quote match, and (for active `human_verbatim`) §3.1 text gate
-/// STILL hold right now.
+/// STILL hold right now (read-only, zero writes).
 pub(crate) fn is_evidence_binding_live_valid(
     conn: &Connection,
     version_id: &str,
     ord: i64,
 ) -> Result<bool, StoreError> {
+    let Some(ev_row) = load_evidence_row(conn, version_id, ord)? else {
+        return Ok(false);
+    };
+    let Some(ver) = load_version(conn, version_id)? else {
+        return Ok(false);
+    };
+    let Some(mem) = load_memory(conn, &ver.memory_id)? else {
+        return Ok(false);
+    };
+    let is_effective_verbatim = mem.effective_version_id.as_deref() == Some(ver.id.as_str())
+        && mem.effective_basis == Some(EffectiveBasis::HumanVerbatim);
     Ok(matches!(
-        check_evidence_binding_readonly(conn, version_id, ord)?,
-        BindingCheckSummary::StillValid | BindingCheckSummary::NeedsRefresh
+        classify_current_binding(conn, &mem, &ver, &ev_row, is_effective_verbatim)?,
+        CurrentBindingStatus::StillValid
+            | CurrentBindingStatus::StillValidNeedsRepoint { .. }
+            | CurrentBindingStatus::StampChangedStillValid { .. }
     ))
 }
 

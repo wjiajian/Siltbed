@@ -25,7 +25,7 @@ use crate::{
     ArchiveRequest, DismissOutcome, ExcludeSession, IndexStore, IngestBatch, IngestOutcome,
     ProjectIdentity, PurgeOutcome, PurgeTarget, RecallHit, RecallHitItem, RecallInvalidReason,
     RecallLayer, RecallOutcome, RecallProjectFilter, RecallRequest, RecallResult, RecallTrustTier,
-    TruthStore, VerifyScope, count_events_sharing_text, recall,
+    TruthStore, count_events_sharing_text, recall,
 };
 
 fn create_proj(store: &mut TruthStore, cwd: &str, now_ms: i64) -> ProjectId {
@@ -815,12 +815,9 @@ fn m2b_search_trust_tier_ordering() {
     let mut r_verb = base_project_req(pid.as_str(), "quartzlock", sentence);
     r_verb.native_session_id = Some("sh".into());
     r_verb.quote = Some(sentence.into());
-    let (m_verb, vv, _) = unwrap_written(truth.remember(&r_verb, 2_010).unwrap());
+    let (m_verb, _vv, _) = unwrap_written(truth.remember(&r_verb, 2_010).unwrap());
     assert_eq!(
-        truth
-            .verify_evidence(&VerifyScope::Version(vv), None, 2_015, 10)
-            .unwrap()
-            .promoted,
+        truth.verify_changed_events(2_015).unwrap().report.promoted,
         1
     );
 

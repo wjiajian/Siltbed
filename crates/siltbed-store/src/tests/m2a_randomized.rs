@@ -29,7 +29,7 @@ use crate::{
     ApproveOutcome, ArchiveRequest, DeletedMemoryReason, DismissOutcome, IngestBatch,
     IngestOutcome, MemoryRefInput, PendingReviewFilter, PinOutcome, ProjectIdentity, PurgeOutcome,
     PurgePlanOutcome, PurgeTarget, RememberOutcome, RememberRequest, RestoreOutcome,
-    RetainedMemoryReason, RevokeOutcome, SupersedeDecision, TruthStore, UnpinOutcome, VerifyScope,
+    RetainedMemoryReason, RevokeOutcome, SupersedeDecision, TruthStore, UnpinOutcome,
 };
 
 #[derive(Debug, Default)]
@@ -942,34 +942,21 @@ pub(super) fn step_verify(
             let m = &mems[rng.next_usize(mems.len())];
             counters.verify_version += 1;
             store
-                .verify_evidence(
-                    &VerifyScope::Version(VersionId::from_raw(m.head_version_id.clone())),
-                    None,
-                    now_ms,
-                    10,
-                )
+                .verify_written_version(&VersionId::from_raw(m.head_version_id.clone()), now_ms)
                 .unwrap()
+                .unwrap_or_default()
         }
         1 if !world.recently_affected_events.is_empty() || !world.live_events.is_empty() => {
-            let mut affected: Vec<EventId> = world
-                .recently_affected_events
-                .drain(..)
-                .map(EventId::from_raw)
-                .collect();
-            if affected.is_empty() {
-                let any = rng.next_usize(world.live_events.len());
-                affected.push(EventId::from_raw(world.live_events[any].event_id.clone()));
-            }
+            world.recently_affected_events.clear();
             counters.verify_events += 1;
-            store
-                .verify_evidence(&VerifyScope::Events(affected), None, now_ms, 20)
-                .unwrap()
+            store.verify_changed_events(now_ms).unwrap().report
         }
         _ => {
             counters.verify_sweep += 1;
             store
-                .verify_evidence(&VerifyScope::Sweep, None, now_ms, 20)
+                .sweep_evidence(None, now_ms, 20)
                 .unwrap()
+                .unwrap_or_default()
         }
     };
     counters.auto_promotions += rep.promoted;

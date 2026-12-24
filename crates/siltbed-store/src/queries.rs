@@ -697,7 +697,6 @@ fn load_version_evidence(
 }
 
 struct LiveVerbatimEvidenceRow {
-    event_id: String,
     provider: String,
     dedupe_key: String,
     stored_quote: Option<String>,
@@ -716,7 +715,7 @@ fn load_reverified_verbatim_excerpt(
 ) -> Result<Option<String>, StoreError> {
     let row = conn
         .query_row(
-            "SELECT e.event_id, ev.provider, ev.dedupe_key,
+            "SELECT ev.provider, ev.dedupe_key,
                     e.quote, e.evidence_stamp, e.span_start, e.span_end
              FROM memory_evidence e
              JOIN events ev ON ev.id = e.event_id
@@ -730,13 +729,12 @@ fn load_reverified_verbatim_excerpt(
             params![ver.version_id],
             |r| {
                 Ok(LiveVerbatimEvidenceRow {
-                    event_id: r.get(0)?,
-                    provider: r.get(1)?,
-                    dedupe_key: r.get(2)?,
-                    stored_quote: r.get(3)?,
-                    stored_stamp: r.get(4)?,
-                    span_start: r.get(5)?,
-                    span_end: r.get(6)?,
+                    provider: r.get(0)?,
+                    dedupe_key: r.get(1)?,
+                    stored_quote: r.get(2)?,
+                    stored_stamp: r.get(3)?,
+                    span_start: r.get(4)?,
+                    span_end: r.get(5)?,
                 })
             },
         )
@@ -760,12 +758,9 @@ fn load_reverified_verbatim_excerpt(
         Ok(Err(_)) | Err(StoreError::CorruptData { .. }) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let Some(event) = testimony.reading(&raw.event_id) else {
+    let Some(event) = testimony.reading_matching_stamp(&raw.stored_stamp) else {
         return Ok(None);
     };
-    if testimony.stamp_for(event).as_slice() != raw.stored_stamp.as_slice() {
-        return Ok(None);
-    }
 
     let (Ok(start), Ok(end)) = (
         usize::try_from(raw.span_start),
