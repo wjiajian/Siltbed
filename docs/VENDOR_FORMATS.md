@@ -13,6 +13,7 @@
 - 时间统一转 UTC 毫秒。
 - **失败安全**：任何判定拿不准时 `author_kind = unknown`。误判为 `human` 是安全缺陷，误判为 `unknown` 只是少一次自动升格。
 - 注入块 `<siltbed_memory>…</siltbed_memory>` 在任何角色的文本中都要剥除后再入库（防回声）；未闭合的标签剥到文本末尾。
+- **引用标签的配对**（各厂商列出的、整体计入 `quoted_spans` 的标签块）：标签可带属性。开标签带 `id` 时（实测 `pasted_content` 的开闭标签带同一个随机 `id`），只有同名且 `id` 完全相同的闭标签才关得上它，两者之间的同名标签都是内容；`id` 读不懂就当作永远关不上。不带 `id` 时按同名标签的嵌套计数。未闭合的计到文本末尾。多余的闭标签（没有开着的同名块）说明前面某处配错了，无从知道哪一段是用户写的：从第一个同名开标签起、到最后一个多余的闭标签为止全部计入；它前面没有同名开标签时，从文本开头算起。
 
 ## 1. Claude Code（`provider = "claude_code"`）
 
@@ -70,7 +71,7 @@
 
 适用范围：只能识别**已知字段的已知取值**出了问题。字段名变了（例如被改坏成 `isMeda`），或出现表中没有的枚举值（如 `promptSource=webhook`），与格式新增内容无法区分：未知的枚举值不满足表中任何一行的条件，由其余字段决定。厂商若改名或新增非真人来源，要靠实测更新本文。
 
-**真人消息里的非真人片段**：下列标签块整体（含标签）计入 `quoted_spans`：`pasted_content`、`system-reminder`、`artifact-view-context`、`artifact-content-authored-by-others`、`ci-monitor-event`、`command-message`、`command-name`、`command-args`、`create-pr-command`、`local-command-stdout`、`local-command-caveat`、`task-notification`。标签可带属性。未闭合时计到文本末尾。
+**真人消息里的非真人片段**：下列标签块整体（含标签）计入 `quoted_spans`：`pasted_content`、`system-reminder`、`artifact-view-context`、`artifact-content-authored-by-others`、`ci-monitor-event`、`command-message`、`command-name`、`command-args`、`create-pr-command`、`local-command-stdout`、`local-command-caveat`、`task-notification`。配对规则见 §0。
 
 **`vendor_meta` 白名单**：用户事件带判定作者用到的字段：`entrypoint`、`promptSource`、`origin.kind`、`turnOrigin`、`isMeta`、`isSidechain`、`isCompactSummary`（缺失的不写）；会话带 `entrypoint`、`version`。助手事件不带。
 
