@@ -1,0 +1,2071 @@
+//! Regression and safety tests for M2b: ways in which deleted text could stay or come back,
+//! files that cleaning up must not touch, crash-safe hard-link quarantine/rollback, secondary
+//! index corruption, and snippet accuracy.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use siltbed_core::ids::{EventId, ProjectId};
+use siltbed_core::model::{AuthorKind, MatchQuality};
+use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::recall::RecallProjectFilter;
+
+use super::m2a_ingest::{ingest_by_session, make_cursor, make_event, make_session};
+use super::m2b_search_followup::{create_proj, ingest_one, unwrap_ok};
+use super::{base_project_req, unwrap_written};
+use crate::backup::{
+    FsOp, RemoveBackupsResult, RestoreFault, remove_all_backups_except, restore_backup_with_fault,
+    set_fail_hard_link, set_fs_crash_before, start_fs_recording, take_fs_recording,
+};
+use crate::maintenance::{CleanupStep, finish_purge_failing_at};
+use crate::truth::{open_connection, open_probe};
+use crate::{
+    BackupInfo, BackupOutcome, CleanupStepStatus, EventHit, ExcludeSession, IndexMismatchReason,
+    IndexOpenOutcome, IndexStore, IngestBatch, PurgeOutcome, PurgeTarget, RecallHitItem,
+    RecallRequest, RecallResult, StoreError, TruthStore, count_events_sharing_text, create_backup,
+    finish_purge, list_backups, recall, restore_backup, rotate_backups,
+};
+
+const SECRET: &str = "zebrafish_only_in_the_deleted_event";
+
+/// Look up an event ID from the database by `(provider, dedupe_key)` without calling
+/// `derive_event_id` directly.
+fn lookup_event_id(truth: &TruthStore, provider: &str, dedupe_key: &str) -> EventId {
+    let raw: String = truth
+        .connection()
+        .query_row(
+            "SELECT id FROM events WHERE provider = ?1 AND dedupe_key = ?2",
+            [provider, dedupe_key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    EventId::from_raw(raw)
+}
+
+/// A store in a directory of its own, with an index that is up to date.
+pub(super) struct Home {
+    _dir: tempfile::TempDir,
+    paths: SiltbedPaths,
+    pub(super) truth: TruthStore,
+    index: IndexStore,
+    project: ProjectId,
+}
+
+impl Home {
+    pub(super) fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        let mut truth = TruthStore::open_or_init(&paths).unwrap();
+        let project = create_proj(&mut truth, "/repo/safety", 1_000);
+        let (index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
+        let mut home = Self {
+            _dir: dir,
+            paths,
+            truth,
+            index,
+            project,
+        };
+        home.catch_up();
+        home
+    }
+
+    fn with_secret() -> (Self, EventId) {
+        let mut home = Self::new();
+        let event = home.say("secret", &format!("Remember {SECRET} for me"));
+        home.catch_up();
+        (home, event)
+    }
+
+    pub(super) fn say(&mut self, session: &str, text: &str) -> EventId {
+        let _ = ingest_one(
+            &mut self.truth,
+            &format!("/logs/{session}.jsonl"),
+            session,
+            Some(&self.project),
+            session,
+            text,
+            AuthorKind::Human,
+            Some(2_000),
+            2_000,
+        );
+        lookup_event_id(&self.truth, "claude_code", session)
+    }
+
+    fn catch_up(&mut self) {
+        self.index.catch_up(&self.truth).unwrap();
+        assert!(self.index.checkpoint_truncate().unwrap());
+    }
+
+    fn reopen_index(&mut self) -> IndexOpenOutcome {
+        let identity = self.truth.identity().unwrap();
+        let (index, outcome) = IndexStore::open(&self.paths, &identity).unwrap();
+        self.index = index;
+        outcome
+    }
+
+    fn purge(&mut self, event: EventId) {
+        let outcome = self.truth.purge(&PurgeTarget::Event(event), 3_000).unwrap();
+        assert!(matches!(outcome, PurgeOutcome::Purged(_)));
+    }
+
+    fn finish(&mut self, now_ms: i64) -> crate::PurgeCleanupReport {
+        finish_purge(&mut self.truth, &mut self.index, &self.paths, now_ms).unwrap()
+    }
+
+    pub(super) fn back_up(&self, now_ms: i64) -> BackupInfo {
+        match create_backup(&self.truth, &self.paths, now_ms).unwrap() {
+            BackupOutcome::Created(info) => info,
+            BackupOutcome::SourceCorrupt => panic!("expected a backup"),
+        }
+    }
+}
+
+fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_with(&path, text));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            if bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn failed(reason: &'static str) -> CleanupStepStatus {
+    CleanupStepStatus::Failed { reason }
+}
+
+fn number(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn snapshot_dir_bytes(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(cur).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                out.insert(rel, b"<DIR>".to_vec());
+                walk(base, &path, out);
+            } else if meta.file_type().is_file() {
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+// --- M2B-01: index ahead & same-seq diverged nonce ---
+
+#[test]
+fn m2b_01_index_ahead_1_and_many_in_both_open_orders_leaves_zero_residue() {
+    for ahead_by in [1i64, 5] {
+        for open_before_purge in [true, false] {
+            let (mut home, event) = Home::with_secret();
+            home.index
+                .connection()
+                .execute(
+                    "UPDATE index_meta SET value = value + ?1
+                     WHERE key IN ('applied_seq', 'seen_seq')",
+                    [ahead_by],
+                )
+                .unwrap();
+            assert!(home.index.checkpoint_truncate().unwrap());
+
+            // Close index before testing startup order.
+            let id = home.truth.identity().unwrap();
+            home.index = IndexStore::open_in_memory(&id).unwrap();
+
+            if open_before_purge {
+                assert_eq!(home.reopen_index(), IndexOpenOutcome::Ready);
+                home.purge(event);
+            } else {
+                home.purge(event);
+                assert_eq!(home.reopen_index(), IndexOpenOutcome::Ready);
+            }
+
+            let report = home.finish(5_000);
+            assert!(
+                report.complete,
+                "ahead_by={ahead_by} open_before_purge={open_before_purge}: {report:?}"
+            );
+            assert_eq!(
+                files_with(home.paths.root(), SECRET),
+                Vec::<PathBuf>::new(),
+                "ahead_by={ahead_by} open_before_purge={open_before_purge}: secret remained"
+            );
+        }
+    }
+}
+
+#[test]
+fn m2b_01_same_seq_different_nonce_after_truth_rollback_triggers_rebuild() {
+    let mut home = Home::new();
+    let _ = home.say("base", "baseline_event_kept");
+    home.catch_up();
+    assert!(home.truth.checkpoint_wal_truncate().unwrap());
+
+    // Snapshot truth at seq 1 (same store_id & store_epoch).
+    let snap_dir = tempfile::tempdir().unwrap();
+    let snap_store = snap_dir.path().join("store.db");
+    fs::copy(home.paths.store_db(), &snap_store).unwrap();
+
+    // Commit two more events (seq 2, 3) and catch up the index.
+    let _ = home.say("lost1", "obsidian_lost_one");
+    let _ = home.say("lost2", "topaz_lost_two");
+    home.catch_up();
+    let seq_before = home.index.applied_seq().unwrap();
+
+    // Simulate power loss rolling truth back to seq 1 (without changing store_epoch), followed by
+    // the exact same number of brand-new commits so MAX(seq) matches but nonces differ.
+    let paths = home.paths.clone();
+    let project = home.project.clone();
+    drop(home.truth);
+    let _ = fs::remove_file(paths.store_db_wal());
+    let _ = fs::remove_file(paths.store_db_shm());
+    fs::copy(&snap_store, paths.store_db()).unwrap();
+
+    let mut truth = TruthStore::open_or_init(&paths).unwrap();
+    let _ = ingest_one(
+        &mut truth,
+        "/logs/new1.jsonl",
+        "new1",
+        Some(&project),
+        "new1",
+        "emerald_alpha",
+        AuthorKind::Human,
+        Some(2_100),
+        2_100,
+    );
+    let _ = ingest_one(
+        &mut truth,
+        "/logs/new2.jsonl",
+        "new2",
+        Some(&project),
+        "new2",
+        "sapphire_beta",
+        AuthorKind::Human,
+        Some(2_200),
+        2_200,
+    );
+    assert_eq!(truth.max_change_seq().unwrap(), seq_before);
+
+    let rep = home.index.catch_up(&truth).unwrap();
+    assert!(rep.rebuilt_from_mismatch, "{rep:?}");
+    assert_eq!(rep.final_seq, seq_before);
+
+    // Lost content is gone from index; new content is searchable.
+    let lost_res = found(
+        &truth,
+        &home.index,
+        &RecallRequest {
+            queries: vec!["obsidian_lost_one".into()],
+            ..RecallRequest::default()
+        },
+    );
+    assert_eq!(lost_res.hits.len(), 0);
+    let fresh_res = found(
+        &truth,
+        &home.index,
+        &RecallRequest {
+            queries: vec!["emerald_alpha".into()],
+            ..RecallRequest::default()
+        },
+    );
+    assert_eq!(fresh_res.hits.len(), 1);
+}
+
+#[test]
+fn m2b_01_an_index_that_saw_lost_commits_while_catching_up_is_rebuilt() {
+    let mut home = Home::new();
+    let event = home.say("s1", "obsidian deleted later");
+    // More changes than one batch takes in, all of them before the deletion.
+    for _ in 0..500 {
+        home.truth
+            .connection()
+            .execute(
+                "INSERT INTO change_log(entity, entity_id, op) VALUES ('event', 'none', 'delete')",
+                [],
+            )
+            .unwrap();
+    }
+    assert!(home.truth.checkpoint_wal_truncate().unwrap());
+    let before = tempfile::tempdir().unwrap();
+    let before = SiltbedPaths::from_root(before.path());
+    fs::copy(home.paths.store_db(), before.store_db()).unwrap();
+
+    home.purge(event);
+    let report = home.index.catch_up_max_batches(&home.truth, 1).unwrap();
+    assert!(report.final_seq < report.target_seq);
+
+    let truth = TruthStore::open_or_init(&before).unwrap();
+    let report = home.index.catch_up(&truth).unwrap();
+    assert!(report.rebuilt_from_mismatch, "{report:?}");
+    let request = RecallRequest {
+        queries: vec!["obsidian".into()],
+        ..RecallRequest::default()
+    };
+    assert_eq!(found(&truth, &home.index, &request).hits.len(), 1);
+}
+
+#[test]
+fn m2b_01_a_reader_may_know_an_older_state_of_the_store_than_the_index() {
+    let mut home = Home::new();
+    let before = home.truth.identity().unwrap();
+    let before_seq = home.truth.max_change_seq().unwrap();
+    home.say("later", "something said later");
+    home.catch_up();
+    let reader = IndexStore::open_read_only(&home.paths, &before).unwrap();
+    assert!(reader.applied_seq().unwrap() > before_seq);
+}
+
+/// Change one byte that directly follows `key` in the metadata of an index file.
+fn damage_index_meta(paths: &SiltbedPaths, key: &[u8], from: &[u8], to: &[u8]) {
+    let mut bytes = fs::read(paths.index_db()).unwrap();
+    let places: Vec<usize> = bytes
+        .windows(key.len() + from.len())
+        .enumerate()
+        .filter(|(_, part)| part.starts_with(key) && part.ends_with(from))
+        .map(|(at, _)| at + key.len())
+        .collect();
+    assert_eq!(places.len(), 1, "expected the value once");
+    bytes[places[0]..places[0] + to.len()].copy_from_slice(to);
+    fs::write(paths.index_db(), bytes).unwrap();
+}
+
+#[test]
+fn m2b_01_a_damaged_position_in_an_open_index_does_not_skip_a_deletion() {
+    let (mut home, event) = Home::with_secret();
+    home.say("kept", "something else that stays");
+    home.catch_up();
+    damage_index_meta(&home.paths, b"applied_seq", &[2], &[3]);
+
+    home.purge(event);
+    let report = home.finish(5_000);
+    assert!(report.complete, "{report:?}");
+    assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn m2b_01_a_damaged_position_between_two_batches_does_not_skip_a_deletion() {
+    let (mut home, event) = Home::with_secret();
+    for _ in 0..500 {
+        home.truth
+            .connection()
+            .execute(
+                "INSERT INTO change_log(entity, entity_id, op) VALUES ('event', 'none', 'delete')",
+                [],
+            )
+            .unwrap();
+    }
+    home.purge(event);
+    let report = home.index.catch_up_max_batches(&home.truth, 1).unwrap();
+    assert_eq!((report.final_seq, report.target_seq), (501, 502));
+    assert!(home.index.checkpoint_truncate().unwrap());
+    home.index = IndexStore::open_in_memory(&home.truth.identity().unwrap()).unwrap();
+    // 501 becomes 502, which is as good a position as any other.
+    damage_index_meta(&home.paths, b"applied_seq", &[1, 245], &[1, 246]);
+    assert_eq!(home.reopen_index(), IndexOpenOutcome::Ready);
+
+    let report = home.finish(5_000);
+    assert!(report.complete, "{report:?}");
+    assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn m2b_01_cleaning_up_finds_documents_of_what_is_gone_whatever_the_positions_say() {
+    let (mut home, event) = Home::with_secret();
+    let positions = |home: &Home| -> Vec<(String, rusqlite::types::Value)> {
+        let mut statement = home
+            .index
+            .connection()
+            .prepare(
+                "SELECT key, value FROM index_meta WHERE key GLOB '*_seq' OR key GLOB '*_nonce'",
+            )
+            .unwrap();
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    home.purge(event);
+    let index = &home.index;
+    index
+        .connection()
+        .execute_batch("CREATE TEMP TABLE kept_docs AS SELECT * FROM docs")
+        .unwrap();
+    home.index.catch_up(&home.truth).unwrap();
+    // Everything says that the deletion was applied, and yet the document is there.
+    home.index
+        .connection()
+        .execute_batch(&format!(
+            "INSERT INTO docs SELECT * FROM kept_docs;
+             INSERT INTO docs_fts(rowid, bi, uni, ident) SELECT docid, '', '', '{SECRET}' FROM kept_docs;"
+        ))
+        .unwrap();
+    let before = positions(&home);
+    assert_eq!(before.len(), 4);
+
+    let report = home
+        .index
+        .verify_integrity_and_catch_up(&home.truth)
+        .unwrap();
+    assert!(report.rebuilt_from_mismatch, "{report:?}");
+    assert_eq!(
+        number(home.index.connection(), "SELECT count(*) FROM docs"),
+        0
+    );
+    assert_eq!(positions(&home), before);
+}
+
+#[test]
+fn m2b_01_an_index_that_cannot_say_where_it_is_is_rebuilt() {
+    for damage in [
+        "DELETE FROM index_meta WHERE key = 'applied_seq'",
+        "DELETE FROM index_meta WHERE key = 'applied_nonce'",
+        "UPDATE index_meta SET value = 'x' WHERE key = 'seen_seq'",
+        "UPDATE index_meta SET value = randomblob(16) WHERE key = 'applied_nonce'",
+        "UPDATE index_meta SET value = randomblob(16) WHERE key = 'seen_nonce'",
+        "UPDATE index_meta SET value = 0 WHERE key = 'applied_seq'",
+        "INSERT INTO index_meta VALUES ('rebuild_in_progress', 1)",
+    ] {
+        let (mut home, _) = Home::with_secret();
+        home.index.connection().execute(damage, []).unwrap();
+        let report = home.index.catch_up(&home.truth).unwrap();
+        assert!(report.rebuilt_from_mismatch, "{damage}: {report:?}");
+        assert_eq!((report.target_seq, report.final_seq), (1, 1), "{damage}");
+        assert_eq!(home.reopen_index(), IndexOpenOutcome::Ready, "{damage}");
+        let report = home.index.catch_up(&home.truth).unwrap();
+        assert!(!report.rebuilt_from_mismatch, "{damage}: {report:?}");
+    }
+}
+
+// --- M2B-21: an index that could not be replaced ---
+
+#[test]
+fn m2b_21_cleaning_up_goes_on_after_the_index_could_not_be_replaced() {
+    let (mut home, event) = Home::with_secret();
+    let kept = home.say("kept", "ordinary words that stay");
+    home.catch_up();
+    let old = home.back_up(1_700);
+    home.purge(event);
+    home.index
+        .connection()
+        .execute(
+            "UPDATE index_meta SET value = randomblob(16) WHERE key = 'seen_nonce'",
+            [],
+        )
+        .unwrap();
+
+    let root = home.paths.root().to_path_buf();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    let report = finish_purge(&mut home.truth, &mut home.index, &home.paths, 5_000);
+    let query = RecallRequest {
+        queries: vec!["ordinary".into()],
+        ..RecallRequest::default()
+    };
+    let search = recall(&home.truth, &home.index, &query, 9_000);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let report = report.unwrap();
+    assert_eq!(report.index_caught_up, failed("io_error"));
+    assert_eq!(report.index_wal_truncated, failed("index_mismatch"));
+    assert_eq!(report.index_applied_seq, None);
+    assert!(!report.complete);
+    assert!(matches!(search, Err(StoreError::IndexMismatch { .. })));
+    assert_eq!(home.truth.purge_cleanup_pending().unwrap(), Some(3_000));
+
+    // Another store's directory is still refused.
+    let other = Home::new();
+    let result = finish_purge(&mut home.truth, &mut home.index, &other.paths, 5_001);
+    assert!(matches!(result, Err(StoreError::UnsafePath { .. })));
+
+    let report = home.finish(5_002);
+    assert!(report.complete, "{report:?}");
+    assert!(!old.path.exists());
+    assert_eq!(files_with(&root, SECRET), Vec::<PathBuf>::new());
+    let hits = found(&home.truth, &home.index, &query).hits;
+    assert!(matches!(&hits[0].item, RecallHitItem::Event(hit) if hit.event_id == kept));
+}
+
+#[test]
+fn m2b_21_a_closed_index_is_not_taken_for_one_of_another_store() {
+    let (mut home, event) = Home::with_secret();
+    home.purge(event);
+    home.index
+        .connection()
+        .execute("DELETE FROM index_meta WHERE key = 'seen_nonce'", [])
+        .unwrap();
+    fs::set_permissions(home.paths.root(), fs::Permissions::from_mode(0o500)).unwrap();
+    let failure = home.index.catch_up(&home.truth);
+    fs::set_permissions(home.paths.root(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(failure, Err(StoreError::Io(_))), "{failure:?}");
+
+    let mut other = Home::new();
+    let result = finish_purge(&mut other.truth, &mut home.index, &other.paths, 5_000);
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::UnsafePath {
+                context: "purge_cleanup_index_db"
+            })
+        ),
+        "{result:?}"
+    );
+    // A rebuild replaces it as well.
+    home.index.rebuild(&home.truth).unwrap();
+    assert!(home.finish(5_001).complete);
+}
+
+// --- M2B-02: docs/docs_fts mismatch ---
+
+#[test]
+fn m2b_02_an_index_whose_tables_disagree_is_rebuilt() {
+    for loss in ["DELETE FROM docs", "DELETE FROM docs_fts"] {
+        let (mut home, event) = Home::with_secret();
+        home.index.connection().execute(loss, []).unwrap();
+        let identity = home.truth.identity().unwrap();
+
+        // Read-only open checks schema & meta only (does not scan the whole DB).
+        assert!(IndexStore::open_read_only(&home.paths, &identity).is_ok());
+
+        // Writer open detects the mismatch and recreates the index.
+        let reason = IndexMismatchReason::DocsMismatch;
+        assert_eq!(home.reopen_index(), IndexOpenOutcome::Recreated { reason });
+
+        home.purge(event);
+        assert!(home.finish(5_000).complete);
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+    }
+}
+
+// --- M2B-03: inseparable hard-link quarantine, rollback, reconciliation, fsync order ---
+
+/// A store whose main file is sound but still holds an event that its WAL deletes, with a backup
+/// from before and an existing completed quarantine directory `store-1000` that must stay
+/// byte-for-byte unchanged.
+pub(super) struct WalPurgeFixture {
+    _dir: tempfile::TempDir,
+    pub(super) paths: SiltbedPaths,
+    backup: PathBuf,
+    existing_quarantine_dir: PathBuf,
+    existing_quarantine_snap: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+pub(super) fn store_with_a_purge_in_its_wal() -> WalPurgeFixture {
+    let (mut home, event) = Home::with_secret();
+    let backup = home.back_up(1_000);
+    assert!(home.truth.checkpoint_wal_truncate().unwrap());
+    let no_waiting = std::time::Duration::ZERO;
+    home.truth.connection().busy_timeout(no_waiting).unwrap();
+    let reader =
+        Connection::open_with_flags(home.paths.store_db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(number(&reader, "SELECT count(*) FROM events"), 1);
+    home.purge(event);
+
+    let copy = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(copy.path());
+    for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        fs::copy(home.paths.root().join(name), copy.path().join(name)).unwrap();
+    }
+    fs::create_dir(paths.backups_dir()).unwrap();
+    let copied_backup = paths.backups_dir().join(&backup.file_name);
+    fs::copy(&backup.path, &copied_backup).unwrap();
+
+    // Seed an earlier completed quarantine entry that must never be touched by later ops.
+    let existing_q = paths.quarantine_dir().join("store-1000");
+    fs::create_dir_all(&existing_q).unwrap();
+    fs::write(existing_q.join("store.db"), b"earlier-quarantined-main").unwrap();
+    fs::write(existing_q.join("store.db-wal"), b"earlier-quarantined-wal").unwrap();
+    let existing_snap = snapshot_dir_bytes(&existing_q);
+
+    WalPurgeFixture {
+        _dir: copy,
+        paths,
+        backup: copied_backup,
+        existing_quarantine_dir: existing_q,
+        existing_quarantine_snap: existing_snap,
+    }
+}
+
+fn clone_fixture(src: &WalPurgeFixture) -> WalPurgeFixture {
+    let dst = tempfile::tempdir().unwrap();
+    copy_dir_recursive(src.paths.root(), dst.path());
+    let paths = SiltbedPaths::from_root(dst.path());
+    let backup = paths.backups_dir().join(src.backup.file_name().unwrap());
+    let existing_q = paths.quarantine_dir().join("store-1000");
+    WalPurgeFixture {
+        _dir: dst,
+        paths,
+        backup,
+        existing_quarantine_dir: existing_q,
+        existing_quarantine_snap: src.existing_quarantine_snap.clone(),
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path).unwrap();
+        if meta.file_type().is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else if meta.file_type().is_file() {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+pub(super) fn count_events(truth: &TruthStore) -> i64 {
+    number(truth.connection(), "SELECT count(*) FROM events")
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
+    // 1. First-time quarantine (creates quarantine/ and fsyncs root immediately).
+    let (mut home, event) = Home::with_secret();
+    assert!(home.truth.checkpoint_wal_truncate().unwrap());
+    let reader =
+        Connection::open_with_flags(home.paths.store_db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _ = number(&reader, "SELECT count(*) FROM events");
+    home.purge(event);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        fs::copy(home.paths.root().join(name), tmp.path().join(name)).unwrap();
+    }
+    let root = paths.root().to_path_buf();
+    let qroot = paths.quarantine_dir();
+
+    start_fs_recording();
+    let qdir = TruthStore::quarantine(&paths, 4_000).unwrap();
+    let ops = take_fs_recording();
+
+    // Find the generated temp dir name from the recorded CreateDir inside quarantine/.
+    let temp_dir = ops
+        .iter()
+        .find_map(|op| match op {
+            FsOp::CreateDir(p) if p.parent() == Some(qroot.as_path()) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("expected temporary quarantine directory creation");
+
+    assert_eq!(
+        ops,
+        vec![
+            FsOp::FsyncFile(root.join("store.db")),
+            FsOp::FsyncFile(root.join("store.db-wal")),
+            FsOp::FsyncFile(root.join("store.db-shm")),
+            FsOp::CreateDir(qroot.clone()),
+            FsOp::FsyncDir(root.clone()),
+            FsOp::CreateDir(temp_dir.clone()),
+            FsOp::HardLink {
+                from: root.join("store.db"),
+                to: temp_dir.join("store.db"),
+            },
+            FsOp::HardLink {
+                from: root.join("store.db-wal"),
+                to: temp_dir.join("store.db-wal"),
+            },
+            FsOp::HardLink {
+                from: root.join("store.db-shm"),
+                to: temp_dir.join("store.db-shm"),
+            },
+            FsOp::FsyncDir(temp_dir.clone()),
+            FsOp::Rename {
+                from: temp_dir,
+                to: qdir.clone(),
+            },
+            FsOp::FsyncDir(qroot.clone()),
+            FsOp::FsyncDir(root.clone()),
+            FsOp::RemoveFile(root.join("store.db")),
+            FsOp::FsyncDir(root.clone()),
+            FsOp::RemoveFile(root.join("store.db-wal")),
+            FsOp::RemoveFile(root.join("store.db-shm")),
+            FsOp::FsyncDir(root.clone()),
+        ],
+        "first-time quarantine fsync/op order must match §3.11"
+    );
+
+    // 2. Rollback fsync/op order on failed restore rename.
+    let fx = store_with_a_purge_in_its_wal();
+    let root_dir = fx.paths.root().to_path_buf();
+    let quarantine_root = fx.paths.quarantine_dir();
+    let qdir_4000 = quarantine_root.join("store-4000");
+
+    start_fs_recording();
+    assert!(
+        restore_backup_with_fault(&fx.paths, &fx.backup, 4_000, Some(RestoreFault::Rename))
+            .is_err()
+    );
+    let rollback_ops = take_fs_recording();
+    let undone_dir = rollback_ops
+        .iter()
+        .find_map(|op| match op {
+            FsOp::Rename { from, to } if *from == qdir_4000 => Some(to.clone()),
+            _ => None,
+        })
+        .expect("expected the quarantine directory to lose its final name");
+    let temp_name = undone_dir.file_name().unwrap().to_str().unwrap();
+    assert!(temp_name.starts_with(".store-4000-"), "{temp_name}");
+    let temp_copy = match rollback_ops.last() {
+        Some(FsOp::RemoveFile(path)) => path.clone(),
+        other => panic!("expected the staged copy to go last, got {other:?}"),
+    };
+    // Rollback begins right after the last FsyncDir(root) before the rename that fails.
+    let expected_rollback_tail = vec![
+        FsOp::FsyncDir(root_dir.clone()),
+        FsOp::HardLink {
+            from: qdir_4000.join("store.db-wal"),
+            to: root_dir.join("store.db-wal"),
+        },
+        FsOp::HardLink {
+            from: qdir_4000.join("store.db-shm"),
+            to: root_dir.join("store.db-shm"),
+        },
+        FsOp::FsyncDir(root_dir.clone()),
+        FsOp::HardLink {
+            from: qdir_4000.join("store.db"),
+            to: root_dir.join("store.db"),
+        },
+        FsOp::FsyncDir(root_dir),
+        FsOp::Rename {
+            from: qdir_4000,
+            to: undone_dir.clone(),
+        },
+        FsOp::FsyncDir(quarantine_root.clone()),
+        FsOp::RemoveFile(undone_dir.join("store.db-shm")),
+        FsOp::RemoveFile(undone_dir.join("store.db-wal")),
+        FsOp::FsyncDir(undone_dir.clone()),
+        FsOp::RemoveFile(undone_dir.join("store.db")),
+        FsOp::RemoveDir(undone_dir),
+        FsOp::FsyncDir(quarantine_root),
+        FsOp::RemoveFile(temp_copy),
+    ];
+    let tail_start = rollback_ops.len() - expected_rollback_tail.len();
+    assert_eq!(
+        &rollback_ops[tail_start..],
+        expected_rollback_tail.as_slice(),
+        "rollback fsync/op order must match §3.11"
+    );
+
+    // 3. Normal restore with existing index.db: fsync(tmp_path), fsync(root) after index delete,
+    //    quarantine ops, rename(tmp_path -> store.db), fsync(root).
+    let fx_restore = store_with_a_purge_in_its_wal();
+    fs::write(fx_restore.paths.index_db(), b"stale-index").unwrap();
+    let r_root = fx_restore.paths.root().to_path_buf();
+    start_fs_recording();
+    restore_backup(&fx_restore.paths, &fx_restore.backup, 4_100).unwrap();
+    let restore_ops = take_fs_recording();
+    let tmp_path = match &restore_ops[0] {
+        FsOp::FsyncFile(p) if p.parent() == Some(r_root.as_path()) => p.clone(),
+        other => panic!("expected FsyncFile(restore temp) first, got {other:?}"),
+    };
+    assert_eq!(
+        &restore_ops[1..3],
+        &[
+            FsOp::RemoveFile(fx_restore.paths.index_db()),
+            FsOp::FsyncDir(r_root.clone()),
+        ],
+        "restore must fsync root after removing index.db files"
+    );
+    assert_eq!(
+        &restore_ops[restore_ops.len() - 3..],
+        &[
+            FsOp::FsyncDir(r_root.clone()),
+            FsOp::Rename {
+                from: tmp_path,
+                to: r_root.join("store.db"),
+            },
+            FsOp::FsyncDir(r_root),
+        ],
+        "restore must rename staged backup into store.db then fsync root"
+    );
+
+    // 4. Reconcile finishing an interrupted step 3 (root/store.db already unlinked):
+    //    fsync(root) in case that unlink is not on the disk yet, unlink leftover -wal/-shm, then
+    //    fsync(root).
+    let fx_rec = store_with_a_purge_in_its_wal();
+    let rec_root = fx_rec.paths.root().to_path_buf();
+    let full_q_ops = {
+        let fx_measure = clone_fixture(&fx_rec);
+        start_fs_recording();
+        TruthStore::quarantine(&fx_measure.paths, 4_200).unwrap();
+        take_fs_recording()
+    };
+    let after_unlink_main = full_q_ops
+        .iter()
+        .position(|op| matches!(op, FsOp::RemoveFile(p) if p.ends_with("store.db")))
+        .unwrap()
+        + 2;
+    set_fs_crash_before(Some(after_unlink_main));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        TruthStore::quarantine(&fx_rec.paths, 4_200)
+    }));
+    set_fs_crash_before(None);
+
+    start_fs_recording();
+    assert!(matches!(
+        TruthStore::open_or_init(&fx_rec.paths),
+        Err(StoreError::StoreMissing)
+    ));
+    let rec_ops = take_fs_recording();
+    assert_eq!(
+        rec_ops,
+        vec![
+            FsOp::FsyncDir(rec_root.clone()),
+            FsOp::RemoveFile(rec_root.join("store.db-wal")),
+            FsOp::RemoveFile(rec_root.join("store.db-shm")),
+            FsOp::FsyncDir(rec_root),
+        ],
+        "reconcile must fsync root before and after removing leftover sidecars"
+    );
+
+    // 5. Reconcile undoing a quarantine that never got its final name: fsync(root) before the
+    //    first link is removed.
+    let fx_undo = store_with_a_purge_in_its_wal();
+    let before_rename = full_q_ops
+        .iter()
+        .position(|op| matches!(op, FsOp::Rename { .. }))
+        .unwrap();
+    set_fs_crash_before(Some(before_rename));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        TruthStore::quarantine(&fx_undo.paths, 4_200)
+    }));
+    set_fs_crash_before(None);
+    start_fs_recording();
+    TruthStore::open_or_init(&fx_undo.paths).unwrap();
+    let undo_ops = take_fs_recording();
+    assert_eq!(undo_ops[0], FsOp::FsyncDir(fx_undo.paths.root().into()));
+    assert!(matches!(undo_ops[1], FsOp::RemoveFile(_)), "{undo_ops:?}");
+
+    // 6. A brand-new store arrives only after the removal of the old files is on the disk, and a
+    //    new directory only counts once its parent is synced.
+    let fx_new = store_with_a_purge_in_its_wal();
+    TruthStore::quarantine(&fx_new.paths, 4_200).unwrap();
+    start_fs_recording();
+    let fresh = TruthStore::init_new(&fx_new.paths).unwrap();
+    let root = fx_new.paths.root().to_path_buf();
+    assert_eq!(take_fs_recording(), vec![FsOp::FsyncDir(root.clone())]);
+    fs::remove_dir_all(fx_new.paths.backups_dir()).unwrap();
+    start_fs_recording();
+    create_backup(&fresh, &fx_new.paths, 6_000).unwrap();
+    assert_eq!(take_fs_recording(), vec![FsOp::FsyncDir(root)]);
+}
+
+#[test]
+fn m2b_03_unreadable_quarantine_fails_without_changes_and_fast_path_skips_it() {
+    // 1. Steady state (store.db exists with nlink == 1): open_or_init takes the 1-stat fast path
+    //    and succeeds even when quarantine/ is chmod 000.
+    {
+        let fx = store_with_a_purge_in_its_wal();
+        fs::set_permissions(fx.paths.quarantine_dir(), fs::Permissions::from_mode(0o000)).unwrap();
+        let opened = TruthStore::open_or_init(&fx.paths);
+        fs::set_permissions(fx.paths.quarantine_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        let truth = opened.expect("nlink == 1 fast path must not inspect quarantine/");
+        assert_eq!(count_events(&truth), 0);
+        assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(3_000));
+    }
+
+    // 2. Interrupted quarantine both BEFORE unlinking root/store.db (nlink == 2) and AFTER
+    //    unlinking root/store.db (only -wal/-shm left in root), with chmod 000 on quarantine/
+    //    and on the interrupted quarantine subdirectory.
+    let base = store_with_a_purge_in_its_wal();
+    let ops_snapshot = {
+        let fx = clone_fixture(&base);
+        start_fs_recording();
+        TruthStore::quarantine(&fx.paths, 4_000).unwrap();
+        take_fs_recording()
+    };
+    let before_unlink_main = ops_snapshot
+        .iter()
+        .position(|op| matches!(op, FsOp::RemoveFile(p) if p.ends_with("store.db")))
+        .unwrap();
+    let after_unlink_main = before_unlink_main + 2; // after RemoveFile(store.db) + FsyncDir(root)
+
+    for (phase, crash_at) in [
+        ("before_unlink_main", before_unlink_main),
+        ("after_unlink_main", after_unlink_main),
+    ] {
+        for lock_subdir in [false, true] {
+            let fx = clone_fixture(&base);
+            set_fs_crash_before(Some(crash_at));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                TruthStore::quarantine(&fx.paths, 4_000)
+            }));
+            set_fs_crash_before(None);
+
+            let locked_path = if lock_subdir {
+                fx.paths.quarantine_dir().join("store-4000")
+            } else {
+                fx.paths.quarantine_dir()
+            };
+            let root_files_before: BTreeMap<String, Vec<u8>> =
+                ["store.db", "store.db-wal", "store.db-shm"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        fs::read(fx.paths.root().join(name))
+                            .ok()
+                            .map(|b| (name.to_string(), b))
+                    })
+                    .collect();
+
+            fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            assert!(
+                matches!(TruthStore::open_or_init(&fx.paths), Err(StoreError::Io(_))),
+                "{phase} lock_subdir={lock_subdir}: open_or_init must error"
+            );
+            assert!(
+                matches!(TruthStore::init_new(&fx.paths), Err(StoreError::Io(_))),
+                "{phase} lock_subdir={lock_subdir}: init_new must error"
+            );
+            assert!(
+                matches!(
+                    TruthStore::quarantine(&fx.paths, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "{phase} lock_subdir={lock_subdir}: quarantine must error"
+            );
+            assert!(
+                matches!(
+                    restore_backup(&fx.paths, &fx.backup, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "{phase} lock_subdir={lock_subdir}: restore_backup must error"
+            );
+
+            // Nothing in root changed while quarantine was unreadable.
+            let root_files_after: BTreeMap<String, Vec<u8>> =
+                ["store.db", "store.db-wal", "store.db-shm"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        fs::read(fx.paths.root().join(name))
+                            .ok()
+                            .map(|b| (name.to_string(), b))
+                    })
+                    .collect();
+            assert_eq!(root_files_after, root_files_before);
+
+            // Unlock permissions -> recovery succeeds cleanly without resurrecting deleted rows.
+            fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let qdir = TruthStore::quarantine(&fx.paths, 4_002).unwrap();
+            let old = Connection::open(qdir.join("store.db")).unwrap();
+            assert_eq!(number(&old, "SELECT count(*) FROM events"), 0);
+            assert_eq!(
+                snapshot_dir_bytes(&fx.existing_quarantine_dir),
+                fx.existing_quarantine_snap
+            );
+        }
+    }
+}
+
+#[test]
+fn m2b_03_unrelated_files_and_unsupported_hard_link() {
+    let base = store_with_a_purge_in_its_wal();
+    let ops = {
+        let fx = clone_fixture(&base);
+        start_fs_recording();
+        TruthStore::quarantine(&fx.paths, 4_000).unwrap();
+        take_fs_recording()
+    };
+    let before_unlink_main = ops
+        .iter()
+        .position(|op| matches!(op, FsOp::RemoveFile(p) if p.ends_with("store.db")))
+        .unwrap();
+
+    // 1. Unrelated non-linked file inside the interrupted quarantine dir must not be deleted.
+    {
+        let fx = clone_fixture(&base);
+        set_fs_crash_before(Some(before_unlink_main));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            TruthStore::quarantine(&fx.paths, 4_000)
+        }));
+        set_fs_crash_before(None);
+
+        let qdir = fx.paths.quarantine_dir().join("store-4000");
+        let note = qdir.join("user-note.txt");
+        fs::write(&note, b"keep-me").unwrap();
+
+        let truth = TruthStore::open_or_init(&fx.paths).unwrap();
+        assert_eq!(count_events(&truth), 0);
+        assert_eq!(fs::read(&note).unwrap(), b"keep-me");
+        assert!(!qdir.join("store.db").exists());
+        assert!(!qdir.join("store.db-wal").exists());
+        assert!(!qdir.join("store.db-shm").exists());
+    }
+
+    // 2. Filesystem without hard-link support fails without changing root or leaving quarantine/.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path());
+        let store = TruthStore::open_or_init(&paths).unwrap();
+        drop(store);
+        let before = snapshot_dir_bytes(tmp.path());
+
+        set_fail_hard_link(true);
+        let err = TruthStore::quarantine(&paths, 4_000).unwrap_err();
+        set_fail_hard_link(false);
+        assert!(matches!(err, StoreError::Io(_)), "{err:?}");
+        assert_eq!(snapshot_dir_bytes(tmp.path()), before);
+        assert!(!paths.quarantine_dir().exists());
+    }
+}
+
+#[test]
+fn m2b_03_only_a_file_of_its_own_can_be_restored() {
+    let home = Home::new();
+    let backup = home.back_up(1_000).path;
+    let dir = tempfile::tempdir().unwrap();
+    let restore = |source: &Path| {
+        let target = tempfile::tempdir().unwrap();
+        let outcome = restore_backup(&SiltbedPaths::from_root(target.path()), source, 5_000);
+        outcome.map(|_| ()).map_err(|error| match error {
+            StoreError::StoreCorrupt { reason } => reason,
+            other => panic!("{other:?}"),
+        })
+    };
+    assert_eq!(restore(&backup), Ok(()));
+
+    // The WAL that belongs to a file may be next to one of its other links.
+    let link = dir.path().join("store.db");
+    fs::hard_link(&backup, &link).unwrap();
+    assert_eq!(restore(&link), Err("backup_has_other_links"));
+    assert_eq!(restore(&backup), Err("backup_has_other_links"));
+    fs::remove_file(&link).unwrap();
+
+    let unfinished = ".store-4000-0123456789abcdef0123456789abcdef";
+    for (name, expected) in [
+        (unfinished, Err("backup_in_unfinished_quarantine")),
+        ("store-4000", Ok(())),
+        ("store-4000-1", Ok(())),
+        ("mine", Ok(())),
+    ] {
+        let copy = dir.path().join(name);
+        fs::create_dir(&copy).unwrap();
+        fs::copy(&backup, copy.join("store.db")).unwrap();
+        assert_eq!(restore(&copy.join("store.db")), expected, "{name}");
+    }
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path().join(unfinished), &alias).unwrap();
+    let through_alias = restore(&alias.join("store.db"));
+    assert_eq!(through_alias, Err("backup_in_unfinished_quarantine"));
+}
+
+// --- M2B-15: secondary index corruption in index.db ---
+
+fn corrupt_docs_autoindex_event_id(index_path: &Path, event_id: &str) {
+    let mut data = fs::read(index_path).unwrap();
+    let needle = event_id.as_bytes();
+    let positions: Vec<usize> = data
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, slice)| *slice == needle)
+        .map(|(i, _)| i)
+        .collect();
+    for pos in positions {
+        data[pos] ^= 1;
+        fs::write(index_path, &data).unwrap();
+        let conn = Connection::open(index_path).unwrap();
+        let qc: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .unwrap();
+        let ic: String = conn
+            .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+            .unwrap();
+        let table_still_has_row: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM docs NOT INDEXED WHERE entity_id = ?1",
+                [event_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        if table_still_has_row == 1
+            && qc.eq_ignore_ascii_case("ok")
+            && ic.contains("sqlite_autoindex_docs")
+        {
+            return;
+        }
+        data[pos] ^= 1;
+        fs::write(index_path, &data).unwrap();
+    }
+    panic!("failed to locate sqlite_autoindex_docs_1 entry for {event_id}");
+}
+
+#[test]
+fn m2b_15_corrupt_docs_autoindex_detected_on_open_and_after_open_in_finish_purge() {
+    // Case 1: corruption present before IndexStore::open.
+    {
+        let (mut home, event) = Home::with_secret();
+        let id = home.truth.identity().unwrap();
+        home.index = IndexStore::open_in_memory(&id).unwrap();
+
+        corrupt_docs_autoindex_event_id(&home.paths.index_db(), event.as_str());
+
+        // Read-only open intentionally skips full integrity_check.
+        assert!(IndexStore::open_read_only(&home.paths, &id).is_ok());
+
+        // Writer open runs integrity_check(1), detects the damaged secondary index, and recreates.
+        assert_eq!(
+            home.reopen_index(),
+            IndexOpenOutcome::Recreated {
+                reason: IndexMismatchReason::IntegrityCheckFailed
+            }
+        );
+
+        home.purge(event);
+        let report = home.finish(5_000);
+        assert!(report.complete, "{report:?}");
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+    }
+
+    // Case 2a: corruption occurs AFTER IndexStore::open and the pager cache no longer holds the
+    // clean page -> without verify_integrity_and_catch_up, catch_up looks up the broken secondary
+    // index and fails to delete SECRET from index.db.
+    {
+        let (mut home, event) = Home::with_secret();
+        assert_eq!(home.reopen_index(), IndexOpenOutcome::Ready);
+        assert!(home.index.checkpoint_truncate().unwrap());
+
+        corrupt_docs_autoindex_event_id(&home.paths.index_db(), event.as_str());
+        home.index
+            .connection()
+            .execute_batch("PRAGMA shrink_memory;")
+            .unwrap();
+
+        home.purge(event);
+        let report = home.finish(5_100);
+        assert!(report.complete, "{report:?}");
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+    }
+
+    // Case 2b: corruption occurs AFTER IndexStore::open even while clean pages may still be cached
+    // -> finish_purge must itself evict clean pages, detect the broken secondary index on another
+    // surviving row, and rebuild a clean index.db.
+    {
+        let (mut home, event) = Home::with_secret();
+        let kept = home.say("kept", "surviving_event_body");
+        home.catch_up();
+        assert_eq!(home.reopen_index(), IndexOpenOutcome::Ready);
+        assert!(home.index.checkpoint_truncate().unwrap());
+
+        corrupt_docs_autoindex_event_id(&home.paths.index_db(), kept.as_str());
+
+        home.purge(event);
+        let report = home.finish(5_200);
+        assert!(report.complete, "{report:?}");
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+
+        let fresh = Connection::open(home.paths.index_db()).unwrap();
+        let ic: String = fresh
+            .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            ic, "ok",
+            "index.db must be rebuilt cleanly during finish_purge"
+        );
+    }
+}
+
+// --- M2B-16: secondary index corruption in backup & backup source ---
+
+fn corrupt_ix_events_time_2000_to_2001(db_path: &Path) {
+    let conn = Connection::open(db_path).unwrap();
+    let root_page = usize::try_from(number(
+        &conn,
+        "SELECT rootpage FROM sqlite_schema WHERE name = 'ix_events_time'",
+    ))
+    .unwrap();
+    let page_size = usize::try_from(number(&conn, "PRAGMA page_size")).unwrap();
+    drop(conn);
+
+    let mut data = fs::read(db_path).unwrap();
+    let page_start = (root_page - 1) * page_size;
+    let page_end = root_page * page_size;
+    let needle = 2000i16.to_be_bytes();
+    let offset = data[page_start..page_end]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("expected occurred_at=2000 in ix_events_time page");
+    data[page_start + offset + 1] ^= 1;
+    fs::write(db_path, &data).unwrap();
+
+    // Confirm quick_check misses it while integrity_check(1) catches it.
+    let conn = Connection::open(db_path).unwrap();
+    let qc: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .unwrap();
+    let ic: String = conn
+        .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(qc, "ok");
+    assert!(
+        ic.contains("ix_events_time"),
+        "unexpected integrity_check: {ic}"
+    );
+}
+
+#[test]
+fn m2b_16_corrupt_secondary_index_in_backup_or_source_is_rejected() {
+    // 1. Corrupt ix_events_time in a backup -> verify_backup_file (used by both create_backup and
+    //    restore_backup) and restore_backup both refuse, leaving live store untouched.
+    let (home, _) = Home::with_secret();
+    let bak = home.back_up(4_000);
+    corrupt_ix_events_time_2000_to_2001(&bak.path);
+
+    let verify_err = crate::backup::verify_backup_file(&bak.path, None, None).unwrap_err();
+    assert!(
+        matches!(
+            verify_err,
+            StoreError::StoreCorrupt {
+                reason: "integrity_check_failed"
+            }
+        ),
+        "verify_backup_file must reject secondary index corruption: {verify_err:?}"
+    );
+
+    let mut live_home = Home::new();
+    live_home.say("other", "surviving_live_store_event");
+    let live_paths = live_home.paths.clone();
+    drop((live_home.truth, live_home.index));
+    let live_bytes = fs::read(live_paths.store_db()).unwrap();
+
+    let err = restore_backup(&live_paths, &bak.path, 5_000).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::StoreCorrupt {
+                reason: "integrity_check_failed"
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fs::read(live_paths.store_db()).unwrap(), live_bytes);
+    assert!(!live_paths.quarantine_dir().exists());
+
+    // 2. Same corruption in live store.db -> create_backup reports SourceCorrupt and touches nothing.
+    let (src_home, _) = Home::with_secret();
+    assert!(src_home.truth.checkpoint_wal_truncate().unwrap());
+    let src_paths = src_home.paths.clone();
+    drop((src_home.truth, src_home.index));
+    corrupt_ix_events_time_2000_to_2001(&src_paths.store_db());
+
+    let corrupt_src = TruthStore::open_or_init(&src_paths).unwrap();
+    assert_eq!(
+        create_backup(&corrupt_src, &src_paths, 6_000).unwrap(),
+        BackupOutcome::SourceCorrupt
+    );
+    assert_eq!(list_backups(&src_paths).unwrap(), Vec::new());
+}
+
+// --- M2B-19: snippet anchors on winning query's actually matched whole-word terms ---
+
+#[test]
+fn m2b_16_damage_on_the_disk_is_found_while_the_store_is_open() {
+    let (mut home, event) = Home::with_secret();
+    home.say("kept", "something else that stays");
+    home.catch_up();
+    let old = home.back_up(1_700);
+    home.purge(event);
+    assert!(home.truth.checkpoint_wal_truncate().unwrap());
+    // Now the connection has read every page while all of them were sound.
+    assert!(home.truth.integrity_check().unwrap());
+    corrupt_ix_events_time_2000_to_2001(&home.paths.store_db());
+
+    let outcome = create_backup(&home.truth, &home.paths, 4_000).unwrap();
+    assert_eq!(outcome, BackupOutcome::SourceCorrupt);
+
+    let report = home.finish(5_000);
+    assert_eq!(report.new_backup, failed("source_corrupt"));
+    assert!(!report.complete);
+    assert!(old.path.exists());
+    assert_eq!(list_backups(&home.paths).unwrap().len(), 1);
+    assert_eq!(home.truth.purge_cleanup_pending().unwrap(), Some(3_000));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_19_snippet_anchors_on_winning_query_actual_matched_terms() {
+    let mut home = Home::new();
+    let body = format!("scattered {} dog", "words ".repeat(120));
+    home.say("multi", &body);
+    let mem_req = base_project_req(home.project.as_str(), "Note", &body);
+    let _ = unwrap_written(home.truth.remember(&mem_req, 2_100).unwrap());
+    home.catch_up();
+
+    // Multi-query ["cat", "dog"]: "cat" is only a substring of "scattered" and did NOT match;
+    // "dog" won with Strong quality and must appear in the snippet.
+    let multi_res = found(
+        &home.truth,
+        &home.index,
+        &RecallRequest {
+            queries: vec!["cat".into(), "dog".into()],
+            ..RecallRequest::default()
+        },
+    );
+    assert_eq!(multi_res.match_quality, Some(MatchQuality::Strong));
+    assert_eq!(multi_res.hits.len(), 2);
+    for hit in &multi_res.hits {
+        let snip = match &hit.item {
+            RecallHitItem::Event(e) => &e.snippet.text,
+            RecallHitItem::Memory(m) => &m.snippet.text,
+        };
+        assert!(
+            snip.contains("dog"),
+            "multi-query snippet missed winning match 'dog': {snip:?}"
+        );
+    }
+
+    // Single-query ["cat dog"] where "cat" is rarer than "dog" (so IDF weight of "cat" is higher
+    // yet "dog" still clears the Weak coverage threshold): "cat" did NOT match as a token, so
+    // snippet must still anchor on "dog".
+    for i in 0..8 {
+        home.say(&format!("bg-{i}"), &format!("background filler {i}"));
+    }
+    home.catch_up();
+    let single_res = found(
+        &home.truth,
+        &home.index,
+        &RecallRequest {
+            queries: vec!["cat dog".into()],
+            ..RecallRequest::default()
+        },
+    );
+    assert_eq!(single_res.match_quality, Some(MatchQuality::Weak));
+    assert_eq!(single_res.hits.len(), 2);
+    for hit in &single_res.hits {
+        let snip = match &hit.item {
+            RecallHitItem::Event(e) => &e.snippet.text,
+            RecallHitItem::Memory(m) => &m.snippet.text,
+        };
+        assert!(
+            snip.contains("dog"),
+            "single-query snippet missed matched term 'dog': {snip:?}"
+        );
+    }
+
+    // Human-only memory scan also centers on the winning query's matched term.
+    let human_res = found(
+        &home.truth,
+        &home.index,
+        &RecallRequest {
+            queries: vec!["cat".into(), "dog".into()],
+            include_human_only_states: true,
+            ..RecallRequest::default()
+        },
+    );
+    for hit in &human_res.hits {
+        let snip = match &hit.item {
+            RecallHitItem::Event(e) => &e.snippet.text,
+            RecallHitItem::Memory(m) => &m.snippet.text,
+        };
+        assert!(
+            snip.contains("dog"),
+            "human-only snippet missed 'dog': {snip:?}"
+        );
+    }
+
+    // A part of a camelCase word is as good a match as any, and the rarest one is shown.
+    let mut home2 = Home::new();
+    for i in 0..5 {
+        home2.say(&format!("dog-{i}"), "dog only");
+    }
+    home2.say("camel", &format!("dog {} getCat", "words ".repeat(120)));
+    home2.catch_up();
+    let res2 = found(
+        &home2.truth,
+        &home2.index,
+        &RecallRequest {
+            queries: vec!["cat dog".into()],
+            ..RecallRequest::default()
+        },
+    );
+    let camel_hit = res2
+        .hits
+        .iter()
+        .find(|h| matches!(&h.item, RecallHitItem::Event(e) if e.sessions[0].native_session_id == "camel"))
+        .unwrap();
+    let RecallHitItem::Event(ev) = &camel_hit.item else {
+        unreachable!()
+    };
+    assert!(ev.snippet.text.contains("getCat"), "{:?}", ev.snippet);
+
+    // Winning-query isolation: query 0 contains a rarer whole-word term ("quartz", df=1)
+    // alongside unmatched terms so query 0 loses to query 1 ("copper", df=6, coverage=1.0).
+    // Snippet must anchor on query 1's "copper", not query 0's rarer "quartz".
+    let mut win_home = Home::new();
+    let win_body = format!("quartz {} copper", "filler ".repeat(120));
+    win_home.say("target", &win_body);
+    for i in 0..5 {
+        win_home.say(&format!("bg-copper-{i}"), "unrelated copper discussion");
+    }
+    win_home.catch_up();
+    let win_res = found(
+        &win_home.truth,
+        &win_home.index,
+        &RecallRequest {
+            queries: vec![
+                "quartz missingone missingtwo missingthree".into(),
+                "copper".into(),
+            ],
+            ..RecallRequest::default()
+        },
+    );
+    let target_hit = win_res
+        .hits
+        .iter()
+        .find(|hit| {
+            matches!(
+                &hit.item,
+                RecallHitItem::Event(e) if e.sessions.iter().any(|s| s.native_session_id == "target")
+            )
+        })
+        .expect("expected target event in results");
+    let RecallHitItem::Event(ref ev) = target_hit.item else {
+        panic!("expected event hit");
+    };
+    assert!(
+        ev.snippet.text.contains("copper"),
+        "snippet must anchor on winning query's 'copper', not losing query's rarer 'quartz': {:?}",
+        ev.snippet
+    );
+}
+
+/// The only event that a query finds in a store that has nothing but `text`.
+fn find_only_event(text: &str, query: &str) -> Option<EventHit> {
+    let mut home = Home::new();
+    home.say("only", text);
+    home.catch_up();
+    let request = RecallRequest {
+        queries: vec![query.into()],
+        ..RecallRequest::default()
+    };
+    let mut result = found(&home.truth, &home.index, &request);
+    assert!(result.hits.len() <= 1);
+    match result.hits.pop()?.item {
+        RecallHitItem::Event(event) => Some(event),
+        RecallHitItem::Memory(memory) => panic!("{memory:?}"),
+    }
+}
+
+#[test]
+fn m2b_19_a_snippet_shows_what_matched_wherever_it_is_and_however_long() {
+    let start = format!("scattered {}", "words ".repeat(110));
+    let long = "a".repeat(390);
+    for (query, matching) in [
+        ("cat", "getCat"),
+        // The last sigma of a word has a form of its own when it is written small.
+        ("ΟΣ", "ΟΣ"),
+        (long.as_str(), long.as_str()),
+    ] {
+        let event = find_only_event(&format!("{start}{matching}"), query).unwrap();
+        assert!(event.snippet.text.ends_with(matching), "{event:?}");
+    }
+}
+
+#[test]
+fn m2b_23_the_end_of_a_chunk_makes_no_words() {
+    let text = format!("{}catalog", "字".repeat(1197));
+    assert_eq!(find_only_event(&text, "cat"), None);
+    let event = find_only_event(&text, "catalog").unwrap();
+    assert!(event.snippet.text.ends_with("catalog"), "{event:?}");
+}
+
+// M2B-04
+#[test]
+fn m2b_04_a_new_backup_never_lands_next_to_the_wal_of_an_old_one() {
+    let (mut home, event) = Home::with_secret();
+    let old = home.back_up(7_000);
+    let left_behind: Vec<PathBuf> = ["-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            home.paths
+                .backups_dir()
+                .join(format!("{}{suffix}", old.file_name))
+        })
+        .collect();
+    for path in &left_behind {
+        fs::write(path, SECRET).unwrap();
+    }
+    let unrelated = home.paths.backups_dir().join("store-notes.db-wal");
+    fs::write(&unrelated, "mine").unwrap();
+
+    home.purge(event);
+    let report = home.finish(7_000);
+    assert!(report.complete, "{report:?}");
+    assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+    assert!(unrelated.exists());
+
+    let backup = report.new_backup_path.unwrap();
+    assert_eq!(backup.file_name().unwrap(), "store-0000000007001.db");
+    let paths = home.paths.clone();
+    drop((home.truth, home.index));
+    restore_backup(&paths, &backup, 8_000).unwrap();
+    assert_eq!(count_events(&TruthStore::open_or_init(&paths).unwrap()), 0);
+}
+
+#[test]
+fn m2b_04_a_name_is_taken_as_long_as_any_file_of_an_old_backup_is_left() {
+    let home = Home::new();
+    fs::create_dir(home.paths.backups_dir()).unwrap();
+    for (at, suffix) in [(1_000, "-wal"), (1_001, "-shm"), (1_002, "-journal")] {
+        let name = format!("store-{at:013}.db{suffix}");
+        fs::write(home.paths.backups_dir().join(name), "rows").unwrap();
+    }
+    assert_eq!(home.back_up(1_000).timestamp_ms, 1_003);
+}
+
+#[test]
+fn m2b_04_a_backup_with_an_unfinished_transaction_is_refused() {
+    let home = Home::new();
+    let backup = home.back_up(1_000);
+    for (suffix, expected) in [
+        ("-wal", "backup_has_wal"),
+        ("-journal", "backup_has_journal"),
+    ] {
+        let copy = home.paths.root().join(format!("copy{suffix}.db"));
+        fs::copy(&backup.path, &copy).unwrap();
+        let mut left = copy.clone().into_os_string();
+        left.push(suffix);
+        fs::write(&left, "rows").unwrap();
+        let error = restore_backup(&home.paths, &copy, 2_000).unwrap_err();
+        assert!(
+            matches!(error, StoreError::StoreCorrupt { reason } if reason == expected),
+            "{error:?}"
+        );
+        // An empty one holds nothing.
+        fs::write(&left, "").unwrap();
+        let elsewhere = SiltbedPaths::from_root(home.paths.root().join(suffix));
+        restore_backup(&elsewhere, &copy, 2_000).unwrap();
+    }
+}
+
+#[test]
+fn m2b_04_rotation_takes_the_files_next_to_an_old_backup_with_it() {
+    let home = Home::new();
+    let (old, new) = (home.back_up(1_000), home.back_up(2_000));
+    let wal_of = |backup: &BackupInfo| {
+        let path = home
+            .paths
+            .backups_dir()
+            .join(format!("{}-wal", backup.file_name));
+        fs::write(&path, "rows").unwrap();
+        path
+    };
+    let (old_wal, new_wal) = (wal_of(&old), wal_of(&new));
+    let report = rotate_backups(&home.paths, 1).unwrap();
+    assert_eq!(
+        report.deleted,
+        [old.file_name.clone(), format!("{}-wal", old.file_name)]
+    );
+    assert!(!old.path.exists() && !old_wal.exists());
+    assert!(new.path.exists() && new_wal.exists());
+}
+
+// M2B-05
+#[test]
+fn m2b_05_cleaning_up_touches_only_the_files_of_the_store_that_needs_it() {
+    let (mut home, event) = Home::with_secret();
+    let mut other = Home::new();
+    let backups = [home.back_up(1_000), other.back_up(1_000)];
+    let all_left = || backups.iter().all(|backup| backup.path.exists());
+
+    // Nothing was deleted yet, so there is no reason to give up the older backups.
+    let report = home.finish(5_000);
+    assert!(report.complete);
+    let reason = "nothing_pending";
+    assert_eq!(report.new_backup, CleanupStepStatus::Skipped { reason });
+    assert!(all_left());
+    assert_eq!(list_backups(&home.paths).unwrap().len(), 1);
+
+    home.purge(event);
+    let mut in_memory = IndexStore::open_in_memory(&home.truth.identity().unwrap()).unwrap();
+    let refusals = [
+        (
+            finish_purge(&mut home.truth, &mut home.index, &other.paths, 5_000),
+            "purge_cleanup_store_db",
+        ),
+        (
+            finish_purge(&mut home.truth, &mut other.index, &home.paths, 5_000),
+            "purge_cleanup_index_db",
+        ),
+        (
+            finish_purge(&mut home.truth, &mut in_memory, &home.paths, 5_000),
+            "purge_cleanup_index_db",
+        ),
+    ];
+    for (result, expected) in refusals {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, StoreError::UnsafePath { context } if context == expected),
+            "{expected}: {error:?}"
+        );
+    }
+    assert!(all_left());
+    assert_eq!(home.truth.purge_cleanup_pending().unwrap(), Some(3_000));
+
+    assert!(home.finish(5_000).complete);
+    assert!(!backups[0].path.exists() && backups[1].path.exists());
+}
+
+#[test]
+fn m2b_05_cleaning_up_refuses_files_that_were_replaced_after_they_were_opened() {
+    for name in ["store.db", "index.db"] {
+        let (mut home, event) = Home::with_secret();
+        let backup = home.back_up(1_000);
+        home.purge(event);
+        let path = home.paths.root().join(name);
+        let aside = home.paths.root().join("aside.db");
+        fs::rename(&path, &aside).unwrap();
+        fs::copy(&aside, &path).unwrap();
+
+        let result = finish_purge(&mut home.truth, &mut home.index, &home.paths, 5_000);
+        assert!(
+            matches!(result, Err(StoreError::UnsafePath { .. })),
+            "{name}"
+        );
+        assert!(backup.path.exists(), "{name}");
+        assert_eq!(home.truth.purge_cleanup_pending().unwrap(), Some(3_000));
+    }
+}
+
+#[test]
+fn m2b_05_restoring_the_new_backup_before_the_old_ones_are_gone_goes_on_cleaning_up() {
+    let (mut home, event) = Home::with_secret();
+    let old = home.back_up(1_000);
+    home.purge(event);
+    let report = finish_purge_failing_at(
+        Some(CleanupStep::DeleteOldBackups),
+        &mut home.truth,
+        &mut home.index,
+        &home.paths,
+        4_000,
+    )
+    .unwrap();
+    assert!(!report.complete && old.path.exists());
+
+    let Home {
+        _dir,
+        paths,
+        truth,
+        index,
+        ..
+    } = home;
+    drop((truth, index));
+    let restored = restore_backup(&paths, &report.new_backup_path.unwrap(), 4_001).unwrap();
+    assert_eq!(restored.purge_cleanup_pending, Some(3_000));
+    let mut truth = TruthStore::open_or_init(&paths).unwrap();
+    let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
+    let report = finish_purge(&mut truth, &mut index, &paths, 4_002).unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(
+        files_with(&paths.backups_dir(), SECRET),
+        Vec::<PathBuf>::new()
+    );
+
+    // The backup that is left has nothing to clean up any more, however often it is restored.
+    drop((truth, index));
+    let backups = list_backups(&paths).unwrap();
+    assert_eq!(backups.len(), 1);
+    let restored = restore_backup(&paths, &backups[0].path, 4_003).unwrap();
+    assert_eq!(restored.purge_cleanup_pending, None);
+}
+
+// M2B-06
+#[test]
+fn m2b_06_a_backup_whose_rows_refer_to_missing_ones_is_refused() {
+    let home = Home::new();
+    let backup = home.back_up(1_000);
+    let conn = Connection::open(&backup.path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO project_aliases(kind, value, project_id) VALUES ('cwd', '/x', 'missing');",
+    )
+    .unwrap();
+    drop(conn);
+    let error = restore_backup(&home.paths, &backup.path, 2_000).unwrap_err();
+    let expected = "foreign_key_check_failed";
+    assert!(
+        matches!(error, StoreError::StoreCorrupt { reason } if reason == expected),
+        "{error:?}"
+    );
+    assert!(!home.paths.quarantine_dir().exists());
+}
+
+#[test]
+fn m2b_06_a_backup_with_other_tables_than_the_store_is_refused() {
+    let home = Home::new();
+    let good = home.back_up(1_000);
+    let live = fs::read(home.paths.store_db()).unwrap();
+    for change in [
+        "DROP TABLE tombstones",
+        "DROP INDEX ix_events_time",
+        "ALTER TABLE events RENAME COLUMN text TO body",
+        "CREATE TABLE extra (x)",
+    ] {
+        let bad = home.paths.root().join("bad.db");
+        fs::copy(&good.path, &bad).unwrap();
+        let conn = Connection::open(&bad).unwrap();
+        conn.execute_batch(&format!("PRAGMA journal_mode = DELETE; {change};"))
+            .unwrap();
+        drop(conn);
+        let error = restore_backup(&home.paths, &bad, 2_000).unwrap_err();
+        let expected = "backup_schema_mismatch";
+        assert!(
+            matches!(error, StoreError::StoreCorrupt { reason } if reason == expected),
+            "{change}: {error:?}"
+        );
+    }
+    assert_eq!(fs::read(home.paths.store_db()).unwrap(), live);
+    assert!(!home.paths.quarantine_dir().exists());
+}
+
+fn only(project: &ProjectId) -> RecallRequest {
+    RecallRequest {
+        projects: RecallProjectFilter::Only(project.clone()),
+        ..RecallRequest::default()
+    }
+}
+
+fn found(truth: &TruthStore, index: &IndexStore, req: &RecallRequest) -> RecallResult {
+    unwrap_ok(recall(truth, index, req, 9_000).unwrap())
+}
+
+// M2B-07
+#[test]
+fn m2b_07_a_hit_names_only_sessions_of_the_projects_asked_for() {
+    let mut home = Home::new();
+    let merged = create_proj(&mut home.truth, "/repo/merged", 1_000);
+    let other = create_proj(&mut home.truth, "/repo/other", 1_000);
+    home.truth
+        .connection()
+        .execute(
+            "UPDATE projects SET merged_into = ?1 WHERE id = ?2",
+            [home.project.as_str(), merged.as_str()],
+        )
+        .unwrap();
+
+    let projects = [
+        ("own", Some(&home.project)),
+        ("merged", Some(&merged)),
+        ("other", Some(&other)),
+        ("unsorted", None),
+    ];
+    let sessions = projects.map(|(name, project)| {
+        let mut session = make_session(name);
+        session.project_id = project.cloned();
+        session
+    });
+    let events = projects.map(|(name, _)| make_event("claude_code", name, "shared", 0, "one word"));
+    let batch = IngestBatch {
+        provider: "claude_code".into(),
+        locator: "/logs/shared.jsonl".into(),
+        expected_cursor: None,
+        next_cursor: make_cursor(10),
+        fingerprint: None,
+        parser_version: 1,
+        sessions: sessions.to_vec(),
+        events: events.to_vec(),
+        issues: Vec::new(),
+    };
+    ingest_by_session(&mut home.truth, &batch, 2_000);
+    home.catch_up();
+
+    let asked = [
+        (only(&home.project), vec!["merged", "own"]),
+        (only(&other), vec!["other"]),
+        (
+            RecallRequest::default(),
+            vec!["merged", "other", "own", "unsorted"],
+        ),
+    ];
+    for (req, expected) in asked {
+        for queries in [vec![], vec!["word".to_string()]] {
+            let req = RecallRequest {
+                queries,
+                ..req.clone()
+            };
+            let result = found(&home.truth, &home.index, &req);
+            let [hit] = result.hits.as_slice() else {
+                panic!("expected one hit: {result:?}");
+            };
+            let RecallHitItem::Event(event) = &hit.item else {
+                panic!("expected an event");
+            };
+            let mut names: Vec<&str> = event
+                .sessions
+                .iter()
+                .map(|session| session.native_session_id.as_str())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+// M2B-08
+#[test]
+fn m2b_08_copies_are_counted_wherever_a_text_starts() {
+    let long = "x".repeat(5_000);
+    for (deleted, copy, expected) in [
+        ("abcdefghijklmnop", "xxabcdefghijklmnopyy", 1),
+        ("abcdefghijklmno", "xxabcdefghijklmnoyy", 0),
+        (
+            "规则规则规则规则 项目项目项目项目",
+            &format!("规则规则规则规则{}项目项目项目项目", " ".repeat(1_500)),
+            1,
+        ),
+        // Only the start is the same.
+        (
+            &format!("{long} and one end"),
+            &format!("{long} and another end"),
+            0,
+        ),
+        (
+            &format!("{long} end"),
+            &format!("so {long} end, he said"),
+            1,
+        ),
+        ("exactly8", "exactly8", 1),
+        ("exactly8", "not exactly8", 0),
+        ("seven77", "seven77", 0),
+    ] {
+        let mut home = Home::new();
+        let event = home.say("deleted", deleted);
+        home.say("copy", copy);
+        home.say("unrelated", "nothing of the kind");
+        let counted = count_events_sharing_text(&home.truth, &PurgeTarget::Event(event));
+        assert_eq!(counted.unwrap(), Some(expected), "{deleted:.20}");
+    }
+}
+
+// M2B-10
+#[test]
+fn m2b_10_every_connection_is_configured_before_its_first_query() {
+    let home = Home::new();
+    let settings = |conn: &Connection| {
+        [
+            "temp_store",
+            "secure_delete",
+            "foreign_keys",
+            "busy_timeout",
+        ]
+        .map(|name| number(conn, &format!("PRAGMA {name}")))
+    };
+    let expected = [2, 1, 1, 5_000];
+    let store_db = home.paths.store_db();
+    let connections = [
+        open_connection(&store_db, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap(),
+        open_probe(&store_db, true).unwrap(),
+        open_probe(&store_db, false).unwrap(),
+    ];
+    for conn in connections.iter().chain([
+        home.truth.connection(),
+        home.index.connection(),
+        TruthStore::open_in_memory().unwrap().connection(),
+    ]) {
+        assert_eq!(settings(conn), expected);
+    }
+
+    // Nothing else in this crate opens a database file.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut opening = Vec::new();
+    for dir in [source.clone(), source.join("search")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let code = fs::read_to_string(&path).unwrap();
+                let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                opening.extend(
+                    code.matches("Connection::open_with_flags(")
+                        .chain(code.matches("Connection::open("))
+                        .map(|_| name.clone()),
+                );
+            }
+        }
+    }
+    opening.sort();
+    assert_eq!(opening, ["t3.rs", "truth.rs"]);
+}
+
+// M2B-11
+#[test]
+fn m2b_11_a_quarantine_that_cannot_be_read_does_not_hide_what_was_done() {
+    let (mut home, event) = Home::with_secret();
+    let old = home.back_up(1_000);
+    home.purge(event);
+    let quarantine = home.paths.quarantine_dir();
+    fs::write(&quarantine, "not a directory").unwrap();
+
+    let report = home.finish(5_000);
+    assert!(!report.complete);
+    assert_eq!(report.quarantine_listed, failed("unsafe_path"));
+    assert_eq!(report.quarantine_entries, std::slice::from_ref(&quarantine));
+    assert_eq!(report.deleted_backups, [old.file_name]);
+    assert!(report.new_backup_path.unwrap().exists());
+    assert_eq!(home.truth.purge_cleanup_pending().unwrap(), Some(3_000));
+
+    fs::remove_file(&quarantine).unwrap();
+    assert!(home.finish(5_001).complete);
+}
+
+#[test]
+fn m2b_11_a_directory_that_cannot_be_read_counts_as_not_cleaned_up() {
+    let home = Home::new();
+    let old = home.back_up(1_000);
+    let dir = home.paths.backups_dir();
+    let restore_tmp = ".store-restore-0123456789abcdef0123456789abcdef.db.tmp";
+    fs::write(home.paths.root().join(restore_tmp), "copy").unwrap();
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let removed = remove_all_backups_except(&home.paths, "store-0000000002000.db");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        removed,
+        RemoveBackupsResult {
+            deleted: vec![restore_tmp.to_string()],
+            failed: vec![dir.display().to_string()],
+        }
+    );
+    assert!(old.path.exists());
+}
+
+// M2B-12
+#[test]
+fn m2b_12_nothing_is_earlier_than_the_first_moment() {
+    let mut home = Home::new();
+    ingest_one(
+        &mut home.truth,
+        "/logs/first.jsonl",
+        "first",
+        None,
+        "first",
+        "the first word",
+        AuthorKind::Human,
+        Some(i64::MIN),
+        2_000,
+    );
+    home.catch_up();
+    for queries in [vec![], vec!["word".to_string()]] {
+        for (before, hits) in [(i64::MIN, 0), (i64::MIN + 1, 1)] {
+            let req = RecallRequest {
+                queries: queries.clone(),
+                before: Some(before),
+                ..RecallRequest::default()
+            };
+            assert_eq!(found(&home.truth, &home.index, &req).hits.len(), hits);
+        }
+    }
+}
+
+// M2B-13
+#[test]
+fn m2b_13_people_see_the_text_of_every_memory_on_the_page() {
+    let mut home = Home::new();
+    for number in 0..30 {
+        let body = format!("shared words {}number{number}", "filler ".repeat(200));
+        let req = base_project_req(home.project.as_str(), &format!("Memory {number}"), &body);
+        unwrap_written(home.truth.remember(&req, 2_000 + number).unwrap());
+    }
+    for queries in [vec![], vec!["shared".to_string()]] {
+        let mut req = RecallRequest {
+            queries,
+            include_human_only_states: true,
+            limit: 7,
+            ..RecallRequest::default()
+        };
+        let mut seen = Vec::new();
+        loop {
+            let page = found(&home.truth, &home.index, &req);
+            for hit in &page.hits {
+                let RecallHitItem::Memory(memory) = &hit.item else {
+                    panic!("expected a memory");
+                };
+                assert!(memory.snippet.text.contains("shared words"));
+                assert!(memory.snippet.text.starts_with(&memory.title));
+                seen.push(memory.title.clone());
+            }
+            req.cursor = page.next_cursor;
+            if req.cursor.is_none() {
+                break;
+            }
+        }
+        let latest_first: Vec<String> = (0..30).rev().map(|n| format!("Memory {n}")).collect();
+        assert_eq!(seen, latest_first);
+    }
+}
+
+/// `count` events that the index offers first and the truth store turns down, then one that counts.
+fn found_behind(count: usize) -> usize {
+    let mut home = Home::new();
+    let mut said = |session: &str, numbers: std::ops::Range<usize>, text: &str| {
+        let first = numbers.start;
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/{session}-{first}.jsonl"),
+            expected_cursor: None,
+            next_cursor: make_cursor(10),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![make_session(session)],
+            events: numbers
+                .map(|n| {
+                    let key = format!("{session}-{n}");
+                    let ordinal = i64::try_from(n).unwrap();
+                    make_event("claude_code", session, &key, ordinal, text)
+                })
+                .collect(),
+            issues: Vec::new(),
+        };
+        ingest_by_session(&mut home.truth, &batch, 2_000);
+    };
+    for start in (0..count).step_by(200) {
+        said("excluded", start..count.min(start + 200), "needle");
+    }
+    said("wanted", 0..1, &format!("needle {}", "straw ".repeat(100)));
+    home.catch_up();
+
+    let req = RecallRequest {
+        queries: vec!["needle".into()],
+        exclude_session: Some(ExcludeSession {
+            provider: "claude_code".into(),
+            native_session_id: "excluded".into(),
+        }),
+        ..RecallRequest::default()
+    };
+    let result = found(&home.truth, &home.index, &req);
+    let wanted = super::event_id(&home.truth, "wanted-0");
+    for hit in &result.hits {
+        assert!(matches!(&hit.item, RecallHitItem::Event(event) if event.event_id == wanted));
+    }
+    result.hits.len()
+}
+
+#[test]
+fn m2b_search_looks_at_exactly_a_thousand_documents_of_a_layer() {
+    assert_eq!(found_behind(999), 1);
+    assert_eq!(found_behind(1_000), 0);
+}

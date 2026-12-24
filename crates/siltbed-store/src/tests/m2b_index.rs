@@ -12,8 +12,9 @@ use std::time::Instant;
 use rusqlite::params;
 use siltbed_core::ids::ProjectId;
 use siltbed_core::ingest::ToolAction;
-use siltbed_core::lexical::tokenize;
+use siltbed_core::lexical::{FtsColumn, tokenize};
 use siltbed_core::model::{Lifecycle, Scope};
+use siltbed_core::paths::SiltbedPaths;
 
 use super::m2a_ingest::{
     make_cursor, make_event, make_session, scan_dir_for_needle, unwrap_resolved,
@@ -22,27 +23,26 @@ use super::{approve_head, base_project_req, dump_rows, unwrap_written};
 use crate::{
     ArchiveRequest, CATCH_UP_BATCH_SIZE, DismissOutcome, INDEX_RENDER_VERSION,
     INDEX_TOKENIZER_VERSION, IndexMismatchReason, IndexOpenOutcome, IndexStore, IngestBatch,
-    IngestOutcome, ProjectIdentity, PurgeOutcome, PurgeTarget, StoreError, SupersedeDecision,
-    TruthStore,
+    IngestOutcome, ProjectIdentity, PurgeOutcome, PurgeTarget, StoreError, StoreIdentity,
+    SupersedeDecision, TruthStore,
 };
 
 /// Deterministic row-for-row comparison snapshot of `docs` + `docs_fts`, ignoring `docid`.
 pub(super) fn normalized_index_rows(index: &IndexStore) -> Vec<String> {
+    // Rows that only one of the two tables has must show up as well.
     dump_rows(
         index.connection(),
         "SELECT d.entity, d.entity_id, d.version_id, d.chunk_no, d.char_start, d.char_end,
                 d.scope, d.project_id, d.provider, d.author_kind, d.occurred_at,
-                f.bi, f.uni, f.ident
+                f.bi, f.uni, f.ident, f.rowid IS NULL
          FROM docs d
-         JOIN docs_fts f ON f.rowid = d.docid
-         ORDER BY d.entity, d.entity_id, d.version_id, d.chunk_no",
+         FULL JOIN docs_fts f ON f.rowid = d.docid
+         ORDER BY d.entity, d.entity_id, d.version_id, d.chunk_no, f.bi, f.uni, f.ident",
     )
 }
 
 fn assert_index_equals_fresh_rebuild(truth: &TruthStore, index: &IndexStore) {
-    let mut fresh =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut fresh = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     let rep = fresh.rebuild(truth).unwrap();
     assert_eq!(index.applied_seq().unwrap(), rep.applied_seq);
     assert_eq!(normalized_index_rows(index), normalized_index_rows(&fresh));
@@ -103,13 +103,11 @@ fn seed_basic_truth(dir: &Path) -> (TruthStore, ProjectId) {
 }
 
 fn assert_recreated_and_recovers(
-    idx_path: &Path,
+    paths: &SiltbedPaths,
     truth: &TruthStore,
-    store_id: &str,
-    store_epoch: i64,
     expected_reasons: &[IndexMismatchReason],
 ) {
-    let (mut idx, outcome) = IndexStore::open(idx_path, store_id, store_epoch).unwrap();
+    let (mut idx, outcome) = IndexStore::open(paths, &truth.identity().unwrap()).unwrap();
     match outcome {
         IndexOpenOutcome::Recreated { reason } => {
             assert!(
@@ -128,8 +126,8 @@ fn assert_recreated_and_recovers(
     assert_index_equals_fresh_rebuild(truth, &idx);
 }
 
-fn tamper_meta_i64(idx_path: &Path, sid: &str, epoch: i64, key: &str, val: i64) {
-    let (idx, _) = IndexStore::open(idx_path, sid, epoch).unwrap();
+fn tamper_meta_i64(paths: &SiltbedPaths, truth: &TruthStore, key: &str, val: i64) {
+    let (idx, _) = IndexStore::open(paths, &truth.identity().unwrap()).unwrap();
     idx.connection()
         .execute(
             "UPDATE index_meta SET value = ?1 WHERE key = ?2",
@@ -141,25 +139,18 @@ fn tamper_meta_i64(idx_path: &Path, sid: &str, epoch: i64, key: &str, val: i64) 
 #[test]
 fn m2b_index_open_recreates_on_missing_and_meta_mismatches() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
     let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
 
-    assert_recreated_and_recovers(
-        &idx_path,
-        &truth,
-        &sid,
-        epoch,
-        &[IndexMismatchReason::Missing],
-    );
-    let (idx_ready, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    assert_recreated_and_recovers(&paths, &truth, &[IndexMismatchReason::Missing]);
+    let (idx_ready, outcome) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(outcome, IndexOpenOutcome::Ready);
     assert_index_equals_fresh_rebuild(&truth, &idx_ready);
     drop(idx_ready);
 
     {
-        let (idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+        let (idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
         idx.connection()
             .execute(
                 "UPDATE index_meta SET value = 'other-store' WHERE key = 'store_id'",
@@ -167,65 +158,53 @@ fn m2b_index_open_recreates_on_missing_and_meta_mismatches() {
             )
             .unwrap();
     }
-    assert_recreated_and_recovers(
-        &idx_path,
-        &truth,
-        &sid,
-        epoch,
-        &[IndexMismatchReason::StoreIdMismatch],
-    );
+    assert_recreated_and_recovers(&paths, &truth, &[IndexMismatchReason::StoreIdMismatch]);
 
-    tamper_meta_i64(&idx_path, &sid, epoch, "store_epoch", epoch + 1);
-    assert_recreated_and_recovers(
-        &idx_path,
-        &truth,
-        &sid,
-        epoch,
-        &[IndexMismatchReason::StoreEpochMismatch],
-    );
+    tamper_meta_i64(&paths, &truth, "store_epoch", epoch + 1);
+    assert_recreated_and_recovers(&paths, &truth, &[IndexMismatchReason::StoreEpochMismatch]);
 
     tamper_meta_i64(
-        &idx_path,
-        &sid,
-        epoch,
+        &paths,
+        &truth,
         "tokenizer_version",
         i64::from(INDEX_TOKENIZER_VERSION) + 1,
     );
     assert_recreated_and_recovers(
-        &idx_path,
+        &paths,
         &truth,
-        &sid,
-        epoch,
         &[IndexMismatchReason::TokenizerVersionMismatch],
     );
 
     tamper_meta_i64(
-        &idx_path,
-        &sid,
-        epoch,
+        &paths,
+        &truth,
         "render_version",
         i64::from(INDEX_RENDER_VERSION) + 1,
     );
     assert_recreated_and_recovers(
-        &idx_path,
+        &paths,
         &truth,
-        &sid,
-        epoch,
         &[IndexMismatchReason::RenderVersionMismatch],
     );
 
-    tamper_meta_i64(&idx_path, &sid, epoch, "applied_seq", -5);
-    assert_recreated_and_recovers(
-        &idx_path,
-        &truth,
-        &sid,
-        epoch,
-        &[IndexMismatchReason::MetaCorrupt],
-    );
+    tamper_meta_i64(&paths, &truth, "applied_seq", -5);
+    assert_recreated_and_recovers(&paths, &truth, &[IndexMismatchReason::MetaCorrupt]);
+
+    // A malformed nonce triggers MetaCorrupt.
+    {
+        let (idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
+        idx.connection()
+            .execute(
+                "UPDATE index_meta SET value = X'0102' WHERE key = 'seen_nonce'",
+                [],
+            )
+            .unwrap();
+    }
+    assert_recreated_and_recovers(&paths, &truth, &[IndexMismatchReason::MetaCorrupt]);
 
     // Without it, deleted text would stay readable in the file.
     {
-        let (idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+        let (idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
         idx.connection()
             .execute(
                 "INSERT INTO docs_fts(docs_fts, rank) VALUES ('secure-delete', 0)",
@@ -233,26 +212,19 @@ fn m2b_index_open_recreates_on_missing_and_meta_mismatches() {
             )
             .unwrap();
     }
-    assert_recreated_and_recovers(
-        &idx_path,
-        &truth,
-        &sid,
-        epoch,
-        &[IndexMismatchReason::SchemaMissing],
-    );
+    assert_recreated_and_recovers(&paths, &truth, &[IndexMismatchReason::SchemaMissing]);
 }
 
 #[test]
 fn m2b_index_in_use_is_not_taken_for_a_broken_one() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let (sid, epoch) = (truth.store_id().unwrap(), truth.store_epoch().unwrap());
-    let idx_path = tmp.path().join("index.db");
-    let (mut idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
     drop(idx);
 
-    let other = rusqlite::Connection::open(&idx_path).unwrap();
+    let other = rusqlite::Connection::open(paths.index_db()).unwrap();
     other
         .execute_batch(
             "PRAGMA locking_mode = EXCLUSIVE;
@@ -261,37 +233,38 @@ fn m2b_index_in_use_is_not_taken_for_a_broken_one() {
              COMMIT;",
         )
         .unwrap();
-    let error = IndexStore::open(&idx_path, &sid, epoch).err().unwrap();
+    let error = IndexStore::open(&paths, &truth.identity().unwrap())
+        .err()
+        .unwrap();
     assert!(matches!(error, StoreError::Sqlite(_)), "{error:?}");
     drop(other);
-    let (idx, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (idx, outcome) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(outcome, IndexOpenOutcome::Ready);
     assert_index_equals_fresh_rebuild(&truth, &idx);
 }
 
 #[test]
-fn m2b_index_open_recreates_on_corrupt_truncated_and_quick_check_failure() {
+fn m2b_index_open_recreates_on_corrupt_truncated_and_integrity_check_failure() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
-    let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
+    let idx_path = paths.index_db();
     let corrupt_reasons = [
         IndexMismatchReason::OpenFailed,
-        IndexMismatchReason::QuickCheckFailed,
+        IndexMismatchReason::IntegrityCheckFailed,
     ];
 
     fs::write(&idx_path, b"this is definitely not a sqlite database").unwrap();
-    assert_recreated_and_recovers(&idx_path, &truth, &sid, epoch, &corrupt_reasons);
+    assert_recreated_and_recovers(&paths, &truth, &corrupt_reasons);
 
     {
         let f = OpenOptions::new().write(true).open(&idx_path).unwrap();
         f.set_len(200).unwrap();
     }
-    assert_recreated_and_recovers(&idx_path, &truth, &sid, epoch, &corrupt_reasons);
+    assert_recreated_and_recovers(&paths, &truth, &corrupt_reasons);
 
     {
-        let (idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+        let (idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
         assert!(idx.checkpoint_truncate().unwrap());
     }
     {
@@ -301,18 +274,16 @@ fn m2b_index_open_recreates_on_corrupt_truncated_and_quick_check_failure() {
         f.seek(SeekFrom::Start(4096)).unwrap();
         f.write_all(&[0xFFu8; 4096]).unwrap();
     }
-    assert_recreated_and_recovers(&idx_path, &truth, &sid, epoch, &corrupt_reasons);
+    assert_recreated_and_recovers(&paths, &truth, &corrupt_reasons);
 }
 
 #[test]
 fn m2b_index_applied_seq_ahead_triggers_recreate_and_catch_up() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
-    let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
 
-    let (mut idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
     let real_seq = idx.applied_seq().unwrap();
 
@@ -332,7 +303,7 @@ fn m2b_index_applied_seq_ahead_triggers_recreate_and_catch_up() {
         .unwrap();
     idx.connection()
         .execute(
-            "UPDATE index_meta SET value = ?1 WHERE key = 'applied_seq'",
+            "UPDATE index_meta SET value = ?1 WHERE key IN ('applied_seq', 'seen_seq')",
             params![real_seq + 500],
         )
         .unwrap();
@@ -347,6 +318,7 @@ fn m2b_index_applied_seq_ahead_triggers_recreate_and_catch_up() {
 #[test]
 fn m2b_index_mid_rebuild_failure_detected_on_reopen_and_recovers() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (mut truth, pid) = seed_basic_truth(tmp.path());
     for i in 2..=6 {
         let _ = unwrap_written(
@@ -359,19 +331,17 @@ fn m2b_index_mid_rebuild_failure_detected_on_reopen_and_recovers() {
         );
     }
 
-    let sid = truth.store_id().unwrap();
-    let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
+    let idx_path = paths.index_db();
 
     {
-        let (mut idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+        let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
         let err = idx.rebuild_fail_after_entities(&truth, 2).unwrap_err();
         assert!(matches!(err, StoreError::Io(_)));
     }
 
     // Read-only open must report IncompleteRebuild without modifying or deleting files.
     let bytes_before = fs::read(&idx_path).unwrap();
-    let ro_err = IndexStore::open_read_only(&idx_path, &sid, epoch)
+    let ro_err = IndexStore::open_read_only(&paths, &truth.identity().unwrap())
         .err()
         .expect("expected read-only mismatch");
     assert!(matches!(
@@ -383,7 +353,7 @@ fn m2b_index_mid_rebuild_failure_detected_on_reopen_and_recovers() {
     assert_eq!(fs::read(&idx_path).unwrap(), bytes_before);
 
     // Read-write open must recreate empty and recover cleanly via rebuild.
-    let (mut idx, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx, outcome) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(
         outcome,
         IndexOpenOutcome::Recreated {
@@ -398,14 +368,13 @@ fn m2b_index_mid_rebuild_failure_detected_on_reopen_and_recovers() {
 #[test]
 fn m2b_index_open_read_only_never_deletes_or_modifies_files_and_refuses_writes() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
-    let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
+    let idx_path = paths.index_db();
 
     // Missing -> IndexMismatch(Missing) and still missing.
     assert!(matches!(
-        IndexStore::open_read_only(&idx_path, &sid, epoch),
+        IndexStore::open_read_only(&paths, &truth.identity().unwrap()),
         Err(StoreError::IndexMismatch {
             reason: IndexMismatchReason::Missing
         })
@@ -415,26 +384,39 @@ fn m2b_index_open_read_only_never_deletes_or_modifies_files_and_refuses_writes()
     // Corrupt -> IndexMismatch and bytes untouched.
     fs::write(&idx_path, b"corrupt-index-bytes").unwrap();
     assert!(matches!(
-        IndexStore::open_read_only(&idx_path, &sid, epoch),
+        IndexStore::open_read_only(&paths, &truth.identity().unwrap()),
         Err(StoreError::IndexMismatch { .. })
     ));
     assert_eq!(fs::read(&idx_path).unwrap(), b"corrupt-index-bytes");
 
     // Valid index opened with wrong store_id / epoch -> IndexMismatch, file untouched.
-    let (mut idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
     assert!(idx.checkpoint_truncate().unwrap());
     drop(idx);
 
     let snapshot_bytes = fs::read(&idx_path).unwrap();
+    let identity = truth.identity().unwrap();
     assert!(matches!(
-        IndexStore::open_read_only(&idx_path, "wrong-id", epoch),
+        IndexStore::open_read_only(
+            &paths,
+            &StoreIdentity {
+                store_id: "wrong-id".into(),
+                ..identity.clone()
+            }
+        ),
         Err(StoreError::IndexMismatch {
             reason: IndexMismatchReason::StoreIdMismatch
         })
     ));
     assert!(matches!(
-        IndexStore::open_read_only(&idx_path, &sid, epoch + 99),
+        IndexStore::open_read_only(
+            &paths,
+            &StoreIdentity {
+                store_epoch: identity.store_epoch + 99,
+                ..identity
+            }
+        ),
         Err(StoreError::IndexMismatch {
             reason: IndexMismatchReason::StoreEpochMismatch
         })
@@ -442,7 +424,7 @@ fn m2b_index_open_read_only_never_deletes_or_modifies_files_and_refuses_writes()
     assert_eq!(fs::read(&idx_path).unwrap(), snapshot_bytes);
 
     // Valid read-only handle succeeds for reads and rejects all writes.
-    let mut ro = IndexStore::open_read_only(&idx_path, &sid, epoch).unwrap();
+    let mut ro = IndexStore::open_read_only(&paths, &truth.identity().unwrap()).unwrap();
     assert!(ro.applied_seq().unwrap() > 0);
     assert!(matches!(
         ro.catch_up(&truth),
@@ -457,37 +439,48 @@ fn m2b_index_open_read_only_never_deletes_or_modifies_files_and_refuses_writes()
 
 #[cfg(unix)]
 #[test]
-fn m2b_index_refuses_symlinks_and_directories_without_deleting() {
+#[allow(clippy::too_many_lines)]
+fn m2b_index_refuses_symlinks_directories_and_store_hard_links_without_deleting() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
+    let identity = TruthStore::open_in_memory().unwrap().identity().unwrap();
     let target = tmp.path().join("victim.txt");
     fs::write(&target, b"do-not-delete").unwrap();
 
     // 1. index.db itself is a symlink.
-    let link_db = tmp.path().join("link_index.db");
-    symlink(&target, &link_db).unwrap();
+    let r1 = tmp.path().join("r1");
+    fs::create_dir(&r1).unwrap();
+    let p1 = SiltbedPaths::from_root(&r1);
+    symlink(&target, p1.index_db()).unwrap();
     assert!(matches!(
-        IndexStore::open(&link_db, "s1", 1),
+        IndexStore::open(&p1, &identity),
         Err(StoreError::InvalidIndexPath { .. })
     ));
     assert!(matches!(
-        IndexStore::open_read_only(&link_db, "s1", 1),
-        Err(StoreError::InvalidIndexPath { .. })
-    ));
-    assert!(link_db.symlink_metadata().unwrap().file_type().is_symlink());
-    assert_eq!(fs::read(&target).unwrap(), b"do-not-delete");
-
-    // 2. Sidecar -wal is a symlink.
-    let wal_host = tmp.path().join("wal_host.db");
-    let wal_link = PathBuf::from(format!("{}-wal", wal_host.display()));
-    symlink(&target, &wal_link).unwrap();
-    assert!(matches!(
-        IndexStore::open(&wal_host, "s1", 1),
+        IndexStore::open_read_only(&p1, &identity),
         Err(StoreError::InvalidIndexPath { .. })
     ));
     assert!(
-        wal_link
+        p1.index_db()
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"do-not-delete");
+
+    // 2. Sidecar -wal is a symlink.
+    let r2 = tmp.path().join("r2");
+    fs::create_dir(&r2).unwrap();
+    let p2 = SiltbedPaths::from_root(&r2);
+    symlink(&target, p2.index_db_wal()).unwrap();
+    assert!(matches!(
+        IndexStore::open(&p2, &identity),
+        Err(StoreError::InvalidIndexPath { .. })
+    ));
+    assert!(
+        p2.index_db_wal()
             .symlink_metadata()
             .unwrap()
             .file_type()
@@ -496,13 +489,87 @@ fn m2b_index_refuses_symlinks_and_directories_without_deleting() {
     assert_eq!(fs::read(&target).unwrap(), b"do-not-delete");
 
     // 3. index.db path is a directory.
-    let dir_db = tmp.path().join("dir_index.db");
-    fs::create_dir(&dir_db).unwrap();
+    let r3 = tmp.path().join("r3");
+    fs::create_dir(&r3).unwrap();
+    let p3 = SiltbedPaths::from_root(&r3);
+    fs::create_dir(p3.index_db()).unwrap();
     assert!(matches!(
-        IndexStore::open(&dir_db, "s1", 1),
+        IndexStore::open(&p3, &identity),
         Err(StoreError::InvalidIndexPath { .. })
     ));
-    assert!(dir_db.is_dir());
+    assert!(p3.index_db().is_dir());
+
+    // 4. index.db (or its -wal) is a hard link to store.db -> refused, store.db untouched.
+    let r4 = tmp.path().join("r4");
+    fs::create_dir(&r4).unwrap();
+    let p4 = SiltbedPaths::from_root(&r4);
+    let (truth4, _) = seed_basic_truth(&r4);
+    let id4 = truth4.identity().unwrap();
+    drop(truth4);
+    let store_bytes = fs::read(p4.store_db()).unwrap();
+
+    fs::hard_link(p4.store_db(), p4.index_db()).unwrap();
+    assert!(matches!(
+        IndexStore::open(&p4, &id4),
+        Err(StoreError::InvalidIndexPath {
+            context: "index_same_as_store"
+        })
+    ));
+    assert!(matches!(
+        IndexStore::open_read_only(&p4, &id4),
+        Err(StoreError::InvalidIndexPath {
+            context: "index_same_as_store"
+        })
+    ));
+    assert_eq!(fs::read(p4.store_db()).unwrap(), store_bytes);
+    fs::remove_file(p4.index_db()).unwrap();
+
+    fs::hard_link(p4.store_db(), p4.index_db_wal()).unwrap();
+    assert!(matches!(
+        IndexStore::open(&p4, &id4),
+        Err(StoreError::InvalidIndexPath {
+            context: "index_same_as_store"
+        })
+    ));
+    assert!(matches!(
+        IndexStore::open_read_only(&p4, &id4),
+        Err(StoreError::InvalidIndexPath {
+            context: "index_same_as_store"
+        })
+    ));
+    assert_eq!(fs::read(p4.store_db()).unwrap(), store_bytes);
+    fs::remove_file(p4.index_db_wal()).unwrap();
+
+    // Even if index.db is swapped for a hard link to store.db AFTER opening, mismatch rebuild
+    // refuses to delete store.db.
+    let truth4 = TruthStore::open(&p4.store_db()).unwrap();
+    let (mut live_idx, _) = IndexStore::open(&p4, &truth4.identity().unwrap()).unwrap();
+    live_idx.catch_up(&truth4).unwrap();
+    let seq = live_idx.applied_seq().unwrap();
+    live_idx
+        .connection()
+        .execute(
+            "UPDATE index_meta SET value = ?1 WHERE key IN ('applied_seq', 'seen_seq')",
+            params![seq + 10],
+        )
+        .unwrap();
+    fs::remove_file(p4.index_db()).unwrap();
+    fs::hard_link(p4.store_db(), p4.index_db()).unwrap();
+    assert!(matches!(
+        live_idx.catch_up(&truth4),
+        Err(StoreError::InvalidIndexPath {
+            context: "index_same_as_store"
+        })
+    ));
+    drop(live_idx);
+    drop(truth4);
+    let reopened = TruthStore::open_or_init(&p4).unwrap();
+    assert!(reopened.integrity_check().unwrap());
+    let ev_cnt: i64 = reopened
+        .connection()
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ev_cnt, 1);
 }
 
 fn seed_over_500_events(truth: &mut TruthStore, pid: &ProjectId) {
@@ -621,9 +688,7 @@ fn seed_superseded_pair(
 fn m2b_index_catch_up_batches_over_500_dedupes_and_applies_inclusion_rules() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let pid = create_proj(&mut truth, "/repo/batch", 1_000);
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
 
     seed_over_500_events(&mut truth, &pid);
 
@@ -704,15 +769,10 @@ fn m2b_index_catch_up_batches_over_500_dedupes_and_applies_inclusion_rules() {
 #[test]
 fn m2b_index_purge_catch_up_and_checkpoint_truncate_leaves_zero_byte_residue() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut truth = TruthStore::open(&tmp.path().join("store.db")).unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut truth = TruthStore::open(&paths.store_db()).unwrap();
     let pid = create_proj(&mut truth, "/repo/scrub", 1_000);
-    let idx_path = tmp.path().join("index.db");
-    let (mut idx, _) = IndexStore::open(
-        &idx_path,
-        &truth.store_id().unwrap(),
-        truth.store_epoch().unwrap(),
-    )
-    .unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
 
     let zh_secret = "绝密翡翠琥珀凤凰";
     let asc_secret = "XyZ_PurgeIndexResidueToken_77419";
@@ -761,7 +821,7 @@ fn m2b_index_purge_catch_up_and_checkpoint_truncate_leaves_zero_byte_residue() {
     );
 
     // Purge both the session (and its event) and the memory, then catch_up + checkpoint_truncate.
-    let ev_id = siltbed_core::ingest::derive_event_id("claude_code", "dk-purge");
+    let ev_id = super::event_id(&truth, "dk-purge");
     assert!(matches!(
         truth.purge(&PurgeTarget::Event(ev_id), 2_000).unwrap(),
         PurgeOutcome::Purged(_)
@@ -770,12 +830,7 @@ fn m2b_index_purge_catch_up_and_checkpoint_truncate_leaves_zero_byte_residue() {
     idx.catch_up(&truth).unwrap();
 
     // Verify a concurrent reader blocks WAL truncation (returns Ok(false)), and releasing it allows Ok(true).
-    let ro = IndexStore::open_read_only(
-        &idx_path,
-        &truth.store_id().unwrap(),
-        truth.store_epoch().unwrap(),
-    )
-    .unwrap();
+    let ro = IndexStore::open_read_only(&paths, &truth.identity().unwrap()).unwrap();
     ro.connection().execute_batch("BEGIN DEFERRED").unwrap();
     let _: i64 = ro
         .connection()
@@ -796,7 +851,10 @@ fn m2b_index_purge_catch_up_and_checkpoint_truncate_leaves_zero_byte_residue() {
         "purgeindexresiduetoken".to_string(),
         "77419".to_string(),
     ];
-    needles.extend(tok.bi);
+    let pairs = tok
+        .into_iter()
+        .filter(|token| token.column == FtsColumn::Bi);
+    needles.extend(pairs.map(|token| token.term));
     for needle in needles {
         let hits = scan_index_files_for_needle(idx_dir, needle.as_bytes());
         assert!(
@@ -833,11 +891,10 @@ fn assert_docid_signs(index: &IndexStore) {
 #[test]
 fn m2b_index_docid_signs_enforced_in_catch_up_rebuild_and_check_constraint() {
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
-    let epoch = truth.store_epoch().unwrap();
 
-    let (mut idx, _) = IndexStore::open(&tmp.path().join("index.db"), &sid, epoch).unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
     assert_docid_signs(&idx);
     let mem_count: i64 = idx
@@ -888,13 +945,13 @@ fn m2b_index_permissions_0600_on_create_rebuild_and_recreate() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
     let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
+    let idx_path = paths.index_db();
 
     // 1. Fresh creation -> 0600.
-    let (mut idx, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx, outcome) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(
         outcome,
         IndexOpenOutcome::Recreated {
@@ -916,9 +973,9 @@ fn m2b_index_permissions_0600_on_create_rebuild_and_recreate() {
 
     // 3. Mismatch recreation (store_epoch mismatch) -> 0600.
     drop(idx);
-    tamper_meta_i64(&idx_path, &sid, epoch, "store_epoch", epoch + 7);
+    tamper_meta_i64(&paths, &truth, "store_epoch", epoch + 7);
     fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644)).unwrap();
-    let (mut idx2, outcome2) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx2, outcome2) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(
         outcome2,
         IndexOpenOutcome::Recreated {
@@ -935,7 +992,7 @@ fn m2b_index_permissions_0600_on_create_rebuild_and_recreate() {
     let real_seq = idx2.applied_seq().unwrap();
     idx2.connection()
         .execute(
-            "UPDATE index_meta SET value = ?1 WHERE key = 'applied_seq'",
+            "UPDATE index_meta SET value = ?1 WHERE key IN ('applied_seq', 'seen_seq')",
             params![real_seq + 50],
         )
         .unwrap();
@@ -959,17 +1016,16 @@ fn m2b_index_temp_store_memory_on_all_connections() {
     };
 
     let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
     let (truth, _) = seed_basic_truth(tmp.path());
-    let sid = truth.store_id().unwrap();
     let epoch = truth.store_epoch().unwrap();
-    let idx_path = tmp.path().join("index.db");
 
     // In-memory handle.
-    let mem_idx = IndexStore::open_in_memory(&sid, epoch).unwrap();
+    let mem_idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     assert_temp_store_memory(&mem_idx, "open_in_memory");
 
     // Fresh file creation.
-    let (mut fresh_idx, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut fresh_idx, outcome) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(
         outcome,
         IndexOpenOutcome::Recreated {
@@ -981,19 +1037,20 @@ fn m2b_index_temp_store_memory_on_all_connections() {
     drop(fresh_idx);
 
     // Reopen existing file.
-    let (existing_idx, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (existing_idx, outcome) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(outcome, IndexOpenOutcome::Ready);
     assert_temp_store_memory(&existing_idx, "open_existing");
     drop(existing_idx);
 
     // Read-only handle.
-    let ro_idx = IndexStore::open_read_only(&idx_path, &sid, epoch).unwrap();
+    let ro_idx = IndexStore::open_read_only(&paths, &truth.identity().unwrap()).unwrap();
     assert_temp_store_memory(&ro_idx, "open_read_only");
     drop(ro_idx);
 
     // Recreated on mismatch.
-    tamper_meta_i64(&idx_path, &sid, epoch, "store_epoch", epoch + 3);
-    let (mut recreated_idx, outcome) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    tamper_meta_i64(&paths, &truth, "store_epoch", epoch + 3);
+    let (mut recreated_idx, outcome) =
+        IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     assert_eq!(
         outcome,
         IndexOpenOutcome::Recreated {
@@ -1008,7 +1065,7 @@ fn m2b_index_temp_store_memory_on_all_connections() {
     recreated_idx
         .connection()
         .execute(
-            "UPDATE index_meta SET value = ?1 WHERE key = 'applied_seq'",
+            "UPDATE index_meta SET value = ?1 WHERE key IN ('applied_seq', 'seen_seq')",
             params![seq + 100],
         )
         .unwrap();
@@ -1038,18 +1095,21 @@ fn insert_bench_events(truth: &TruthStore, range: std::ops::Range<usize>, filler
         .prepare(
             "INSERT INTO events(
                 id, provider, dedupe_key, role, author_kind, author_basis,
-                author_rule_version, origin_kind, text, quoted_spans, actions, vendor_meta,
-                content_hash, parser_version, redactor_version, occurred_at, recorded_at
+                origin_kind, text, quoted_spans, actions, vendor_meta,
+                content_hash, occurred_at, recorded_at
              ) VALUES (
                 ?1, 'claude_code', ?2, 'user', 'human', 'direct',
-                1, 'direct', ?3, '[]', '[]', '{}',
-                X'01', 1, 2, ?4, ?4
+                'direct', ?3, '[]', '[]', '{}',
+                X'01', ?4, ?4
              )",
         )
         .unwrap();
     let mut ins_se = conn
         .prepare(
-            "INSERT INTO session_events(session_id, event_id, ordinal) VALUES ('s-bench', ?1, ?2)",
+            "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES ('s-bench', ?1, ?2, 1, 1, 2)",
         )
         .unwrap();
     let mut ins_cl = conn
@@ -1078,7 +1138,8 @@ fn insert_bench_events(truth: &TruthStore, range: std::ops::Range<usize>, filler
 #[ignore = "release performance benchmark: run with `cargo test --release -p siltbed-store m2b_bench_index -- --ignored --nocapture`"]
 fn m2b_bench_index_100k_rebuild_and_1k_catch_up() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut truth = TruthStore::open(&tmp.path().join("store.db")).unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut truth = TruthStore::open(&paths.store_db()).unwrap();
     let pid = create_proj(&mut truth, "/repo/bench-idx", 1_000);
     truth
         .connection()
@@ -1094,13 +1155,7 @@ fn m2b_bench_index_100k_rebuild_and_1k_catch_up() {
     insert_bench_events(&truth, 0..100_000, filler);
     eprintln!("Seeded 100k events in {:?}", seed_start.elapsed());
 
-    let idx_path = tmp.path().join("index.db");
-    let (mut idx, _) = IndexStore::open(
-        &idx_path,
-        &truth.store_id().unwrap(),
-        truth.store_epoch().unwrap(),
-    )
-    .unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
 
     let t_rebuild = Instant::now();
     let rep = idx.rebuild(&truth).unwrap();
@@ -1114,6 +1169,27 @@ fn m2b_bench_index_100k_rebuild_and_1k_catch_up() {
         rebuild_dur.as_secs_f64() <= 60.0,
         "100k rebuild exceeded 60s budget: {rebuild_dur:?}"
     );
+
+    // Measure quick_check(1) vs integrity_check(1) on the 100k-event index (after dropping cache).
+    assert!(idx.checkpoint_truncate().unwrap());
+    let _ = idx.connection().execute_batch("PRAGMA shrink_memory;");
+    let quick_started = Instant::now();
+    let qc: String = idx
+        .connection()
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .unwrap();
+    let qc_dur = quick_started.elapsed();
+    assert_eq!(qc, "ok");
+
+    let _ = idx.connection().execute_batch("PRAGMA shrink_memory;");
+    let integrity_started = Instant::now();
+    let ic: String = idx
+        .connection()
+        .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+        .unwrap();
+    let ic_dur = integrity_started.elapsed();
+    assert_eq!(ic, "ok");
+    eprintln!("100k index check: quick_check(1)={qc_dur:?}, integrity_check(1)={ic_dur:?}");
 
     insert_bench_events(&truth, 100_000..101_000, filler);
     let t_catchup = Instant::now();
@@ -1129,4 +1205,93 @@ fn m2b_bench_index_100k_rebuild_and_1k_catch_up() {
         catchup_dur.as_secs_f64() <= 2.0,
         "1k catch_up exceeded 2s budget: {catchup_dur:?}"
     );
+}
+
+#[test]
+fn m2b_index_catch_up_commits_early_at_8_mib_and_keeps_applied_seq_consistent() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let pid = create_proj(&mut truth, "/repo/batch-bytes", 1_000);
+
+    // Insert 12 events of ~900 KiB each (~10.8 MiB total text, far below 500 change_log rows).
+    let block = "batch_cap_token_alpha ".repeat(40_960); // ~901 KiB
+    let mut event_ids = Vec::new();
+    for i in 0..12usize {
+        let mut sess = make_session("s-big");
+        sess.project_id = Some(pid.clone());
+        let text = format!("unique_batch_marker_{i:02} {block}");
+        let dk = format!("dk-big-{i:02}");
+        let ev = make_event(
+            "claude_code",
+            "s-big",
+            &dk,
+            i64::try_from(i).unwrap(),
+            &text,
+        );
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/big-{i:02}.jsonl"),
+            expected_cursor: None,
+            next_cursor: make_cursor(10),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![sess],
+            events: vec![ev],
+            issues: Vec::new(),
+        };
+        assert!(matches!(
+            truth
+                .ingest_batch(&batch, 10_000 + i64::try_from(i).unwrap())
+                .unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+        let eid: String = truth
+            .connection()
+            .query_row(
+                "SELECT id FROM events WHERE provider = 'claude_code' AND dedupe_key = ?1",
+                [&dk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        event_ids.push(eid);
+    }
+
+    let target_seq = truth.max_change_seq().unwrap();
+    assert_eq!(target_seq, 12);
+
+    // Run only batch 1: must stop early around 8 MiB and commit a consistent prefix.
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
+    let partial = idx.catch_up_max_batches(&truth, 1).unwrap();
+    assert_eq!(partial.batches, 1);
+    assert!(
+        partial.final_seq > 0 && partial.final_seq < target_seq,
+        "expected early commit before all 12 events: {partial:?}"
+    );
+    assert_eq!(idx.applied_seq().unwrap(), partial.final_seq);
+
+    // Every entity with seq <= final_seq is already indexed; none strictly after it are present.
+    let indexed_count = usize::try_from(partial.final_seq).unwrap();
+    for (i, eid) in event_ids.iter().enumerate() {
+        let count: i64 = idx
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE entity = 'event' AND entity_id = ?1",
+                [eid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if i < indexed_count {
+            assert!(count > 0, "event {i} (<= applied_seq) must be indexed");
+        } else {
+            assert_eq!(
+                count, 0,
+                "event {i} (> applied_seq) must not be indexed yet"
+            );
+        }
+    }
+
+    // Finishing catch_up completes the remaining batches and matches a fresh rebuild row-for-row.
+    let rest = idx.catch_up(&truth).unwrap();
+    assert!(rest.batches >= 1);
+    assert_eq!(rest.final_seq, target_seq);
+    assert_index_equals_fresh_rebuild(&truth, &idx);
 }

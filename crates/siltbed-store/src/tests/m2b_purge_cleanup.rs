@@ -9,16 +9,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rusqlite::{Connection, OpenFlags};
-use siltbed_core::ids::ProjectId;
+use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::paths::SiltbedPaths;
 
-use super::m2a_ingest::{make_cursor, make_event, make_session, unwrap_resolved};
+use super::m2a_ingest::{
+    ingest_by_session, make_cursor, make_event, make_session, unwrap_resolved,
+};
 use super::{approve_head, base_project_req, unwrap_written};
 use crate::maintenance::{CleanupStep, finish_purge_failing_at};
 use crate::{
-    BackupOutcome, CleanupStepStatus, IndexStore, IngestBatch, IngestOutcome, ProjectIdentity,
-    PurgeOutcome, PurgeTarget, RetainedMemoryReason, TruthStore, VerifyScope, create_backup,
-    finish_purge, list_backups,
+    BackupOutcome, CleanupStepStatus, IndexStore, IngestBatch, ProjectIdentity, PurgeOutcome,
+    PurgeTarget, RetainedMemoryReason, TruthStore, VerifyScope, count_events_sharing_text,
+    create_backup, finish_purge, list_backups, restore_backup,
 };
 
 struct ModeGuard {
@@ -132,10 +134,7 @@ fn setup_residue_fixture(
         events: vec![ev_del, ev_keep],
         issues: Vec::new(),
     };
-    assert!(matches!(
-        truth.ingest_batch(&batch, 9_700).unwrap(),
-        IngestOutcome::Applied(_)
-    ));
+    ingest_by_session(truth, &batch, 9_700);
 
     let mut r_verb = base_project_req(pid.as_str(), "Verbatim rule", purged_text);
     r_verb.native_session_id = Some("s-del".into());
@@ -202,9 +201,7 @@ fn m2b_finish_purge_real_pipeline_leaves_zero_byte_residue_across_all_root_files
     let paths = SiltbedPaths::from_root(&root);
     let mut truth = TruthStore::open_or_init(&paths).unwrap();
     let pid = create_proj(&mut truth, "/repo/zero-residue", 1_000);
-    let store_id = truth.store_id().unwrap();
-    let store_epoch = truth.store_epoch().unwrap();
-    let (mut index, _) = IndexStore::open(&paths.index_db(), &store_id, store_epoch).unwrap();
+    let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
 
     let purged_text =
         "记住，以后禁止泄露 幽篁秘钥零残留测试词 xylophone_ephemeral_token_987654 版本 98.76.543。";
@@ -324,8 +321,7 @@ fn m2b_finish_purge_real_fault_readonly_backups_and_ro_index_retry() {
             .unwrap(),
     );
 
-    let store_id = truth.store_id().unwrap();
-    let (mut index, _) = IndexStore::open(&paths.index_db(), &store_id, 1).unwrap();
+    let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     index.catch_up(&truth).unwrap();
     let BackupOutcome::Created(old_bak) = create_backup(&truth, &paths, 1_700_000_200_000).unwrap()
     else {
@@ -364,7 +360,7 @@ fn m2b_finish_purge_real_fault_readonly_backups_and_ro_index_retry() {
         truth.purge(&PurgeTarget::Memory(m2), 2_300).unwrap(),
         PurgeOutcome::Purged(_)
     ));
-    let mut ro_index = IndexStore::open_read_only(&paths.index_db(), &store_id, 1).unwrap();
+    let mut ro_index = IndexStore::open_read_only(&paths, &truth.identity().unwrap()).unwrap();
     let rep_ro = finish_purge(&mut truth, &mut ro_index, &paths, 1_700_000_200_700).unwrap();
     assert!(!rep_ro.complete);
     assert_eq!(
@@ -396,8 +392,7 @@ fn m2b_finish_purge_is_not_done_while_an_old_backup_is_left() {
     let project = create_proj(&mut truth, "/repo/old-backups", 1_000);
     let req = base_project_req(project.as_str(), "Rule", "Body");
     let (memory, _, _) = unwrap_written(truth.remember(&req, 1_100).unwrap());
-    let (mut index, _) =
-        IndexStore::open(&paths.index_db(), &truth.store_id().unwrap(), 1).unwrap();
+    let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     let back_up = |truth: &TruthStore, now_ms| match create_backup(truth, &paths, now_ms).unwrap() {
         BackupOutcome::Created(info) => info,
         BackupOutcome::SourceCorrupt => panic!("expected a backup"),
@@ -410,6 +405,12 @@ fn m2b_finish_purge_is_not_done_while_an_old_backup_is_left() {
     let copy = TruthStore::open_read_only(&between.path).unwrap();
     assert_eq!(copy.purge_cleanup_pending().unwrap(), Some(2_000));
     drop(copy);
+    // Whoever restores it gets to know, because the next cleanup deletes all other backups.
+    let elsewhere = SiltbedPaths::from_root(tmp.path().join("elsewhere"));
+    for (backup, pending) in [(&before, None), (&between, Some(2_000))] {
+        let report = restore_backup(&elsewhere, &backup.path, 1_700_000_300_001).unwrap();
+        assert_eq!(report.purge_cleanup_pending, pending);
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -460,8 +461,7 @@ fn m2b_finish_purge_real_fault_wal_readers_blocking_truth_and_index() {
             .unwrap(),
     );
 
-    let store_id = truth.store_id().unwrap();
-    let (mut index, _) = IndexStore::open(&paths.index_db(), &store_id, 1).unwrap();
+    let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     index.catch_up(&truth).unwrap();
 
     // Real fault: reader holding pre-purge snapshot on store.db blocks truth WAL truncation.
@@ -613,8 +613,7 @@ fn m2b_finish_purge_every_step_fault_matrix_and_retry() {
                 .remember(&base_project_req(pid.as_str(), "M", "Body"), 1_100)
                 .unwrap(),
         );
-        let store_id = truth.store_id().unwrap();
-        let (mut index, _) = IndexStore::open(&paths.index_db(), &store_id, 1).unwrap();
+        let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
         index.catch_up(&truth).unwrap();
         let BackupOutcome::Created(old_bak) =
             create_backup(&truth, &paths, 1_700_000_300_000).unwrap()
@@ -669,8 +668,7 @@ fn m2b_finish_purge_reports_quarantine_entries_without_auto_deleting_them() {
             .remember(&base_project_req(pid.as_str(), "Q", "Body"), 1_100)
             .unwrap(),
     );
-    let store_id = truth.store_id().unwrap();
-    let (mut index, _) = IndexStore::open(&paths.index_db(), &store_id, 1).unwrap();
+    let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     index.catch_up(&truth).unwrap();
 
     assert!(matches!(
@@ -705,18 +703,23 @@ fn seed_bench_100k_events(
         .prepare(
             "INSERT INTO events(
                 id, provider, dedupe_key, role, author_kind, author_basis,
-                author_rule_version, origin_kind, text, quoted_spans, actions, vendor_meta,
-                content_hash, parser_version, redactor_version, occurred_at, recorded_at
+                origin_kind, text, quoted_spans, actions, vendor_meta,
+                content_hash, occurred_at, recorded_at
              ) VALUES (
                 ?1, 'claude_code', ?2, 'user', 'human', 'direct',
-                1, 'direct', ?3, '[]', '[]', '{}',
+                'direct', ?3, '[]', '[]', '{}',
                 X'0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20',
-                1, 2, ?4, 2000
+                ?4, 2000
              )",
         )
         .unwrap();
     let mut ins_se = tx
-        .prepare("INSERT INTO session_events(session_id, event_id, ordinal) VALUES (?1, ?2, ?3)")
+        .prepare(
+            "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES (?1, ?2, ?3, 1, 1, 2)",
+        )
         .unwrap();
 
     let filler = "a".repeat(300);
@@ -811,6 +814,15 @@ fn m2b_bench_purge_100k_events_project_lock_time() {
         .plan_purge(&PurgeTarget::Project(p_del.clone()))
         .unwrap();
     let plan_ms = plan_start.elapsed().as_millis();
+
+    // Counting the copies of a deleted text reads all 100,000 events.
+    let one = PurgeTarget::Event(EventId::from_raw("bench-ev-000000"));
+    let sharing_start = Instant::now();
+    assert_eq!(count_events_sharing_text(&store, &one).unwrap(), Some(0));
+    println!(
+        "M2b count_events_sharing_text over 100k events: {} ms",
+        sharing_start.elapsed().as_millis()
+    );
 
     let purge_start = Instant::now();
     let PurgeOutcome::Purged(report) = store

@@ -1,99 +1,89 @@
-//! How many other events repeat what is about to be deleted (§3.10).
+//! How many other messages repeat what is about to be deleted (§3.10).
 
 use std::collections::{BTreeSet, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use aho_corasick::AhoCorasick;
+use rusqlite::{Connection, params};
 use serde_json::json;
-use siltbed_core::lexical::{QueryTerm, build_fts_query, match_all};
 use siltbed_core::quote::normalize_quote;
 use siltbed_core::recall::{
-    MAX_SHARING_TARGET_EVENTS, event_shares_deleted_text, extract_required_sharing_terms,
-    is_deleted_text_eligible_for_sharing,
+    MAX_SHARING_TARGET_EVENTS, event_shares_deleted_text, is_deleted_text_eligible_for_sharing,
 };
 
 use super::project_group;
-use super::ranked::{Frequencies, create_vocabulary_table};
 use crate::StoreError;
-use crate::index::{IndexStore, read_truth_max_change_seq};
-use crate::purge::PurgeTarget;
+use crate::purge::{PurgeTarget, with_other_readings};
 use crate::truth::{ReadSnapshotGuard, TruthStore};
 
-/// Only the start of a text is looked up. It is shorter than the overlap of two chunks, so one
-/// chunk of every event that repeats the text contains all of it.
-const LOOKED_UP_CHARS: usize = 100;
-const MAX_LOOKED_UP_TERMS: usize = 8;
+/// Every event is searched for the start of each deleted text, and compared with the whole of it
+/// only if it contains that.
+const SEARCHED_CHARS: usize = 64;
 
-/// Count the events that would remain and contain the text of an event that `target` deletes.
+/// Count the messages that would remain and contain the text of an event that `target` deletes.
+/// A message that sessions read differently counts once.
 ///
-/// `None` means that it was not counted: there is too much to delete, or the index is behind.
+/// `None` means that it was not counted, because there is too much to delete. This reads every
+/// event: the index knows words, but not where in a longer word or chunk a text may start.
 pub fn count_events_sharing_text(
     truth: &TruthStore,
-    index: &IndexStore,
     target: &PurgeTarget,
 ) -> Result<Option<usize>, StoreError> {
-    create_vocabulary_table(index.connection())?;
-    let _truth_snapshot = ReadSnapshotGuard::begin(truth.connection())?;
-    index.verify_matches_truth_identity(truth)?;
-    let _index_snapshot = ReadSnapshotGuard::begin(index.connection())?;
+    let truth = truth.connection();
+    let _snapshot = ReadSnapshotGuard::begin(truth)?;
 
-    if index.applied_seq()? != read_truth_max_change_seq(truth.connection())? {
-        return Ok(None);
-    }
-    let deleted = deleted_events(truth.connection(), target)?;
+    let deleted = deleted_events(truth, target)?;
     if deleted.len() > MAX_SHARING_TARGET_EVENTS {
         return Ok(None);
     }
+    let texts = texts_of(truth, &deleted)?;
+    if texts.is_empty() {
+        return Ok(Some(0));
+    }
+    let starts = texts.iter().map(|text| start_of(text));
+    let starts = AhoCorasick::new(starts).map_err(|_| StoreError::CorruptData {
+        context: "sharing.starts",
+    })?;
 
-    let mut candidates = index.connection().prepare_cached(
-        "SELECT DISTINCT d.entity_id
-         FROM docs_fts
-         JOIN docs d ON d.docid = docs_fts.rowid
-         WHERE docs_fts MATCH ?1 AND docs_fts.rowid > 0",
-    )?;
-    let mut sharing = HashSet::new();
-    for id in &deleted {
-        let Some(text) = event_text(truth.connection(), id)? else {
-            continue;
-        };
-        if !is_deleted_text_eligible_for_sharing(&text) {
+    let mut statement = truth.prepare("SELECT id, text, provider, dedupe_key FROM events")?;
+    let mut rows = statement.query([])?;
+    let mut sharing: HashSet<(String, String)> = HashSet::new();
+    while let Some(row) = rows.next()? {
+        if deleted.contains(&row.get::<_, String>(0)?) {
             continue;
         }
-        let Some(expression) = expression_for(index.connection(), &text)? else {
-            continue;
-        };
-        let mut rows = candidates.query(params![expression])?;
-        while let Some(row) = rows.next()? {
-            let other: String = row.get(0)?;
-            if !deleted.contains(&other)
-                && !sharing.contains(&other)
-                && event_text(truth.connection(), &other)?
-                    .is_some_and(|other| event_shares_deleted_text(&text, &other))
-            {
-                sharing.insert(other);
-            }
+        let event = normalize_quote(&row.get::<_, String>(1)?);
+        let mut compared = HashSet::new();
+        let shares = starts.find_overlapping_iter(&event).any(|start| {
+            let number = start.pattern().as_usize();
+            compared.insert(number)
+                && texts
+                    .get(number)
+                    .is_some_and(|text| event_shares_deleted_text(text, &event))
+        });
+        if shares {
+            sharing.insert((row.get(2)?, row.get(3)?));
         }
     }
     Ok(Some(sharing.len()))
 }
 
-/// Finds every event that contains `text`, and few others.
-fn expression_for(index: &Connection, text: &str) -> Result<Option<String>, StoreError> {
-    let end = text.char_indices().nth(LOOKED_UP_CHARS);
-    let start = end.map_or(text, |(end, _)| &text[..end]);
-    let mut terms: Vec<QueryTerm> = extract_required_sharing_terms(start);
-    if terms.is_empty() {
-        return Ok(build_fts_query(start).map(|query| query.expression));
+/// The distinct texts of `events` that are long enough to be looked for.
+fn texts_of(truth: &Connection, events: &BTreeSet<String>) -> Result<Vec<String>, StoreError> {
+    let mut statement = truth.prepare_cached("SELECT text FROM events WHERE id = ?1")?;
+    let mut texts = BTreeSet::new();
+    for id in events {
+        let text: String = statement.query_row([id], |row| row.get(0))?;
+        let text = normalize_quote(&text);
+        if is_deleted_text_eligible_for_sharing(&text) {
+            texts.insert(text);
+        }
     }
-    let frequencies = Frequencies::read(index, &terms)?;
-    terms.sort_by(|a, b| frequencies.weight(b).total_cmp(&frequencies.weight(a)));
-    terms.truncate(MAX_LOOKED_UP_TERMS);
-    Ok(Some(match_all(&terms)))
+    Ok(texts.into_iter().collect())
 }
 
-fn event_text(truth: &Connection, id: &str) -> Result<Option<String>, StoreError> {
-    let mut statement = truth.prepare_cached("SELECT text FROM events WHERE id = ?1")?;
-    let text: Option<String> = statement.query_row([id], |row| row.get(0)).optional()?;
-    Ok(text.map(|text| normalize_quote(&text)))
+fn start_of(text: &str) -> &str {
+    let end = text.char_indices().nth(SEARCHED_CHARS);
+    end.map_or(text, |(end, _)| &text[..end])
 }
 
 /// The events that `target` deletes. Reading stops when there are too many.
@@ -122,5 +112,6 @@ fn deleted_events(
     };
     let mut statement = truth.prepare_cached(sql)?;
     let ids = statement.query_map(params![id, MAX_SHARING_TARGET_EVENTS + 1], |row| row.get(0))?;
-    Ok(ids.collect::<Result<_, _>>()?)
+    let ids: BTreeSet<String> = ids.collect::<Result<_, _>>()?;
+    with_other_readings(truth, &ids, MAX_SHARING_TARGET_EVENTS)
 }

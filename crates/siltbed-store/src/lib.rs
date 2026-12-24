@@ -3,6 +3,7 @@
 //! This is the **only** crate in the workspace that depends on `rusqlite`.
 
 mod backup;
+mod evidence;
 mod index;
 mod index_render;
 mod ingest;
@@ -48,7 +49,7 @@ pub use siltbed_core::recall::{
     ExcludeSession, RecallInvalidReason, RecallLayer, RecallProjectFilter, RecallTrustTier, Snippet,
 };
 pub use t3::{T3Reader, T3Unavailable};
-pub use truth::TruthStore;
+pub use truth::{StoreIdentity, TruthStore};
 pub use types::{
     ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
     BatchDismissOutcome, BootstrapQuery, DismissArchiveOutcome, DismissOutcome,

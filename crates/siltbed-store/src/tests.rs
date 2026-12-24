@@ -2,6 +2,8 @@
 //! randomized sequence tests for `siltbed-store`.
 
 mod m2a_boundaries;
+mod m2a_claims;
+mod m2a_evidence;
 mod m2a_ingest;
 mod m2a_projects;
 mod m2a_purge;
@@ -13,7 +15,9 @@ mod m2b_backup;
 mod m2b_index;
 mod m2b_index_randomized;
 mod m2b_open;
+mod m2b_power_failure;
 mod m2b_purge_cleanup;
+mod m2b_safety;
 mod m2b_search;
 mod m2b_search_edges;
 mod m2b_search_followup;
@@ -204,12 +208,12 @@ pub(crate) fn insert_session_event(store: &TruthStore, seed: &EventSeed<'_>) {
     conn.execute(
         "INSERT INTO events(
             id, provider, dedupe_key, role, author_kind, author_basis,
-            author_rule_version, origin_kind, text, quoted_spans, vendor_meta,
-            content_hash, parser_version, redactor_version, occurred_at, recorded_at
+            origin_kind, text, quoted_spans, vendor_meta,
+            content_hash, occurred_at, recorded_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, 'direct',
-            1, 'direct', ?6, ?7, '{}',
-            ?8, 1, 2, ?9, 1000
+            'direct', ?6, ?7, '{}',
+            ?8, ?9, 1000
          )",
         params![
             seed.id,
@@ -233,10 +237,25 @@ pub(crate) fn insert_session_event(store: &TruthStore, seed: &EventSeed<'_>) {
         )
         .unwrap();
     conn.execute(
-        "INSERT INTO session_events(session_id, event_id, ordinal) VALUES (?1, ?2, ?3)",
+        "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES (?1, ?2, ?3, 1, 1, 2)",
         params![session_id, seed.id, ordinal],
     )
     .unwrap();
+}
+
+/// The event of the message with this key, which all its sessions must read the same way.
+pub(crate) fn event_id(store: &TruthStore, dedupe_key: &str) -> EventId {
+    let mut statement = store
+        .connection()
+        .prepare("SELECT id FROM events WHERE provider = 'claude_code' AND dedupe_key = ?1")
+        .unwrap();
+    let id: String = statement
+        .query_one([dedupe_key], |row| row.get(0))
+        .unwrap_or_else(|error| panic!("{dedupe_key}: {error}"));
+    EventId::from_raw(id)
 }
 
 /// Default valid human user event matching `base_project_req("p1", ...)`.
@@ -337,12 +356,12 @@ fn sqlite_version_meets_minimum_requirement() {
 }
 
 #[test]
-fn migrations_quick_check_and_random_32_byte_hmac_key() {
+fn migrations_integrity_check_and_random_32_byte_hmac_key() {
     let store1 = TruthStore::open_in_memory().unwrap();
     let store2 = TruthStore::open_in_memory().unwrap();
     assert_eq!(store1.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     assert_eq!(store1.store_epoch().unwrap(), 1);
-    assert!(store1.quick_check().unwrap());
+    assert!(store1.integrity_check().unwrap());
 
     let key1: Vec<u8> = store1
         .connection()
@@ -530,8 +549,7 @@ fn deleting_event_purges_linked_evidence_quote_spans_and_stamp() {
 #[test]
 fn index_store_initializes_fts5_with_secure_delete_and_verified_queries() {
     let store = TruthStore::open_in_memory().unwrap();
-    let idx = IndexStore::open_in_memory(&store.store_id().unwrap(), store.store_epoch().unwrap())
-        .unwrap();
+    let idx = IndexStore::open_in_memory(&store.identity().unwrap()).unwrap();
     assert_eq!(idx.applied_seq().unwrap(), 0);
 
     let conn: &Connection = idx.connection();

@@ -1,11 +1,12 @@
 //! Connection management and schema initialization for `store.db` (the canonical truth store).
 
+use std::ffi::c_int;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, ffi};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::redact::{
     RedactError, RedactionResult, RedactorConfig, redact, redact_with_config,
@@ -13,9 +14,10 @@ use siltbed_core::redact::{
 use uuid::Uuid;
 
 use crate::backup::{
-    create_private_empty_file, ensure_private_dir, has_sqlite_magic_header, parse_backup_filename,
-    quarantine_store_files, safe_remove_regular_file, set_file_mode_0600, sqlite_immutable_uri,
-    validate_existing_dir, validate_regular_file_in_dir, verify_required_meta,
+    create_private_empty_file, ensure_private_dir, has_sqlite_magic_header, op_fsync_dir,
+    parse_backup_filename, quarantine_store_files, reconcile_quarantine, safe_remove_regular_file,
+    same_file_identity, set_file_mode_0600, sqlite_immutable_uri, validate_existing_dir,
+    validate_regular_file_in_dir, verify_required_meta,
 };
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
@@ -87,6 +89,13 @@ where
     }
 }
 
+/// Which store an index belongs to (§3.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreIdentity {
+    pub store_id: String,
+    pub store_epoch: i64,
+}
+
 /// Handle to the canonical truth database (`store.db`).
 ///
 /// Raw SQLite connections are intentionally kept `pub(crate)` so callers outside
@@ -103,6 +112,9 @@ impl TruthStore {
         assert_sqlite_version()?;
         let root = paths.root();
         let root_exists = validate_existing_dir(root, "root_dir")?;
+        if root_exists {
+            let _ = reconcile_quarantine(paths)?;
+        }
         let store_path = paths.store_db();
 
         let existing_meta = if root_exists {
@@ -114,8 +126,11 @@ impl TruthStore {
         if let Some(ref meta) = existing_meta
             && meta.len() > 0
         {
-            // Creating the store may have been cut off before its first commit.
-            if is_store_blank(paths)? && !has_other_usage_traces(paths)? {
+            if is_store_blank(paths)? {
+                if has_other_usage_traces(paths)? {
+                    return Err(StoreError::StoreMissing);
+                }
+                // Creating the store was cut off before its first commit.
                 return Self::create_and_init_store(paths, true);
             }
             return Self::open_existing_strict(paths);
@@ -136,6 +151,7 @@ impl TruthStore {
         let root_exists = validate_existing_dir(root, "root_dir")?;
 
         if root_exists {
+            let _ = reconcile_quarantine(paths)?;
             let store_path = paths.store_db();
             match fs::symlink_metadata(&store_path) {
                 Ok(_) => return Err(StoreError::StoreAlreadyExists),
@@ -170,14 +186,12 @@ impl TruthStore {
     /// Open (and migrate if needed) `store.db` at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         assert_sqlite_version()?;
-        let conn = Connection::open_with_flags(
+        let conn = open_connection(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .map_err(map_sqlite_err)?;
-        Self::configure_and_migrate(conn, true)
+        Self::migrate(conn, true)
     }
 
     /// Open a read-only connection to an existing `store.db` (e.g., for `silt doctor`).
@@ -186,18 +200,8 @@ impl TruthStore {
     /// exceeds `STORE_SCHEMA_VERSION` (§3.4, M1-53).
     pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
         assert_sqlite_version()?;
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "secure_delete", "ON")
-            .map_err(map_sqlite_err)?;
-        keep_temp_data_in_memory(&conn)?;
-        conn.pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS)
-            .map_err(map_sqlite_err)?;
+        let conn =
+            open_connection(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(map_sqlite_err)?;
         let current_version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(map_sqlite_err)?;
@@ -216,7 +220,8 @@ impl TruthStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         assert_sqlite_version()?;
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
-        Self::configure_and_migrate(conn, false)
+        configure_connection(&conn).map_err(map_sqlite_err)?;
+        Self::migrate(conn, false)
     }
 
     fn open_existing_strict(paths: &SiltbedPaths) -> Result<Self, StoreError> {
@@ -247,17 +252,7 @@ impl TruthStore {
             let _ = verify_required_meta(&probe, probe_ver)?;
         }
 
-        let conn = Connection::open_with_flags(
-            &store_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "secure_delete", "ON")
-            .map_err(map_sqlite_err)?;
-        keep_temp_data_in_memory(&conn)?;
-        conn.pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS)
+        let conn = open_connection(&store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(map_sqlite_err)?;
         ensure_wal_mode(&conn)?;
         conn.pragma_update(None, "synchronous", "FULL")
@@ -290,6 +285,9 @@ impl TruthStore {
     ) -> Result<Self, StoreError> {
         let root = paths.root();
         ensure_private_dir(root, "root_dir")?;
+        // An old WAL that has just been removed must not come back next to the new store after a
+        // power failure.
+        op_fsync_dir(root)?;
         let store_path = paths.store_db();
 
         let created_fresh = if reuse_existing_empty_file {
@@ -309,12 +307,9 @@ impl TruthStore {
         };
 
         let result = (|| {
-            let conn = Connection::open_with_flags(
-                &store_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(map_sqlite_err)?;
-            Self::configure_and_migrate(conn, true)
+            let conn = open_connection(&store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(map_sqlite_err)?;
+            Self::migrate(conn, true)
         })();
 
         if result.is_err() && created_fresh {
@@ -336,14 +331,7 @@ impl TruthStore {
         result
     }
 
-    fn configure_and_migrate(mut conn: Connection, enable_wal: bool) -> Result<Self, StoreError> {
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "secure_delete", "ON")
-            .map_err(map_sqlite_err)?;
-        keep_temp_data_in_memory(&conn)?;
-        conn.pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS)
-            .map_err(map_sqlite_err)?;
+    fn migrate(mut conn: Connection, enable_wal: bool) -> Result<Self, StoreError> {
         if enable_wal {
             ensure_wal_mode(&conn)?;
             conn.pragma_update(None, "synchronous", "FULL")
@@ -421,6 +409,22 @@ impl TruthStore {
         )?)
     }
 
+    /// What [`IndexStore::open`](crate::IndexStore::open) checks an index against.
+    pub fn identity(&self) -> Result<StoreIdentity, StoreError> {
+        Ok(StoreIdentity {
+            store_id: self.store_id()?,
+            store_epoch: self.store_epoch()?,
+        })
+    }
+
+    pub(crate) fn max_change_seq(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
+                r.get(0)
+            })?)
+    }
+
     pub fn device_id(&self) -> Result<String, StoreError> {
         Ok(self
             .conn
@@ -429,13 +433,11 @@ impl TruthStore {
             })?)
     }
 
-    /// Run `PRAGMA quick_check(1)` — intended for `silt doctor` and recovery, not hot startup.
-    pub fn quick_check(&self) -> Result<bool, StoreError> {
-        let status: String = self
-            .conn
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-            .map_err(map_sqlite_err)?;
-        Ok(status.eq_ignore_ascii_case("ok"))
+    /// Reads the whole database. Unlike `quick_check`, this also finds an index that does not agree
+    /// with its table (§3.11).
+    pub fn integrity_check(&self) -> Result<bool, StoreError> {
+        forget_clean_pages(&self.conn)?;
+        integrity_check_conn(&self.conn)
     }
 
     pub(crate) fn redact_text(&self, text: &str) -> Result<RedactionResult, RedactError> {
@@ -454,6 +456,11 @@ impl TruthStore {
         &self.conn
     }
 
+    #[cfg(test)]
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Begin an `IMMEDIATE` write transaction (§3.4, M1-51).
     pub(crate) fn write_tx(&mut self) -> Result<Transaction<'_>, StoreError> {
         Ok(self
@@ -465,6 +472,19 @@ impl TruthStore {
     pub(crate) fn checkpoint_wal_truncate(&self) -> Result<bool, StoreError> {
         truncate_wal(&self.conn)
     }
+}
+
+/// Make `conn` read everything from the file again. It would otherwise go on with sound copies of
+/// pages that have been damaged on the disk since it read them.
+pub(crate) fn forget_clean_pages(conn: &Connection) -> Result<(), StoreError> {
+    Ok(conn.execute_batch("PRAGMA shrink_memory")?)
+}
+
+pub(crate) fn integrity_check_conn(conn: &Connection) -> Result<bool, StoreError> {
+    let status: String = conn
+        .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    Ok(status.eq_ignore_ascii_case("ok"))
 }
 
 pub(crate) fn truncate_wal(conn: &Connection) -> Result<bool, StoreError> {
@@ -489,11 +509,48 @@ impl Drop for ReadSnapshotGuard<'_> {
     }
 }
 
-/// SQLite otherwise writes statement journals and sort data, which repeat stored text, to files in
-/// the system's temporary directory, where a hard delete never reaches them.
-pub(crate) fn keep_temp_data_in_memory(conn: &Connection) -> Result<(), StoreError> {
-    conn.pragma_update(None, "temp_store", "MEMORY")
-        .map_err(map_sqlite_err)
+/// The only way to open a database file: no connection runs a query before it is configured.
+pub(crate) fn open_connection(
+    path: impl AsRef<Path>,
+    flags: OpenFlags,
+) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    configure_connection(&conn)?;
+    Ok(conn)
+}
+
+pub(crate) fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    // SQLite otherwise writes statement journals and sort data, which repeat stored text, to files
+    // in the system's temporary directory, where a hard delete never reaches them.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+/// Whether `conn` works on the file that is now at `path`, and not on one that was moved away or
+/// replaced after it had been opened.
+pub(crate) fn has_open(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
+    let mut has_moved: c_int = 0;
+    // SAFETY: `conn` keeps its handle open during the call, the name ends with NUL, and
+    // SQLITE_FCNTL_HAS_MOVED writes one `int`.
+    #[allow(unsafe_code)]
+    let code = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&raw mut has_moved).cast(),
+        )
+    };
+    // SQLite does not know this of a database in memory.
+    if code != ffi::SQLITE_OK || has_moved != 0 {
+        return Ok(false);
+    }
+    match conn.path() {
+        Some(opened) if !opened.is_empty() => same_file_identity(Path::new(opened), path),
+        _ => Ok(false),
+    }
 }
 
 /// Map SQLite corruption/not-a-database errors to [`StoreError::StoreCorrupt`].
@@ -512,20 +569,22 @@ pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     }
 }
 
-/// Open the store read-only without leaving `-wal` or `-shm` files behind if it has none.
-fn open_probe(store_path: &Path, wal_non_empty: bool) -> Result<Connection, StoreError> {
-    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let probe = if wal_non_empty {
-        Connection::open_with_flags(store_path, read_only)
+/// Open the store read-only without leaving `-wal` or `-shm` files behind if it has no WAL.
+pub(crate) fn open_probe(store_path: &Path, wal_non_empty: bool) -> Result<Connection, StoreError> {
+    if wal_non_empty {
+        open_connection(store_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(map_sqlite_err)
     } else {
-        let uri = sqlite_immutable_uri(store_path)?;
-        Connection::open_with_flags(&uri, read_only | OpenFlags::SQLITE_OPEN_URI)
+        open_immutable(store_path)
     }
-    .map_err(map_sqlite_err)?;
-    probe
-        .pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS)
-        .map_err(map_sqlite_err)?;
-    Ok(probe)
+}
+
+/// Open a file that nobody is writing to, without creating any other file next to it.
+pub(crate) fn open_immutable(path: &Path) -> Result<Connection, StoreError> {
+    open_connection(
+        sqlite_immutable_uri(path)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(map_sqlite_err)
 }
 
 fn is_wal_non_empty(paths: &SiltbedPaths) -> Result<bool, StoreError> {
@@ -603,8 +662,9 @@ fn has_other_usage_traces(paths: &SiltbedPaths) -> Result<bool, StoreError> {
 
     let quarantine_dir = paths.quarantine_dir();
     if validate_existing_dir(&quarantine_dir, "quarantine_dir")?
-        && fs::read_dir(&quarantine_dir)?.next().is_some()
+        && let Some(entry) = fs::read_dir(&quarantine_dir)?.next()
     {
+        let _ = entry?;
         return Ok(true);
     }
 

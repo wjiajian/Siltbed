@@ -10,16 +10,17 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use rusqlite::params;
+use rusqlite::{named_params, params};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId};
-use siltbed_core::ingest::derive_event_id;
 use siltbed_core::model::{AuthorKind, MatchQuality, QuotedSpan, Scope, TranscriptRole};
+use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::quote::slice_by_char_span;
 use siltbed_core::recall::MAX_SNIPPET_CHARS;
 use siltbed_core::trust::WriteActor;
 
 use super::m2a_ingest::{make_cursor, make_event, make_session, unwrap_resolved};
 use super::{approve_head, base_project_req, unwrap_written};
+use crate::search::{EVENTS_BY_WORD_SQL, MEMORIES_BY_WORD_SQL};
 use crate::{
     ArchiveRequest, DismissOutcome, ExcludeSession, IndexStore, IngestBatch, IngestOutcome,
     ProjectIdentity, PurgeOutcome, PurgeTarget, RecallHit, RecallHitItem, RecallInvalidReason,
@@ -78,7 +79,7 @@ fn ingest_one(
         truth.ingest_batch(&batch, recorded_at).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    derive_event_id("claude_code", dedupe_key)
+    super::event_id(truth, dedupe_key)
 }
 
 fn unwrap_recall_ok(outcome: RecallOutcome) -> RecallResult {
@@ -101,7 +102,7 @@ fn hit_id(hit: &RecallHit) -> String {
 fn m2b_search_fts_syntax_injection_and_request_validation() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let pid = create_proj(&mut truth, "/repo/inj", 1_000);
-    let _ = ingest_one(
+    let left = ingest_one(
         &mut truth,
         "/logs/inj1.jsonl",
         "s1",
@@ -112,7 +113,7 @@ fn m2b_search_fts_syntax_injection_and_request_validation() {
         Some(2_000),
         2_000,
     );
-    let _ = ingest_one(
+    let right = ingest_one(
         &mut truth,
         "/logs/inj2.jsonl",
         "s2",
@@ -124,9 +125,7 @@ fn m2b_search_fts_syntax_injection_and_request_validation() {
         2_100,
     );
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     // Validation bounds return InvalidRequest (not Err).
@@ -188,21 +187,69 @@ fn m2b_search_fts_syntax_injection_and_request_validation() {
         }
     }
 
-    // NUL byte inside query is stripped cleanly without truncating the term after it.
+    // A NUL byte separates two words. Each of them finds its own event.
     let nul_res = unwrap_recall_ok(
         recall(
             &truth,
             &idx,
             &RecallRequest {
-                queries: vec!["SQLite\0deadlock".into()],
+                queries: vec!["deadlock\0apples".into()],
                 ..RecallRequest::default()
             },
             5_000,
         )
         .unwrap(),
     );
-    assert_eq!(nul_res.hits.len(), 1);
-    assert_eq!(nul_res.match_quality, Some(MatchQuality::Strong));
+    let found: BTreeSet<String> = nul_res.hits.iter().map(hit_id).collect();
+    assert_eq!(
+        found,
+        BTreeSet::from([left, right].map(|id| format!("e:{id}")))
+    );
+}
+
+#[test]
+fn m2b_search_finds_text_that_looks_like_fts_syntax() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let pid = create_proj(&mut truth, "/repo/literal", 1_000);
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
+    // Such a query looks for its words like any other, so it finds the text it was copied from.
+    for (at, literal) in [
+        r#""unterminated quote"#,
+        "dead*",
+        "NEAR/2(deadlock, apples)",
+        "bi:deadlock",
+        "uni:apples",
+        "ident:deadlock OR apples",
+        "NOT apples",
+        "^SQLite (a OR b)",
+        "OR AND NOT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("literal-{at}");
+        let copied_from = ingest_one(
+            &mut truth,
+            &format!("/logs/{session}.jsonl"),
+            &session,
+            Some(&pid),
+            &session,
+            literal,
+            AuthorKind::Human,
+            Some(3_000),
+            3_000,
+        );
+        idx.catch_up(&truth).unwrap();
+        let req = RecallRequest {
+            queries: vec![literal.to_string()],
+            ..RecallRequest::default()
+        };
+        let res = unwrap_recall_ok(recall(&truth, &idx, &req, 5_000).unwrap());
+        let best = res.hits.first().unwrap();
+        assert_eq!(hit_id(best), format!("e:{copied_from}"), "{literal:?}");
+        assert!((best.coverage - 1.0).abs() < 1e-9, "{literal:?}");
+        assert_eq!(res.match_quality, Some(MatchQuality::Strong));
+    }
 }
 
 #[test]
@@ -232,9 +279,7 @@ fn m2b_search_cjk_uni_bi_mixed_identifiers_paths_versions_and_multi_query() {
         2_100,
     );
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     // Single CJK char (`uni`), multi-CJK (`bi`), mixed CJK + version, identifiers, paths, dotfile, dunder.
@@ -447,9 +492,7 @@ fn m2b_search_project_scope_merge_groups_unassigned_cross_project_and_exclude_se
     let mut truth = TruthStore::open_in_memory().unwrap();
     let f = seed_project_scope_fixture(&mut truth);
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     // Merge p2 into p1 AFTER indexing (coarse filter must expand merge group without missing).
@@ -641,9 +684,7 @@ fn m2b_search_time_bounds_as_of_expiry_and_human_only_states() {
     let pid = create_proj(&mut truth, "/repo/time", 1_000);
     let (e_in, e_out, m_valid, m_arch, m_dism) = seed_temporal_fixture(&mut truth, &pid);
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     let res_window = unwrap_recall_ok(
@@ -797,9 +838,7 @@ fn m2b_search_trust_tier_ordering() {
     r_prop.native_session_id = Some("s-prop".into());
     let (m_prop, _, _) = unwrap_written(truth.remember(&r_prop, 2_030).unwrap());
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     let res = unwrap_recall_ok(
@@ -884,9 +923,7 @@ fn m2b_search_tie_breaker_orders_time_desc_then_id_asc() {
         Some(4_500),
         4_500,
     );
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
     let tb_res = unwrap_recall_ok(
         recall(
@@ -936,9 +973,7 @@ fn m2b_search_head_and_effective_merge_picks_higher_scoring_version() {
     upd.expected_version = Some(vm1.clone());
     let (_, vm2, _) = unwrap_written(truth.remember(&upd, 3_020).unwrap());
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     // Querying "mergetoken": equal coverage -> effective (human_approved 1.0) beats proposed (0.7).
@@ -1046,9 +1081,7 @@ fn m2b_search_match_quality_three_bands_snippets_and_queryless_enum() {
     let pid = create_proj(&mut truth, "/repo/qual", 1_000);
     let long_body = seed_match_quality_fixture(&mut truth, &pid);
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     // Strong (>= 0.6): 4/4 = 1.0
@@ -1249,9 +1282,7 @@ fn collect_all_pages(
 fn m2b_search_pagination_refill_no_dups_and_cursor_rejection() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let p_keep = seed_pagination_fixture(&mut truth);
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     let base_req = RecallRequest {
@@ -1332,9 +1363,10 @@ fn m2b_search_pagination_refill_no_dups_and_cursor_rejection() {
 fn inject_phantom_ahead_rows(idx: &IndexStore, ahead_seq: i64) {
     idx.connection()
         .execute(
-            "INSERT INTO docs (docid, entity, entity_id, version_id, chunk_no, char_start, char_end)
-             VALUES (999999, 'event', 'phantom-e', '', 0, 0, 20),
-                    (-999999, 'memory', 'phantom-m', 'phantom-v', 0, 0, 20)",
+            "INSERT INTO docs (docid, entity, entity_id, version_id, chunk_no, char_start, char_end,
+                               occurred_at)
+             VALUES (999999, 'event', 'phantom-e', '', 0, 0, 20, 2500),
+                    (-999999, 'memory', 'phantom-m', 'phantom-v', 0, 0, 20, 2500)",
             [],
         )
         .unwrap();
@@ -1348,10 +1380,23 @@ fn inject_phantom_ahead_rows(idx: &IndexStore, ahead_seq: i64) {
     }
     idx.connection()
         .execute(
-            "UPDATE index_meta SET value = ?1 WHERE key = 'applied_seq'",
+            "UPDATE index_meta SET value = ?1 WHERE key IN ('applied_seq', 'seen_seq')",
             params![ahead_seq],
         )
         .unwrap();
+
+    // Only the truth store may turn them down, so the index has to offer them.
+    for sql in [MEMORIES_BY_WORD_SQL, EVENTS_BY_WORD_SQL] {
+        let mut offered = idx.connection().prepare(sql).unwrap();
+        let everything = named_params! {
+            ":expression": "phantom_ahead_token",
+            ":projects": None::<String>,
+            ":from": i64::MIN,
+            ":to": i64::MAX,
+            ":limit": 10,
+        };
+        assert!(offered.exists(everything).unwrap());
+    }
 }
 
 fn mutate_truth_without_index_catchup(
@@ -1454,8 +1499,8 @@ fn assert_stale_and_rewritten_never_leak(
 #[test]
 fn m2b_search_stale_ahead_and_deleted_index_never_leaks_and_supports_read_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let store_path = tmp.path().join("store.db");
-    let idx_path = tmp.path().join("index.db");
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let store_path = paths.store_db();
 
     let mut truth = TruthStore::open(&store_path).unwrap();
     let pid = create_proj(&mut truth, "/repo/safe", 1_000);
@@ -1513,9 +1558,7 @@ fn m2b_search_stale_ahead_and_deleted_index_never_leaks_and_supports_read_only()
         2_300,
     );
 
-    let sid = truth.store_id().unwrap();
-    let epoch = truth.store_epoch().unwrap();
-    let (mut idx, _) = IndexStore::open(&idx_path, &sid, epoch).unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.catch_up(&truth).unwrap();
 
     mutate_truth_without_index_catchup(&mut truth, &pid, e_del, m_arch);
@@ -1544,7 +1587,7 @@ fn m2b_search_stale_ahead_and_deleted_index_never_leaks_and_supports_read_only()
     drop(truth);
 
     let ro_truth = TruthStore::open_read_only(&store_path).unwrap();
-    let ro_idx = IndexStore::open_read_only(&idx_path, &sid, epoch).unwrap();
+    let ro_idx = IndexStore::open_read_only(&paths, &ro_truth.identity().unwrap()).unwrap();
     let ro_res = unwrap_recall_ok(
         recall(
             &ro_truth,
@@ -1686,41 +1729,25 @@ fn m2b_search_count_events_sharing_text_boundaries() {
     let pid = create_proj(&mut truth, "/repo/share", 1_000);
     let (e_short, e_word, e_zh, e_long) = seed_sharing_fixture(&mut truth, &pid);
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
-
-    // Uncaught-up index MUST return None (not Some(0)).
     assert_eq!(
-        count_events_sharing_text(&truth, &idx, &PurgeTarget::Event(e_zh.clone())).unwrap(),
-        None
-    );
-
-    idx.catch_up(&truth).unwrap();
-
-    assert_eq!(
-        count_events_sharing_text(&truth, &idx, &PurgeTarget::Event(e_short)).unwrap(),
+        count_events_sharing_text(&truth, &PurgeTarget::Event(e_short)).unwrap(),
         Some(0)
     );
     assert_eq!(
-        count_events_sharing_text(&truth, &idx, &PurgeTarget::Event(e_word)).unwrap(),
+        count_events_sharing_text(&truth, &PurgeTarget::Event(e_word)).unwrap(),
         Some(1) // exact normalized match only, not "please continue working now"
     );
     assert_eq!(
-        count_events_sharing_text(&truth, &idx, &PurgeTarget::Event(e_zh)).unwrap(),
+        count_events_sharing_text(&truth, &PurgeTarget::Event(e_zh)).unwrap(),
         Some(1)
     );
     assert_eq!(
-        count_events_sharing_text(&truth, &idx, &PurgeTarget::Event(e_long)).unwrap(),
-        Some(1) // chunk-safe window finds multi-chunk containment!
+        count_events_sharing_text(&truth, &PurgeTarget::Event(e_long)).unwrap(),
+        Some(1) // contained in an event of several chunks
     );
     assert_eq!(
-        count_events_sharing_text(
-            &truth,
-            &idx,
-            &PurgeTarget::Memory(MemoryId::from_raw("m-none"))
-        )
-        .unwrap(),
+        count_events_sharing_text(&truth, &PurgeTarget::Memory(MemoryId::from_raw("m-none")))
+            .unwrap(),
         Some(0)
     );
 
@@ -1759,10 +1786,9 @@ fn m2b_search_count_events_sharing_text_boundaries() {
                 .unwrap(),
             IngestOutcome::Applied(_)
         ));
-        idx.catch_up(&truth).unwrap();
         let session = PurgeTarget::Session(big_sid.clone());
         assert_eq!(
-            count_events_sharing_text(&truth, &idx, &session).unwrap(),
+            count_events_sharing_text(&truth, &session).unwrap(),
             expected
         );
     }
@@ -1782,17 +1808,22 @@ fn seed_100k_recall_bench_events(truth: &TruthStore, p1: &ProjectId, p2: &Projec
         .prepare(
             "INSERT INTO events(
                 id, provider, dedupe_key, role, author_kind, author_basis,
-                author_rule_version, origin_kind, text, quoted_spans, actions, vendor_meta,
-                content_hash, parser_version, redactor_version, occurred_at, recorded_at
+                origin_kind, text, quoted_spans, actions, vendor_meta,
+                content_hash, occurred_at, recorded_at
              ) VALUES (
                 ?1, 'claude_code', ?2, 'user', 'human', 'direct',
-                1, 'direct', ?3, '[]', '[]', '{}',
-                X'01', 1, 2, ?4, ?4
+                'direct', ?3, '[]', '[]', '{}',
+                X'01', ?4, ?4
              )",
         )
         .unwrap();
     let mut ins_se = conn
-        .prepare("INSERT INTO session_events(session_id, event_id, ordinal) VALUES (?1, ?2, ?3)")
+        .prepare(
+            "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES (?1, ?2, ?3, 1, 1, 2)",
+        )
         .unwrap();
     let mut ins_cl = conn
         .prepare("INSERT INTO change_log(entity, entity_id, op) VALUES ('event', ?1, 'upsert')")
@@ -1823,17 +1854,13 @@ fn seed_100k_recall_bench_events(truth: &TruthStore, p1: &ProjectId, p2: &Projec
 #[ignore = "release performance benchmark: run with `cargo test --release -p siltbed-store m2b_bench_recall -- --ignored --nocapture`"]
 fn m2b_bench_recall_100k_p95() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut truth = TruthStore::open(&tmp.path().join("store.db")).unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut truth = TruthStore::open(&paths.store_db()).unwrap();
     let p1 = create_proj(&mut truth, "/repo/bench-p1", 1_000);
     let p2 = create_proj(&mut truth, "/repo/bench-p2", 1_001);
     seed_100k_recall_bench_events(&truth, &p1, &p2);
 
-    let (mut idx, _) = IndexStore::open(
-        &tmp.path().join("index.db"),
-        &truth.store_id().unwrap(),
-        truth.store_epoch().unwrap(),
-    )
-    .unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     // Warm up temp fts5vocab once, then measure 100 diverse recall calls.

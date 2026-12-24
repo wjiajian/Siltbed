@@ -9,20 +9,18 @@ mod ranked;
 mod sharing;
 
 #[cfg(test)]
-pub(crate) use enumerate::latest_events_sql;
-#[cfg(test)]
 pub(crate) use ranked::{EVENTS_BY_WORD_SQL, MEMORIES_BY_WORD_SQL, whole_ranking};
 pub use sharing::count_events_sharing_text;
 
-use std::collections::BTreeSet;
-use std::ops::Range;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::{ControlFlow, Range};
 
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use serde_json::json;
 use siltbed_core::chunk::{effective_event_text, format_memory_index_text};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
 use siltbed_core::ingest::ToolAction;
-use siltbed_core::lexical::QueryTerm;
 use siltbed_core::model::{
     AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, MatchQuality, Scope, Stance,
     TranscriptRole,
@@ -34,7 +32,7 @@ use siltbed_core::recall::{
     extract_snippet, recall_query_hash,
 };
 
-use crate::index::{IndexStore, read_truth_max_change_seq};
+use crate::index::IndexStore;
 use crate::projects::{collect_project_merge_group, resolve_merged_project};
 use crate::truth::{ReadSnapshotGuard, TruthStore};
 use crate::{StoreError, parse_json, parse_stored};
@@ -128,6 +126,19 @@ pub struct MemoryHit {
     pub snippet: Snippet,
 }
 
+impl MemoryHit {
+    fn summary(&self) -> Summary {
+        let id = self.memory_id.as_str().to_string();
+        Summary {
+            result: ResultKey::Memory(id.clone()),
+            id,
+            version_id: Some(self.version_id.as_str().to_string()),
+            time: self.recorded_at,
+            trust_tier: self.trust_tier,
+        }
+    }
+}
+
 /// Session membership metadata attached to an [`EventHit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventSessionRef {
@@ -169,12 +180,39 @@ impl RecallHitItem {
             Self::Event(event) => event.occurred_at.unwrap_or(event.recorded_at),
         }
     }
+}
 
-    const fn trust_tier(&self) -> RecallTrustTier {
-        match self {
-            Self::Memory(memory) => memory.trust_tier,
-            Self::Event(event) => RecallTrustTier::for_event_author(event.author_kind),
-        }
+/// What counts as one result: a memory in whichever version, or a message in whichever way it was
+/// read.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ResultKey {
+    Memory(String),
+    Message(MessageKey),
+}
+
+/// What the events have in common that are the same message, read in different ways (§3.8).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MessageKey {
+    provider: String,
+    dedupe_key: String,
+}
+
+/// All that is kept of something that matches until it is known what is on the page. There may be
+/// thousands of them, each up to 1 MiB long.
+#[derive(Clone)]
+struct Summary {
+    result: ResultKey,
+    /// Of the memory or the event.
+    id: String,
+    /// Of the version of a memory.
+    version_id: Option<String>,
+    time: i64,
+    trust_tier: RecallTrustTier,
+}
+
+impl Summary {
+    const fn is_memory(&self) -> bool {
+        self.version_id.is_some()
     }
 }
 
@@ -201,12 +239,13 @@ pub fn recall(
     };
 
     // A read-only connection cannot create the table inside a transaction.
-    ranked::create_vocabulary_table(index.connection())?;
+    let index_conn = index.opened()?;
+    ranked::create_vocabulary_table(index_conn)?;
     let _truth_snapshot = ReadSnapshotGuard::begin(truth.connection())?;
     index.verify_matches_truth_identity(truth)?;
-    let _index_snapshot = ReadSnapshotGuard::begin(index.connection())?;
+    let _index_snapshot = ReadSnapshotGuard::begin(index_conn)?;
 
-    let search = Search::new(truth.connection(), index.connection(), req, now_ms)?;
+    let search = Search::new(truth.connection(), index_conn, req, now_ms)?;
     let (page, match_quality) = if req.queries.is_empty() {
         (enumerate::latest(&search, cursor.as_ref())?, None)
     } else {
@@ -219,8 +258,7 @@ pub fn recall(
         next_cursor: page
             .next
             .map(|next| encode_recall_cursor(&query_hash, &next)),
-        index_lag: read_truth_max_change_seq(truth.connection())?
-            .saturating_sub(index.applied_seq()?),
+        index_lag: truth.max_change_seq()?.saturating_sub(index.applied_seq()?),
     }))
 }
 
@@ -258,13 +296,74 @@ struct Search<'a> {
     /// The IDs of the projects asked for as a JSON array, or `None` for all. Global memories
     /// always count as well.
     projects: Option<String>,
+    /// The ID of the session that the request leaves out, if there is one.
+    excluded_session: Option<String>,
+    /// The messages looked at so far, and whether they are left out with that session. Without
+    /// this, finding a message in each of the ways it was read would read all of them each time.
+    excluded: RefCell<HashMap<MessageKey, bool>>,
     now_ms: i64,
 }
 
-/// A memory or an event as it is in the truth store, and its whole text.
-struct Found {
-    item: RecallHitItem,
+/// Picks what to show of the bytes of a text that a result is about. `None` is their beginning.
+type Pick<'p> = dyn Fn(&str, Range<usize>) -> Option<Range<usize>> + 'p;
+
+/// An event with its whole text.
+struct EventText {
+    summary: Summary,
+    text: Text,
+}
+
+/// A text whose parts can be read without going through all of it: an event of 1 MiB stands behind
+/// a thousand documents of the index.
+struct Text {
     text: String,
+    /// Where every [`Text::MARKED`]th character starts.
+    marks: Vec<usize>,
+}
+
+impl Text {
+    const MARKED: usize = 1024;
+
+    fn new(text: String) -> Self {
+        let starts = text.char_indices().map(|(start, _)| start);
+        Self {
+            marks: starts.step_by(Self::MARKED).collect(),
+            text,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// The bytes of the characters `range`, as far as there are any.
+    fn bytes_of(&self, range: &Range<usize>) -> Range<usize> {
+        let Some(mark) = self.marks.get(range.start / Self::MARKED) else {
+            return self.len()..self.len();
+        };
+        let from = skip_chars(&self.text[*mark..], range.start % Self::MARKED);
+        let after = skip_chars(from, range.len());
+        self.len() - from.len()..self.len() - after.len()
+    }
+
+    /// An excerpt from the characters `range`.
+    fn excerpt(&self, range: &Range<usize>, pick: &Pick) -> Snippet {
+        let part = self.bytes_of(range);
+        let shown = pick(&self.text, part.clone());
+        let shown = shown.map(|bytes| bytes.start - part.start..bytes.end - part.start);
+        let mut excerpt = extract_snippet(&self.text[part], shown, MAX_SNIPPET_CHARS);
+        excerpt.char_start += range.start;
+        excerpt.char_end += range.start;
+        excerpt
+    }
+}
+
+/// The part of a memory that a result is about: it is one document, whatever its length.
+const WHOLE_TEXT: Range<usize> = 0..usize::MAX;
+
+fn skip_chars(text: &str, count: usize) -> &str {
+    let start = text.char_indices().nth(count);
+    start.map_or("", |(start, _)| &text[start..])
 }
 
 /// Everything the request asks of a version of a memory.
@@ -274,7 +373,8 @@ SELECT m.id, v.id AS version_id, m.scope, m.project_id, m.lifecycle, m.head_stat
        v.supersedes_memory_id, v.recorded_at,
        v.id IS m.effective_version_id AS is_effective, m.effective_basis
 FROM memories m
-JOIN memory_versions v ON v.id IN (m.head_version_id, m.effective_version_id)
+JOIN memory_versions v
+  ON v.memory_id = m.id AND v.id IN (m.head_version_id, m.effective_version_id)
 WHERE (:projects IS NULL OR m.scope = 'global'
        OR m.project_id IN (SELECT value FROM json_each(:projects)))
   AND (:human_only
@@ -286,26 +386,61 @@ WHERE (:projects IS NULL OR m.scope = 'global'
   AND (v.valid_to IS NULL OR v.valid_to > ifnull(:as_of, :now))
   AND (v.expires_at IS NULL OR v.expires_at > :now OR :as_of IS NOT NULL)
 ";
+const ONE_VERSION: &str = "AND v.id = :version";
 
-/// Everything the request asks of an event.
+/// Everything the request asks of an event, except not to be left out with a session.
 const EVENTS_SQL: &str = "
-SELECT e.id, e.role, e.author_kind, e.text, e.actions, e.occurred_at, e.recorded_at
 FROM events e
 WHERE EXISTS (
-        SELECT 1 FROM session_events se
+        SELECT 1 FROM session_events se JOIN sessions s ON s.id = se.session_id
         WHERE se.event_id = e.id
-          AND (:projects IS NULL OR se.session_id IN (
-              SELECT id FROM sessions
-              WHERE project_id IN (SELECT value FROM json_each(:projects)))))
-  AND NOT EXISTS (
-        SELECT 1 FROM session_events se
-        WHERE se.event_id = e.id
-          AND se.session_id IN (
-              SELECT id FROM sessions
-              WHERE provider = :excluded_provider AND native_session_id = :excluded_session))
-  AND COALESCE(e.occurred_at, e.recorded_at) BETWEEN :from AND :to
+          AND (:projects IS NULL OR s.project_id IN (SELECT value FROM json_each(:projects))))
+  AND COALESCE(e.occurred_at, e.recorded_at) BETWEEN :from AND min(:to, :last)
   AND (:as_of IS NULL OR e.recorded_at <= :as_of)
 ";
+
+/// Which events to read, and what of them.
+struct EventsQuery {
+    columns: &'static str,
+    condition: &'static str,
+}
+
+const ONE_EVENT: EventsQuery = EventsQuery {
+    columns: "e.id, e.provider, e.dedupe_key, e.role, e.author_kind, e.text, e.actions,
+              e.occurred_at, e.recorded_at",
+    condition: "AND e.id = :id",
+};
+
+impl EventsQuery {
+    fn sql(&self) -> String {
+        format!("SELECT {}{EVENTS_SQL}{}", self.columns, self.condition)
+    }
+}
+
+/// The readings of a message in a session. The join is in this order whatever SQLite expects,
+/// because a session may be long.
+const IN_SESSION_SQL: &str = "
+SELECT e.id
+FROM events e CROSS JOIN session_events se ON se.event_id = e.id
+WHERE e.provider = ?1 AND e.dedupe_key = ?2 AND se.session_id = ?3
+";
+
+/// The statements that look something up by its ID or by that of its message.
+#[cfg(test)]
+pub(crate) fn lookup_sql() -> [String; 4] {
+    [
+        format!("{MEMORIES_SQL}{ONE_VERSION}"),
+        ONE_EVENT.sql(),
+        enumerate::FIRST_READING.sql(),
+        IN_SESSION_SQL.to_string(),
+    ]
+}
+
+/// The statement that goes through all events, latest first.
+#[cfg(test)]
+pub(crate) fn latest_events_sql() -> String {
+    enumerate::LATEST_FIRST.sql()
+}
 
 impl<'a> Search<'a> {
     fn new(
@@ -319,11 +454,23 @@ impl<'a> Search<'a> {
             RecallProjectFilter::GlobalOnly => Some(BTreeSet::new()),
             RecallProjectFilter::Only(id) => Some(project_group(truth, id)?),
         };
+        let excluded_session = match &req.exclude_session {
+            None => None,
+            Some(session) => truth
+                .query_row(
+                    "SELECT id FROM sessions WHERE provider = ?1 AND native_session_id = ?2",
+                    [&session.provider, &session.native_session_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
         Ok(Self {
             truth,
             index,
             req,
             projects: projects.map(|ids| json!(ids).to_string()),
+            excluded_session,
+            excluded: RefCell::default(),
             now_ms,
         })
     }
@@ -336,17 +483,37 @@ impl<'a> Search<'a> {
         self.req.layer != RecallLayer::Refined && self.projects.as_deref() != Some("[]")
     }
 
-    /// The first and the last moment asked for.
+    /// The first and the last moment asked for. If the first is later, there is nothing to find.
     fn time_range(&self) -> (i64, i64) {
-        let last = |before: i64| before.saturating_sub(1);
-        (
-            self.req.after.unwrap_or(i64::MIN),
-            self.req.before.map_or(i64::MAX, last),
-        )
+        let after = self.req.after.unwrap_or(i64::MIN);
+        match self.req.before {
+            None => (after, i64::MAX),
+            // Nothing is earlier than the first moment there is.
+            Some(i64::MIN) => (i64::MAX, i64::MIN),
+            Some(before) => (after, before - 1),
+        }
     }
 
-    /// The versions of memories that the request asks for, or one of them if it does.
-    fn memories(&self, version_id: Option<&str>) -> Result<Vec<Found>, StoreError> {
+    /// Go through the versions of memories that the request asks for, one at a time: together
+    /// they may be large.
+    fn for_each_memory(&self, handle: impl FnMut(MemoryHit, String)) -> Result<(), StoreError> {
+        self.read_memories(None, handle)
+    }
+
+    /// A version of a memory with its text, if the request asks for it.
+    fn memory(&self, version_id: &str) -> Result<Option<(MemoryHit, String)>, StoreError> {
+        let mut found = None;
+        self.read_memories(Some(version_id), |memory, text| {
+            found = Some((memory, text));
+        })?;
+        Ok(found)
+    }
+
+    fn read_memories(
+        &self,
+        version_id: Option<&str>,
+        mut handle: impl FnMut(MemoryHit, String),
+    ) -> Result<(), StoreError> {
         let (from, to) = self.time_range();
         let mut params: Vec<(&str, &dyn ToSql)> = vec![
             (":projects", &self.projects),
@@ -358,81 +525,128 @@ impl<'a> Search<'a> {
         ];
         let mut sql = MEMORIES_SQL.to_string();
         if version_id.is_some() {
-            sql.push_str("AND v.id = :version");
+            sql.push_str(ONE_VERSION);
             params.push((":version", &version_id));
         }
         let mut statement = self.truth.prepare_cached(&sql)?;
         let mut rows = statement.query(params.as_slice())?;
-        let mut memories = Vec::new();
         while let Some(row) = rows.next()? {
-            memories.push(read_memory(row)?);
+            let (memory, text) = read_memory(row)?;
+            handle(memory, text);
         }
-        Ok(memories)
+        Ok(())
     }
 
-    /// The events until `last` that the request asks for and that also meet `condition`.
-    fn events(
+    /// An event, if the request asks for it.
+    fn event<T>(
         &self,
+        id: &str,
+        read: impl Fn(&Row) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let mut event = None;
+        self.for_each_event(&ONE_EVENT, i64::MAX, &[(":id", &id)], |row| {
+            if !self.is_excluded(&message_of(row)?)? {
+                event = Some(read(row)?);
+            }
+            Ok(ControlFlow::Break(()))
+        })?;
+        Ok(event)
+    }
+
+    /// Whether a message was said in the session that the request leaves out. Whoever asks knows
+    /// it already then, however another session read it.
+    fn is_excluded(&self, message: &MessageKey) -> Result<bool, StoreError> {
+        let Some(session) = &self.excluded_session else {
+            return Ok(false);
+        };
+        if let Some(is_excluded) = self.excluded.borrow().get(message) {
+            return Ok(*is_excluded);
+        }
+        let mut statement = self.truth.prepare_cached(IN_SESSION_SQL)?;
+        let is_excluded = statement.exists([&message.provider, &message.dedupe_key, session])?;
+        self.excluded
+            .borrow_mut()
+            .insert(message.clone(), is_excluded);
+        Ok(is_excluded)
+    }
+
+    /// Read again what was found before in the same snapshot, to show the part `focus` of it.
+    fn read_again(
+        &self,
+        summary: &Summary,
+        focus: &Range<usize>,
+        pick: &Pick,
+    ) -> Result<RecallHitItem, StoreError> {
+        let found = if let Some(version_id) = &summary.version_id {
+            self.memory(version_id)?.map(|(mut memory, text)| {
+                memory.snippet = Text::new(text).excerpt(focus, pick);
+                RecallHitItem::Memory(memory)
+            })
+        } else {
+            self.event(&summary.id, |row| self.read_event(row, focus, pick))?
+        };
+        found.ok_or(StoreError::CorruptData {
+            context: "recall.read_again",
+        })
+    }
+
+    /// Go through the events until `last` that the request asks for, until `handle` has enough.
+    /// Those that are left out with a session are still among them.
+    fn for_each_event(
+        &self,
+        query: &EventsQuery,
         last: i64,
-        condition: &str,
         more_params: &[(&str, &dyn ToSql)],
-    ) -> Result<Vec<Found>, StoreError> {
+        mut handle: impl FnMut(&Row) -> Result<ControlFlow<()>, StoreError>,
+    ) -> Result<(), StoreError> {
         let (from, to) = self.time_range();
-        let to = to.min(last);
-        let excluded = self.req.exclude_session.as_ref();
-        let excluded_provider = excluded.map(|session| &session.provider);
-        let excluded_session = excluded.map(|session| &session.native_session_id);
         let mut params: Vec<(&str, &dyn ToSql)> = vec![
             (":projects", &self.projects),
             (":from", &from),
             (":to", &to),
+            (":last", &last),
             (":as_of", &self.req.as_of),
-            (":excluded_provider", &excluded_provider),
-            (":excluded_session", &excluded_session),
         ];
         params.extend_from_slice(more_params);
-        let mut statement = self
-            .truth
-            .prepare_cached(&format!("{EVENTS_SQL}{condition}"))?;
+        let mut statement = self.truth.prepare_cached(&query.sql())?;
         let mut rows = statement.query(params.as_slice())?;
-        let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            events.push(self.read_event(row)?);
+            if handle(row)?.is_break() {
+                break;
+            }
         }
-        Ok(events)
+        Ok(())
     }
 
-    fn read_event(&self, row: &Row) -> Result<Found, StoreError> {
-        let id: String = row.get("id")?;
-        let actions: Vec<ToolAction> =
-            parse_json(&row.get::<_, String>("actions")?, "events.actions")?;
-        let text: String = row.get("text")?;
-        Ok(Found {
-            text: effective_event_text(&text, &actions).into_owned(),
-            item: RecallHitItem::Event(EventHit {
-                sessions: self.sessions_of(&id)?,
-                event_id: EventId::from_raw(id),
-                role: parse_stored(&row.get::<_, String>("role")?, "events.role")?,
-                author_kind: parse_stored(
-                    &row.get::<_, String>("author_kind")?,
-                    "events.author_kind",
-                )?,
-                occurred_at: row.get("occurred_at")?,
-                recorded_at: row.get("recorded_at")?,
-                snippet: NO_SNIPPET,
-            }),
-        })
+    fn read_event(
+        &self,
+        row: &Row,
+        focus: &Range<usize>,
+        pick: &Pick,
+    ) -> Result<RecallHitItem, StoreError> {
+        let EventText { summary, text } = read_event_text(row)?;
+        Ok(RecallHitItem::Event(EventHit {
+            sessions: self.sessions_of(&summary.id)?,
+            event_id: EventId::from_raw(summary.id),
+            role: parse_stored(&row.get::<_, String>("role")?, "events.role")?,
+            author_kind: author_of(row)?,
+            occurred_at: row.get("occurred_at")?,
+            recorded_at: row.get("recorded_at")?,
+            snippet: text.excerpt(focus, pick),
+        }))
     }
 
+    /// The sessions of an event, as far as they belong to the projects asked for.
     fn sessions_of(&self, event_id: &str) -> Result<Vec<EventSessionRef>, StoreError> {
         let mut statement = self.truth.prepare_cached(
             "SELECT s.id, s.provider, s.native_session_id, s.project_id, se.ordinal
              FROM session_events se
              JOIN sessions s ON s.id = se.session_id
              WHERE se.event_id = ?1
+               AND (?2 IS NULL OR s.project_id IN (SELECT value FROM json_each(?2)))
              ORDER BY s.id",
         )?;
-        let sessions = statement.query_map(params![event_id], |row| {
+        let sessions = statement.query_map(params![event_id, self.projects], |row| {
             Ok(EventSessionRef {
                 session_id: SessionId::from_raw(row.get::<_, String>(0)?),
                 provider: row.get(1)?,
@@ -443,6 +657,37 @@ impl<'a> Search<'a> {
         })?;
         Ok(sessions.collect::<Result<_, _>>()?)
     }
+}
+
+fn read_event_text(row: &Row) -> Result<EventText, StoreError> {
+    let occurred_at: Option<i64> = row.get("occurred_at")?;
+    let recorded_at: i64 = row.get("recorded_at")?;
+    let actions: Vec<ToolAction> = parse_json(&row.get::<_, String>("actions")?, "events.actions")?;
+    let text: String = row.get("text")?;
+    Ok(EventText {
+        summary: Summary {
+            result: ResultKey::Message(message_of(row)?),
+            id: row.get("id")?,
+            version_id: None,
+            time: occurred_at.unwrap_or(recorded_at),
+            trust_tier: RecallTrustTier::for_event_author(author_of(row)?),
+        },
+        text: Text::new(effective_event_text(&text, &actions).into_owned()),
+    })
+}
+
+fn message_of(event: &Row) -> Result<MessageKey, StoreError> {
+    Ok(MessageKey {
+        provider: event.get("provider")?,
+        dedupe_key: event.get("dedupe_key")?,
+    })
+}
+
+fn author_of(event: &Row) -> Result<AuthorKind, StoreError> {
+    parse_stored(
+        &event.get::<_, String>("author_kind")?,
+        "events.author_kind",
+    )
 }
 
 /// The project with everything merged into it. Empty if there is no such project.
@@ -460,66 +705,42 @@ fn project_group(truth: &Connection, id: &ProjectId) -> Result<BTreeSet<String>,
     collect_project_merge_group(truth, &resolve_merged_project(truth, id.as_str())?)
 }
 
-/// Stands in until it is known which part of the text to show.
-const NO_SNIPPET: Snippet = Snippet {
-    text: String::new(),
-    char_start: 0,
-    char_end: 0,
-};
-
-fn read_memory(row: &Row) -> Result<Found, StoreError> {
+/// A version of a memory, still without a snippet, and its text.
+fn read_memory(row: &Row) -> Result<(MemoryHit, String), StoreError> {
     let text_of = |column: &str| row.get::<_, String>(column);
     let id_of = |column: &str| row.get::<_, Option<String>>(column);
     let is_set = |column: &str| row.get::<_, Option<i64>>(column).map(|at| at.is_some());
 
     let title = text_of("title")?;
+    let text = format_memory_index_text(&title, &text_of("body")?);
     let is_effective: bool = row.get("is_effective")?;
     let head_state: HeadState = parse_stored(&text_of("head_state")?, "memories.head_state")?;
     let effective_basis: Option<EffectiveBasis> = id_of("effective_basis")?
         .filter(|_| is_effective)
         .map(|basis| parse_stored(&basis, "memories.effective_basis"))
         .transpose()?;
-    Ok(Found {
-        text: format_memory_index_text(&title, &text_of("body")?),
-        item: RecallHitItem::Memory(MemoryHit {
-            memory_id: MemoryId::from_raw(text_of("id")?),
-            version_id: VersionId::from_raw(text_of("version_id")?),
-            scope: parse_stored(&text_of("scope")?, "memories.scope")?,
-            project_id: id_of("project_id")?.map(ProjectId::from_raw),
-            title,
-            category: parse_stored(&text_of("category")?, "memory_versions.category")?,
-            stance: parse_stored(&text_of("stance")?, "memory_versions.stance")?,
-            lifecycle: parse_stored(&text_of("lifecycle")?, "memories.lifecycle")?,
-            trust_tier: RecallTrustTier::for_memory_version(
-                is_effective,
-                effective_basis,
-                head_state,
-            ),
-            head_state,
-            effective_basis,
-            pinned: is_set("pinned_at")?,
-            archived: is_set("archived_at")?,
-            supersedes_memory_id: id_of("supersedes_memory_id")?.map(MemoryId::from_raw),
-            superseded_by: id_of("superseded_by")?.map(MemoryId::from_raw),
-            recorded_at: row.get("recorded_at")?,
-            snippet: NO_SNIPPET,
-        }),
-    })
-}
-
-impl Found {
-    fn chars(&self) -> Range<usize> {
-        0..self.text.chars().count()
-    }
-
-    /// Show the part of `focus` around the first of `terms` that it contains.
-    fn to_hit(&self, focus: Range<usize>, terms: &[QueryTerm]) -> RecallHitItem {
-        let excerpt = extract_snippet(&self.text, focus.start, focus.end, terms, MAX_SNIPPET_CHARS);
-        let mut item = self.item.clone();
-        match &mut item {
-            RecallHitItem::Memory(memory) => memory.snippet = excerpt,
-            RecallHitItem::Event(event) => event.snippet = excerpt,
-        }
-        item
-    }
+    let memory = MemoryHit {
+        memory_id: MemoryId::from_raw(text_of("id")?),
+        version_id: VersionId::from_raw(text_of("version_id")?),
+        scope: parse_stored(&text_of("scope")?, "memories.scope")?,
+        project_id: id_of("project_id")?.map(ProjectId::from_raw),
+        title,
+        category: parse_stored(&text_of("category")?, "memory_versions.category")?,
+        stance: parse_stored(&text_of("stance")?, "memory_versions.stance")?,
+        lifecycle: parse_stored(&text_of("lifecycle")?, "memories.lifecycle")?,
+        trust_tier: RecallTrustTier::for_memory_version(is_effective, effective_basis, head_state),
+        head_state,
+        effective_basis,
+        pinned: is_set("pinned_at")?,
+        archived: is_set("archived_at")?,
+        supersedes_memory_id: id_of("supersedes_memory_id")?.map(MemoryId::from_raw),
+        superseded_by: id_of("superseded_by")?.map(MemoryId::from_raw),
+        recorded_at: row.get("recorded_at")?,
+        snippet: Snippet {
+            text: String::new(),
+            char_start: 0,
+            char_end: 0,
+        },
+    };
+    Ok((memory, text))
 }

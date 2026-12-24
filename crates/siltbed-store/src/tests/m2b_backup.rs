@@ -5,12 +5,9 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 use siltbed_core::ids::ProjectId;
@@ -113,7 +110,7 @@ fn m2b_backup_permissions_metadata_listing_and_no_deleted_bytes() {
         .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
         .unwrap();
 
-    let ev1_id = siltbed_core::ingest::derive_event_id("claude_code", "dk-del");
+    let ev1_id = super::event_id(&store, "dk-del");
     let PurgeOutcome::Purged(purge_report) =
         store.purge(&PurgeTarget::Event(ev1_id), 2_000).unwrap()
     else {
@@ -153,7 +150,7 @@ fn m2b_backup_permissions_metadata_listing_and_no_deleted_bytes() {
     );
     assert_eq!(ro.store_id().unwrap(), store.store_id().unwrap());
     assert_eq!(ro.store_epoch().unwrap(), store.store_epoch().unwrap());
-    assert!(ro.quick_check().unwrap());
+    assert!(ro.integrity_check().unwrap());
 
     let ts2 = 1_700_000_000_999i64;
     let reader2 = TruthStore::open_read_only(&paths.store_db()).unwrap();
@@ -230,48 +227,128 @@ fn m2b_backup_returns_source_corrupt_without_creating_or_deleting_backups() {
     assert_eq!(fs::read(&existing_bak.path).unwrap(), existing_bytes);
 }
 
+fn has_non_empty_backup_temp_file(backups_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(backups_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".store-") && name.ends_with(".db.tmp"))
+            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+    })
+}
+
 #[test]
+#[allow(clippy::too_many_lines)]
 fn m2b_backup_under_concurrent_wal_writer_yields_consistent_snapshots() {
+    #[derive(Default)]
+    struct SyncState {
+        vacuum_in_progress: bool,
+        writer_done: bool,
+        backup_finished: bool,
+        commits_during_vacuum: usize,
+        commits_before_vacuum_resumed: usize,
+    }
+
     let tmp = tempfile::tempdir().unwrap();
     let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
     let mut store = TruthStore::open_or_init(&paths).unwrap();
     let pid = create_proj(&mut store, "/repo/concurrent", 1_000);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_w = Arc::clone(&stop);
+    // Seed enough payload (> 2 MiB default pager cache) so VACUUM INTO flushes pages into its
+    // temp file mid-execution while the progress handler is running.
+    let filler = "concurrent_vacuum_payload_block_".repeat(256); // ~8 KiB
+    let mut pre_cursor = None;
+    let initial_batches = 200i64;
+    for batch_no in 1..=initial_batches {
+        let mut sess = make_session("s-conc");
+        sess.project_id = Some(pid.clone());
+        let e1 = make_event(
+            "claude_code",
+            "s-conc",
+            &format!("pre-{batch_no}-a"),
+            batch_no * 2,
+            &format!("pre-batch-{batch_no}-a {filler}"),
+        );
+        let e2 = make_event(
+            "claude_code",
+            "s-conc",
+            &format!("pre-{batch_no}-b"),
+            batch_no * 2 + 1,
+            &format!("pre-batch-{batch_no}-b {filler}"),
+        );
+        let next = make_cursor(u64::try_from(batch_no).unwrap());
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: "/logs/conc.jsonl".into(),
+            expected_cursor: pre_cursor,
+            next_cursor: next.clone(),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![sess],
+            events: vec![e1, e2],
+            issues: Vec::new(),
+        };
+        assert!(matches!(
+            store.ingest_batch(&batch, 2_000 + batch_no).unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+        pre_cursor = Some(next);
+    }
+
+    let sync = Arc::new((Mutex::new(SyncState::default()), Condvar::new()));
+    let sync_writer = Arc::clone(&sync);
     let db_path = paths.store_db();
-    let pid_w = pid.clone();
+    let pid_writer = pid.clone();
+    let concurrent_batches = 5i64;
+    let timeout = Duration::from_secs(10);
 
     let writer = thread::spawn(move || {
         let mut wstore = TruthStore::open(&db_path).unwrap();
-        let mut pair = 1i64;
-        while !stop_w.load(Ordering::Relaxed) && pair <= 120 {
+        let (lock, cvar) = &*sync_writer;
+        let deadline = Instant::now() + timeout;
+        {
+            let mut st = lock.lock().unwrap();
+            while !st.vacuum_in_progress && !st.backup_finished {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for VACUUM INTO");
+                let (guard, wait_res) = cvar.wait_timeout(st, remaining).unwrap();
+                st = guard;
+                assert!(!wait_res.timed_out(), "timed out waiting for VACUUM INTO");
+            }
+            assert!(
+                st.vacuum_in_progress && !st.backup_finished,
+                "backup finished before progress handler observed non-empty temp file"
+            );
+        }
+
+        let mut cur = pre_cursor;
+        for step in 1..=concurrent_batches {
+            let pair = initial_batches + step;
             let mut sess = make_session("s-conc");
-            sess.project_id = Some(pid_w.clone());
+            sess.project_id = Some(pid_writer.clone());
             let e1 = make_event(
                 "claude_code",
                 "s-conc",
-                &format!("pair-{pair}-a"),
+                &format!("during-{step}-a"),
                 pair * 2,
-                &format!("pair-text-{pair}-a"),
+                &format!("DURING_VACUUM_COMMIT_{step}_A"),
             );
             let e2 = make_event(
                 "claude_code",
                 "s-conc",
-                &format!("pair-{pair}-b"),
+                &format!("during-{step}-b"),
                 pair * 2 + 1,
-                &format!("pair-text-{pair}-b"),
+                &format!("DURING_VACUUM_COMMIT_{step}_B"),
             );
-            let prev = if pair == 1 {
-                None
-            } else {
-                Some(make_cursor(u64::try_from(pair - 1).unwrap()))
-            };
+            let next = make_cursor(u64::try_from(pair).unwrap());
             let batch = IngestBatch {
                 provider: "claude_code".into(),
                 locator: "/logs/conc.jsonl".into(),
-                expected_cursor: prev,
-                next_cursor: make_cursor(u64::try_from(pair).unwrap()),
+                expected_cursor: cur,
+                next_cursor: next.clone(),
                 fingerprint: None,
                 parser_version: 1,
                 sessions: vec![sess],
@@ -279,38 +356,127 @@ fn m2b_backup_under_concurrent_wal_writer_yields_consistent_snapshots() {
                 issues: Vec::new(),
             };
             assert!(matches!(
-                wstore.ingest_batch(&batch, 2_000 + pair).unwrap(),
+                wstore.ingest_batch(&batch, 5_000 + step).unwrap(),
                 IngestOutcome::Applied(_)
             ));
-            pair += 1;
+            cur = Some(next);
+            lock.lock().unwrap().commits_during_vacuum += 1;
         }
-        pair - 1
+
+        let mut st = lock.lock().unwrap();
+        st.writer_done = true;
+        cvar.notify_all();
     });
 
-    thread::sleep(Duration::from_millis(10));
-    let mut counts = Vec::new();
-    for round in 0..5i64 {
-        let BackupOutcome::Created(info) =
-            create_backup(&store, &paths, 1_700_000_010_000 + round).unwrap()
-        else {
-            panic!("expected Created during concurrent writes");
-        };
-        let ro = TruthStore::open_read_only(&info.path).unwrap();
-        assert!(ro.quick_check().unwrap());
-        let cnt: i64 = ro
-            .connection()
-            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
-            .unwrap();
-        // Every ingest_batch commits two events atomically, so any consistent snapshot has an even count.
-        assert_eq!(cnt % 2, 0, "snapshot must never split an atomic batch");
-        counts.push(cnt);
-        thread::sleep(Duration::from_millis(5));
-    }
+    // Pause VACUUM INTO via SQLite's progress handler once its temp file is non-empty, signal
+    // the writer thread to commit a batch of transactions, and wait for it before resuming.
+    let mut backup_reader = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    let backups_dir = paths.backups_dir();
+    let sync_cb = Arc::clone(&sync);
+    let mut fired = false;
+    backup_reader
+        .connection_mut()
+        .progress_handler(
+            50,
+            Some(move || {
+                if !fired && has_non_empty_backup_temp_file(&backups_dir) {
+                    fired = true;
+                    let (lock, cvar) = &*sync_cb;
+                    let mut st = lock.lock().unwrap();
+                    st.vacuum_in_progress = true;
+                    cvar.notify_all();
+                    let deadline = Instant::now() + timeout;
+                    while !st.writer_done {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (guard, wait_res) = cvar.wait_timeout(st, remaining).unwrap();
+                        st = guard;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    st.commits_before_vacuum_resumed = st.commits_during_vacuum;
+                }
+                false
+            }),
+        )
+        .unwrap();
 
-    stop.store(true, Ordering::Relaxed);
-    let pairs_written = writer.join().unwrap();
-    assert!(pairs_written > 0);
-    assert!(counts.windows(2).all(|w| w[0] <= w[1]));
+    let backup_result = create_backup(&backup_reader, &paths, 1_700_000_010_000);
+    backup_reader
+        .connection_mut()
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
+    {
+        let (lock, cvar) = &*sync;
+        lock.lock().unwrap().backup_finished = true;
+        cvar.notify_all();
+    }
+    writer.join().unwrap();
+
+    let st = sync.0.lock().unwrap();
+    assert!(
+        st.vacuum_in_progress,
+        "progress handler never observed an in-flight non-empty temp backup file"
+    );
+    assert_eq!(
+        st.commits_before_vacuum_resumed,
+        usize::try_from(concurrent_batches).unwrap(),
+        "writer did not finish committing before VACUUM INTO resumed"
+    );
+    assert!(
+        st.writer_done,
+        "writer did not finish committing while VACUUM INTO was in flight"
+    );
+    assert_eq!(
+        st.commits_during_vacuum,
+        usize::try_from(concurrent_batches).unwrap()
+    );
+    drop(st);
+
+    let BackupOutcome::Created(info) = backup_result.unwrap() else {
+        panic!("expected Created during concurrent writes");
+    };
+    let ro = TruthStore::open_read_only(&info.path).unwrap();
+    assert!(ro.integrity_check().unwrap());
+    let bak_total: i64 = ro
+        .connection()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    let bak_during: i64 = ro
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM events WHERE text LIKE 'DURING_VACUUM_COMMIT_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bak_total, initial_batches * 2);
+    assert_eq!(
+        bak_during, 0,
+        "snapshot must not include writes committed during VACUUM INTO"
+    );
+
+    let live_total: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live_total, (initial_batches + concurrent_batches) * 2);
+
+    // A subsequent backup sees all concurrently committed transactions.
+    let BackupOutcome::Created(after_info) =
+        create_backup(&store, &paths, 1_700_000_010_001).unwrap()
+    else {
+        panic!("expected Created after concurrent writes");
+    };
+    let ro_after = TruthStore::open_read_only(&after_info.path).unwrap();
+    let after_total: i64 = ro_after
+        .connection()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after_total, (initial_batches + concurrent_batches) * 2);
 }
 
 #[test]
@@ -346,14 +512,16 @@ fn m2b_backup_failure_paths_clean_up_temp_files() {
     }
     assert_eq!(list_backups(&paths).unwrap().len(), 1);
 
-    // Real fault 2: directory occupying the target backup filename -> UnsafePath, temp file cleaned.
+    // A name that is taken, by whatever it may be, is left alone.
     let placeholder_dir = paths.backups_dir().join("store-1700000020002.db");
     fs::create_dir(&placeholder_dir).unwrap();
-    let err = create_backup(&store, &paths, 1_700_000_020_002)
-        .err()
-        .unwrap();
-    assert!(matches!(err, StoreError::UnsafePath { .. }));
+    let BackupOutcome::Created(next) = create_backup(&store, &paths, 1_700_000_020_002).unwrap()
+    else {
+        panic!("expected Created");
+    };
+    assert_eq!(next.timestamp_ms, 1_700_000_020_003);
     fs::remove_dir(&placeholder_dir).unwrap();
+    fs::remove_file(&next.path).unwrap();
 
     // Injected fault 3: corrupted temp after VACUUM -> verify catches StoreCorrupt, temp cleaned.
     let err = create_backup_with_fault(
@@ -499,7 +667,7 @@ fn seed_restore_e2e(tmp: &Path, paths: &SiltbedPaths) -> RestoreSeed {
     let req_m2 = base_project_req(pid.as_str(), "Kept rule", "Keep M2 across restore");
     let (m2, _, _) = unwrap_written(store.remember(&req_m2, 1_300).unwrap());
 
-    let ev1_id = siltbed_core::ingest::derive_event_id("claude_code", "dk-ev-deleted");
+    let ev1_id = super::event_id(&store, "dk-ev-deleted");
     assert!(matches!(
         store.purge(&PurgeTarget::Event(ev1_id), 1_400).unwrap(),
         PurgeOutcome::Purged(_)
@@ -521,7 +689,7 @@ fn seed_restore_e2e(tmp: &Path, paths: &SiltbedPaths) -> RestoreSeed {
         .execute("UPDATE meta SET value = 5 WHERE key = 'store_epoch'", [])
         .unwrap();
     let store_id = store.store_id().unwrap();
-    let (mut idx, _) = IndexStore::open(&paths.index_db(), &store_id, 5).unwrap();
+    let (mut idx, _) = IndexStore::open(paths, &store.identity().unwrap()).unwrap();
     idx.catch_up(&store).unwrap();
     let saved_old_index = tmp.join("saved-old-index.db");
     idx.checkpoint_truncate().unwrap();
@@ -600,12 +768,8 @@ fn m2b_restore_bumps_epoch_rebuilds_index_and_preserves_tombstones() {
     );
 
     fs::copy(&seed.saved_old_index, paths.index_db()).unwrap();
-    let (mut rebuilt_idx, open_outcome) = IndexStore::open(
-        &paths.index_db(),
-        &seed.store_id,
-        restored.store_epoch().unwrap(),
-    )
-    .unwrap();
+    let (mut rebuilt_idx, open_outcome) =
+        IndexStore::open(&paths, &restored.identity().unwrap()).unwrap();
     assert_eq!(
         open_outcome,
         IndexOpenOutcome::Recreated {
@@ -651,8 +815,7 @@ fn m2b_restore_rejects_corrupt_and_unsafe_backups_leaving_live_store_untouched()
     else {
         panic!("expected Created");
     };
-    let live_id = store.store_id().unwrap();
-    let (mut idx, _) = IndexStore::open(&paths.index_db(), &live_id, 1).unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &store.identity().unwrap()).unwrap();
     idx.catch_up(&store).unwrap();
     drop(idx);
     drop(store);
@@ -724,7 +887,6 @@ fn setup_restore_fault_fixture(
 ) -> (
     siltbed_core::ids::MemoryId,
     siltbed_core::ids::MemoryId,
-    String,
     PathBuf,
 ) {
     let mut store = TruthStore::open_or_init(paths).unwrap();
@@ -746,17 +908,16 @@ fn setup_restore_fault_fixture(
             )
             .unwrap(),
     );
-    let store_id = store.store_id().unwrap();
-    let (mut idx, _) = IndexStore::open(&paths.index_db(), &store_id, 1).unwrap();
+    let (mut idx, _) = IndexStore::open(paths, &store.identity().unwrap()).unwrap();
     idx.catch_up(&store).unwrap();
-    (m_bak, m_live, store_id, bak.path)
+    (m_bak, m_live, bak.path)
 }
 
 #[test]
 fn m2b_restore_midway_failures_and_corrupt_or_missing_old_store() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
-    let (m_bak, m_live, store_id, bak_path) = setup_restore_fault_fixture(&paths);
+    let (m_bak, m_live, bak_path) = setup_restore_fault_fixture(&paths);
 
     // Fault 1: BeforeQuarantine -> old store completely untouched, temp cleaned.
     assert!(
@@ -817,7 +978,7 @@ fn m2b_restore_midway_failures_and_corrupt_or_missing_old_store() {
 
     // Fault 4: AfterIndexDelete -> the old store is untouched, only its index is gone.
     let live_now = TruthStore::open_or_init(&paths).unwrap();
-    let (mut old_idx, _) = IndexStore::open(&paths.index_db(), &store_id, 2).unwrap();
+    let (mut old_idx, _) = IndexStore::open(&paths, &live_now.identity().unwrap()).unwrap();
     old_idx.catch_up(&live_now).unwrap();
     drop((old_idx, live_now));
 
@@ -844,7 +1005,7 @@ fn m2b_restore_midway_failures_and_corrupt_or_missing_old_store() {
         (None, 2)
     );
     let recovered = TruthStore::open_or_init(&paths).unwrap();
-    assert!(recovered.quick_check().unwrap());
+    assert!(recovered.integrity_check().unwrap());
     assert_eq!(recovered.store_epoch().unwrap(), 2);
     assert_eq!(count_memory(&recovered, &m_bak), 1);
     assert_eq!(count_memory(&recovered, &m_live), 0);
@@ -855,14 +1016,13 @@ fn m2b_restore_after_quarantine_never_meets_an_index_of_the_same_epoch() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = SiltbedPaths::from_root(tmp.path());
     let store = TruthStore::open_or_init(&paths).unwrap();
-    let store_id = store.store_id().unwrap();
     let BackupOutcome::Created(backup) = create_backup(&store, &paths, 1_000).unwrap() else {
         panic!("expected a backup");
     };
     drop(store);
     restore_backup(&paths, &backup.path, 2_000).unwrap();
     let store = TruthStore::open_or_init(&paths).unwrap();
-    let (index, _) = IndexStore::open(&paths.index_db(), &store_id, 2).unwrap();
+    let (index, _) = IndexStore::open(&paths, &store.identity().unwrap()).unwrap();
     drop((index, store));
 
     // The old epoch can no longer be read, so the next one repeats it.

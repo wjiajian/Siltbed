@@ -97,7 +97,7 @@ fn m2b_open_or_init_fresh_dir_creates_private_permissions_and_reopens_cleanly() 
     let mut store = TruthStore::open_or_init(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap(), 1);
     assert_eq!(store.store_epoch().unwrap(), 1);
-    assert!(store.quick_check().unwrap());
+    assert!(store.integrity_check().unwrap());
 
     assert_eq!(file_mode(&root), 0o700);
     assert_eq!(file_mode(&paths.store_db()), 0o600);
@@ -142,7 +142,7 @@ fn m2b_open_or_init_zero_byte_store_without_traces_initializes_and_hardens_mode(
 
     let store = TruthStore::open_or_init(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap(), 1);
-    assert!(store.quick_check().unwrap());
+    assert!(store.integrity_check().unwrap());
     assert_eq!(file_mode(&root) & 0o077, 0);
     assert_eq!(file_mode(&paths.store_db()), 0o600);
 }
@@ -599,15 +599,7 @@ fn m2b_open_or_init_finishes_a_creation_that_was_cut_off() {
         // Any sign of earlier use still wins.
         fs::write(paths.index_db(), b"").unwrap();
         let err = TruthStore::open_or_init(&paths).err().unwrap();
-        assert!(
-            matches!(
-                err,
-                StoreError::StoreCorrupt {
-                    reason: "schema_version_zero"
-                }
-            ),
-            "{err:?}"
-        );
+        assert!(matches!(err, StoreError::StoreMissing), "{err:?}");
         fs::remove_file(paths.index_db()).unwrap();
 
         let store = TruthStore::open_or_init(&paths).unwrap();

@@ -11,8 +11,11 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use siltbed_core::paths::SiltbedPaths;
 use uuid::Uuid;
 
-use crate::maintenance::META_KEY_PURGE_CLEANUP_PENDING;
-use crate::truth::{DEFAULT_BUSY_TIMEOUT_MS, TOMBSTONE_HMAC_KEY_BYTES, TruthStore, map_sqlite_err};
+use crate::maintenance::{delete_purge_cleanup_pending, read_purge_cleanup_pending};
+use crate::truth::{
+    TOMBSTONE_HMAC_KEY_BYTES, TruthStore, integrity_check_conn, map_sqlite_err, open_connection,
+    open_immutable, open_probe,
+};
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
 /// Default number of backups retained by [`rotate_backups`] (§3.11).
@@ -27,11 +30,15 @@ const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Minimum length of a valid SQLite 3 header (page 1 header is 100 bytes).
 const SQLITE_HEADER_MIN_LEN: u64 = 100;
 
-const STORE_FILE_NAMES: [&str; 3] = ["store.db", "store.db-wal", "store.db-shm"];
+const STORE_DB_NAME: &str = "store.db";
+const STORE_SIDECAR_NAMES: [&str; 2] = ["store.db-wal", "store.db-shm"];
+const STORE_FILE_NAMES: [&str; 3] = [STORE_DB_NAME, "store.db-wal", "store.db-shm"];
 const INDEX_FILE_NAMES: [&str; 3] = ["index.db", "index.db-wal", "index.db-shm"];
 
 const RESTORE_TEMP_PREFIX: &str = ".store-restore-";
 const TEMP_SUFFIX: &str = ".db.tmp";
+/// What SQLite may put next to a database, for example if someone opens a backup by hand.
+const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Metadata describing one verified backup file in `<root>/backups/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,13 +73,149 @@ pub struct RestoreReport {
     pub backup_epoch: i64,
     pub new_epoch: i64,
     pub index_files_removed: Vec<String>,
+    /// Set if the backup was made between a hard delete and the end of its cleanup. Then the
+    /// cleanup runs again and deletes all other backups, which whoever restores it has to know.
+    pub purge_cleanup_pending: Option<i64>,
 }
 
 /// Result of removing backups other than the freshly created one during purge cleanup.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RemoveBackupsResult {
     pub deleted: Vec<String>,
+    /// Files that are still there, and directories that may hold more of them.
     pub failed: Vec<String>,
+}
+
+/// Recorded filesystem operations for crash-injection and `fsync`-order tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FsOp {
+    FsyncFile(PathBuf),
+    FsyncDir(PathBuf),
+    CreateDir(PathBuf),
+    HardLink { from: PathBuf, to: PathBuf },
+    Rename { from: PathBuf, to: PathBuf },
+    RemoveFile(PathBuf),
+    RemoveDir(PathBuf),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FsHookState {
+    record: Option<Vec<FsOp>>,
+    crash_before: Option<usize>,
+    has_crashed: bool,
+    fail_hard_link: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FS_HOOK: std::cell::RefCell<FsHookState> = std::cell::RefCell::new(FsHookState::default());
+}
+
+#[cfg(test)]
+pub(crate) fn start_fs_recording() {
+    FS_HOOK.with(|hook| {
+        hook.borrow_mut().record = Some(Vec::new());
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_fs_recording() -> Vec<FsOp> {
+    FS_HOOK.with(|hook| hook.borrow_mut().record.take().unwrap_or_default())
+}
+
+#[cfg(test)]
+pub(crate) fn set_fs_crash_before(ops_before_crash: Option<usize>) {
+    FS_HOOK.with(|hook| {
+        let mut state = hook.borrow_mut();
+        state.crash_before = ops_before_crash;
+        state.has_crashed = false;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_hard_link(fail: bool) {
+    FS_HOOK.with(|hook| {
+        hook.borrow_mut().fail_hard_link = fail;
+    });
+}
+
+#[cfg(test)]
+fn trace_fs_op(op: FsOp) {
+    FS_HOOK.with(|hook| {
+        let mut state = hook.borrow_mut();
+        if let Some(left) = state.crash_before {
+            state.has_crashed = left == 0;
+            assert!(left > 0, "injected_fs_crash");
+            state.crash_before = Some(left - 1);
+        }
+        if let Some(ref mut log) = state.record {
+            log.push(op);
+        }
+    });
+}
+
+fn op_fsync_file(path: &Path) -> Result<(), StoreError> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::FsyncFile(path.to_path_buf()));
+    fsync_file(path)
+}
+
+pub(crate) fn op_fsync_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::FsyncDir(dir.to_path_buf()));
+    fsync_dir(dir)
+}
+
+fn op_create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::CreateDir(dir.to_path_buf()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn op_hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        trace_fs_op(FsOp::HardLink {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        });
+        if FS_HOOK.with(|h| h.borrow().fail_hard_link) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "injected_hard_link_unsupported",
+            ));
+        }
+    }
+    fs::hard_link(from, to)
+}
+
+fn op_rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::Rename {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+    });
+    fs::rename(from, to)
+}
+
+fn op_remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::RemoveFile(path.to_path_buf()));
+    fs::remove_file(path)
+}
+
+fn op_remove_dir(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace_fs_op(FsOp::RemoveDir(path.to_path_buf()));
+    fs::remove_dir(path)
 }
 
 /// Metadata extracted from a verified database or backup file.
@@ -127,6 +270,11 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
+        // A process that is gone cleans nothing up.
+        #[cfg(test)]
+        if FS_HOOK.with(|hook| hook.borrow().has_crashed) {
+            return;
+        }
         if self.armed {
             let _ = safe_remove_regular_file(
                 &self.dir,
@@ -139,7 +287,9 @@ impl Drop for TempFileGuard {
 }
 
 /// Create a verified, compacted snapshot backup of `truth` at
-/// `<root>/backups/store-<now_ms 13 digits>.db` (§3.11).
+/// `<root>/backups/store-<now_ms 13 digits>.db` (§3.11), or at the next free millisecond.
+///
+/// If a hard delete still has to be cleaned up after, the backup says so too.
 pub fn create_backup(
     truth: &TruthStore,
     paths: &SiltbedPaths,
@@ -149,34 +299,26 @@ pub fn create_backup(
         truth,
         paths,
         now_ms,
-        PendingFlag::Keep,
         #[cfg(test)]
         None,
     )
 }
 
-/// The backup that replaces all older ones after a hard delete. It holds nothing left to clean up;
-/// if it still said so, restoring it one day would make the daemon delete every other backup.
-pub(crate) fn create_backup_after_purge(
-    truth: &TruthStore,
+/// Tell `backup` that the cleanup is over, now that all older backups are gone. If it still said
+/// that one is pending, restoring it one day would make the daemon delete every other backup.
+pub(crate) fn clear_pending_in_backup(
     paths: &SiltbedPaths,
-    now_ms: i64,
-) -> Result<BackupOutcome, StoreError> {
-    create_backup_inner(
-        truth,
-        paths,
-        now_ms,
-        PendingFlag::Clear,
-        #[cfg(test)]
-        None,
-    )
-}
-
-/// What to do with `meta.purge_cleanup_pending` in a new backup.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingFlag {
-    Keep,
-    Clear,
+    backup: &BackupInfo,
+) -> Result<(), StoreError> {
+    let dir = paths.backups_dir();
+    let tmp_name = format_backup_temp_filename(backup.timestamp_ms)?;
+    let tmp_path = dir.join(&tmp_name);
+    let mut guard = TempFileGuard::new(dir.clone(), tmp_path.clone(), tmp_name);
+    copy_and_edit(&backup.path, &tmp_path, delete_purge_cleanup_pending)?;
+    verify_backup_file(&tmp_path, None, None)?;
+    fs::rename(&tmp_path, &backup.path)?;
+    guard.disarm();
+    fsync_dir(&dir)
 }
 
 #[cfg(test)]
@@ -186,19 +328,18 @@ pub(crate) fn create_backup_with_fault(
     now_ms: i64,
     fault: Option<BackupFault>,
 ) -> Result<BackupOutcome, StoreError> {
-    create_backup_inner(truth, paths, now_ms, PendingFlag::Keep, fault)
+    create_backup_inner(truth, paths, now_ms, fault)
 }
 
 fn create_backup_inner(
     truth: &TruthStore,
     paths: &SiltbedPaths,
     now_ms: i64,
-    pending: PendingFlag,
     #[cfg(test)] fault: Option<BackupFault>,
 ) -> Result<BackupOutcome, StoreError> {
-    let final_name = format_backup_filename(now_ms)?;
+    format_backup_filename(now_ms)?;
 
-    match truth.quick_check() {
+    match truth.integrity_check() {
         Ok(true) => {}
         Ok(false) | Err(StoreError::StoreCorrupt { .. }) => {
             return Ok(BackupOutcome::SourceCorrupt);
@@ -239,16 +380,6 @@ fn create_backup_inner(
         .ok_or(StoreError::UnsafePath {
         context: "backup_temp_file",
     })?;
-    if pending == PendingFlag::Clear {
-        edit_staged_store(&tmp_path, |tx| {
-            tx.execute(
-                "DELETE FROM meta WHERE key = ?1",
-                params![META_KEY_PURGE_CLEANUP_PENDING],
-            )
-            .map_err(map_sqlite_err)?;
-            Ok(())
-        })?;
-    }
     set_file_mode_0600(&tmp_path)?;
     fsync_file(&tmp_path)?;
 
@@ -265,8 +396,9 @@ fn create_backup_inner(
 
     verify_backup_file(&tmp_path, Some(&expected_store_id), Some(expected_version))?;
 
+    let timestamp_ms = first_free_timestamp(&backups_dir, now_ms)?;
+    let final_name = format_backup_filename(timestamp_ms)?;
     let final_path = backups_dir.join(&final_name);
-    let _ = validate_regular_file_in_dir(&backups_dir, &final_path, &final_name, "backup_target")?;
 
     #[cfg(test)]
     if fault == Some(BackupFault::FailBeforeRename) {
@@ -286,9 +418,30 @@ fn create_backup_inner(
     Ok(BackupOutcome::Created(BackupInfo {
         path: final_path,
         file_name: final_name,
-        timestamp_ms: now_ms,
+        timestamp_ms,
         size_bytes: meta.len(),
     }))
+}
+
+/// The first timestamp from `now_ms` on under which nothing is stored yet. A new backup next to
+/// the WAL of an older one could not be restored.
+fn first_free_timestamp(backups_dir: &Path, now_ms: i64) -> Result<i64, StoreError> {
+    let mut timestamp_ms = now_ms;
+    loop {
+        let name = format_backup_filename(timestamp_ms)?;
+        let mut is_free = true;
+        for suffix in [""].into_iter().chain(SIDECAR_SUFFIXES) {
+            match fs::symlink_metadata(backups_dir.join(format!("{name}{suffix}"))) {
+                Ok(_) => is_free = false,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+        if is_free {
+            return Ok(timestamp_ms);
+        }
+        timestamp_ms += 1;
+    }
 }
 
 /// List verified-name regular backup files in `<root>/backups/`, newest first (§3.11).
@@ -336,7 +489,8 @@ pub fn list_backups(paths: &SiltbedPaths) -> Result<Vec<BackupInfo>, StoreError>
     Ok(backups)
 }
 
-/// Retain the newest `keep` strictly-named regular backups and delete older ones (§3.11).
+/// Retain the newest `keep` strictly-named regular backups and delete older ones, with the files
+/// that SQLite may have put next to them (§3.11).
 pub fn rotate_backups(
     paths: &SiltbedPaths,
     keep: usize,
@@ -349,13 +503,14 @@ pub fn rotate_backups(
     for (idx, info) in backups.into_iter().enumerate() {
         if idx < keep {
             kept.push(info);
-        } else if safe_remove_regular_file(
-            &backups_dir,
-            &info.path,
-            &info.file_name,
-            "rotate_backup_delete",
-        )? {
-            deleted.push(info.file_name);
+            continue;
+        }
+        for suffix in [""].into_iter().chain(SIDECAR_SUFFIXES) {
+            let name = format!("{}{suffix}", info.file_name);
+            let path = backups_dir.join(&name);
+            if safe_remove_regular_file(&backups_dir, &path, &name, "rotate_backup_delete")? {
+                deleted.push(name);
+            }
         }
     }
 
@@ -398,10 +553,20 @@ fn restore_backup_inner(
     now_ms: i64,
     #[cfg(test)] fault: Option<RestoreFault>,
 ) -> Result<RestoreReport, StoreError> {
-    let (verified, previous_epoch, new_epoch) =
-        validate_restore_inputs_and_epoch(paths, backup, now_ms)?;
-
+    if now_ms < 0 {
+        return Err(StoreError::InvalidTimestamp {
+            context: "restore_timestamp",
+        });
+    }
     let root = paths.root();
+    let finished_quarantine = if validate_existing_dir(root, "root_dir")? {
+        // Reconcile before looking at `backup`, which may be inside a quarantine directory.
+        reconcile_quarantine(paths)?
+    } else {
+        None
+    };
+    let (verified, previous_epoch, new_epoch) = validate_restore_inputs_and_epoch(paths, backup)?;
+
     ensure_private_dir(root, "root_dir")?;
 
     // Stage the backup into a 0600 temp file in root and bump store_epoch before
@@ -412,7 +577,7 @@ fn restore_backup_inner(
     );
     let tmp_path = root.join(&tmp_name);
     let mut guard = TempFileGuard::new(root.to_path_buf(), tmp_path.clone(), tmp_name);
-    stage_backup_with_epoch(backup, &tmp_path, new_epoch)?;
+    let purge_cleanup_pending = stage_backup_with_epoch(backup, &tmp_path, new_epoch)?;
 
     #[cfg(test)]
     if fault == Some(RestoreFault::BeforeQuarantine) {
@@ -433,10 +598,10 @@ fn restore_backup_inner(
     }
 
     let existing_store_files = collect_existing_store_files(paths)?;
-    let quarantined_dir = if existing_store_files.is_empty() {
-        None
+    let (quarantined_dir, quarantined_by_this_call) = if existing_store_files.is_empty() {
+        (finished_quarantine, false)
     } else {
-        Some(quarantine_store_files(paths, now_ms)?)
+        (Some(quarantine_store_files(paths, now_ms)?), true)
     };
 
     #[cfg(test)]
@@ -444,21 +609,24 @@ fn restore_backup_inner(
         return Err(StoreError::Io(io::Error::other("injected_crash")));
     }
 
+    // The old WAL may have been removed by an earlier call that was cut off before this was on the
+    // disk. After a power failure it must not come back next to the new store.
+    op_fsync_dir(root)?;
     let rename = || {
         #[cfg(test)]
         if fault == Some(RestoreFault::Rename) {
             return Err(io::Error::other("injected_rename_failure"));
         }
-        fs::rename(&tmp_path, paths.store_db())
+        op_rename(&tmp_path, &paths.store_db())
     };
     if let Err(rename_err) = rename() {
-        if let Some(ref qdir) = quarantined_dir {
-            let _ = rollback_quarantine_dir(qdir, root);
+        if quarantined_by_this_call && let Some(ref qdir) = quarantined_dir {
+            let _ = rollback_quarantine_dir(qdir, root, &paths.quarantine_dir());
         }
         return Err(StoreError::Io(rename_err));
     }
     guard.disarm();
-    fsync_dir(root)?;
+    op_fsync_dir(root)?;
 
     Ok(RestoreReport {
         restored_from: backup.to_path_buf(),
@@ -468,6 +636,7 @@ fn restore_backup_inner(
         backup_epoch: verified.store_epoch,
         new_epoch,
         index_files_removed,
+        purge_cleanup_pending,
     })
 }
 
@@ -479,7 +648,7 @@ fn remove_index_files(root: &Path) -> Result<Vec<String>, StoreError> {
         }
     }
     if !removed.is_empty() {
-        fsync_dir(root)?;
+        op_fsync_dir(root)?;
     }
     Ok(removed)
 }
@@ -487,14 +656,7 @@ fn remove_index_files(root: &Path) -> Result<Vec<String>, StoreError> {
 fn validate_restore_inputs_and_epoch(
     paths: &SiltbedPaths,
     backup: &Path,
-    now_ms: i64,
 ) -> Result<(VerifiedStoreMeta, Option<i64>, i64), StoreError> {
-    if now_ms < 0 {
-        return Err(StoreError::InvalidTimestamp {
-            context: "restore_timestamp",
-        });
-    }
-
     let backup_meta = fs::symlink_metadata(backup)?;
     if backup_meta.file_type().is_symlink() || !backup_meta.file_type().is_file() {
         return Err(StoreError::UnsafePath {
@@ -507,19 +669,20 @@ fn validate_restore_inputs_and_epoch(
         });
     }
 
-    // A quarantined store may have committed rows that only its WAL holds; copying the main file
-    // alone would drop them silently.
-    let mut wal = backup.as_os_str().to_os_string();
-    wal.push("-wal");
-    match fs::symlink_metadata(PathBuf::from(wal)) {
-        Ok(meta) if meta.len() > 0 => {
-            return Err(StoreError::StoreCorrupt {
-                reason: "backup_has_wal",
-            });
+    // Only the main file is copied. A WAL next to it may hold committed rows, as with a
+    // quarantined store, and a journal what a transaction that never ended has overwritten.
+    for (suffix, reason) in [
+        ("-wal", "backup_has_wal"),
+        ("-journal", "backup_has_journal"),
+    ] {
+        let mut path = backup.as_os_str().to_os_string();
+        path.push(suffix);
+        match fs::symlink_metadata(PathBuf::from(path)) {
+            Ok(meta) if meta.len() > 0 => return Err(StoreError::StoreCorrupt { reason }),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(StoreError::Io(err)),
     }
 
     let root = paths.root();
@@ -529,12 +692,29 @@ fn validate_restore_inputs_and_epoch(
             context: "restore_backup_same_as_store",
         });
     }
+    // The main file of a store looks sound even without its WAL, but then has everything back that
+    // only the WAL deletes. The WAL of a file that is linked elsewhere may be there, and an
+    // unfinished quarantine may have it already or no longer.
+    if fs::canonicalize(backup)?
+        .parent()
+        .is_some_and(is_unfinished_quarantine)
+    {
+        return Err(StoreError::StoreCorrupt {
+            reason: "backup_in_unfinished_quarantine",
+        });
+    }
+    #[cfg(unix)]
+    if backup_meta.nlink() > 1 {
+        return Err(StoreError::StoreCorrupt {
+            reason: "backup_has_other_links",
+        });
+    }
 
     // Validate the backup completely before touching any existing store files.
     let verified = verify_backup_file(backup, None, None)?;
 
     let previous_epoch = if root_exists {
-        try_read_existing_epoch(paths)
+        try_read_existing_epoch(paths)?
     } else {
         None
     };
@@ -548,38 +728,30 @@ fn validate_restore_inputs_and_epoch(
     Ok((verified, previous_epoch, new_epoch))
 }
 
+/// Returns when the hard delete happened that the backup still has to clean up after, if any.
 fn stage_backup_with_epoch(
     backup: &Path,
     tmp_path: &Path,
     new_epoch: i64,
-) -> Result<(), StoreError> {
-    {
-        let mut src = File::open(backup)?;
-        let mut dst = create_private_empty_file(tmp_path)?;
-        io::copy(&mut src, &mut dst)?;
-        dst.sync_all()?;
-    }
-    edit_staged_store(tmp_path, |tx| {
+) -> Result<Option<i64>, StoreError> {
+    copy_and_edit(backup, tmp_path, |tx| {
         let updated = tx
             .execute(
                 "UPDATE meta SET value = ?1 WHERE key = 'store_epoch'",
                 params![new_epoch],
             )
             .map_err(map_sqlite_err)?;
-        if updated == 1 {
-            Ok(())
-        } else {
-            Err(StoreError::StoreCorrupt {
+        if updated != 1 {
+            return Err(StoreError::StoreCorrupt {
                 reason: "missing_or_corrupt_meta",
-            })
+            });
         }
-    })?;
-    set_file_mode_0600(tmp_path)?;
-    fsync_file(tmp_path)
+        read_purge_cleanup_pending(tx)
+    })
 }
 
-/// Move `store.db`, `store.db-wal`, and `store.db-shm` into
-/// `<root>/quarantine/store-<now_ms>/` with 0700 directory permissions (§3.11).
+/// Move `store.db`, `store.db-wal`, and `store.db-shm` as an inseparable group into
+/// `<root>/quarantine/store-<now_ms>/` via hard links with 0700 directory permissions (§3.11).
 pub(crate) fn quarantine_store_files(
     paths: &SiltbedPaths,
     now_ms: i64,
@@ -595,133 +767,525 @@ pub(crate) fn quarantine_store_files(
         return Err(StoreError::StoreMissing);
     }
 
+    let finished = reconcile_quarantine(paths)?;
     let to_move = collect_existing_store_files(paths)?;
     if to_move.is_empty() {
-        return Err(StoreError::StoreMissing);
+        return finished.ok_or(StoreError::StoreMissing);
+    }
+
+    // Step 1: fsync every existing file, create quarantine/ (syncing root on first creation)
+    // and a temporary directory `.store-<now_ms>-<uuid>`, link all files in, and fsync it.
+    for &name in &to_move {
+        op_fsync_file(&root.join(name))?;
     }
 
     let quarantine_root = paths.quarantine_dir();
-    ensure_private_dir(&quarantine_root, "quarantine_dir")?;
+    let created_quarantine_root = ensure_quarantine_root(root, &quarantine_root)?;
+    let temp_dir = create_quarantine_temp_dir(&quarantine_root, now_ms)?;
 
-    let target_dir = create_unique_quarantine_subdir(&quarantine_root, now_ms)?;
-    let move_all = || -> Result<(), StoreError> {
-        for name in to_move {
-            fs::rename(root.join(name), target_dir.join(name))?;
+    let target_dir = match (|| -> Result<PathBuf, StoreError> {
+        for &name in &to_move {
+            op_hard_link(&root.join(name), &temp_dir.join(name))?;
         }
-        fsync_dir(&target_dir)?;
-        fsync_dir(root)
+        op_fsync_dir(&temp_dir)?;
+
+        // Step 2: rename temp dir into its final unique name, then fsync quarantine/ and root.
+        let target_dir = rename_to_unique_quarantine_dir(&quarantine_root, &temp_dir, now_ms)?;
+        op_fsync_dir(&quarantine_root)?;
+        op_fsync_dir(root)?;
+        Ok(target_dir)
+    })() {
+        Ok(dir) => dir,
+        Err(err) => {
+            // Nothing in root was removed yet; roll back only the temporary links/dirs we made.
+            let _ = undo_quarantine_dir(&temp_dir, root, &quarantine_root);
+            if created_quarantine_root {
+                let _ = fs::remove_dir(&quarantine_root);
+            }
+            return Err(err);
+        }
     };
-    if let Err(err) = move_all() {
-        let _ = rollback_quarantine_dir(&target_dir, root);
-        return Err(err);
+
+    // Step 3: unlink store.db first and fsync root so root never exposes store.db without its WAL,
+    // then unlink -wal / -shm and fsync root.
+    if to_move.contains(&STORE_DB_NAME) {
+        op_remove_file(&root.join(STORE_DB_NAME))?;
+        op_fsync_dir(root)?;
     }
+    let mut removed_sidecar = false;
+    for &name in &STORE_SIDECAR_NAMES {
+        if to_move.contains(&name) {
+            op_remove_file(&root.join(name))?;
+            removed_sidecar = true;
+        }
+    }
+    if removed_sidecar {
+        op_fsync_dir(root)?;
+    }
+
     Ok(target_dir)
+}
+
+/// Reconcile any interrupted hard-link quarantine or rollback (§3.11).
+///
+/// Called at the start of `open_or_init`, `init_new`, `quarantine`, and `restore_backup`.
+/// In the common steady state (`store.db` exists with link count 1), performs a single `stat`
+/// and never inspects `quarantine/`. Any error other than `NotFound` is propagated without
+/// modifying any files.
+pub(crate) fn reconcile_quarantine(paths: &SiltbedPaths) -> Result<Option<PathBuf>, StoreError> {
+    let root = paths.root();
+    let root_store_meta = match fs::symlink_metadata(paths.store_db()) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::UnsafePath {
+                    context: "store_db",
+                });
+            }
+            #[cfg(unix)]
+            if meta.nlink() == 1 {
+                return Ok(None);
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+
+    let quarantine_dir = paths.quarantine_dir();
+
+    if let Some(store_meta) = root_store_meta {
+        // Root still has `store.db` (and its hard link appears inside quarantine/): quarantine did
+        // not complete (or rollback already restored store.db). Root is authoritative; remove only
+        // the matching hard links from quarantine/ and any directories that become empty. Someone
+        // else's directory with a link to the store in it is none of our business.
+        if !validate_existing_dir(&quarantine_dir, "quarantine_dir")? {
+            return Ok(None);
+        }
+        let matching_dirs = find_dirs_linking_file(&quarantine_dir, STORE_DB_NAME, &store_meta)?;
+        if !matching_dirs.is_empty() {
+            // A rollback may just have put `store.db` back. If that never reached the disk, its
+            // link in quarantine/ would be the only one.
+            op_fsync_dir(root)?;
+        }
+        for qdir in matching_dirs {
+            undo_quarantine_dir(&qdir, root, &quarantine_dir)?;
+        }
+        return Ok(None);
+    }
+
+    // Root has no `store.db`. If `-wal` or `-shm` remain, check whether they are hard links to a
+    // quarantined group.
+    let mut root_sidecars: Vec<(&'static str, fs::Metadata)> = Vec::new();
+    for name in STORE_SIDECAR_NAMES {
+        if let Some(meta) =
+            validate_regular_file_in_dir(root, &root.join(name), name, "store_file")?
+        {
+            root_sidecars.push((name, meta));
+        }
+    }
+    if root_sidecars.is_empty() {
+        return Ok(None);
+    }
+    if !validate_existing_dir(&quarantine_dir, "quarantine_dir")? {
+        return Ok(None);
+    }
+
+    // Inspect every quarantine subdirectory before modifying anything so a permission error on
+    // any subdirectory aborts cleanly with zero side effects.
+    let mut final_matches: Vec<(PathBuf, Vec<&'static str>)> = Vec::new();
+    let mut temp_matches: Vec<PathBuf> = Vec::new();
+    for qdir in list_own_quarantine_dirs(&quarantine_dir)? {
+        let mut matched_names = Vec::new();
+        for &(name, ref rmeta) in &root_sidecars {
+            match fs::symlink_metadata(qdir.join(name)) {
+                Ok(qmeta) => {
+                    if !qmeta.file_type().is_symlink()
+                        && qmeta.file_type().is_file()
+                        && same_file_meta(rmeta, &qmeta)
+                    {
+                        matched_names.push(name);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+        if matched_names.is_empty() {
+            continue;
+        }
+        if !is_unfinished_quarantine(&qdir) {
+            final_matches.push((qdir, matched_names));
+        } else if fs::symlink_metadata(qdir.join(STORE_DB_NAME)).is_err() {
+            temp_matches.push(qdir);
+        }
+        // Otherwise that is the only `store.db` left, and must keep its WAL.
+    }
+
+    for temp_dir in temp_matches {
+        undo_quarantine_dir(&temp_dir, root, &quarantine_dir)?;
+    }
+
+    if final_matches.is_empty() {
+        return Ok(None);
+    }
+
+    // That `store.db` is gone may not be on the disk yet. If it came back without its WAL, what the
+    // WAL deletes would be back as well.
+    op_fsync_dir(root)?;
+    for name in final_matches.iter().flat_map(|(_, names)| names) {
+        match op_remove_file(&root.join(name)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(StoreError::Io(err)),
+            _ => {}
+        }
+    }
+    op_fsync_dir(root)?;
+    Ok(final_matches.into_iter().next().map(|(qdir, _)| qdir))
+}
+
+fn ensure_quarantine_root(root: &Path, quarantine_root: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(quarantine_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StoreError::UnsafePath {
+                    context: "quarantine_dir",
+                });
+            }
+            tighten_dir_group_other_bits(quarantine_root, &meta)?;
+            Ok(false)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            op_create_private_dir(quarantine_root)?;
+            op_fsync_dir(root)?;
+            Ok(true)
+        }
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
+fn create_quarantine_temp_dir(quarantine_root: &Path, now_ms: i64) -> Result<PathBuf, StoreError> {
+    let temp_dir = quarantine_root.join(unfinished_quarantine_dirname(&now_ms.to_string()));
+    op_create_private_dir(&temp_dir)?;
+    Ok(temp_dir)
+}
+
+fn unfinished_quarantine_dirname(timestamp: &str) -> String {
+    format!(".store-{timestamp}-{}", Uuid::now_v7().simple())
+}
+
+/// Whether `dir` is named like a quarantine directory that is still being filled or taken apart.
+fn is_unfinished_quarantine(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str()?.strip_prefix(".store-")?.split_once('-'))
+        .is_some_and(|(timestamp, id)| is_all_digits(timestamp) && is_simple_uuid(id))
+}
+
+/// The timestamp in `store-<timestamp>` or `store-<timestamp>-<number>`, the names of finished
+/// quarantine directories.
+fn finished_quarantine_timestamp(dir: &Path) -> Option<&str> {
+    let rest = dir.file_name()?.to_str()?.strip_prefix("store-")?;
+    let (timestamp, number) = rest.split_once('-').unwrap_or((rest, "0"));
+    (is_all_digits(timestamp) && is_all_digits(number)).then_some(timestamp)
+}
+
+fn is_all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn rename_to_unique_quarantine_dir(
+    quarantine_root: &Path,
+    temp_dir: &Path,
+    now_ms: i64,
+) -> Result<PathBuf, StoreError> {
+    for suffix in 0u32..1000 {
+        let name = if suffix == 0 {
+            format!("store-{now_ms}")
+        } else {
+            format!("store-{now_ms}-{suffix}")
+        };
+        let candidate = quarantine_root.join(&name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+        match op_rename(temp_dir, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::DirectoryNotEmpty
+                        | io::ErrorKind::IsADirectory
+                        | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
+    Err(StoreError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "quarantine_subdir_exhausted",
+    )))
+}
+
+/// The directories in `quarantine_dir` that have a name only Siltbed gives.
+fn list_own_quarantine_dirs(quarantine_dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(quarantine_dir)? {
+        let path = entry?.path();
+        if finished_quarantine_timestamp(&path).is_none() && !is_unfinished_quarantine(&path) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn find_dirs_linking_file(
+    quarantine_dir: &Path,
+    file_name: &str,
+    root_meta: &fs::Metadata,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let mut matched = Vec::new();
+    for qdir in list_own_quarantine_dirs(quarantine_dir)? {
+        match fs::symlink_metadata(qdir.join(file_name)) {
+            Ok(qmeta) => {
+                if !qmeta.file_type().is_symlink()
+                    && qmeta.file_type().is_file()
+                    && same_file_meta(root_meta, &qmeta)
+                {
+                    matched.push(qdir);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
+    Ok(matched)
+}
+
+/// Remove only the files in `qdir` that are hard links to the same `(dev, ino)` files in `root`,
+/// unlinking sidecars before `store.db` so `root/store.db` stays at `nlink >= 2` while any sidecar
+/// link remains. Removes the directory only if it becomes empty.
+fn undo_quarantine_dir(
+    finished_or_not: &Path,
+    root: &Path,
+    quarantine_root: &Path,
+) -> Result<(), StoreError> {
+    // Nobody may take what is left in between for a whole store.
+    let renamed = finished_quarantine_timestamp(finished_or_not)
+        .map(|timestamp| quarantine_root.join(unfinished_quarantine_dirname(timestamp)));
+    if let Some(renamed) = &renamed {
+        op_rename(finished_or_not, renamed)?;
+        op_fsync_dir(quarantine_root)?;
+    }
+    let qdir = renamed.as_deref().unwrap_or(finished_or_not);
+
+    let mut removed_sidecar = false;
+    for name in ["store.db-shm", "store.db-wal"] {
+        if remove_if_same_file(&qdir.join(name), &root.join(name))? {
+            removed_sidecar = true;
+        }
+    }
+    if removed_sidecar {
+        op_fsync_dir(qdir)?;
+    }
+    let removed_main = remove_if_same_file(&qdir.join(STORE_DB_NAME), &root.join(STORE_DB_NAME))?;
+
+    let is_empty = match fs::read_dir(qdir)?.next() {
+        None => true,
+        Some(entry) => {
+            let _ = entry?;
+            false
+        }
+    };
+    if is_empty {
+        op_remove_dir(qdir)?;
+        op_fsync_dir(quarantine_root)?;
+        return Ok(());
+    }
+    if removed_main {
+        op_fsync_dir(qdir)?;
+    }
+    if renamed.is_some() {
+        // Someone put another file there, and shall find it again.
+        op_rename(qdir, finished_or_not)?;
+        op_fsync_dir(quarantine_root)?;
+    }
+    Ok(())
+}
+
+fn remove_if_same_file(target: &Path, reference: &Path) -> Result<bool, StoreError> {
+    let target_meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+    if target_meta.file_type().is_symlink() || !target_meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let ref_meta = match fs::symlink_metadata(reference) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+    if ref_meta.file_type().is_symlink() || !ref_meta.file_type().is_file() {
+        return Ok(false);
+    }
+    if !same_file_meta(&target_meta, &ref_meta) {
+        return Ok(false);
+    }
+    match op_remove_file(target) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
+/// Link `qdir`'s store files back into `root` after a failed restore rename: sidecars first with
+/// `fsync`, then `store.db` with `fsync`, then remove the quarantine links (§3.11).
+fn rollback_quarantine_dir(
+    qdir: &Path,
+    root: &Path,
+    quarantine_root: &Path,
+) -> Result<(), StoreError> {
+    let mut linked_sidecar = false;
+    for name in STORE_SIDECAR_NAMES {
+        if validate_regular_file_in_dir(qdir, &qdir.join(name), name, "rollback_sidecar")?.is_some()
+        {
+            link_if_not_same(&qdir.join(name), &root.join(name))?;
+            linked_sidecar = true;
+        }
+    }
+    if linked_sidecar {
+        op_fsync_dir(root)?;
+    }
+    if validate_regular_file_in_dir(
+        qdir,
+        &qdir.join(STORE_DB_NAME),
+        STORE_DB_NAME,
+        "rollback_store",
+    )?
+    .is_some()
+    {
+        link_if_not_same(&qdir.join(STORE_DB_NAME), &root.join(STORE_DB_NAME))?;
+        op_fsync_dir(root)?;
+    }
+    undo_quarantine_dir(qdir, root, quarantine_root)
+}
+
+fn link_if_not_same(src: &Path, dst: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(dst) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            op_hard_link(src, dst)?;
+            Ok(())
+        }
+        Ok(dst_meta) => {
+            let src_meta = fs::symlink_metadata(src)?;
+            if !dst_meta.file_type().is_symlink()
+                && dst_meta.file_type().is_file()
+                && same_file_meta(&src_meta, &dst_meta)
+            {
+                Ok(())
+            } else {
+                Err(StoreError::StoreAlreadyExists)
+            }
+        }
+        Err(err) => Err(StoreError::Io(err)),
+    }
 }
 
 /// Remove temporary files that an interrupted backup or restore left behind. Each may be a full
 /// copy of the store.
 pub(crate) fn cleanup_backup_temp_files(paths: &SiltbedPaths) -> Result<Vec<String>, StoreError> {
-    if !validate_existing_dir(paths.root(), "root_dir")? {
-        return Ok(Vec::new());
-    }
     let mut removed = remove_temp_files(paths.root(), is_restore_temp_filename)?;
-    let backups_dir = paths.backups_dir();
-    if validate_existing_dir(&backups_dir, "backups_dir")? {
-        removed.extend(remove_temp_files(&backups_dir, is_backup_temp_filename)?);
-    }
+    removed.extend(remove_temp_files(
+        &paths.backups_dir(),
+        is_backup_temp_filename,
+    )?);
     removed.sort();
     Ok(removed)
 }
 
 fn remove_temp_files(dir: &Path, is_temp: fn(&str) -> bool) -> Result<Vec<String>, StoreError> {
-    let mut removed = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let raw_name = entry?.file_name();
-        let Some(name) = raw_name.to_str().filter(|name| is_temp(name)) else {
-            continue;
-        };
-        let path = dir.join(name);
-        let is_file = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta.file_type().is_file(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(StoreError::Io(err)),
-        };
-        if is_file {
-            fs::remove_file(&path)?;
-            removed.push(name.to_string());
-        }
+    let names = file_names(dir, is_temp)?;
+    for name in &names {
+        fs::remove_file(dir.join(name))?;
     }
-    if !removed.is_empty() {
+    if !names.is_empty() {
         fsync_dir(dir)?;
     }
-    Ok(removed)
+    Ok(names)
 }
 
-/// Remove every strictly-named backup and backup temp file except `keep_name`,
-/// collecting any filenames that failed to delete rather than aborting early.
+/// Remove every strictly-named backup except `keep_name`, whatever SQLite put next to it, and all
+/// temp files. Something that cannot be removed or looked at does not stop the rest.
 pub(crate) fn remove_all_backups_except(
     paths: &SiltbedPaths,
     keep_name: &str,
-) -> Result<RemoveBackupsResult, StoreError> {
+) -> RemoveBackupsResult {
     let mut out = RemoveBackupsResult::default();
-    if !validate_existing_dir(paths.root(), "root_dir")? {
-        return Ok(out);
-    }
     // An interrupted restore leaves a copy of a backup in the root itself.
-    out.deleted
-        .extend(remove_temp_files(paths.root(), is_restore_temp_filename)?);
-    let backups_dir = paths.backups_dir();
-    if !validate_existing_dir(&backups_dir, "backups_dir")? {
-        return Ok(out);
-    }
+    remove_files(paths.root(), is_restore_temp_filename, &mut out);
+    let is_old = |name: &str| {
+        name != keep_name && (is_backup_or_sidecar_filename(name) || is_backup_temp_filename(name))
+    };
+    remove_files(&paths.backups_dir(), is_old, &mut out);
+    out
+}
 
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(&backups_dir)? {
-        let entry = entry?;
-        let raw_name = entry.file_name();
-        let Some(name) = raw_name.to_str() else {
-            continue;
-        };
-        if name == keep_name {
-            continue;
-        }
-        if parse_backup_filename(name).is_none() && !is_backup_temp_filename(name) {
-            continue;
-        }
-        candidates.push(name.to_string());
-    }
-    candidates.sort();
-
-    for name in candidates {
-        let path = backups_dir.join(&name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                out.failed.push(name);
-                continue;
-            }
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        match fs::remove_file(&path) {
+fn remove_files(dir: &Path, is_wanted: impl Fn(&str) -> bool, out: &mut RemoveBackupsResult) {
+    let Ok(names) = file_names(dir, is_wanted) else {
+        out.failed.push(dir.display().to_string());
+        return;
+    };
+    let before = out.deleted.len();
+    for name in names {
+        match fs::remove_file(dir.join(&name)) {
             Ok(()) => out.deleted.push(name),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(_) => out.failed.push(name),
         }
     }
-
-    if !out.deleted.is_empty() {
-        fsync_dir(&backups_dir)?;
+    if out.deleted.len() > before && fsync_dir(dir).is_err() {
+        out.failed.push(dir.display().to_string());
     }
-    Ok(out)
+}
+
+/// The regular files in `dir` whose name `is_wanted`, in order. None if there is no such directory.
+fn file_names(dir: &Path, is_wanted: impl Fn(&str) -> bool) -> Result<Vec<String>, StoreError> {
+    let mut names = Vec::new();
+    if !validate_existing_dir(dir, "data_dir")? {
+        return Ok(names);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str().filter(|name| is_wanted(name))
+            && entry.file_type()?.is_file()
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// List what [`remove_all_backups_except`] would remove, or the directory if it cannot be read.
+pub(crate) fn backups_except(paths: &SiltbedPaths, keep_name: &str) -> Vec<String> {
+    let dir = paths.backups_dir();
+    let is_old = |name: &str| name != keep_name && is_backup_or_sidecar_filename(name);
+    file_names(&dir, is_old).unwrap_or_else(|_| vec![dir.display().to_string()])
 }
 
 /// List entries under `<root>/quarantine/` in deterministic order without modifying them.
 pub(crate) fn list_quarantine_entries(paths: &SiltbedPaths) -> Result<Vec<PathBuf>, StoreError> {
-    if !validate_existing_dir(paths.root(), "root_dir")? {
-        return Ok(Vec::new());
-    }
     let quarantine_dir = paths.quarantine_dir();
     if !validate_existing_dir(&quarantine_dir, "quarantine_dir")? {
         return Ok(Vec::new());
@@ -746,10 +1310,19 @@ pub(crate) fn format_backup_filename(now_ms: i64) -> Result<String, StoreError> 
     Ok(format!("store-{now_ms:013}.db"))
 }
 
+/// Match a strictly-named backup, or a file that SQLite may put next to it.
+fn is_backup_or_sidecar_filename(name: &str) -> bool {
+    let main = SIDECAR_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    parse_backup_filename(main).is_some()
+}
+
 /// Parse a strict `store-<13 ASCII digits>.db` backup filename.
 pub(crate) fn parse_backup_filename(name: &str) -> Option<i64> {
     let body = name.strip_prefix("store-")?.strip_suffix(".db")?;
-    if body.len() != 13 || !body.bytes().all(|b| b.is_ascii_digit()) {
+    if body.len() != 13 || !is_all_digits(body) {
         return None;
     }
     body.parse::<i64>().ok()
@@ -775,10 +1348,8 @@ pub(crate) fn is_backup_temp_filename(name: &str) -> bool {
     else {
         return false;
     };
-    let Some((ts, id)) = body.split_once('-') else {
-        return false;
-    };
-    ts.len() == 13 && ts.bytes().all(|b| b.is_ascii_digit()) && is_simple_uuid(id)
+    body.split_once('-')
+        .is_some_and(|(ts, id)| ts.len() == 13 && is_all_digits(ts) && is_simple_uuid(id))
 }
 
 /// Match strictly `.store-restore-<32 lowercase hex>.db.tmp`.
@@ -812,15 +1383,7 @@ pub(crate) fn verify_backup_file(
         });
     }
 
-    let uri = sqlite_immutable_uri(path)?;
-    let conn = Connection::open_with_flags(
-        &uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(map_sqlite_err)?;
-
+    let conn = open_immutable(path)?;
     let user_version: u32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sqlite_err)?;
@@ -842,12 +1405,28 @@ pub(crate) fn verify_backup_file(
         });
     }
 
-    let qc: String = conn
-        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-        .map_err(map_sqlite_err)?;
-    if !qc.eq_ignore_ascii_case("ok") {
+    // Use integrity_check(1) so secondary index mismatches (e.g. ix_events_time) are rejected.
+    if !integrity_check_conn(&conn)? {
         return Err(StoreError::StoreCorrupt {
-            reason: "quick_check_failed",
+            reason: "integrity_check_failed",
+        });
+    }
+
+    // Rows that refer to something missing would show up in the wrong project, or not at all.
+    let mut broken_references = conn
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(map_sqlite_err)?;
+    if broken_references.exists([]).map_err(map_sqlite_err)? {
+        return Err(StoreError::StoreCorrupt {
+            reason: "foreign_key_check_failed",
+        });
+    }
+
+    // A backup that lacks a table opens like any other, and fails only once it has replaced the
+    // store. As soon as there is a second migration, a backup may also have an older schema.
+    if schema_of(&conn)? != schema_of(TruthStore::open_in_memory()?.connection())? {
+        return Err(StoreError::StoreCorrupt {
+            reason: "backup_schema_mismatch",
         });
     }
 
@@ -861,6 +1440,20 @@ pub(crate) fn verify_backup_file(
     }
 
     Ok(verified)
+}
+
+/// The definitions of all tables, indexes and triggers.
+fn schema_of(conn: &Connection) -> Result<Vec<(String, String)>, StoreError> {
+    // SQLite makes up the names that start with `sqlite_` itself.
+    let mut statement = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name")
+        .map_err(map_sqlite_err)?;
+    let definitions = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(map_sqlite_err)?;
+    definitions
+        .collect::<Result<_, _>>()
+        .map_err(map_sqlite_err)
 }
 
 /// Validate that `meta` contains well-formed `store_id`, `store_epoch`, `device_id`,
@@ -992,22 +1585,29 @@ pub(crate) fn ensure_private_dir(dir: &Path, context: &'static str) -> Result<()
 }
 
 fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(), StoreError> {
-    if let Some(parent) = dir.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                // Allow OS-level system symlinks (e.g. /var -> /private/var on macOS)
-                // above the Siltbed root, only requiring the resolved ancestor to be a dir.
-                if !meta.file_type().is_dir() && !fs::metadata(parent).is_ok_and(|m| m.is_dir()) {
-                    return Err(StoreError::UnsafePath { context });
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            // Allow OS-level system symlinks (e.g. /var -> /private/var on macOS)
+            // above the Siltbed root, only requiring the resolved ancestor to be a dir.
+            if !meta.file_type().is_dir() {
+                match fs::metadata(parent) {
+                    Ok(resolved) if resolved.is_dir() => {}
+                    Ok(_) => return Err(StoreError::UnsafePath { context }),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Err(StoreError::UnsafePath { context });
+                    }
+                    Err(err) => return Err(StoreError::Io(err)),
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                create_private_dir_recursive(parent, context)?;
-            }
-            Err(err) => return Err(StoreError::Io(err)),
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            create_private_dir_recursive(parent, context)?;
+        }
+        Err(err) => return Err(StoreError::Io(err)),
     }
 
     let mut builder = fs::DirBuilder::new();
@@ -1016,7 +1616,8 @@ fn create_private_dir_recursive(dir: &Path, context: &'static str) -> Result<(),
     match builder.create(dir) {
         Ok(()) => {
             set_dir_mode_0700(dir)?;
-            Ok(())
+            // Whatever is synced inside is lost if the directory itself never reached the disk.
+            op_fsync_dir(parent)
         }
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(dir)?;
@@ -1083,7 +1684,7 @@ pub(crate) fn safe_remove_regular_file(
     if validate_regular_file_in_dir(dir, path, expected_name, context)?.is_none() {
         return Ok(false);
     }
-    match fs::remove_file(path) {
+    match op_remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(StoreError::Io(err)),
@@ -1136,17 +1737,20 @@ fn tighten_dir_group_other_bits(dir: &Path, meta: &fs::Metadata) -> Result<(), S
 }
 
 pub(crate) fn fsync_file(path: &Path) -> Result<(), StoreError> {
-    let file = File::open(path)?;
-    file.sync_all()?;
+    sync_all(&File::open(path)?)
+}
+
+/// Tests do not survive a power failure anyway, and this is most of what they would spend time on.
+fn sync_all(file: &File) -> Result<(), StoreError> {
+    if !cfg!(test) {
+        file.sync_all()?;
+    }
     Ok(())
 }
 
 pub(crate) fn fsync_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
-    {
-        let handle = File::open(dir)?;
-        handle.sync_all()?;
-    }
+    sync_all(&File::open(dir)?)?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -1173,129 +1777,91 @@ fn collect_existing_store_files(paths: &SiltbedPaths) -> Result<Vec<&'static str
     Ok(existing)
 }
 
-fn create_unique_quarantine_subdir(
-    quarantine_root: &Path,
-    now_ms: i64,
-) -> Result<PathBuf, StoreError> {
-    for suffix in 0u32..1000 {
-        let name = if suffix == 0 {
-            format!("store-{now_ms}")
-        } else {
-            format!("store-{now_ms}-{suffix}")
-        };
-        let candidate = quarantine_root.join(&name);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        match builder.create(&candidate) {
-            Ok(()) => {
-                set_dir_mode_0700(&candidate)?;
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(StoreError::Io(err)),
-        }
-    }
-    Err(StoreError::Io(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "quarantine_subdir_exhausted",
-    )))
-}
-
-fn rollback_quarantine_dir(qdir: &Path, root: &Path) -> Result<(), StoreError> {
-    for name in STORE_FILE_NAMES {
-        let src = qdir.join(name);
-        if validate_regular_file_in_dir(qdir, &src, name, "quarantine_rollback")?.is_some() {
-            fs::rename(&src, root.join(name))?;
-        }
-    }
-    let _ = fs::remove_dir(qdir);
-    let _ = fsync_dir(root);
-    Ok(())
-}
-
-fn try_read_existing_epoch(paths: &SiltbedPaths) -> Option<i64> {
+fn try_read_existing_epoch(paths: &SiltbedPaths) -> Result<Option<i64>, StoreError> {
+    let root = paths.root();
     let store_path = paths.store_db();
-    let meta = fs::symlink_metadata(&store_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
-        return None;
-    }
-    if !has_sqlite_magic_header(&store_path).ok()? {
-        return None;
-    }
-
-    let wal_non_empty = fs::symlink_metadata(paths.store_db_wal())
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0);
-
-    let conn = if wal_non_empty {
-        Connection::open_with_flags(
-            &store_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?
-    } else {
-        let uri = sqlite_immutable_uri(&store_path).ok()?;
-        Connection::open_with_flags(
-            &uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?
+    let Some(meta) = validate_regular_file_in_dir(root, &store_path, STORE_DB_NAME, "store_db")?
+    else {
+        return Ok(None);
     };
-    let _ = conn.pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS);
-    conn.query_row(
+    if meta.len() == 0 || !has_sqlite_magic_header(&store_path)? {
+        return Ok(None);
+    }
+
+    let wal_non_empty =
+        validate_regular_file_in_dir(root, &paths.store_db_wal(), "store.db-wal", "store_db_wal")?
+            .is_some_and(|m| m.len() > 0);
+
+    let conn = match open_probe(&store_path, wal_non_empty) {
+        Ok(conn) => conn,
+        Err(StoreError::StoreCorrupt { .. } | StoreError::UnsupportedSchemaVersion { .. }) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    match conn.query_row(
         "SELECT value FROM meta WHERE key = 'store_epoch'",
         [],
         |row| row.get::<_, i64>(0),
-    )
-    .ok()
+    ) {
+        Ok(epoch) => Ok(Some(epoch)),
+        Err(err) => match map_meta_query_err(err) {
+            StoreError::StoreCorrupt { .. } => Ok(None),
+            other => Err(other),
+        },
+    }
 }
 
-/// Change a copy of the store that nothing else has open yet.
-fn edit_staged_store(
+/// Copy a backup to `tmp_path`, edit it, and verify full integrity before anything else opens it.
+fn copy_and_edit<T>(
+    backup: &Path,
     tmp_path: &Path,
-    edit: impl FnOnce(&Transaction<'_>) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    let mut conn = Connection::open_with_flags(
-        tmp_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(map_sqlite_err)?;
+    edit: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let mut copy = create_private_empty_file(tmp_path)?;
+    io::copy(&mut File::open(backup)?, &mut copy)?;
+    drop(copy);
+
+    let mut conn =
+        open_connection(tmp_path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(map_sqlite_err)?;
     // A failed copy is thrown away as a whole, so no journal file has to be left next to it.
-    for (pragma, value) in [
-        ("journal_mode", "MEMORY"),
-        ("foreign_keys", "ON"),
-        ("secure_delete", "ON"),
-        ("temp_store", "MEMORY"),
-    ] {
-        conn.pragma_update_and_check(None, pragma, value, |_| Ok(()))
-            .or_else(|err| match err {
-                rusqlite::Error::QueryReturnedNoRows => Ok(()),
-                other => Err(other),
-            })
-            .map_err(map_sqlite_err)?;
-    }
+    conn.pragma_update_and_check(None, "journal_mode", "MEMORY", |_| Ok(()))
+        .map_err(map_sqlite_err)?;
 
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_err)?;
-    edit(&tx)?;
+    let result = edit(&tx)?;
     tx.commit().map_err(map_sqlite_err)?;
 
-    let qc: String = conn
-        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-        .map_err(map_sqlite_err)?;
-    if !qc.eq_ignore_ascii_case("ok") {
+    if !integrity_check_conn(&conn)? {
         return Err(StoreError::StoreCorrupt {
-            reason: "quick_check_failed",
+            reason: "integrity_check_failed",
         });
     }
-    Ok(())
+    drop(conn);
+    op_fsync_file(tmp_path)?;
+    Ok(result)
 }
 
-fn same_file_identity(a: &Path, b: &Path) -> Result<bool, StoreError> {
-    let meta_a = fs::symlink_metadata(a)?;
+fn same_file_meta(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+pub(crate) fn same_file_identity(a: &Path, b: &Path) -> Result<bool, StoreError> {
+    let meta_a = match fs::symlink_metadata(a) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(StoreError::Io(err)),
+    };
     let meta_b = match fs::symlink_metadata(b) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -1303,7 +1869,7 @@ fn same_file_identity(a: &Path, b: &Path) -> Result<bool, StoreError> {
     };
     #[cfg(unix)]
     {
-        Ok(meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino())
+        Ok(same_file_meta(&meta_a, &meta_b))
     }
     #[cfg(not(unix))]
     {

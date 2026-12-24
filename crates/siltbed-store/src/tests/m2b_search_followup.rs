@@ -13,10 +13,10 @@ use std::time::Instant;
 
 use rusqlite::params;
 use siltbed_core::ids::{EventId, ProjectId};
-use siltbed_core::ingest::derive_event_id;
 use siltbed_core::model::{
     AuthorKind, EffectiveBasis, HeadState, MatchQuality, Scope, TranscriptRole,
 };
+use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::recall::{
     RecallLayer, RecallProjectFilter, RecallTrustTier, canonical_score, compare_enum_key,
 };
@@ -26,7 +26,9 @@ use super::m2a_ingest::{make_cursor, make_event, make_session, unwrap_resolved};
 use super::randomized::XorShift64;
 use super::{approve_head, base_project_req, unwrap_written};
 use crate::projects::{collect_project_merge_group, resolve_merged_project};
-use crate::search::{EVENTS_BY_WORD_SQL, MEMORIES_BY_WORD_SQL, latest_events_sql, whole_ranking};
+use crate::search::{
+    EVENTS_BY_WORD_SQL, MEMORIES_BY_WORD_SQL, latest_events_sql, lookup_sql, whole_ranking,
+};
 use crate::{
     ArchiveRequest, DismissOutcome, ExcludeSession, IndexStore, IngestBatch, IngestOutcome,
     ProjectIdentity, RecallHit, RecallHitItem, RecallOutcome, RecallRequest, RecallResult,
@@ -84,7 +86,7 @@ pub(super) fn ingest_one(
         truth.ingest_batch(&batch, recorded_at).unwrap(),
         IngestOutcome::Applied(_)
     ));
-    derive_event_id("claude_code", dedupe_key)
+    super::event_id(truth, dedupe_key)
 }
 
 pub(super) fn unwrap_ok(outcome: RecallOutcome) -> RecallResult {
@@ -197,17 +199,22 @@ fn bulk_insert_events(
         .prepare(
             "INSERT INTO events(
                 id, provider, dedupe_key, role, author_kind, author_basis,
-                author_rule_version, origin_kind, text, quoted_spans, actions, vendor_meta,
-                content_hash, parser_version, redactor_version, occurred_at, recorded_at
+                origin_kind, text, quoted_spans, actions, vendor_meta,
+                content_hash, occurred_at, recorded_at
              ) VALUES (
                 ?1, ?2, ?1, ?3, ?4, 'direct',
-                1, 'direct', ?5, '[]', '[]', '{}',
-                X'01', 1, 2, ?6, ?7
+                'direct', ?5, '[]', '[]', '{}',
+                X'01', ?6, ?7
              )",
         )
         .unwrap();
     let mut ins_se = conn
-        .prepare("INSERT INTO session_events(session_id, event_id, ordinal) VALUES (?1, ?2, ?3)")
+        .prepare(
+            "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES (?1, ?2, ?3, 1, 1, 2)",
+        )
         .unwrap();
     let mut ins_cl = conn
         .prepare("INSERT INTO change_log(entity, entity_id, op) VALUES ('event', ?1, 'upsert')")
@@ -349,9 +356,7 @@ fn m2b_search_pagination_beyond_200_multi_query_common_rare_and_layers() {
         &common_rows,
     );
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     // Case A: high-coverage events sit past raw FTS rank 200 (behind 60 excluded + 160 short).
@@ -528,9 +533,7 @@ fn seed_randomized_pagination_corpus(truth: &mut TruthStore) -> (ProjectId, Proj
 fn m2b_search_pagination_randomized() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let (p1, p2) = seed_randomized_pagination_corpus(&mut truth);
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     let query_pool = [
@@ -644,9 +647,7 @@ fn m2b_search_memory_not_crowded_out_by_1500_events_and_shared_bm25_denom() {
     );
     approve_head(&mut truth, &mid, &vid, 20_100);
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     let (_, all_hits) = collect_paginated_signatures(
@@ -746,9 +747,7 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         )],
     );
 
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     // Branch 1: ALL query terms are common -> falls back directly to all-terms query (returns 200).
@@ -945,9 +944,7 @@ fn m2b_search_include_human_only_states_all_states_events_and_index_lag() {
     );
 
     // Before catch_up (completely empty index, total_docs = 0): memories are still complete!
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     let empty_idx_res = unwrap_ok(
         recall(
             &truth,
@@ -1173,12 +1170,12 @@ fn seed_enum_oracle_fixture(truth: &mut TruthStore) -> EnumOracleFixture {
         .execute(
             "INSERT INTO events(
                 id, provider, dedupe_key, role, author_kind, author_basis,
-                author_rule_version, origin_kind, text, quoted_spans, actions, vendor_meta,
-                content_hash, parser_version, redactor_version, occurred_at, recorded_at
+                origin_kind, text, quoted_spans, actions, vendor_meta,
+                content_hash, occurred_at, recorded_at
              ) VALUES (
                 'ev-orphan', 'claude_code', 'k-orphan', 'user', 'human', 'direct',
-                1, 'direct', 'orphan text', '[]', '[]', '{}',
-                X'01', 1, 2, 9999, 9999
+                'direct', 'orphan text', '[]', '[]', '{}',
+                X'01', 9999, 9999
              )",
             [],
         )
@@ -1448,9 +1445,7 @@ fn explain_plan(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
 fn m2b_search_queryless_enum_matches_in_memory_oracle_and_query_plans() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let f = seed_enum_oracle_fixture(&mut truth);
-    let mut idx =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     let project_filters = [
@@ -1542,6 +1537,20 @@ fn m2b_search_queryless_enum_matches_in_memory_oracle_and_query_plans() {
             "{plan:?}"
         );
     }
+
+    for sql in lookup_sql() {
+        let plan = explain_plan(truth.connection(), &sql);
+        assert!(
+            plan[0].starts_with("SEARCH ") && !plan[0].contains("ix_events_time"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .filter(|line| line.starts_with("SCAN "))
+                .all(|line| line.contains("json_each")),
+            "{plan:?}"
+        );
+    }
 }
 
 // --- Release Benchmarks: two-layer mixed, all-common-term, 10-event project enum in 100k DB ---
@@ -1574,18 +1583,21 @@ fn seed_100k_followup_bench(truth: &mut TruthStore) -> (ProjectId, ProjectId, Pr
             .prepare(
                 "INSERT INTO events(
                     id, provider, dedupe_key, role, author_kind, author_basis,
-                    author_rule_version, origin_kind, text, quoted_spans, actions, vendor_meta,
-                    content_hash, parser_version, redactor_version, occurred_at, recorded_at
+                    origin_kind, text, quoted_spans, actions, vendor_meta,
+                    content_hash, occurred_at, recorded_at
                  ) VALUES (
                     ?1, 'claude_code', ?2, 'user', 'human', 'direct',
-                    1, 'direct', ?3, '[]', '[]', '{}',
-                    X'01', 1, 2, ?4, ?4
+                    'direct', ?3, '[]', '[]', '{}',
+                    X'01', ?4, ?4
                  )",
             )
             .unwrap();
         let mut ins_se = conn
             .prepare(
-                "INSERT INTO session_events(session_id, event_id, ordinal) VALUES (?1, ?2, ?3)",
+                "INSERT INTO session_events(
+                session_id, event_id, ordinal,
+                parser_version, author_rule_version, redactor_version
+             ) VALUES (?1, ?2, ?3, 1, 1, 2)",
             )
             .unwrap();
         let mut ins_cl = conn
@@ -1663,15 +1675,11 @@ fn seed_100k_followup_bench(truth: &mut TruthStore) -> (ProjectId, ProjectId, Pr
 #[allow(clippy::too_many_lines)]
 fn m2b_bench_recall_followup_100k() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut truth = TruthStore::open(&tmp.path().join("store.db")).unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut truth = TruthStore::open(&paths.store_db()).unwrap();
     let (p_big1, _p_big2, p_small) = seed_100k_followup_bench(&mut truth);
 
-    let (mut idx, _) = IndexStore::open(
-        &tmp.path().join("index.db"),
-        &truth.store_id().unwrap(),
-        truth.store_epoch().unwrap(),
-    )
-    .unwrap();
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
     idx.rebuild(&truth).unwrap();
 
     // Warm up temp fts5vocab once.
@@ -1794,4 +1802,281 @@ fn m2b_bench_recall_followup_100k() {
         se_p95 <= 300.0,
         "100k small-project enum P95 exceeded 300ms budget: {se_p95:.2}ms"
     );
+}
+
+/// 100,000 events. The 4,000 latest are one message, which half of their sessions read in the
+/// project `half`. The others are messages of one session, `long`, in the project `other`.
+fn seed_100k_with_a_message_read_in_many_ways(truth: &mut TruthStore) -> [ProjectId; 2] {
+    let half = create_proj(truth, "/repo/half", 1_000);
+    let other = create_proj(truth, "/repo/other", 1_001);
+    let conn = truth.connection();
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         CREATE TEMP TABLE numbers(n INTEGER PRIMARY KEY);
+         INSERT INTO numbers
+         WITH RECURSIVE up(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM up WHERE n < 100000)
+         SELECT n FROM up;
+         INSERT INTO sessions(id, provider, native_session_id, project_id)
+         SELECT 's' || n, 'claude_code', iif(n = 96000, 'long', 's' || n),
+                iif(n BETWEEN 96001 AND 98000, '{half}', '{other}')
+         FROM numbers WHERE n >= 96000;
+         INSERT INTO events(id, provider, dedupe_key, role, author_kind, author_basis,
+                            origin_kind, text, vendor_meta, content_hash, recorded_at)
+         SELECT 'e' || n, 'claude_code', iif(n > 96000, 'many', 'm' || n), 'user', 'human',
+                'direct', 'direct', printf('%0490d', n), '{{}}', X'01', 2000 + n
+         FROM numbers;
+         INSERT INTO session_events(session_id, event_id, ordinal, parser_version,
+                                    author_rule_version, redactor_version)
+         SELECT 's' || max(n, 96000), 'e' || n, n, 1, 1, 2 FROM numbers;
+         COMMIT;",
+        half = half.as_str(),
+        other = other.as_str(),
+    ))
+    .unwrap();
+    [half, other]
+}
+
+/// Release benchmark: listing the latest of 100,000 events stays within 300 ms whatever is
+/// filtered out, however many ways there are to read a message, and on any page.
+#[test]
+#[ignore = "release performance benchmark: filtered lists of 100k events P95 <= 300ms"]
+fn m2b_bench_filtered_lists_100k() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut truth = TruthStore::open(&paths.store_db()).unwrap();
+    let [half, other] = seed_100k_with_a_message_read_in_many_ways(&mut truth);
+    let (index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
+
+    let only = |project: &ProjectId| RecallRequest {
+        projects: RecallProjectFilter::Only(project.clone()),
+        ..RecallRequest::default()
+    };
+    let without = |session: &str| RecallRequest {
+        exclude_session: Some(ExcludeSession {
+            provider: "claude_code".into(),
+            native_session_id: session.into(),
+        }),
+        ..RecallRequest::default()
+    };
+    for (name, request, results) in [
+        ("everything", RecallRequest::default(), 20),
+        ("one project", only(&half), 1),
+        ("the other project", only(&other), 20),
+        ("without one of many sessions", without("s96001"), 20),
+        ("without a session of 96,000 messages", without("long"), 1),
+    ] {
+        let mut taken = Vec::new();
+        for _ in 0..20 {
+            let start = Instant::now();
+            let first = unwrap_ok(recall(&truth, &index, &request, 200_000).unwrap());
+            taken.push(start.elapsed().as_secs_f64() * 1_000.0);
+            assert_eq!(first.hits.len(), results, "{name}");
+            if let Some(cursor) = first.next_cursor {
+                let next = RecallRequest {
+                    cursor: Some(cursor),
+                    ..request.clone()
+                };
+                let start = Instant::now();
+                let second = unwrap_ok(recall(&truth, &index, &next, 200_000).unwrap());
+                taken.push(start.elapsed().as_secs_f64() * 1_000.0);
+                assert_eq!(second.hits.len(), 20, "{name}");
+            }
+        }
+        taken.sort_by(f64::total_cmp);
+        let (p50, p95) = (percentile(&taken, 50), percentile(&taken, 95));
+        eprintln!("100k events, {name}: p50={p50:.2}ms, p95={p95:.2}ms");
+        assert!(p95 <= 300.0, "{name}: {p95:.2}ms");
+    }
+}
+
+fn seed_10k_memories(truth: &mut TruthStore) -> (ProjectId, ProjectId) {
+    let p1 = create_proj(truth, "/repo/mem10k-1", 1_000);
+    let p2 = create_proj(truth, "/repo/mem10k-2", 1_001);
+    let conn = truth.connection();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut ins_mem = conn
+        .prepare(
+            "INSERT INTO memories(
+                id, scope, project_id, lifecycle, head_version_id, head_state,
+                effective_version_id, effective_basis, created_at
+             ) VALUES (?1, ?2, ?3, 'durable', ?4, ?5, ?6, ?7, ?8)",
+        )
+        .unwrap();
+    let mut ins_ver = conn
+        .prepare(
+            "INSERT INTO memory_versions(
+                id, memory_id, origin_project_id, category, stance, title, body, reason,
+                author_kind, device_id, recorded_at, redactor_version, content_hash, dedupe_hash
+             ) VALUES (
+                ?1, ?2, ?3, 'decision', 'affirmed', ?4, ?5, 'seed',
+                'human', 'dev-bench', ?6, 2, X'01', X'01'
+             )",
+        )
+        .unwrap();
+    let mut ins_cl = conn
+        .prepare("INSERT INTO change_log(entity, entity_id, op) VALUES ('memory', ?1, 'upsert')")
+        .unwrap();
+
+    for i in 0..10_000usize {
+        let mid = format!("mem10k-{i:05}");
+        let vid = format!("ver10k-{i:05}");
+        let bucket = i % 250;
+        let (scope, proj, origin) = if i % 10 == 0 {
+            ("global", None, Some(p1.as_str()))
+        } else if (i / 250) % 2 == 0 {
+            ("project", Some(p1.as_str()), Some(p1.as_str()))
+        } else {
+            ("project", Some(p2.as_str()), Some(p2.as_str()))
+        };
+        let approved = i % 3 != 0;
+        let head_state = if approved { "active" } else { "proposed" };
+        let eff_vid = approved.then_some(vid.as_str());
+        let eff_basis = approved.then_some("human_approved");
+        let ts = 1_700_000_000_000_i64 + i64::try_from(i).unwrap() * 10;
+        let title = format!("Rule {i} memmod_{bucket:03}");
+        let body = format!(
+            "Always enforce 死锁检测 SQLite 3.51.3 memtag_{bucket:03} topic_{:02} for rule {i}.",
+            i % 40
+        );
+        ins_mem
+            .execute(params![
+                mid, scope, proj, vid, head_state, eff_vid, eff_basis, ts
+            ])
+            .unwrap();
+        ins_ver
+            .execute(params![vid, mid, origin, title, body, ts])
+            .unwrap();
+        ins_cl.execute(params![mid]).unwrap();
+    }
+    drop(ins_cl);
+    drop(ins_ver);
+    drop(ins_mem);
+    conn.execute_batch("COMMIT").unwrap();
+    (p1, p2)
+}
+
+/// Release benchmark: 10,000 memories recall P95 <= 100 ms.
+#[test]
+#[ignore = "release performance benchmark: 10k memories recall P95 <= 100ms"]
+fn m2b_bench_recall_10k_memories_p95() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut truth = TruthStore::open(&paths.store_db()).unwrap();
+    let (p1, _p2) = seed_10k_memories(&mut truth);
+
+    let (mut idx, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
+    let t_reb = Instant::now();
+    let rep = idx.rebuild(&truth).unwrap();
+    eprintln!(
+        "10k memories rebuild: {:?} (memories={}, docs={})",
+        t_reb.elapsed(),
+        rep.memories_indexed,
+        rep.docs_written
+    );
+    assert_eq!(rep.memories_indexed, 10_000);
+
+    // Warm up fts5vocab.
+    let _ = recall(
+        &truth,
+        &idx,
+        &RecallRequest {
+            queries: vec!["memmod_001".into()],
+            layer: RecallLayer::Refined,
+            projects: RecallProjectFilter::Only(p1.clone()),
+            ..RecallRequest::default()
+        },
+        1_800_000_000_000,
+    )
+    .unwrap();
+
+    let mut samples_ms = Vec::with_capacity(100);
+    for i in 0..100usize {
+        let bucket = (i * 7) % 250;
+        let query = match i % 3 {
+            0 => format!("memmod_{bucket:03} memtag_{bucket:03}"),
+            1 => format!("3.51.3 memmod_{bucket:03}"),
+            _ => format!("死锁检测 topic_{:02}", i % 40),
+        };
+        let req = RecallRequest {
+            queries: vec![query],
+            layer: RecallLayer::Refined,
+            projects: if i % 3 == 0 {
+                RecallProjectFilter::All
+            } else {
+                RecallProjectFilter::Only(p1.clone())
+            },
+            limit: 20,
+            ..RecallRequest::default()
+        };
+        let t0 = Instant::now();
+        let res = unwrap_ok(recall(&truth, &idx, &req, 1_800_000_000_000).unwrap());
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        assert_ne!(res.hits.len(), 0);
+    }
+    samples_ms.sort_by(f64::total_cmp);
+    let p50 = percentile(&samples_ms, 50);
+    let p95 = percentile(&samples_ms, 95);
+    let p99 = percentile(&samples_ms, 99);
+    let max_ms = *samples_ms.last().unwrap();
+    eprintln!(
+        "10k memories recall (100 runs): p50={p50:.2}ms, p95={p95:.2}ms, p99={p99:.2}ms, max={max_ms:.2}ms"
+    );
+    assert!(
+        p95 <= 100.0,
+        "10k memories recall P95 exceeded 100ms budget: {p95:.2}ms"
+    );
+}
+
+/// Every query looks at a thousand parts of texts that together do not fit into memory.
+#[test]
+#[ignore = "release performance benchmark: recall over 40 events of 1 MiB"]
+fn m2b_bench_recall_long_events() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let project = create_proj(&mut truth, "/repo/long", 1_000);
+    let mut rng = XorShift64(7);
+    let rows: Vec<_> = (0..40)
+        .map(|number| {
+            let mut text = String::with_capacity(1 << 20);
+            while text.len() < (1 << 20) - 100 {
+                let filler = "word ".repeat(1 + rng.next_usize(12));
+                text.push_str(&filler);
+                text.push_str(["alpha ", "beta ", "gamma "][rng.next_usize(3)]);
+            }
+            let at = 10_000 + number;
+            (
+                format!("long-{number}"),
+                text,
+                AuthorKind::Human,
+                Some(at),
+                at,
+            )
+        })
+        .collect();
+    bulk_insert_events(
+        &truth,
+        "s-long",
+        "claude_code",
+        "n-long",
+        Some(project.as_str()),
+        &rows,
+    );
+    let mut index = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
+    index.rebuild(&truth).unwrap();
+    for queries in [
+        vec!["alpha"],
+        vec!["alpha", "beta", "gamma", "alpha beta", "beta gamma", "word"],
+    ] {
+        let req = RecallRequest {
+            queries: queries.iter().map(ToString::to_string).collect(),
+            ..RecallRequest::default()
+        };
+        let start = Instant::now();
+        let found = unwrap_ok(recall(&truth, &index, &req, 90_000).unwrap());
+        eprintln!(
+            "{} queries over 40 MiB: {:?}",
+            queries.len(),
+            start.elapsed()
+        );
+        assert_eq!(found.hits.len(), 20);
+    }
 }

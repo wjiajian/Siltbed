@@ -108,10 +108,10 @@ async fn run_doctor(paths: &SiltbedPaths) -> ExitCode {
 
     let store_path = paths.store_db();
     if store_path.exists() {
-        match TruthStore::open_read_only(&store_path).and_then(|s| s.quick_check()) {
-            Ok(true) => println!("  store.db:     ok (quick_check passed)"),
+        match TruthStore::open_read_only(&store_path).and_then(|s| s.integrity_check()) {
+            Ok(true) => println!("  store.db:     ok (integrity_check passed)"),
             Ok(false) => {
-                println!("  store.db:     CORRUPT (quick_check failed)");
+                println!("  store.db:     CORRUPT (integrity_check failed)");
                 ok = false;
             }
             Err(err) => {

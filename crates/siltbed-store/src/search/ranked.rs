@@ -3,21 +3,24 @@
 //! All results and their order depend only on the request and the two databases, never on the page
 //! asked for. Otherwise pages could repeat some results and leave out others.
 
-use std::collections::btree_map::{BTreeMap, Entry};
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
-use siltbed_core::lexical::{FtsQuery, QueryTerm, build_fts_query, match_any, tokenize};
+use siltbed_core::lexical::{
+    FtsQuery, QueryTerm, Token, build_fts_query, match_any, tokenize, tokenize_part,
+};
 use siltbed_core::model::MatchQuality;
 use siltbed_core::recall::{
-    DocTokenSets, FTS_MAX_ROWS, FTS_MIN_RESULTS, RARE_TERMS_MIN_RESULTS, RecallCursorPosition,
+    DocTokenSet, FTS_MAX_ROWS, FTS_MIN_RESULTS, RARE_TERMS_MIN_RESULTS, RecallCursorPosition,
     canonical_score, classify_match_quality, common_term_df_threshold, compare_search_key,
     compute_coverage, compute_hybrid_score, compute_idf, normalize_bm25,
 };
 
-use super::{Found, Page, RecallHit, Search};
+use super::{EventText, Page, RecallHit, ResultKey, Search, Summary, WHOLE_TEXT, read_event_text};
 use crate::StoreError;
 
 macro_rules! by_word_sql {
@@ -51,13 +54,13 @@ pub(super) fn create_vocabulary_table(index: &Connection) -> Result<(), StoreErr
 }
 
 /// How many documents there are, and how many of them contain a term.
-pub(super) struct Frequencies {
+struct Frequencies {
     docs: u64,
     by_term: HashMap<QueryTerm, u64>,
 }
 
 impl Frequencies {
-    pub(super) fn read<'t>(
+    fn read<'t>(
         index: &Connection,
         terms: impl IntoIterator<Item = &'t QueryTerm>,
     ) -> Result<Self, StoreError> {
@@ -81,7 +84,7 @@ impl Frequencies {
     }
 
     /// The rarer a term, the more it says about a document.
-    pub(super) fn weight(&self, term: &QueryTerm) -> f64 {
+    fn weight(&self, term: &QueryTerm) -> f64 {
         compute_idf(self.docs, self.of(term))
     }
 
@@ -89,43 +92,54 @@ impl Frequencies {
         self.of(term) >= common_term_df_threshold(self.docs)
     }
 
-    /// All terms of `queries`, starting with those of the greatest weight.
-    fn by_weight(&self, queries: &[FtsQuery]) -> Vec<QueryTerm> {
-        let mut terms: Vec<QueryTerm> = queries.iter().flat_map(|q| q.terms.clone()).collect();
-        // Of two terms equally rare, the longer one is the better place to show.
-        terms.sort_by(|a, b| {
-            (self.of(a), b.term.len(), &a.term, a.column.as_str()).cmp(&(
-                self.of(b),
-                a.term.len(),
-                &b.term,
-                b.column.as_str(),
-            ))
+    /// Where a text first has the rarest of the terms that it shares with a query. Of two terms
+    /// equally rare, the longer one says more.
+    fn best_place(&self, tokens: &[Token], query: &FtsQuery) -> Option<Range<usize>> {
+        let shared = tokens.iter().filter_map(|token| {
+            let is_same =
+                |term: &&QueryTerm| term.column == token.column && term.term == token.term;
+            let term = query.terms.iter().find(is_same)?;
+            Some((term, token.bytes.clone()))
         });
-        terms.dedup();
-        terms
+        let best = shared.min_by_key(|(term, bytes)| {
+            let QueryTerm { column, term: text } = *term;
+            let length = Reverse(text.len());
+            (self.of(term), length, text, column.as_str(), bytes.start)
+        });
+        best.map(|(_, bytes)| bytes)
     }
 }
 
-/// A memory or an event together with the part of it that matches best.
+/// A result, and which part of it matches which of the queries best.
 struct Match {
-    found: Rc<Found>,
+    summary: Summary,
     focus: Range<usize>,
+    query: usize,
     score: f64,
     coverage: f64,
 }
 
 impl Match {
     fn key(&self) -> (f64, i64, &str, bool) {
-        let item = &self.found.item;
-        (self.score, item.time(), item.id(), item.is_memory())
+        let Summary { time, id, .. } = &self.summary;
+        (self.score, *time, id, self.summary.is_memory())
     }
+}
+
+/// Everything that matches, best first, how good the best of it is, and what was looked for.
+struct Ranking {
+    matches: Vec<Match>,
+    quality: MatchQuality,
+    queries: Vec<FtsQuery>,
+    frequencies: Frequencies,
 }
 
 pub(super) fn best_matches(
     search: &Search,
     cursor: Option<&RecallCursorPosition>,
 ) -> Result<(Page, MatchQuality), StoreError> {
-    let (matches, quality, terms) = all_matches(search)?;
+    let ranking = rank(search)?;
+    let matches = &ranking.matches;
     let start = match cursor {
         Some(RecallCursorPosition::Search {
             score_bits,
@@ -149,18 +163,24 @@ pub(super) fn best_matches(
             is_memory,
         }
     });
-    let hits = page.iter().map(|m| RecallHit {
-        item: m.found.to_hit(m.focus.clone(), &terms),
-        score: m.score,
-        coverage: m.coverage,
+    let hits = page.iter().map(|m| {
+        let query = &ranking.queries[m.query];
+        let pick = |text: &str, part| {
+            let tokens = tokenize_part(text, part);
+            ranking.frequencies.best_place(&tokens, query)
+        };
+        Ok(RecallHit {
+            item: search.read_again(&m.summary, &m.focus, &pick)?,
+            score: m.score,
+            coverage: m.coverage,
+        })
     });
-    let hits = hits.collect();
-    Ok((Page { hits, next }, quality))
+    let hits = hits.collect::<Result<_, StoreError>>()?;
+    Ok((Page { hits, next }, ranking.quality))
 }
 
-/// Everything that matches, best first, how good the best of it is, and the terms looked for, by
-/// weight. Poor matches count as none.
-fn all_matches(search: &Search) -> Result<(Vec<Match>, MatchQuality, Vec<QueryTerm>), StoreError> {
+/// Poor matches count as none.
+fn rank(search: &Search) -> Result<Ranking, StoreError> {
     let queries: Vec<FtsQuery> = search
         .req
         .queries
@@ -168,13 +188,17 @@ fn all_matches(search: &Search) -> Result<(Vec<Match>, MatchQuality, Vec<QueryTe
         .filter_map(|query| build_fts_query(query))
         .collect();
     let frequencies = Frequencies::read(search.index, queries.iter().flat_map(|q| &q.terms))?;
-    let terms = frequencies.by_weight(&queries);
-    let mut matches = Matcher::new(search, &queries, frequencies).matches()?;
+    let mut matches = Matcher::new(search, &queries, &frequencies).matches()?;
     let quality = classify_match_quality(matches.iter().map(|m| m.coverage).fold(0.0, f64::max));
     if quality == MatchQuality::None {
         matches.clear();
     }
-    Ok((matches, quality, terms))
+    Ok(Ranking {
+        matches,
+        quality,
+        queries,
+        frequencies,
+    })
 }
 
 /// All results at once: the kind and ID of each, and the bits of its score and coverage.
@@ -187,8 +211,8 @@ pub(crate) fn whole_ranking(
 ) -> (MatchQuality, Vec<(String, u64, u64)>) {
     create_vocabulary_table(index).unwrap();
     let search = Search::new(truth, index, req, now_ms).unwrap();
-    let (matches, quality, _) = all_matches(&search).unwrap();
-    let rows = matches.iter().map(|m| {
+    let ranking = rank(&search).unwrap();
+    let rows = ranking.matches.iter().map(|m| {
         let (score, _, id, is_memory) = m.key();
         let kind = if is_memory { "m" } else { "e" };
         (
@@ -197,7 +221,7 @@ pub(crate) fn whole_ranking(
             canonical_score(m.coverage).to_bits(),
         )
     });
-    (quality, rows.collect())
+    (ranking.quality, rows.collect())
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +232,7 @@ enum Layer {
 
 /// What a row of the index stands for: a version of a memory, or a part of an event.
 struct Doc {
-    found: Rc<Found>,
+    summary: Summary,
     focus: Range<usize>,
     /// How much of each query the text contains.
     coverage: Vec<f64>,
@@ -219,26 +243,55 @@ struct Candidate {
     bm25: f64,
 }
 
+/// The events read last, `None` for those that the request does not ask for. Several documents
+/// tend to belong to the same event, but the texts of all of them may not fit into memory.
+#[derive(Default)]
+struct RecentEvents {
+    by_id: HashMap<String, Option<Rc<EventText>>>,
+    text_bytes: usize,
+}
+
+impl RecentEvents {
+    const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+    fn get_or_read(
+        &mut self,
+        id: &str,
+        read: impl FnOnce() -> Result<Option<EventText>, StoreError>,
+    ) -> Result<Option<Rc<EventText>>, StoreError> {
+        if let Some(event) = self.by_id.get(id) {
+            return Ok(event.clone());
+        }
+        let event = read()?.map(Rc::new);
+        let text_bytes = event.as_ref().map_or(0, |event| event.text.len());
+        if self.text_bytes + text_bytes > Self::MAX_TEXT_BYTES {
+            *self = Self::default();
+        }
+        self.text_bytes += text_bytes;
+        self.by_id.insert(id.to_string(), event.clone());
+        Ok(event)
+    }
+}
+
 struct Matcher<'s> {
     search: &'s Search<'s>,
     queries: &'s [FtsQuery],
-    frequencies: Frequencies,
-    /// Documents by row ID, and events by ID. `None` if the request does not ask for them.
+    frequencies: &'s Frequencies,
+    /// By row ID. `None` if the request does not ask for it.
     docs: HashMap<i64, Option<Rc<Doc>>>,
-    events: HashMap<String, Option<Rc<Found>>>,
-    /// By ID and whether it is a memory.
-    best: BTreeMap<(String, bool), Match>,
+    events: RecentEvents,
+    best: HashMap<ResultKey, Match>,
 }
 
 impl<'s> Matcher<'s> {
-    fn new(search: &'s Search<'s>, queries: &'s [FtsQuery], frequencies: Frequencies) -> Self {
+    fn new(search: &'s Search<'s>, queries: &'s [FtsQuery], frequencies: &'s Frequencies) -> Self {
         Self {
             search,
             queries,
             frequencies,
             docs: HashMap::new(),
-            events: HashMap::new(),
-            best: BTreeMap::new(),
+            events: RecentEvents::default(),
+            best: HashMap::new(),
         }
     }
 
@@ -262,7 +315,7 @@ impl<'s> Matcher<'s> {
             let highest = candidates.iter().map(|c| c.bm25).fold(0.0, f64::max);
             for Candidate { doc, bm25 } in candidates {
                 let bm25 = normalize_bm25(bm25, highest);
-                self.add(&doc, doc.coverage[number], bm25);
+                self.add(&doc, number, bm25);
             }
         }
         let mut matches: Vec<Match> = self.best.into_values().collect();
@@ -273,36 +326,40 @@ impl<'s> Matcher<'s> {
     /// Look at every memory, because the index leaves out those that only people get to see.
     /// Without the index there is no BM25, and the coverage takes its place.
     fn scan_memories(&mut self) -> Result<(), StoreError> {
-        for memory in self.search.memories(None)? {
-            let chars = memory.chars();
-            let doc = self.doc(Rc::new(memory), chars);
-            let coverage = doc.coverage.iter().copied().fold(0.0, f64::max);
-            if coverage > 0.0 {
-                self.add(&doc, coverage, coverage);
+        let search = self.search;
+        search.for_each_memory(|memory, text| {
+            let doc = self.doc(memory.summary(), WHOLE_TEXT, &tokenize(&text));
+            // The first of the queries that it matches best.
+            let queries = doc.coverage.iter().copied().enumerate().rev();
+            if let Some((query, coverage)) = queries.max_by(|(_, a), (_, b)| a.total_cmp(b))
+                && coverage > 0.0
+            {
+                self.add(&doc, query, coverage);
             }
-        }
-        Ok(())
+        })
     }
 
-    fn add(&mut self, doc: &Doc, coverage: f64, bm25: f64) {
-        let item = &doc.found.item;
-        let score = compute_hybrid_score(coverage, bm25, item.trust_tier());
-        let new = Match {
-            found: Rc::clone(&doc.found),
+    /// Count a document that matches a query. A result is shown as the best of its documents.
+    fn add(&mut self, doc: &Doc, query: usize, bm25: f64) {
+        let coverage = doc.coverage[query];
+        let mut new = Match {
+            summary: doc.summary.clone(),
             focus: doc.focus.clone(),
-            score,
+            query,
+            score: compute_hybrid_score(coverage, bm25, doc.summary.trust_tier),
             coverage,
         };
-        match self.best.entry((item.id().to_string(), item.is_memory())) {
+        match self.best.entry(doc.summary.result.clone()) {
             Entry::Vacant(entry) => {
                 entry.insert(new);
             }
             Entry::Occupied(mut entry) => {
-                let coverage = coverage.max(entry.get().coverage);
-                if score > entry.get().score {
-                    entry.insert(new);
+                let known = entry.get_mut();
+                let coverage = coverage.max(known.coverage);
+                if compare_search_key(new.key(), known.key()).is_lt() {
+                    std::mem::swap(known, &mut new);
                 }
-                entry.get_mut().coverage = coverage;
+                known.coverage = coverage;
             }
         }
     }
@@ -354,7 +411,7 @@ impl<'s> Matcher<'s> {
             if let Some(doc) = self.load(row, layer)?
                 && doc.coverage[number] > 0.0
             {
-                results.insert(doc.found.item.id().to_string());
+                results.insert(doc.summary.result.clone());
                 // SQLite ranks from the most negative number up.
                 let bm25 = -row.get::<_, f64>("rank")?;
                 candidates.push(Candidate { doc, bm25 });
@@ -369,60 +426,83 @@ impl<'s> Matcher<'s> {
         if let Some(doc) = self.docs.get(&row_id) {
             return Ok(doc.clone());
         }
-        let loaded = match layer {
+        let doc = match layer {
             Layer::Memories => {
                 let version_id: String = row.get("version_id")?;
-                let memory = self.search.memories(Some(&version_id))?.pop();
-                memory.map(|memory| {
-                    let chars = memory.chars();
-                    (Rc::new(memory), chars)
-                })
+                let memory = self.search.memory(&version_id)?;
+                memory
+                    .map(|(memory, text)| self.doc(memory.summary(), WHOLE_TEXT, &tokenize(&text)))
             }
             Layer::Events => {
-                let start: usize = row.get("char_start")?;
-                let end: usize = row.get("char_end")?;
-                self.event(row.get("entity_id")?)?
-                    .map(|event| (event, start..end))
+                let focus = row.get("char_start")?..row.get("char_end")?;
+                let id: String = row.get("entity_id")?;
+                let event = self
+                    .events
+                    .get_or_read(&id, || self.search.event(&id, read_event_text))?;
+                event.map(|event| {
+                    let EventText { summary, text } = &*event;
+                    let tokens = tokenize_part(&text.text, text.bytes_of(&focus));
+                    self.doc(summary.clone(), focus.clone(), &tokens)
+                })
             }
         };
-        let doc = loaded.map(|(found, focus)| Rc::new(self.doc(found, focus)));
+        let doc = doc.map(Rc::new);
         self.docs.insert(row_id, doc.clone());
         Ok(doc)
     }
 
-    fn event(&mut self, id: String) -> Result<Option<Rc<Found>>, StoreError> {
-        if let Some(event) = self.events.get(&id) {
-            return Ok(event.clone());
+    fn doc(&self, summary: Summary, focus: Range<usize>, tokens: &[Token]) -> Doc {
+        let words = DocTokenSet::new(tokens);
+        let coverage = self.queries.iter().map(|query| {
+            compute_coverage(&query.terms, &words, &|term| self.frequencies.weight(term))
+        });
+        Doc {
+            summary,
+            focus,
+            coverage: coverage.collect(),
         }
-        let found = self
-            .search
-            .events(i64::MAX, "AND e.id = :id", named_params! {":id": id})?;
-        let event = found.into_iter().next().map(Rc::new);
-        self.events.insert(id, event.clone());
-        Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use siltbed_core::recall::RecallTrustTier;
+
+    use super::super::Text;
+    use super::*;
+
+    fn event(id: &str, bytes: usize) -> EventText {
+        EventText {
+            summary: Summary {
+                result: ResultKey::Memory(id.into()),
+                id: id.into(),
+                version_id: None,
+                time: 0,
+                trust_tier: RecallTrustTier::Proposed,
+            },
+            text: Text::new("x".repeat(bytes)),
+        }
     }
 
-    fn doc(&self, found: Rc<Found>, focus: Range<usize>) -> Doc {
-        // The text may have changed since the index was written, and be shorter now.
-        let part: String = found
-            .text
-            .chars()
-            .skip(focus.start)
-            .take(focus.len())
-            .collect();
-        let tokens = tokenize(&part);
-        let words = DocTokenSets::from_tokenized(&tokens);
-        let coverage = self
-            .queries
-            .iter()
-            .map(|query| {
-                compute_coverage(&query.terms, &words, &|term| self.frequencies.weight(term))
-            })
-            .collect();
-        Doc {
-            found,
-            focus,
-            coverage,
+    #[test]
+    fn long_events_do_not_pile_up_in_memory() {
+        let mut recent = RecentEvents::default();
+        for number in 0..40 {
+            let id = number.to_string();
+            let read = || Ok(Some(event(&id, 1 << 20)));
+            assert!(recent.get_or_read(&id, read).unwrap().is_some());
+            let held = recent
+                .by_id
+                .values()
+                .flatten()
+                .map(|event| event.text.len());
+            assert!(held.sum::<usize>() <= RecentEvents::MAX_TEXT_BYTES);
+            // What was read last is still there for its other parts.
+            let again = recent.get_or_read(&id, || panic!("read twice")).unwrap();
+            assert_eq!(again.unwrap().summary.id, id);
         }
+        assert!(recent.get_or_read("gone", || Ok(None)).unwrap().is_none());
+        let again = recent.get_or_read("gone", || panic!("read twice"));
+        assert!(again.unwrap().is_none());
     }
 }

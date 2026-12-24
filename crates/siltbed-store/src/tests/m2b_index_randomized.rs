@@ -24,9 +24,7 @@ fn assert_incremental_equals_rebuild(
 ) {
     let _ = incremental.catch_up(truth).unwrap();
 
-    let mut fresh =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut fresh = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     let rebuild_rep = fresh.rebuild(truth).unwrap();
 
     assert_eq!(
@@ -109,9 +107,7 @@ fn assert_recall_only_returns_live_truth_entities(
 
 fn run_seed(seed: u64, steps: usize, counters: &mut M2aCounters) {
     let mut truth = TruthStore::open_in_memory().unwrap();
-    let mut index =
-        IndexStore::open_in_memory(&truth.store_id().unwrap(), truth.store_epoch().unwrap())
-            .unwrap();
+    let mut index = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     let mut world = World::new(&mut truth);
     let mut rng = XorShift64(seed);
 

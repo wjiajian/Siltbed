@@ -2,19 +2,19 @@
 
 use std::path::PathBuf;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use siltbed_core::paths::SiltbedPaths;
 
 use crate::backup::{
-    BackupOutcome, RemoveBackupsResult, cleanup_backup_temp_files, create_backup_after_purge,
-    list_quarantine_entries, remove_all_backups_except,
+    BackupOutcome, RemoveBackupsResult, backups_except, cleanup_backup_temp_files,
+    clear_pending_in_backup, create_backup, list_quarantine_entries, remove_all_backups_except,
 };
 use crate::index::IndexStore;
-use crate::truth::{TruthStore, is_busy_or_locked, map_sqlite_err};
+use crate::truth::{TruthStore, has_open, is_busy_or_locked, map_sqlite_err};
 use crate::{StoreError, backup};
 
 /// `meta` key persisted inside the hard-delete transaction until [`finish_purge`] completes (§3.11).
-pub(crate) const META_KEY_PURGE_CLEANUP_PENDING: &str = "purge_cleanup_pending";
+const META_KEY_PURGE_CLEANUP_PENDING: &str = "purge_cleanup_pending";
 
 /// Completion status of an individual cleanup step inside [`PurgeCleanupReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,11 +41,15 @@ pub struct PurgeCleanupReport {
     pub new_backup_path: Option<PathBuf>,
     pub old_backups_removed: CleanupStepStatus,
     pub deleted_backups: Vec<String>,
+    /// Backups that are still there, and directories that may hold more of them.
     pub undeleted_backups: Vec<String>,
     pub pending_flag_cleared: CleanupStepStatus,
-    /// Quarantined database directories that may still hold deleted bytes; never auto-deleted (§3.11).
+    pub quarantine_listed: CleanupStepStatus,
+    /// Quarantined database directories that may still hold deleted bytes; never auto-deleted
+    /// (§3.11). The quarantine itself if it could not be read.
     pub quarantine_entries: Vec<PathBuf>,
-    /// `true` if and only if every cleanup step succeeded and `meta.purge_cleanup_pending` was cleared.
+    /// Nothing is left to clean up: every step succeeded and `meta.purge_cleanup_pending` was
+    /// cleared, or it was not set in the first place.
     pub complete: bool,
 }
 
@@ -77,23 +81,7 @@ pub(crate) enum CleanupStep {
 impl TruthStore {
     /// Return the pending purge-cleanup timestamp stored in `meta.purge_cleanup_pending`, if any.
     pub fn purge_cleanup_pending(&self) -> Result<Option<i64>, StoreError> {
-        let raw: Option<rusqlite::types::Value> = self
-            .connection()
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![META_KEY_PURGE_CLEANUP_PENDING],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(map_sqlite_err)?;
-
-        match raw {
-            None => Ok(None),
-            Some(rusqlite::types::Value::Integer(ts)) => Ok(Some(ts)),
-            Some(_) => Err(StoreError::CorruptData {
-                context: "meta.purge_cleanup_pending",
-            }),
-        }
+        read_purge_cleanup_pending(self.connection())
     }
 
     /// Run startup maintenance: truncate WAL once, remove orphaned backup temp files,
@@ -125,10 +113,33 @@ impl TruthStore {
     }
 }
 
+pub(crate) fn read_purge_cleanup_pending(conn: &Connection) -> Result<Option<i64>, StoreError> {
+    let raw: Option<rusqlite::types::Value> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![META_KEY_PURGE_CLEANUP_PENDING],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+
+    match raw {
+        None => Ok(None),
+        Some(rusqlite::types::Value::Integer(ts)) => Ok(Some(ts)),
+        Some(_) => Err(StoreError::CorruptData {
+            context: "meta.purge_cleanup_pending",
+        }),
+    }
+}
+
 /// Complete hard-delete cleanup after [`TruthStore::purge`] (§3.10, §3.11):
 /// catch up `index.db`, truncate WAL on both stores, create a fresh backup,
 /// destroy all older backups and orphaned backup temp files, and clear
 /// `meta.purge_cleanup_pending` only when every step succeeds.
+///
+/// Without a cleanup pending this does nothing, because it would cost all older backups for no
+/// reason. `truth` and `index` must be the databases in `paths`; anything else is an error, and
+/// nothing is touched. After that, failures only show up in the report.
 ///
 /// Steps that remain safe after an earlier failure still run, except old backups
 /// are never deleted unless the new backup succeeded.
@@ -150,9 +161,15 @@ pub(crate) fn finish_purge_failing_at(
     now_ms: i64,
 ) -> Result<PurgeCleanupReport, StoreError> {
     backup::format_backup_filename(now_ms)?;
+    check_files_are_in(paths, truth, index)?;
+    if truth.purge_cleanup_pending()?.is_none() {
+        return Ok(nothing_pending(index, paths));
+    }
 
     let (index_caught_up, _) = run(CleanupStep::IndexCatchUp, failing, || {
-        index.catch_up(truth).map_err(reason_of)
+        index
+            .verify_integrity_and_catch_up(truth)
+            .map_err(reason_of)
     });
     let (truth_wal_truncated, _) = run(CleanupStep::TruthWalTruncate, failing, || {
         was_truncated(truth.checkpoint_wal_truncate())
@@ -160,29 +177,23 @@ pub(crate) fn finish_purge_failing_at(
     let (index_wal_truncated, _) = run(CleanupStep::IndexWalTruncate, failing, || {
         was_truncated(index.checkpoint_truncate())
     });
-    let (new_backup, created) =
-        run(
-            CleanupStep::NewBackup,
-            failing,
-            || match create_backup_after_purge(truth, paths, now_ms).map_err(reason_of)? {
-                BackupOutcome::Created(info) => Ok(info),
-                BackupOutcome::SourceCorrupt => Err("source_corrupt"),
-            },
-        );
+    let (new_backup, created) = run(CleanupStep::NewBackup, failing, || {
+        match create_backup(truth, paths, now_ms).map_err(reason_of)? {
+            BackupOutcome::Created(info) => Ok(info),
+            BackupOutcome::SourceCorrupt => Err("source_corrupt"),
+        }
+    });
 
     let mut old_backups = RemoveBackupsResult::default();
     let old_backups_removed = if let Some(created) = &created {
         let keep = created.file_name.as_str();
         let (status, removed) = run(CleanupStep::DeleteOldBackups, failing, || {
-            remove_all_backups_except(paths, keep).map_err(reason_of)
+            Ok(remove_all_backups_except(paths, keep))
         });
-        old_backups = match removed {
-            Some(removed) => removed,
-            None => RemoveBackupsResult {
-                deleted: Vec::new(),
-                failed: backups_except(paths, keep)?,
-            },
-        };
+        old_backups = removed.unwrap_or_else(|| RemoveBackupsResult {
+            deleted: Vec::new(),
+            failed: backups_except(paths, keep),
+        });
         if old_backups.failed.is_empty() {
             status
         } else {
@@ -197,18 +208,22 @@ pub(crate) fn finish_purge_failing_at(
         }
     };
 
-    let quarantine_entries = list_quarantine_entries(paths)?;
+    let (quarantine_listed, quarantine_entries) = list_quarantine(paths);
     let is_all_done = [
         &index_caught_up,
         &truth_wal_truncated,
         &index_wal_truncated,
         &new_backup,
         &old_backups_removed,
+        &quarantine_listed,
     ]
     .into_iter()
     .all(CleanupStepStatus::is_done);
-    let pending_flag_cleared = if is_all_done {
+    let pending_flag_cleared = if let Some(created) = created.as_ref().filter(|_| is_all_done) {
+        // The new backup keeps the flag up to here. Whoever restores it earlier still has older
+        // backups to delete.
         let (status, _) = run(CleanupStep::ClearPendingFlag, failing, || {
+            clear_pending_in_backup(paths, created).map_err(reason_of)?;
             clear_purge_cleanup_pending(truth).map_err(reason_of)
         });
         // Only the change to the flag is in the WAL, so this may fail.
@@ -232,8 +247,62 @@ pub(crate) fn finish_purge_failing_at(
         deleted_backups: old_backups.deleted,
         undeleted_backups: old_backups.failed,
         pending_flag_cleared,
+        quarantine_listed,
         quarantine_entries,
     })
+}
+
+/// Cleaning up deletes backups, so make sure that they are backups of `truth`.
+fn check_files_are_in(
+    paths: &SiltbedPaths,
+    truth: &TruthStore,
+    index: &IndexStore,
+) -> Result<(), StoreError> {
+    if !has_open(truth.connection(), &paths.store_db())? {
+        return Err(StoreError::UnsafePath {
+            context: "purge_cleanup_store_db",
+        });
+    }
+    if !index.is_in(paths)? {
+        return Err(StoreError::UnsafePath {
+            context: "purge_cleanup_index_db",
+        });
+    }
+    Ok(())
+}
+
+fn nothing_pending(index: &IndexStore, paths: &SiltbedPaths) -> PurgeCleanupReport {
+    let skipped = CleanupStepStatus::Skipped {
+        reason: "nothing_pending",
+    };
+    let (quarantine_listed, quarantine_entries) = list_quarantine(paths);
+    PurgeCleanupReport {
+        index_caught_up: skipped.clone(),
+        index_applied_seq: index.applied_seq().ok(),
+        truth_wal_truncated: skipped.clone(),
+        index_wal_truncated: skipped.clone(),
+        new_backup: skipped.clone(),
+        new_backup_path: None,
+        old_backups_removed: skipped.clone(),
+        deleted_backups: Vec::new(),
+        undeleted_backups: Vec::new(),
+        pending_flag_cleared: skipped,
+        quarantine_listed,
+        quarantine_entries,
+        complete: true,
+    }
+}
+
+fn list_quarantine(paths: &SiltbedPaths) -> (CleanupStepStatus, Vec<PathBuf>) {
+    match list_quarantine_entries(paths) {
+        Ok(entries) => (CleanupStepStatus::Done, entries),
+        Err(error) => (
+            CleanupStepStatus::Failed {
+                reason: reason_of(error),
+            },
+            vec![paths.quarantine_dir()],
+        ),
+    }
 }
 
 fn run<T>(
@@ -260,25 +329,31 @@ fn was_truncated(result: Result<bool, StoreError>) -> Result<(), &'static str> {
     }
 }
 
-/// The names of all backups but `keep`, oldest first.
-fn backups_except(paths: &SiltbedPaths, keep: &str) -> Result<Vec<String>, StoreError> {
-    let mut names: Vec<String> = backup::list_backups(paths)?
-        .into_iter()
-        .map(|backup| backup.file_name)
-        .filter(|name| name != keep)
-        .collect();
-    names.sort();
-    Ok(names)
+/// Remember, in the transaction that deletes text, that [`finish_purge`] still has to run.
+pub(crate) fn mark_purge_cleanup_pending(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![META_KEY_PURGE_CLEANUP_PENDING, now_ms],
+    )?;
+    Ok(())
 }
 
 fn clear_purge_cleanup_pending(truth: &mut TruthStore) -> Result<(), StoreError> {
     let tx = truth.write_tx()?;
+    delete_purge_cleanup_pending(&tx)?;
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+pub(crate) fn delete_purge_cleanup_pending(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute(
         "DELETE FROM meta WHERE key = ?1",
         params![META_KEY_PURGE_CLEANUP_PENDING],
     )
     .map_err(map_sqlite_err)?;
-    tx.commit().map_err(map_sqlite_err)?;
     Ok(())
 }
 

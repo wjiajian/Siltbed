@@ -3,22 +3,24 @@
 use siltbed_core::ids::{EventId, ProjectId, VersionId};
 use siltbed_core::model::{AuthorKind, EffectiveBasis, MatchQuality};
 use siltbed_core::recall::{
-    MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, RecallInvalidReason, RecallLayer,
+    MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, MAX_SNIPPET_CHARS,
+    RecallInvalidReason, RecallLayer, RecallProjectFilter,
 };
 
+use super::m2a_ingest::{make_cursor, make_event, make_session};
 use super::m2b_search_followup::{create_proj, ingest_one, unwrap_ok};
-use super::{approve_head, base_project_req, unwrap_written};
+use super::{approve_head, base_project_req, dump_rows, event_id, unwrap_written};
 use crate::{
-    IndexMismatchReason, IndexStore, MemoryHit, PurgeTarget, RecallHitItem, RecallOutcome,
-    RecallRequest, RecallResult, StoreError, TruthStore, count_events_sharing_text, recall,
+    ExcludeSession, IndexMismatchReason, IndexStore, IngestBatch, IngestOutcome, MemoryHit,
+    PurgeTarget, RecallHitItem, RecallOutcome, RecallRequest, RecallResult, StoreError, TruthStore,
+    count_events_sharing_text, recall,
 };
 
 const NOW: i64 = 9_000;
 const NUMBERS: &str = "one two three four five six seven eight nine ten eleven twelve";
 
 fn index_of(truth: &TruthStore) -> IndexStore {
-    let (id, epoch) = (truth.store_id().unwrap(), truth.store_epoch().unwrap());
-    let mut index = IndexStore::open_in_memory(&id, epoch).unwrap();
+    let mut index = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
     index.rebuild(truth).unwrap();
     index
 }
@@ -106,8 +108,9 @@ fn m2b_search_refuses_the_index_of_another_store() {
     let other_store = index_of(&TruthStore::open_in_memory().unwrap());
     assert_eq!(refused(&other_store), IndexMismatchReason::StoreIdMismatch);
 
-    let (id, epoch) = (truth.store_id().unwrap(), truth.store_epoch().unwrap());
-    let before_restore = IndexStore::open_in_memory(&id, epoch + 1).unwrap();
+    let mut identity = truth.identity().unwrap();
+    identity.store_epoch += 1;
+    let before_restore = IndexStore::open_in_memory(&identity).unwrap();
     assert_eq!(
         refused(&before_restore),
         IndexMismatchReason::StoreEpochMismatch
@@ -305,10 +308,303 @@ fn m2b_search_counts_copies_outside_of_all_merged_projects() {
     let text = "this sentence is said in two projects";
     say(&mut truth, &merged, "in-merged", text);
     say(&mut truth, &other, "in-other", text);
-    let index = index_of(&truth);
     for (project, copies) in [(&target, 1), (&merged, 1), (&other, 1)] {
         let target = PurgeTarget::Project(project.clone());
-        let counted = count_events_sharing_text(&truth, &index, &target).unwrap();
+        let counted = count_events_sharing_text(&truth, &target).unwrap();
         assert_eq!(counted, Some(copies), "{project}");
+    }
+}
+
+#[test]
+fn m2b_search_counts_a_message_once_however_many_ways_it_was_read() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let project = create_proj(&mut truth, "/repo", 1_000);
+    let deleted = say(&mut truth, &project, "s1", "this sentence is said twice");
+    for (session, text) in [
+        ("s2", "they said: this sentence is said twice"),
+        ("s3", "they said: this sentence is said twice, I think"),
+    ] {
+        let mut declared = make_session(session);
+        declared.project_id = Some(project.clone());
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/{session}"),
+            expected_cursor: None,
+            next_cursor: make_cursor(10),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![declared],
+            events: vec![make_event("claude_code", session, "copied", 0, text)],
+            issues: Vec::new(),
+        };
+        let outcome = truth.ingest_batch(&batch, 2_000).unwrap();
+        assert!(matches!(outcome, IngestOutcome::Applied(_)));
+    }
+    let events = "SELECT id FROM events WHERE dedupe_key = 'copied'";
+    assert_eq!(dump_rows(truth.connection(), events).len(), 2);
+    let counted = count_events_sharing_text(&truth, &PurgeTarget::Event(deleted)).unwrap();
+    assert_eq!(counted, Some(1));
+}
+
+#[test]
+fn m2b_search_does_not_find_a_message_by_words_it_no_longer_has() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let project = create_proj(&mut truth, "/repo", 1_000);
+    let old = say(&mut truth, &project, "s1", "please feed the cat");
+    let mut index = index_of(&truth);
+    let hits = |truth: &TruthStore, index: &IndexStore, word: &str| -> Vec<EventId> {
+        let result = found(truth, index, &request(&[word]));
+        let events = result.hits.into_iter().map(|hit| match hit.item {
+            RecallHitItem::Event(event) => event.event_id,
+            RecallHitItem::Memory(_) => panic!("expected an event"),
+        });
+        events.collect()
+    };
+    assert_eq!(hits(&truth, &index, "cat"), std::slice::from_ref(&old));
+
+    // A newer parser reads other words. The index has not caught up.
+    let mut declared = make_session("s1");
+    declared.project_id = Some(project);
+    let mut event = make_event("claude_code", "s1", "s1-1", 0, "please feed the catalog");
+    event.parser_version = 2;
+    let batch = IngestBatch {
+        provider: "claude_code".into(),
+        locator: "/logs/s1.jsonl".into(),
+        expected_cursor: Some(make_cursor(10)),
+        next_cursor: make_cursor(20),
+        fingerprint: None,
+        parser_version: 2,
+        sessions: vec![declared],
+        events: vec![event],
+        issues: Vec::new(),
+    };
+    let outcome = truth.ingest_batch(&batch, 3_000).unwrap();
+    assert!(matches!(outcome, IngestOutcome::Applied(_)));
+    let new = event_id(&truth, "s1-1");
+    assert_ne!(new, old);
+
+    assert_eq!(hits(&truth, &index, "cat"), []);
+    index.catch_up(&truth).unwrap();
+    assert_eq!(hits(&truth, &index, "cat"), []);
+    assert_eq!(hits(&truth, &index, "catalog"), [new]);
+}
+
+/// Store how one session has the message that several sessions contain.
+fn say_copied(truth: &mut TruthStore, project: &ProjectId, session: &str, text: &str, at: i64) {
+    let mut declared = make_session(session);
+    declared.project_id = Some(project.clone());
+    let mut event = make_event("claude_code", session, "copied", 0, text);
+    event.occurred_at = Some(at);
+    let batch = IngestBatch {
+        provider: "claude_code".into(),
+        locator: format!("/logs/{session}"),
+        expected_cursor: None,
+        next_cursor: make_cursor(10),
+        fingerprint: None,
+        parser_version: 1,
+        sessions: vec![declared],
+        events: vec![event],
+        issues: Vec::new(),
+    };
+    let outcome = truth.ingest_batch(&batch, 5_000).unwrap();
+    assert!(matches!(outcome, IngestOutcome::Applied(_)));
+}
+
+/// The beginning of every hit, asking for one hit at a time.
+fn shown(truth: &TruthStore, index: &IndexStore, req: &RecallRequest) -> Vec<String> {
+    let mut req = RecallRequest {
+        limit: 1,
+        ..req.clone()
+    };
+    let mut shown = Vec::new();
+    loop {
+        let result = found(truth, index, &req);
+        shown.extend(result.hits.into_iter().map(|hit| match hit.item {
+            RecallHitItem::Event(event) => event.snippet.text,
+            RecallHitItem::Memory(_) => panic!("expected an event"),
+        }));
+        if result.next_cursor.is_none() {
+            return shown;
+        }
+        req.cursor = result.next_cursor;
+    }
+}
+
+#[test]
+fn m2b_search_shows_a_message_once_however_many_ways_it_was_read() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let ours = create_proj(&mut truth, "/repo/ours", 1_000);
+    let theirs = create_proj(&mut truth, "/repo/theirs", 1_000);
+    say_copied(&mut truth, &ours, "s1", "shared words, first way", 1_000);
+    say_copied(&mut truth, &ours, "s2", "shared words, second way", 3_000);
+    say_copied(&mut truth, &theirs, "s3", "shared words, third way", 4_000);
+    // These were said at 2_000, between the first two ways.
+    say(&mut truth, &ours, "s4", "shared words of something else");
+    say(&mut truth, &ours, "s5", "shared words of something else");
+    let index = index_of(&truth);
+
+    let all = RecallRequest::default();
+    let in_ours = RecallRequest {
+        projects: RecallProjectFilter::Only(ours),
+        ..RecallRequest::default()
+    };
+    let early = RecallRequest {
+        before: Some(3_000),
+        ..RecallRequest::default()
+    };
+    let leaving_out = |session: &str| RecallRequest {
+        exclude_session: Some(ExcludeSession {
+            provider: "claude_code".into(),
+            native_session_id: session.into(),
+        }),
+        ..RecallRequest::default()
+    };
+    let other = "shared words of something else";
+    for (req, copied) in [
+        (&all, Some("shared words, third way")),
+        (&in_ours, Some("shared words, second way")),
+        (&early, Some("shared words, first way")),
+        // Whoever asks from within a session knows its messages, however others read them.
+        (&leaving_out("s1"), None),
+        (&leaving_out("s3"), None),
+    ] {
+        let mut expected: Vec<&str> = copied.into_iter().chain([other, other]).collect();
+        if copied == Some("shared words, first way") {
+            expected.reverse();
+        }
+        assert_eq!(shown(&truth, &index, req), expected, "{req:?}");
+
+        let searched = RecallRequest {
+            queries: vec!["shared words".into()],
+            ..req.clone()
+        };
+        let mut shown = shown(&truth, &index, &searched);
+        shown.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(shown, expected, "{searched:?}");
+    }
+
+    // Every way that the request may see can be searched for.
+    for (req, way, expected) in [
+        (&all, "first", Some("shared words, first way")),
+        (&all, "third", Some("shared words, third way")),
+        (&in_ours, "third", None),
+        (&leaving_out("s1"), "third", None),
+    ] {
+        let searched = RecallRequest {
+            queries: vec![way.into()],
+            ..req.clone()
+        };
+        let expected: Vec<&str> = expected.into_iter().collect();
+        assert_eq!(shown(&truth, &index, &searched), expected, "{searched:?}");
+    }
+}
+
+#[test]
+fn m2b_search_shows_a_part_far_inside_of_a_text() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let project = create_proj(&mut truth, "/repo", 1_000);
+    // Characters of one to four bytes.
+    let text = format!(
+        "{}{} 死锁检测 🎯 {}",
+        "ä测😀 ".repeat(700),
+        "b字🙂 ".repeat(700),
+        "the end ".repeat(300)
+    );
+    let event = say(&mut truth, &project, "s1", &text);
+    let result = found(&truth, &index_of(&truth), &request(&["死锁检测"]));
+    let [hit] = result.hits.as_slice() else {
+        panic!("expected one hit: {result:?}");
+    };
+    let RecallHitItem::Event(hit) = &hit.item else {
+        panic!("expected an event");
+    };
+    assert_eq!(hit.event_id, event);
+    assert!(hit.snippet.text.contains("死锁检测 🎯"), "{hit:?}");
+    let shown = text.chars().skip(hit.snippet.char_start);
+    let shown = shown.take(hit.snippet.char_end - hit.snippet.char_start);
+    assert_eq!(hit.snippet.text, shown.collect::<String>());
+}
+
+#[test]
+fn m2b_search_list_shows_the_beginning_without_half_a_word() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let project = create_proj(&mut truth, "/repo", 1_000);
+    let beginning = format!("{}and ", "测".repeat(MAX_SNIPPET_CHARS - 7));
+    say(&mut truth, &project, "s1", &format!("{beginning}password"));
+    assert_eq!(
+        shown(&truth, &index_of(&truth), &request(&[])),
+        [beginning.trim_end()]
+    );
+}
+
+#[test]
+fn m2b_search_goes_on_until_there_are_enough_messages_not_ways_to_read_them() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let project = create_proj(&mut truth, "/repo", 1_000);
+    for (session, way) in [("s1", "one"), ("s2", "two")] {
+        let mut declared = make_session(session);
+        declared.project_id = Some(project.clone());
+        let event = |number: i64| {
+            let key = format!("message-{number}");
+            let text = format!("shared words, way {way}");
+            make_event("claude_code", session, &key, number, &text)
+        };
+        let batch = IngestBatch {
+            provider: "claude_code".into(),
+            locator: format!("/logs/{session}"),
+            expected_cursor: None,
+            next_cursor: make_cursor(10),
+            fingerprint: None,
+            parser_version: 1,
+            sessions: vec![declared],
+            events: (0..150).map(event).collect(),
+            issues: Vec::new(),
+        };
+        let outcome = truth.ingest_batch(&batch, 2_000).unwrap();
+        assert!(matches!(outcome, IngestOutcome::Applied(_)));
+    }
+    // The first 200 documents of the index stand for fewer messages than there are.
+    let index = index_of(&truth);
+    assert_eq!(shown(&truth, &index, &request(&["shared"])).len(), 150);
+}
+
+#[test]
+fn m2b_search_snippet_shows_what_was_found_by_the_first_of_the_best_queries() {
+    let filler = "word ".repeat(200);
+    for (text, queries, shown) in [
+        // "cat" is rarer, but nobody said it. "truncate" is what a word was made of.
+        (
+            format!("scattered {filler} checkpointTruncate"),
+            &["cat checkpoint truncate"][..],
+            "Truncate",
+        ),
+        (
+            format!("alpha {filler} omega"),
+            &["alpha", "omega"],
+            "alpha",
+        ),
+        (
+            format!("alpha {filler} omega"),
+            &["omega", "alpha"],
+            "omega",
+        ),
+    ] {
+        let mut truth = TruthStore::open_in_memory().unwrap();
+        let project = create_proj(&mut truth, "/repo", 1_000);
+        for text in [&text, "one", "two", "three"] {
+            let written = base_project_req(project.as_str(), "Notes", text);
+            unwrap_written(truth.remember(&written, 2_000).unwrap());
+        }
+        let index = index_of(&truth);
+        for include_human_only_states in [false, true] {
+            let req = RecallRequest {
+                include_human_only_states,
+                ..request(queries)
+            };
+            let result = found(&truth, &index, &req);
+            let snippet = &only_memory(&result).snippet.text;
+            assert!(snippet.contains(shown), "{queries:?}: {snippet}");
+        }
     }
 }

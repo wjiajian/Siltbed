@@ -6,7 +6,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use siltbed_core::chunk::{chunk_text, effective_event_text, format_memory_index_text};
 use siltbed_core::ingest::ToolAction;
-use siltbed_core::lexical::tokenize;
+use siltbed_core::lexical::{FtsColumn, Token, column_text, tokenize, tokenize_part};
 
 use crate::{StoreError, parse_json};
 
@@ -50,9 +50,32 @@ pub(crate) struct RenderedDoc {
     pub provider: Option<String>,
     pub author_kind: Option<String>,
     pub occurred_at: Option<i64>,
+    pub words: Words,
+}
+
+impl RenderedDoc {
+    pub(crate) fn text_bytes(&self) -> usize {
+        let Words { bi, uni, ident } = &self.words;
+        bi.len() + uni.len() + ident.len()
+    }
+}
+
+/// The columns of `docs_fts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Words {
     pub bi: String,
     pub uni: String,
     pub ident: String,
+}
+
+impl Words {
+    fn new(tokens: &[Token]) -> Self {
+        Self {
+            bi: column_text(tokens, FtsColumn::Bi),
+            uni: column_text(tokens, FtsColumn::Uni),
+            ident: column_text(tokens, FtsColumn::Ident),
+        }
+    }
 }
 
 /// Render one truth-store entity into all derived `docs` + `docs_fts` rows.
@@ -105,7 +128,6 @@ fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedD
     let mut out = Vec::with_capacity(chunks.len());
 
     for chunk in chunks {
-        let tok = tokenize(chunk.text);
         out.push(RenderedDoc {
             entity: IndexEntity::Event,
             entity_id: event_id.to_string(),
@@ -118,9 +140,7 @@ fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedD
             provider: Some(provider.clone()),
             author_kind: Some(author_kind.clone()),
             occurred_at: Some(effective_time),
-            bi: tok.bi_text(),
-            uni: tok.uni_text(),
-            ident: tok.ident_text(),
+            words: Words::new(&tokenize_part(&effective, chunk.bytes)),
         });
     }
 
@@ -226,7 +246,6 @@ fn render_memory(truth_conn: &Connection, memory_id: &str) -> Result<Vec<Rendere
         };
 
         let combined = format_memory_index_text(&title, &body);
-        let tok = tokenize(&combined);
 
         out.push(RenderedDoc {
             entity: IndexEntity::Memory,
@@ -240,9 +259,7 @@ fn render_memory(truth_conn: &Connection, memory_id: &str) -> Result<Vec<Rendere
             provider,
             author_kind: Some(author_kind),
             occurred_at: Some(recorded_at),
-            bi: tok.bi_text(),
-            uni: tok.uni_text(),
-            ident: tok.ident_text(),
+            words: Words::new(&tokenize(&combined)),
         });
     }
 
