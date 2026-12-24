@@ -2,7 +2,7 @@
 
 > 实测日期 2026-12-22。版本：Claude Code 2.1.299–2.1.352、Codex 0.164–0.179、T3 Code 迁移号 164。
 > 本文只记录结构、枚举与判定规则，不含任何真实对话。**实现适配器时以本文为准，不得读取开发者本机的真实日志**；样本一律手工合成。
-> 未列出的行类型和字段都视为未知：跳过并记 `ingest_issues`，不得猜测含义。
+> 未列出的行类型、内容块类型和字段都视为未知：跳过，不得猜测含义。未知的行类型与内容块类型记 `ingest_issues`；未知字段不记。
 
 ## 0. 通用规则
 
@@ -16,7 +16,7 @@
 
 ## 1. Claude Code（`provider = "claude_code"`）
 
-**位置**：`<claude_home>/projects/<编码后的 cwd>/<session-uuid>.jsonl`；子 Agent 在 `<session-uuid>/subagents/agent-<id>.jsonl`。
+**位置**：`<claude_home>/projects/<编码后的 cwd>/<session-uuid>.jsonl`；子 Agent 在 `<session-uuid>/subagents/agent-<id>.jsonl`。文件名与 `subagents/` 的上级目录名都必须是 UUID：不是 UUID 的目录不进入，不是 UUID 的 `.jsonl` 只计数。
 同目录的 `tool-results/`、`memory/`、`subagents/model-calls/`、`*.json`、`*.record` 不采集。
 
 **行结构**：`type` ∈ `user | assistant | system | attachment` 的行带有 `uuid`、`parentUuid`、`sessionId`、`timestamp`（ISO 8601）、`cwd`、`gitBranch`、`version`、`entrypoint`、`isSidechain`。
@@ -37,7 +37,7 @@
 
 **顺序号**：行首的字节偏移（分叉文件照抄祖先行，偏移只用于会话内排序）。
 **会话信息**：`cwd`、`entrypoint`、`version` 取文件开头第一条带该字段的行。子 Agent 会话 ID 为 `<session-uuid>:agent-<id>`，父会话为 `<session-uuid>`。标题不采集，由 T3 提供。
-**`inherited`**：适配器一律给 `false`，由 M4 组装时按父会话是否已有该事件填写。
+**`inherited`**：由 store 入库时按父会话是否也有该事件判定（`PHASE_1A_PLAN.md` §3.13），适配器不提供。
 
 **动作**（`tool_use`，键为该行 `uuid`；一行有多个块时，从第二个块起在键后加 `:<块序号>`，文本块同此）：
 
@@ -66,6 +66,10 @@
 | `entrypoint=t3-code` 或 `promptSource=sdk` 且无 `origin` | 交给 §4 的 T3 判定；未命中则 `unknown` | 同左 | `t3_*` / `sdk_unattributed` |
 | 其余（含纯终端 `cli`，交互输入标记尚未实测） | `unknown` | `unknown` | `unattributed` |
 
+**字段互相矛盾或不合规时**，一律 `unknown / unattributed`，不看表中后面的行：上述任一标记的类型不对，或字符串超过 200 字符；`origin.kind`、`promptSource`、`turnOrigin` 的值在忽略大小写与分隔符（`-`、`_`、空格）后等于表中某个表示非真人的值，却又不是那个值本身（如 `System`、`autoContinuation`）；`isCompactSummary`、`isSidechain`、`isMeta` 为显式 `null`；`user` 行的 `message.role` 存在而不是 `user`。`assistant` 行的 `message.role` 不是 `assistant` 时按坏行处理（`unexpected_shape`）。`origin` 为 `null` 等同没有。
+
+适用范围：只能识别**已知字段的已知取值**出了问题。字段名变了（例如被改坏成 `isMeda`），或出现表中没有的枚举值（如 `promptSource=webhook`），与格式新增内容无法区分：未知的枚举值不满足表中任何一行的条件，由其余字段决定。厂商若改名或新增非真人来源，要靠实测更新本文。
+
 **真人消息里的非真人片段**：下列标签块整体（含标签）计入 `quoted_spans`：`pasted_content`、`system-reminder`、`artifact-view-context`、`artifact-content-authored-by-others`、`ci-monitor-event`、`command-message`、`command-name`、`command-args`、`create-pr-command`、`local-command-stdout`、`local-command-caveat`、`task-notification`。标签可带属性。未闭合时计到文本末尾。
 
 **`vendor_meta` 白名单**：用户事件带判定作者用到的字段：`entrypoint`、`promptSource`、`origin.kind`、`turnOrigin`、`isMeta`、`isSidechain`、`isCompactSummary`（缺失的不写）；会话带 `entrypoint`、`version`。助手事件不带。
@@ -76,7 +80,7 @@
 
 **信封**：`{timestamp, type, ordinal, payload}`，部分行另有 `metadata`。`ordinal` 在文件内唯一且单调，直接用作会话内顺序。
 
-**首行** `session_meta.payload`：`id`（等于文件名中的 uuid）、`cwd`、`originator`、`thread_source`、`source`、`cli_version`、可选 `git {branch, commit_hash, repository_url}`、可选 `parent_thread_id`。`base_instructions` 必须跳过。
+**首行** `session_meta.payload`：`id`（须等于文件名中的 uuid，否则首行不可信：作者判 `unknown / unattributed`，会话信息也不采用）、`cwd`、`originator`、`thread_source`、`source`、`cli_version`、可选 `git {branch, commit_hash, repository_url}`、可选 `parent_thread_id`。`base_instructions` 必须跳过。
 
 **只采集** `type=event_msg` 且 `payload.type=item_completed` 的 `payload.item`：
 
@@ -104,6 +108,8 @@
 | `originator ∈ {"Codex Desktop", "codex-tui"}` 且 `thread_source=user` | `human` | `direct` | `codex_interactive` |
 | 其余（含 `codex_exec`） | `unknown` | `unknown` | `unattributed` |
 
+同一条消息出现两个不同的 `client_id` 时，不写 `client_id`；若会话由 T3 Code 托管（表中第四行），作者依据改为 `client_id_conflict`（仍为 `unknown`）。这是日志自己的矛盾，看多少次 T3 也解决不了，所以算作日志的定论；同一条消息的其他副本也不能再判为真人（`PHASE_1A_PLAN.md` §3.8、§3.12）。
+
 **`vendor_meta` 白名单**：用户事件带 `originator`、`thread_source`、`client_id`；助手事件带 `phase`；会话带 `originator`、`thread_source`、`cli_version`。
 **会话信息**：`cwd`、`git.repository_url`（作为 `git_remote`）、`parent_thread_id` 取自首行。会话 ID 用文件名中的 uuid。
 
@@ -117,7 +123,7 @@
 2. `<gemini_home>/antigravity-cli/brain/<id>/.system_generated/logs/`
 3. `<t3_home>/userdata/providers/antigravity/*/antigravity-acp/brain/<id>/.system_generated/logs/`
 
-只读 `transcript_full.jsonl`。`transcript.jsonl` 与它行数、`step_index` 完全一致，但会截断长字段（带 `truncated_fields`），仅在前者缺失时回退并在 `vendor_meta` 标 `truncated=true`。
+只读 `transcript_full.jsonl`。`transcript.jsonl` 与它行数、`step_index` 完全一致，但会截断长字段（带 `truncated_fields`），仅在前者缺失时回退，并在它的**每个**事件的 `vendor_meta` 标 `truncated=true`（正文可能不完整，不参与 §4 的文字匹配）。
 
 **行结构**：`step_index`（唯一且单调，用作会话内顺序）、`source`、`type`、`status`、`created_at`、`content?`、`tool_calls?[{name, args}]`、`thinking?`、`error?`。
 
@@ -134,29 +140,28 @@
 
 **幂等键**：`<brain-id>:<step_index>`；同一行的第 n 个工具调用（从 0 起）为 `<brain-id>:<step_index>:<n>`。
 **版本**：`transcript.jsonl` 会截断长字段，用较低的 `parser_version`（完整版为 2V，截断版为 2V−1），以后读到完整版时自动覆盖。两个文件是两个来源，各用自己的路径作 `locator`。
-**作者判定**：`USER_EXPLICIT` **不等于真人**（T3 委派的提示也是这个值）。T3 根目录下的会话交给 §4，未命中则 `unknown`；另外两个根目录下的 `USER_INPUT` 判 `human / direct / agy_user_explicit`。`PLANNER_RESPONSE` 判 `agent`。
+**作者判定**：`USER_EXPLICIT` **不等于真人**（T3 委派的提示也是这个值）。所有 `USER_INPUT` 都以 `source` 恰为 `USER_EXPLICIT` 为前提，字段缺失、类型不对或为其他值时 `unknown / unattributed`，也不交给 §4。满足前提时：T3 根目录下的交给 §4，未命中则 `unknown`；另外两个根目录下的判 `human / direct / agy_user_explicit`。`PLANNER_RESPONSE` 判 `agent`。
 
 ## 4. T3 Code 作者判定与会话关联
 
 **数据源**：`<t3_home>/userdata/statev2.sqlite`，只读（`mode=ro` + `query_only`，`busy_timeout` 50 ms），每次短查询后立即结束事务。该库由 T3 独占写入且 WAL 很大，禁止长读事务。
 
-**Schema 校验**（只核对查询实际用到的表与列；任一不符则整体停用增强，作者保持 `unknown`，并在 `doctor` 提示）：
+**Schema 校验**（只核对查询实际用到的表与列；任一不符则整体停用增强，作者保持 `unknown`，并在 `doctor` 提示。列里的内容不在此列，读不懂的逐行处理，见下）：
 
-- `orchestration_v2_projection_provider_threads(thread_id, driver, payload_json)`，`payload_json` 含 `nativeThreadRef {driver, nativeId, strength}`；
-- `orchestration_v2_projection_messages(message_id, thread_id, role, created_at, updated_at, payload_json)`，`payload_json` 含 `createdBy`、`creationSource`、`text`；
-- `orchestration_v2_projection_threads(thread_id, project_id, title, payload_json)`，`payload_json` 含 `lineage {parentThreadId, relationshipToParent}`；
+- `orchestration_v2_projection_provider_threads(provider_thread_id, thread_id, driver, payload_json)`，`payload_json` 含 `nativeThreadRef {driver, nativeId, strength}`；
+- `orchestration_v2_projection_messages(message_id, thread_id, role, created_at, payload_json)`，`payload_json` 含 `createdBy`、`creationSource`、`text`；
+- `orchestration_v2_projection_threads(thread_id, project_id, title, created_at, active_provider_thread_id, payload_json)`，`payload_json` 含 `lineage {parentThreadId, relationshipToParent}`；
 - `projection_projects(project_id, workspace_root)`。
 
-**会话映射**：`nativeThreadRef.nativeId == native_session_id` 且 `strength == "strong"`。`driver` 对应：`claudeAgent → claude_code`、`codex → codex`、`antigravity → antigravity`。
+**会话映射**：`nativeThreadRef.nativeId == native_session_id` 且 `strength == "strong"`。`driver` 对应：`claudeAgent → claude_code`、`codex → codex`、`antigravity → antigravity`。受支持的驱动而映射读不懂或自相矛盾时，该线程可能属于任何会话，处理见 `PHASE_1A_PLAN.md` §3.12。
 
-**消息匹配**（同一线程内，一对一）：
+**消息匹配**：
 
-1. Codex `client_id == message_id` → 直接命中。
-2. 归一化（连续空白折叠为一个空格并去首尾）后**全文相等**，且 `|Δt| ≤ 120 s`；多个候选取时间最近者。
-3. T3 文本被原生文本**包含**，且 `|Δt| ≤ 120 s`，且候选唯一 → 命中；原生文本中超出 T3 文本的部分全部计入 `quoted_spans`（它们是主控注入的包装，不是真人原话）。
-4. 其余视为未命中。
+1. Codex `client_id == message_id`，且两边文字相等或互相包含。
+2. 归一化（剥除注入块，去掉全部空白）后**全文相等**，且 `|Δt| ≤ 120 s`。
+3. T3 文本被原生文本**包含**，且 `|Δt| ≤ 120 s`，且没有全文相等的；原生文本中超出 T3 文本的部分全部计入 `quoted_spans`（它们是主控注入的包装，不是真人原话）。
 
-一个原生会话可能对应多个 T3 线程，候选取自全部线程。分配次序、重复使用与歧义处理见 `PHASE_1A_PLAN.md` §3.12。
+一条记录只证明一条消息，拿不准就不算命中；怎样选、怎样判断拿不准，见 `PHASE_1A_PLAN.md` §3.12。一个原生会话可能对应多个 T3 线程，候选取自全部线程。
 
 **判定**：
 
@@ -167,8 +172,11 @@
 | `createdBy=agent` 且带 `notification` 或 `delegatedCompletion` | `harness` | `unknown` | `t3_notification` |
 | `createdBy=agent` 其他 | `agent` | `delegated` | `t3_agent` |
 | 其他组合 | `unknown` | `unknown` | `t3_unrecognized` |
+| 候选互相矛盾、无法确定是哪一条，或附近有读不懂的消息 | `unknown` | `unknown` | `t3_ambiguous` |
 
-T3 消息可能晚于原生日志落盘。`unknown` 且基准为 `*_unattributed` 的事件在 24 小时内允许随 T3 增强重算；重算走普通事件更新路径，会触发证据复核。
+`created_at` 固定为 `YYYY-MM-DDTHH:MM:SS.sssZ`；别的写法一律当作没有时间，它可能属于该会话的任何一条消息，于是除了靠 `client_id` 命中的，都是 `t3_ambiguous`。`nativeThreadRef` 与 `lineage` 必须是 JSON 对象，数组等其他形状按读不懂处理。
+
+T3 消息可能晚于原生日志落盘，判定可以重算；重算的结果像重新读到这条消息一样入库（PHASE_1A_PLAN §3.8），会触发证据复核。
 
 **父子会话**：`lineage.relationshipToParent = "subagent"` 时，用父线程映射到的原生会话设置 `parent_session_id`。
 

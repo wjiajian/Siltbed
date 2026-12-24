@@ -23,7 +23,7 @@
 
 **交付范围**：
 - `siltbed-core`：领域模型、信任门控、`topic_key`/`stance=rejected`、CJK 分级递减预算器、脱敏器（DFA 预算保护）。
-- `siltbed-store`：`store.db` + `index.db`（FTS5 `bi`/`uni`/`ident` + `secure-delete=1`）、`change_log` 追赶、双层 HMAC 墓碑、快照读与 `store.db` 回查、`quick_check` 与损坏库隔离。
+- `siltbed-store`：`store.db` + `index.db`（FTS5 `bi`/`uni`/`ident` + `secure-delete=1`）、`change_log` 追赶、双层 HMAC 墓碑、快照读与 `store.db` 回查、`integrity_check` 与损坏库隔离。
 - `siltbed-adapters`：先通 Claude Code + Codex（内置 `zstd` 流式解析）+ T3 只读作者判定，再接 Antigravity；配解析覆盖率审计与脱敏异常隔离区。
 - `siltbed-daemon` & `siltbed-api`：单写者 `memoryd`（UDS `/v1/*`、`flock`、`peer_cred`、按需 `setsid` 拉起、每日备份与 `purge` 备份轮换）。
 - `siltbed-mcp` & `silt` CLI：5 工具完整实现（`bootstrap` / `recall` / `open` / `remember` / `archive`）；`SessionStart`（含 `compact`）Hook；`silt doctor`、`silt review`（支持按会话批量驳回）、`silt pin`、`silt purge`、`silt preview --as <agent>`、`silt ingest --dry-run`、`silt setup`（含备份账本、`--dry-run` 与卸载还原）。

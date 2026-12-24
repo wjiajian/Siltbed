@@ -92,8 +92,8 @@ SQLite WAL 模式下跨 `ATTACH` 数据库提交不具备崩溃原子性，因�
 4. **真相回查（杜绝删除泄露）**：`index.db` 仅输出候选 ID；所有召回结果返回前必须回查 `store.db` 验证版本状态、项目边界、墓碑与证据有效性。
 5. **损坏恢复策略**：
    - `index.db` 损坏或 `store_epoch` / `tokenizer_version` / `render_version` 不匹配 → 直接删库全量重建。
-   - `store.db` 损坏 → 立即停止写入、隔离 `.db`/WAL/SHM 至 `backups/corrupt-*` 等待人工恢复，**严禁静默新建空库冒充恢复成功**。
-   - `PRAGMA quick_check(1)` 具 $O(N)$ 开销，仅在 `silt doctor` 与异常恢复中执行，不阻塞按需冷启动。
+   - `store.db` 损坏 → 立即停止写入、由人类命令把 `.db`/WAL/SHM 一起移入 `quarantine/`，再恢复备份，**严禁静默新建空库冒充恢复成功**。
+   - `PRAGMA integrity_check(1)` 要读完整个库。真相库在备份前、恢复前、`silt doctor` 中检查，启动时不查，不阻塞按需冷启动；`index.db` 在索引线程打开它时检查，此前只有 `recall` 不可用。
 
 ---
 
