@@ -617,7 +617,7 @@ fn m2a_07_alias_normalization_checks_raw_and_normalized_paths_and_strict_git_rem
         rep.added_aliases,
         vec![(
             siltbed_core::ingest::ProjectAliasKind::GitRemote,
-            "file:///Repo".to_string()
+            "file:///Repo.git".to_string()
         )]
     );
 

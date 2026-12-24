@@ -760,12 +760,12 @@ fn load_reverified_verbatim_excerpt(
         Ok(Err(_)) | Err(StoreError::CorruptData { .. }) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if testimony.stamp.as_slice() != raw.stored_stamp.as_slice() {
-        return Ok(None);
-    }
     let Some(event) = testimony.reading(&raw.event_id) else {
         return Ok(None);
     };
+    if testimony.stamp_for(event).as_slice() != raw.stored_stamp.as_slice() {
+        return Ok(None);
+    }
 
     let (Ok(start), Ok(end)) = (
         usize::try_from(raw.span_start),

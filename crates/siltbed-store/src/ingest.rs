@@ -18,7 +18,7 @@ use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::ingest::{
     EventReading, INGEST_ISSUE_TTL_MS, IngestIssue, MAX_ALIAS_PATH_BYTES, MAX_INGEST_BATCH_EVENTS,
     MAX_VENDOR_META_STR_CHARS, NormalizedEvent, SourceCursor, ToolAction, derive_event_id,
-    derive_session_id, event_content_hash, is_valid_event_key, is_valid_fingerprint,
+    derive_session_id, event_content_hash, is_t3_verdict, is_valid_event_key, is_valid_fingerprint,
     is_valid_issue_line_type, is_valid_issue_shape, is_valid_snake_code, is_valid_vendor_meta_key,
     normalize_alias_path,
 };
@@ -617,15 +617,15 @@ impl TruthStore {
             return PreparedEventOutcome::InvalidIdentity;
         }
 
-        // 2. Validate `quoted_spans` against original text bounds BEFORE redaction (§3.8).
+        // 2. Validate both span lists against original text bounds BEFORE redaction (§3.8).
         let orig_char_len = ev.text.chars().count();
-        for span in &ev.quoted_spans {
+        for span in ev.quoted_spans.iter().chain(&ev.t3_quoted_spans) {
             if span.is_empty() || span.char_end > orig_char_len {
                 return PreparedEventOutcome::InvalidSpan;
             }
         }
 
-        // 3. Redact text, actions, and filter single-layer `vendor_meta`; map `quoted_spans`.
+        // 3. Redact text, actions, and filter single-layer `vendor_meta`; map both span lists.
         if ev.text.contains('\0') {
             return PreparedEventOutcome::RedactionFailed;
         }
@@ -637,6 +637,16 @@ impl TruthStore {
                 .offset_map
                 .map_quoted_spans(&ev.quoted_spans),
         );
+        // Only a T3 verdict may carry `t3_quoted_spans`; drop caller-supplied spans otherwise.
+        let t3_quoted_spans = if is_t3_verdict(&ev.author_basis) {
+            merge_quoted_spans(
+                &redacted_text_res
+                    .offset_map
+                    .map_quoted_spans(&ev.t3_quoted_spans),
+            )
+        } else {
+            Vec::new()
+        };
 
         let mut redacted_actions = Vec::with_capacity(ev.actions.len());
         for action in &ev.actions {
@@ -680,6 +690,7 @@ impl TruthStore {
                     basis: ev.author_basis.clone(),
                 },
                 quoted_spans,
+                t3_quoted_spans,
                 versions: Versions {
                     parser: ev.parser_version,
                     author_rule: ev.author_rule_version,
@@ -1710,6 +1721,10 @@ fn insert_event_if_missing(
         serde_json::to_string(&claim.quoted_spans).map_err(|_| StoreError::CorruptData {
             context: "events.quoted_spans",
         })?;
+    let t3_quoted_spans =
+        serde_json::to_string(&claim.t3_quoted_spans).map_err(|_| StoreError::CorruptData {
+            context: "events.t3_quoted_spans",
+        })?;
     let id = derive_event_id(&EventReading {
         provider: &ctx.batch.provider,
         dedupe_key: message.dedupe_key,
@@ -1719,6 +1734,7 @@ fn insert_event_if_missing(
         origin_kind: author.origin,
         author_basis: &author.basis,
         quoted_spans: &quoted_spans,
+        t3_quoted_spans: &t3_quoted_spans,
         vendor_meta: &reading.vendor_meta,
         occurred_at: claim.occurred_at,
     });
@@ -1728,14 +1744,14 @@ fn insert_event_if_missing(
         "INSERT INTO events(
             id, provider, dedupe_key, native_event_id, role,
             author_kind, author_basis, origin_kind,
-            text, quoted_spans, actions, vendor_meta, content_hash,
+            text, quoted_spans, t3_quoted_spans, actions, vendor_meta, content_hash,
             occurred_at, recorded_at
          )
          SELECT ?1, ?2, ?3, ?4, COALESCE(?5, old.role),
                 ?6, ?7, ?8,
-                COALESCE(?9, old.text), ?10, COALESCE(?11, old.actions), ?12, ?13,
-                ?14, ?15
-         FROM (SELECT 1) LEFT JOIN events old ON old.id = ?16
+                COALESCE(?9, old.text), ?10, ?11, COALESCE(?12, old.actions), ?13, ?14,
+                ?15, ?16
+         FROM (SELECT 1) LEFT JOIN events old ON old.id = ?17
          WHERE true
          ON CONFLICT(id) DO NOTHING",
         params![
@@ -1749,6 +1765,7 @@ fn insert_event_if_missing(
             author.origin.as_str(),
             content.map(|content| content.redacted_text.as_str()),
             quoted_spans,
+            t3_quoted_spans,
             content.map(|content| content.actions_json.as_str()),
             reading.vendor_meta,
             claim.content_hash.as_slice(),
@@ -1773,17 +1790,35 @@ fn leave_event(
         |r| r.get(0),
     )?;
     // What this session proved is still about the message as this session says it. The rest is
-    // about the message too, so it moves as well before it points to nothing. Whether it proves
-    // anything as the message is read now is checked like for any other change.
+    // about the message too, so it moves as well before it points to nothing. Non-matched
+    // unknown-session evidence also follows when this was the last session of its project on `old`,
+    // so an unrelated project's surviving link cannot strand it on another project's reading.
     let mut moved = tx.prepare_cached(
         "SELECT e.version_id, e.ord, v.memory_id
          FROM memory_evidence e
          JOIN memory_versions v ON v.id = e.version_id
+         JOIN memories m ON m.id = v.memory_id
          WHERE e.event_id = ?1
-           AND (NOT ?2 OR EXISTS (
-                SELECT 1 FROM sessions s
-                WHERE s.id = ?3 AND s.provider = v.provider
-                  AND s.native_session_id = v.native_session_id))",
+           AND (NOT ?2
+                OR EXISTS (
+                    SELECT 1 FROM sessions s
+                    WHERE s.id = ?3 AND s.provider = v.provider
+                      AND (s.native_session_id = v.native_session_id
+                           OR (v.native_session_id IS NULL
+                               AND e.source_state <> 'matched'
+                               AND s.project_id IS NOT NULL
+                               AND s.project_id = CASE m.scope
+                                   WHEN 'project' THEN m.project_id
+                                   ELSE v.origin_project_id
+                               END
+                               AND NOT EXISTS (
+                                   SELECT 1
+                                   FROM session_events se2
+                                   CROSS JOIN sessions s2 ON s2.id = se2.session_id
+                                   WHERE se2.event_id = ?1
+                                     AND s2.provider = s.provider
+                                     AND s2.project_id = s.project_id
+                               )))))",
     )?;
     let moved: Vec<(String, i64, String)> = moved
         .query_map(params![old, is_linked, link.session_id], |r| {
@@ -2054,7 +2089,7 @@ fn load_reading(
             "SELECT e.id, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
                     e.author_basis, se.ordinal, se.inherited, se.source_id,
                     se.parser_version, se.author_rule_version, se.redactor_version,
-                    e.author_kind, e.origin_kind, e.quoted_spans
+                    e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans
              FROM events e
              JOIN session_events se ON se.event_id = e.id AND se.session_id = ?1
              WHERE e.provider = ?2 AND e.dedupe_key = ?3",
@@ -2070,6 +2105,7 @@ fn load_reading(
                         basis: r.get(5)?,
                     },
                     quoted_spans: Vec::new(),
+                    t3_quoted_spans: Vec::new(),
                     versions: Versions {
                         parser: r.get(9)?,
                         author_rule: r.get(10)?,
@@ -2083,17 +2119,18 @@ fn load_reading(
                 inherited: r.get(7)?,
                 source_id: r.get(8)?,
             };
-            let texts: [String; 3] = [r.get(12)?, r.get(13)?, r.get(14)?];
+            let texts: [String; 4] = [r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?];
             Ok((r.get(0)?, reading, texts))
         })
         .optional()?;
-    let Some((event_id, mut reading, [kind, origin, quoted_spans])) = row else {
+    let Some((event_id, mut reading, [kind, origin, quoted_spans, t3_quoted_spans])) = row else {
         return Ok(None);
     };
     let claim = &mut reading.claim;
     claim.author.kind = parse_stored(&kind, "events.author_kind")?;
     claim.author.origin = parse_stored(&origin, "events.origin_kind")?;
     claim.quoted_spans = parse_json(&quoted_spans, "events.quoted_spans")?;
+    claim.t3_quoted_spans = parse_json(&t3_quoted_spans, "events.t3_quoted_spans")?;
     Ok(Some((event_id, reading)))
 }
 

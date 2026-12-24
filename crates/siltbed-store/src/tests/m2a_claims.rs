@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
-use siltbed_core::ids::VersionId;
-use siltbed_core::ingest::NormalizedEvent;
+use siltbed_core::claims::is_content_conflict;
+use siltbed_core::ids::{EventId, VersionId};
+use siltbed_core::ingest::{NormalizedEvent, derive_session_id};
 use siltbed_core::model::{AuthorKind, OriginKind, QuotedSpan, merge_quoted_spans};
 
 use super::m2a_boundaries::{
@@ -38,7 +39,7 @@ fn readings(store: &TruthStore) -> Vec<String> {
     dump_rows(
         store.connection(),
         "SELECT s.native_session_id, e.text, e.author_kind, e.origin_kind, e.author_basis,
-                e.quoted_spans, e.occurred_at, e.vendor_meta, se.ordinal,
+                e.quoted_spans, e.t3_quoted_spans, e.occurred_at, e.vendor_meta, se.ordinal,
                 se.parser_version, se.author_rule_version
          FROM session_events se
          JOIN sessions s ON s.id = se.session_id
@@ -231,53 +232,145 @@ fn evidence_stays_valid_while_a_message_is_read_anew() {
 
 /// What a session makes of a message it knows, for both readings under the versions given as
 /// `(parser, author rules)`.
+// (author, transcript quoted chars, T3 quoted chars)
+type ClaimSide = (&'static str, usize, usize);
+type ClaimCase = (ClaimSide, ClaimSide, (i64, i64), ClaimSide);
+
+const CLAIM_TRANSITION_CASES: [ClaimCase; 34] = [
+    // T3 Code is heard of late: transcript spans union, T3 spans come from the T3 verdict.
+    (("pending", 2, 0), ("t3", 0, 5), (1, 1), ("t3", 2, 5)),
+    (("pending", 2, 0), ("t3", 3, 4), (1, 1), ("t3", 3, 4)),
+    (("pending", 0, 0), ("human", 0, 0), (1, 1), ("human", 0, 0)),
+    (
+        ("pending", 0, 0),
+        ("harness", 0, 0),
+        (1, 1),
+        ("harness", 0, 0),
+    ),
+    // Subsequent T3 verdicts replace T3 spans while unioning transcript spans.
+    (("t3", 2, 5), ("t3", 1, 2), (1, 1), ("t3", 2, 2)),
+    (("t3", 2, 5), ("t3 agent", 4, 0), (1, 1), ("t3 agent", 4, 0)),
+    (("t3 agent", 1, 5), ("t3", 3, 2), (1, 1), ("t3", 3, 2)),
+    // T3 unavailable on a later pass: same versions keep T3 author + T3 spans and union
+    // transcript spans; newer parser (same author rules) keeps T3 author + T3 spans and takes
+    // the newer parser's transcript spans; newer author rules replace everything.
+    (("t3", 0, 4), ("pending", 0, 0), (1, 1), ("t3", 0, 4)),
+    (("t3", 0, 4), ("pending", 5, 0), (1, 1), ("t3", 5, 4)),
+    (("t3", 3, 4), ("pending", 1, 0), (2, 1), ("t3", 1, 4)),
+    (("t3", 3, 4), ("pending", 0, 0), (1, 2), ("pending", 0, 0)),
+    (("human", 3, 0), ("pending", 0, 0), (1, 1), ("human", 3, 0)),
+    (
+        ("human", 3, 0),
+        ("pending", 0, 0),
+        (2, 1),
+        ("pending", 0, 0),
+    ),
+    // Under the same rules, a T3 verdict outweighs plain human without erasing pasted spans.
+    (("human", 5, 0), ("t3", 0, 0), (1, 1), ("t3", 5, 0)),
+    (("t3", 0, 0), ("human", 5, 0), (1, 1), ("t3", 5, 0)),
+    (
+        ("human", 2, 0),
+        ("t3 agent", 0, 3),
+        (1, 1),
+        ("t3 agent", 2, 3),
+    ),
+    (
+        ("t3 agent", 2, 4),
+        ("human", 3, 0),
+        (1, 1),
+        ("t3 agent", 3, 4),
+    ),
+    (("human", 0, 0), ("human", 5, 0), (1, 1), ("human", 5, 0)),
+    (("human", 5, 0), ("human", 0, 0), (1, 1), ("human", 5, 0)),
+    // Settled non-human overrides author and clears T3 spans, while transcript spans always union.
+    (
+        ("pending", 3, 0),
+        ("harness", 0, 0),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    (
+        ("human", 3, 0),
+        ("harness", 0, 0),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    (
+        ("t3 agent", 3, 5),
+        ("harness", 1, 0),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    (
+        ("harness", 0, 0),
+        ("pending", 3, 0),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    (
+        ("harness", 0, 0),
+        ("human", 3, 0),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    (
+        ("harness", 1, 0),
+        ("t3 agent", 3, 5),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    (
+        ("harness", 1, 0),
+        ("harness", 3, 0),
+        (1, 1),
+        ("harness", 3, 0),
+    ),
+    // Same-version content conflict always sets `unknown/content_conflict`, preserves
+    // transcript spans, and clears T3 spans regardless of previous author.
+    (
+        ("human", 3, 0),
+        ("other", 0, 0),
+        (1, 1),
+        ("in conflict", 3, 0),
+    ),
+    (
+        ("pending", 3, 0),
+        ("other", 0, 0),
+        (1, 1),
+        ("in conflict", 3, 0),
+    ),
+    (
+        ("t3 agent", 3, 5),
+        ("other", 0, 0),
+        (1, 1),
+        ("in conflict", 3, 0),
+    ),
+    (
+        ("harness", 3, 0),
+        ("other", 0, 0),
+        (1, 1),
+        ("in conflict", 3, 0),
+    ),
+    (
+        ("in conflict", 2, 0),
+        ("t3", 4, 5),
+        (1, 1),
+        ("in conflict", 4, 0),
+    ),
+    // A newer reading replaces an older one, and never the other way round.
+    (("harness", 5, 0), ("human", 0, 0), (2, 1), ("human", 0, 0)),
+    (
+        ("in conflict", 5, 0),
+        ("human", 0, 0),
+        (1, 2),
+        ("human", 0, 0),
+    ),
+    (("human", 0, 0), ("harness", 5, 0), (2, 0), ("human", 0, 0)),
+];
+
 #[test]
 fn a_session_changes_its_mind_only_for_a_reason() {
-    type Side = (&'static str, usize);
-    type Case = (Side, Side, (i64, i64), Side);
-    // (old, new, new versions, expected author and quoted characters)
-    let cases: [Case; 32] = [
-        // T3 Code is heard of late.
-        (("pending", 2), ("t3", 3), (1, 1), ("t3", 3)),
-        (("pending", 0), ("human", 0), (1, 1), ("human", 0)),
-        (("pending", 0), ("harness", 0), (1, 1), ("harness", 0)),
-        // It judges by more each time, and starts from what the transcript says is quoted.
-        (("t3", 3), ("t3", 2), (1, 1), ("t3", 2)),
-        (("t3", 3), ("t3 agent", 0), (1, 1), ("t3 agent", 0)),
-        (("t3 agent", 3), ("t3", 2), (1, 1), ("t3", 2)),
-        // It cannot be read this time.
-        (("t3", 0), ("pending", 0), (1, 1), ("t3", 0)),
-        (("t3", 0), ("pending", 4), (1, 1), ("t3", 4)),
-        (("t3", 3), ("pending", 0), (2, 1), ("t3", 3)),
-        (("t3", 3), ("pending", 0), (1, 2), ("pending", 0)),
-        (("human", 3), ("pending", 0), (1, 1), ("human", 3)),
-        (("human", 3), ("pending", 0), (2, 1), ("pending", 0)),
-        // Under the same rules a text may stop being the words of the user, but not become it.
-        (("human", 2), ("t3 agent", 3), (1, 1), ("t3 agent", 3)),
-        (("t3 agent", 2), ("human", 3), (1, 1), ("t3 agent", 3)),
-        (("human", 0), ("human", 5), (1, 1), ("human", 5)),
-        (("human", 5), ("human", 0), (1, 1), ("human", 5)),
-        // Once the transcript says that they are not, nothing else that was said leaves a trace.
-        (("pending", 3), ("harness", 0), (1, 1), ("harness", 0)),
-        (("human", 3), ("harness", 0), (1, 1), ("harness", 0)),
-        (("t3 agent", 3), ("harness", 1), (1, 1), ("harness", 1)),
-        (("harness", 0), ("pending", 3), (1, 1), ("harness", 0)),
-        (("harness", 0), ("human", 3), (1, 1), ("harness", 0)),
-        (("harness", 1), ("t3 agent", 3), (1, 1), ("harness", 1)),
-        (("harness", 1), ("harness", 3), (1, 1), ("harness", 3)),
-        // Two ways to say it leave open what the user wrote, but not whether somebody else did.
-        (("human", 3), ("other", 0), (1, 1), ("in conflict", 0)),
-        (("pending", 3), ("other", 0), (1, 1), ("in conflict", 0)),
-        (("t3 agent", 3), ("other", 0), (1, 1), ("in conflict", 0)),
-        (("harness", 3), ("other", 0), (1, 1), ("harness", 3)),
-        (("in conflict", 0), ("t3", 0), (1, 1), ("in conflict", 0)),
-        // A newer reading replaces an older one, and never the other way round.
-        (("harness", 5), ("human", 0), (2, 1), ("human", 0)),
-        (("harness", 5), ("human", 0), (1, 2), ("human", 0)),
-        (("in conflict", 5), ("human", 0), (1, 2), ("human", 0)),
-        (("human", 0), ("harness", 5), (2, 0), ("human", 0)),
-    ];
-    let read = |(author, quoted): Side| {
+    let read = |(author, quoted, t3_quoted): ClaimSide| {
         let mut source = batch("/a", "s1", "p1", &[("k", PHRASE)]);
         let event = &mut source.events[0];
         (event.author_kind, event.origin_kind, event.author_basis) = match author {
@@ -302,9 +395,12 @@ fn a_session_changes_its_mind_only_for_a_reason() {
         if quoted > 0 {
             event.quoted_spans = vec![QuotedSpan::new(0, quoted)];
         }
+        if t3_quoted > 0 {
+            event.t3_quoted_spans = vec![QuotedSpan::new(10, 10 + t3_quoted)];
+        }
         source
     };
-    for (old, new, versions, expected) in cases {
+    for (old, new, versions, expected) in CLAIM_TRANSITION_CASES {
         let name = format!("{old:?} {new:?} {versions:?}");
         let mut store = store_with_projects(&["p1"]);
         let first = read(old);
@@ -316,7 +412,7 @@ fn a_session_changes_its_mind_only_for_a_reason() {
         ingest(&mut store, &second, 1_901);
         let settled = scalar(
             &store,
-            "SELECT json_array(text, author_kind, origin_kind, author_basis, quoted_spans) FROM events",
+            "SELECT json_array(text, author_kind, origin_kind, author_basis, quoted_spans, t3_quoted_spans) FROM events",
         );
         let issues = "SELECT COALESCE(group_concat(reason), '') FROM ingest_issues";
         let is_contradicted = new.0 == "other";
@@ -328,7 +424,7 @@ fn a_session_changes_its_mind_only_for_a_reason() {
         ingest(&mut expect, &read(expected), 1_900);
         let expected = scalar(
             &expect,
-            "SELECT json_array(text, author_kind, origin_kind, author_basis, quoted_spans) FROM events",
+            "SELECT json_array(text, author_kind, origin_kind, author_basis, quoted_spans, t3_quoted_spans) FROM events",
         );
         assert_eq!(settled, expected, "{name}");
     }
@@ -564,6 +660,7 @@ struct Claim {
     text: String,
     author: (AuthorKind, OriginKind, String),
     quoted: Vec<QuotedSpan>,
+    t3_quoted: Vec<QuotedSpan>,
     occurred_at: Option<i64>,
     note: i64,
     ordinal: i64,
@@ -599,23 +696,20 @@ impl Claim {
             let old = std::mem::replace(self, new.clone());
             if is_same_question && new.is_pending() && old.is_from_t3() {
                 self.author = old.author;
-                self.quoted = quoted_by_both;
+                self.t3_quoted = old.t3_quoted;
+            } else if !self.is_from_t3() {
+                self.t3_quoted.clear();
             }
             return false;
         }
-        let is_denied = !self.is_pending() && !self.is_human() && !self.is_from_t3();
         if !says_the_same {
-            if !is_denied {
-                let basis = "content_conflict".to_string();
-                self.author = (AuthorKind::Unknown, OriginKind::Unknown, basis);
-                self.quoted.clear();
-            }
+            let basis = "content_conflict".to_string();
+            self.author = (AuthorKind::Unknown, OriginKind::Unknown, basis);
+            self.t3_quoted.clear();
             return true;
         }
-        let denies = !new.is_pending() && !new.is_human() && !new.is_from_t3();
-        if is_denied && !denies {
-            return false;
-        }
+        self.quoted = quoted_by_both;
+        let is_denied = !self.is_pending() && !self.is_human() && !self.is_from_t3();
         let is_second_verdict = self.is_from_t3() && new.is_from_t3();
         let takes_new = match () {
             () if is_denied || new.is_pending() => false,
@@ -625,18 +719,19 @@ impl Claim {
         };
         if takes_new {
             self.author = new.author.clone();
+            self.t3_quoted = if new.is_from_t3() {
+                new.t3_quoted.clone()
+            } else {
+                Vec::new()
+            };
         }
-        self.quoted = if takes_new && (new.is_from_t3() || denies) {
-            new.quoted.clone()
-        } else {
-            quoted_by_both
-        };
         false
     }
 
     fn is_evidence(&self) -> bool {
         self.is_human()
             && self.quoted.is_empty()
+            && self.t3_quoted.is_empty()
             && self.occurred_at == Some(1_800)
             && self.text.starts_with("Always")
     }
@@ -647,7 +742,7 @@ fn stored_claims(store: &TruthStore) -> BTreeMap<(String, String), Claim> {
     let mut statement = conn
         .prepare(
             "SELECT s.native_session_id, e.dedupe_key, e.text, e.author_kind, e.origin_kind,
-                    e.author_basis, e.quoted_spans, e.occurred_at,
+                    e.author_basis, e.quoted_spans, e.t3_quoted_spans, e.occurred_at,
                     json_extract(e.vendor_meta, '$.note'), se.ordinal,
                     se.parser_version, se.author_rule_version
              FROM session_events se
@@ -659,6 +754,7 @@ fn stored_claims(store: &TruthStore) -> BTreeMap<(String, String), Claim> {
         .query_map([], |row| {
             let kinds: [String; 2] = [row.get(3)?, row.get(4)?];
             let quoted: String = row.get(6)?;
+            let t3_quoted: String = row.get(7)?;
             Ok((
                 (row.get(0)?, row.get(1)?),
                 Claim {
@@ -669,11 +765,12 @@ fn stored_claims(store: &TruthStore) -> BTreeMap<(String, String), Claim> {
                         row.get(5)?,
                     ),
                     quoted: serde_json::from_str(&quoted).unwrap(),
-                    occurred_at: row.get(7)?,
-                    note: row.get(8)?,
-                    ordinal: row.get(9)?,
-                    parser: row.get(10)?,
-                    author_rules: row.get(11)?,
+                    t3_quoted: serde_json::from_str(&t3_quoted).unwrap(),
+                    occurred_at: row.get(8)?,
+                    note: row.get(9)?,
+                    ordinal: row.get(10)?,
+                    parser: row.get(11)?,
+                    author_rules: row.get(12)?,
                 },
             ))
         })
@@ -685,14 +782,18 @@ fn stored_claims(store: &TruthStore) -> BTreeMap<(String, String), Claim> {
     claims
 }
 
-/// `quoted_so_far` has the most characters that the transcript ever quoted of each key. T3 Code
-/// starts from those of all lines and says the same of each (§3.12).
-fn random_claims(
-    rng: &mut XorShift64,
-    versions: (i64, i64),
-    quoted_so_far: &mut BTreeMap<&'static str, usize>,
-) -> Vec<(&'static str, Claim)> {
-    let verdicts = [(); 2].map(|()| (rng.next_usize(2) == 0, rng.next_usize(12)));
+/// Generate random claims whose transcript `quoted_spans` and `t3_quoted_spans` are drawn
+/// independently and need not contain one another (§3.8).
+fn random_claims(rng: &mut XorShift64, versions: (i64, i64)) -> Vec<(&'static str, Claim)> {
+    let verdicts = [(); 2].map(|()| {
+        let is_human = rng.next_usize(2) == 0;
+        let t3_span = (rng.next_usize(4) == 0).then(|| {
+            let start = rng.next_usize(10);
+            let len = 1 + rng.next_usize(8);
+            QuotedSpan::new(start, start + len)
+        });
+        (is_human, t3_span)
+    });
     let mut claims: Vec<(&'static str, Claim)> = (0..=rng.next_usize(3))
         .zip(0..)
         .map(|(_, ordinal)| {
@@ -705,17 +806,18 @@ fn random_claims(
                 (AuthorKind::Harness, OriginKind::Unknown, "is_meta"),
                 (AuthorKind::Agent, OriginKind::Delegated, "t3_agent"),
             ][rng.next_usize(5)];
-            let mut quoted = Vec::new();
-            if rng.next_usize(4) == 0 && !basis.starts_with("t3_") {
-                let chars = 1 + rng.next_usize(9);
-                quoted.push(QuotedSpan::new(0, chars));
-                let most = quoted_so_far.entry(key).or_default();
-                *most = chars.max(*most);
-            }
+            let quoted = if rng.next_usize(4) == 0 {
+                let start_at = rng.next_usize(10);
+                let len = 1 + rng.next_usize(8);
+                vec![QuotedSpan::new(start_at, start_at + len)]
+            } else {
+                Vec::new()
+            };
             let claim = Claim {
                 text: format!("{start} keep the {key} marker in every report"),
                 author: (kind, origin, basis.into()),
                 quoted,
+                t3_quoted: Vec::new(),
                 occurred_at: [Some(1_800), Some(1_800), None][rng.next_usize(3)],
                 note: i64::try_from(rng.next_usize(2)).unwrap(),
                 ordinal,
@@ -726,19 +828,13 @@ fn random_claims(
         })
         .collect();
     for (key, claim) in claims.iter_mut().filter(|(_, claim)| claim.is_from_t3()) {
-        let (is_human, more) = verdicts[usize::from(*key == "k1")];
+        let (is_human, t3_span) = verdicts[usize::from(*key == "k1")];
         claim.author = if is_human {
             (AuthorKind::Human, OriginKind::Direct, "t3_user_web".into())
         } else {
             (AuthorKind::Agent, OriginKind::Delegated, "t3_agent".into())
         };
-        let least = quoted_so_far.get(key).copied().unwrap_or(0);
-        // Mostly it finds nothing more.
-        let chars = least.max(more.saturating_sub(8));
-        claim.quoted = (chars > 0)
-            .then(|| QuotedSpan::new(0, chars))
-            .into_iter()
-            .collect();
+        claim.t3_quoted = t3_span.into_iter().collect();
     }
     claims
 }
@@ -757,6 +853,7 @@ fn batch_of_claims(
     for (event, (_, claim)) in source.events.iter_mut().zip(claims) {
         (event.author_kind, event.origin_kind, event.author_basis) = claim.author.clone();
         event.quoted_spans.clone_from(&claim.quoted);
+        event.t3_quoted_spans.clone_from(&claim.t3_quoted);
         event.occurred_at = claim.occurred_at;
         event.vendor_meta = json!({"note": claim.note});
     }
@@ -771,22 +868,215 @@ fn held(store: &TruthStore) -> (BTreeMap<(String, String), Claim>, Vec<String>) 
     (stored_claims(store), dump_rows(store.connection(), issues))
 }
 
-/// Ingest a batch in pieces of random sizes.
-fn ingest_in_pieces(store: &mut TruthStore, whole: &IngestBatch, rng: &mut XorShift64) {
+/// Ingest a batch in pieces of random sizes, returning all affected event IDs across pieces.
+fn ingest_in_pieces(
+    store: &mut TruthStore,
+    whole: &IngestBatch,
+    rng: &mut XorShift64,
+) -> Vec<EventId> {
     let mut piece = whole.clone();
     let mut left = whole.events.clone();
     let mut cursor = None;
+    let mut affected = Vec::new();
     for at in 1.. {
         let rest = left.split_off((1 + rng.next_usize(2)).min(left.len()));
         piece.events = std::mem::replace(&mut left, rest);
         piece.expected_cursor = cursor;
         piece.next_cursor = make_cursor(at);
         cursor = Some(piece.next_cursor.clone());
-        ingest(store, &piece, 2_100);
+        let report = ingest(store, &piece, 2_100);
+        affected.extend(report.affected_event_ids);
         if left.is_empty() {
-            return;
+            return affected;
         }
     }
+    unreachable!()
+}
+
+/// Snapshot of `memories` and `memory_evidence` (all columns except timestamps) for comparing
+/// whole-round vs split-round verification.
+fn memory_and_evidence_state(store: &TruthStore) -> (Vec<String>, Vec<String>) {
+    let conn = store.connection();
+    let memories = dump_rows(
+        conn,
+        "SELECT id, scope, project_id, lifecycle, topic_key, head_version_id, head_state,
+                effective_version_id, effective_basis, superseded_by,
+                pinned_at IS NOT NULL, archived_at IS NOT NULL
+         FROM memories ORDER BY id",
+    );
+    let evidence = dump_rows(
+        conn,
+        "SELECT version_id, ord, quote, event_id, source_state, hex(evidence_stamp),
+                span_start, span_end, denial_reasons, gate_version,
+                stale_reviewed_at IS NOT NULL
+         FROM memory_evidence ORDER BY version_id, ord",
+    );
+    (memories, evidence)
+}
+
+fn event_ids(store: &TruthStore) -> Vec<String> {
+    let mut stmt = store
+        .connection()
+        .prepare("SELECT id FROM events ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn assert_purge_plans_match(
+    whole: &TruthStore,
+    split: &TruthStore,
+    sessions: &[(&str, &str)],
+    context: &str,
+) {
+    let ids = event_ids(whole);
+    assert_eq!(ids, event_ids(split), "{context}: events differ");
+    for id in ids {
+        let target = PurgeTarget::Event(EventId::from_raw(id.clone()));
+        let whole_plan = whole.plan_purge(&target).unwrap();
+        assert!(
+            matches!(whole_plan, crate::PurgePlanOutcome::Planned(_)),
+            "{context}: expected Planned for event {id}"
+        );
+        assert_eq!(
+            whole_plan,
+            split.plan_purge(&target).unwrap(),
+            "{context}: plan_purge(Event({id})) differs"
+        );
+    }
+    for (session, _) in sessions {
+        let target = PurgeTarget::Session(derive_session_id("claude_code", session));
+        assert_eq!(
+            whole.plan_purge(&target).unwrap(),
+            split.plan_purge(&target).unwrap(),
+            "{context}: plan_purge(Session({session})) differs"
+        );
+    }
+}
+
+type MemoryOwner = (Option<&'static str>, &'static str, &'static str);
+type TrackedMemories = BTreeMap<String, MemoryOwner>;
+
+fn expected_proven_owners(
+    sessions: &[(&'static str, &'static str)],
+    said: &BTreeMap<(String, String), Claim>,
+    memories: &TrackedMemories,
+) -> BTreeSet<MemoryOwner> {
+    let is_proven = |(session, project, key): &MemoryOwner| {
+        let claims: Vec<&Claim> = sessions
+            .iter()
+            .filter(|(name, of)| of == project && session.is_none_or(|own| own == *name))
+            .filter_map(|(name, _)| said.get(&(name.to_string(), (*key).to_string())))
+            .collect();
+        if claims
+            .iter()
+            .any(|claim| is_content_conflict(&claim.author.2))
+        {
+            return false;
+        }
+        let relevant: Vec<&Claim> = claims
+            .into_iter()
+            .filter(|claim| claim.text.starts_with("Always") && !claim.is_pending())
+            .collect();
+        relevant.iter().any(|claim| claim.is_evidence())
+            && relevant.iter().all(|claim| {
+                claim.is_human() && claim.quoted.is_empty() && claim.t3_quoted.is_empty()
+            })
+    };
+    memories
+        .values()
+        .copied()
+        .filter(|owner| is_proven(owner))
+        .collect()
+}
+
+fn seed_claims_db(
+    seed_path: &std::path::Path,
+    sessions: &[(&'static str, &'static str)],
+) -> TrackedMemories {
+    let mut memories = BTreeMap::new();
+    let mut seed_store = TruthStore::open(seed_path).unwrap();
+    seed_store
+        .connection()
+        .pragma_update(None, "synchronous", "OFF")
+        .unwrap();
+    insert_project(&seed_store, "p0");
+    insert_project(&seed_store, "p1");
+    let named = sessions
+        .iter()
+        .map(|&(session, project)| (Some(session), project));
+    for (session, project) in named.chain([(None, "p0"), (None, "p1")]) {
+        for key in ["k0", "k1"] {
+            let words = format!("Always keep the {key} marker in every report");
+            let mut request = base_project_req(project, "Policy", &words);
+            request.native_session_id = session.map(Into::into);
+            request.quote = Some(words);
+            let (memory, _, _) = unwrap_written(seed_store.remember(&request, 2_000).unwrap());
+            memories.insert(memory.as_str().to_string(), (session, project, key));
+        }
+    }
+    // Additional memories spanning known/unknown sessions, short 2-3 char quotes,
+    // and titles/bodies that match or differ from transcript text.
+    for (idx, (session, project, title, body, quote)) in [
+        (
+            Some("s0"),
+            "p0",
+            "Short note",
+            "Publish a yearly summary independent of transcript.",
+            "k0",
+        ),
+        (
+            None,
+            "p0",
+            "Short unknown",
+            "Independent release schedule for project zero.",
+            "k0",
+        ),
+        (
+            Some("s1"),
+            "p0",
+            "Shared short",
+            "Always keep the k1 marker in every report",
+            "in",
+        ),
+        (
+            None,
+            "p1",
+            "Always keep the k0 marker in every report",
+            "Independent explanation of the marker rule.",
+            "in",
+        ),
+        (
+            Some("s2"),
+            "p1",
+            "Always keep the k0 marker in every report",
+            "Independent summary distinct from event wording.",
+            "Always keep the k0 marker in every report",
+        ),
+        (
+            None,
+            "p0",
+            "Independent title",
+            "Independent body distinct from transcript.",
+            "Always keep the k1 marker in every report",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = base_project_req(project, title, body);
+        request.native_session_id = session.map(Into::into);
+        request.quote = Some(quote.into());
+        unwrap_written(
+            seed_store
+                .remember(&request, 2_001 + i64::try_from(idx).unwrap())
+                .unwrap(),
+        );
+    }
+    seed_store.checkpoint_wal_truncate().unwrap();
+    memories
 }
 
 /// Any sequence of sessions contradicting each other and themselves in every way: each session must
@@ -797,34 +1087,30 @@ fn ingest_in_pieces(store: &mut TruthStore, whole: &IngestBatch, rng: &mut XorSh
 fn contradicting_claims_settle_at_once() {
     let sessions = [("s0", "p0"), ("s1", "p0"), ("s2", "p1"), ("s3", "p1")];
     let (mut conflicts, mut promotions, mut revocations) = (0, 0, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let seed_path = dir.path().join("seed.db");
+    let memories = seed_claims_db(&seed_path, &sessions);
     for seed in 1..=60_u64 {
         let mut rng = XorShift64(seed * 0x9E37_79B9);
-        let mut store = store_with_projects(&["p0", "p1"]);
-        let mut split_store = store_with_projects(&["p0", "p1"]);
-        let mut said: BTreeMap<(String, String), Claim> = BTreeMap::new();
-        let mut quoted_so_far: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-        let mut memories = BTreeMap::new();
-        let named = sessions.map(|(session, project)| (Some(session), project));
-        for (session, project) in named.into_iter().chain([(None, "p0"), (None, "p1")]) {
-            for key in ["k0", "k1"] {
-                let words = format!("Always keep the {key} marker in every report");
-                let mut request = base_project_req(project, "Policy", &words);
-                request.native_session_id = session.map(Into::into);
-                request.quote = Some(words);
-                let (memory, _, _) = unwrap_written(store.remember(&request, 2_000).unwrap());
-                memories.insert(memory.as_str().to_string(), (session, project, key));
-            }
+        let whole_path = dir.path().join(format!("whole-{seed}.db"));
+        let split_path = dir.path().join(format!("split-{seed}.db"));
+        std::fs::copy(&seed_path, &whole_path).unwrap();
+        std::fs::copy(&seed_path, &split_path).unwrap();
+
+        let mut store = TruthStore::open(&whole_path).unwrap();
+        let mut split_store = TruthStore::open(&split_path).unwrap();
+        // Keep test copies fast without changing SQL semantics.
+        for conn in [store.connection(), split_store.connection()] {
+            conn.pragma_update(None, "synchronous", "OFF").unwrap();
+            conn.pragma_update(None, "journal_mode", "MEMORY").unwrap();
         }
+        let mut said: BTreeMap<(String, String), Claim> = BTreeMap::new();
         for step in 0..40 {
             let name = format!("seed {seed} step {step}");
             let (session, project) = sessions[rng.next_usize(4)];
             let versions =
                 [(); 2].map(|()| 1 + i64::try_from(rng.next_usize(1 + step / 10)).unwrap());
-            let claims = random_claims(
-                &mut rng,
-                (versions[0], versions[1]),
-                quoted_so_far.entry(session).or_default(),
-            );
+            let claims = random_claims(&mut rng, (versions[0], versions[1]));
             let mut source = batch_of_claims(&format!("/{step}"), session, project, &claims);
             set_versions(&mut source, versions[0], versions[1]);
 
@@ -847,7 +1133,7 @@ fn contradicting_claims_settle_at_once() {
                 }
             }
             assert_eq!(stored_claims(&store), said, "{name}");
-            ingest_in_pieces(&mut split_store, &source, &mut rng);
+            let split_affected = ingest_in_pieces(&mut split_store, &source, &mut rng);
             assert_eq!(held(&split_store), held(&store), "{name}");
             let orphans = "SELECT count(*) FROM events
                            WHERE id NOT IN (SELECT event_id FROM session_events)";
@@ -855,31 +1141,32 @@ fn contradicting_claims_settle_at_once() {
             assert_replay_changes_nothing(&mut store, &source, 2_101);
 
             let scope = VerifyScope::Events(report.affected_event_ids);
-            let report = store.verify_evidence(&scope, None, 2_200, 100).unwrap();
+            let report = store.verify_evidence(&scope, None, 2_200, 200).unwrap();
             assert!(report.next.is_none());
             promotions += report.promoted;
             revocations += report.revoked;
+
+            let split_scope = VerifyScope::Events(split_affected);
+            let split_report = split_store
+                .verify_evidence(&split_scope, None, 2_200, 200)
+                .unwrap();
+            assert!(split_report.next.is_none());
+
+            assert_eq!(
+                memory_and_evidence_state(&split_store),
+                memory_and_evidence_state(&store),
+                "{name}: memories or memory_evidence diverged between whole and split"
+            );
+            assert_purge_plans_match(&store, &split_store, &sessions, &name);
+
             let active = "SELECT json_group_array(id) FROM memories
                           WHERE effective_basis = 'human_verbatim'";
             let active: Vec<String> = serde_json::from_str(&scalar(&store, active)).unwrap();
-            let active: BTreeSet<_> = active.iter().map(|id| memories[id]).collect();
-            let is_proven = |(session, project, key): &(Option<&str>, &str, &str)| {
-                let claims: Vec<&Claim> = sessions
-                    .iter()
-                    .filter(|(name, of)| of == project && session.is_none_or(|own| own == *name))
-                    .filter_map(|(name, _)| said.get(&(name.to_string(), key.to_string())))
-                    .filter(|claim| claim.text.starts_with("Always") && !claim.is_pending())
-                    .collect();
-                claims.iter().any(|claim| claim.is_evidence())
-                    && claims
-                        .iter()
-                        .all(|claim| claim.is_human() && claim.quoted.is_empty())
-            };
-            let proven: BTreeSet<_> = memories
-                .values()
-                .copied()
-                .filter(|owner| is_proven(owner))
+            let active: BTreeSet<_> = active
+                .iter()
+                .filter_map(|id| memories.get(id).copied())
                 .collect();
+            let proven = expected_proven_owners(&sessions, &said, &memories);
             assert_eq!(active, proven, "{name}");
         }
     }

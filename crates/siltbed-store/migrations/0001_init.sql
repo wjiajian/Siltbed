@@ -88,6 +88,7 @@ CREATE TABLE events (
     origin_kind TEXT NOT NULL CHECK (origin_kind IN ('direct', 'delegated', 'unknown')),
     text TEXT NOT NULL,
     quoted_spans TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(quoted_spans)),
+    t3_quoted_spans TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(t3_quoted_spans)),
     actions TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(actions)),
     vendor_meta TEXT NOT NULL CHECK (json_valid(vendor_meta)),
     content_hash BLOB NOT NULL,

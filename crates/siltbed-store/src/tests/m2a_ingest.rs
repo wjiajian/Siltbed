@@ -58,7 +58,7 @@ pub(crate) fn full_snapshot(store: &TruthStore) -> FullStoreSnapshot {
         events: dump_rows(
             c,
             "SELECT id, provider, dedupe_key, native_event_id, role, author_kind,
-                    author_basis, origin_kind, text, quoted_spans,
+                    author_basis, origin_kind, text, quoted_spans, t3_quoted_spans,
                     actions, vendor_meta, hex(content_hash), occurred_at, recorded_at
              FROM events ORDER BY id",
         ),
@@ -152,6 +152,7 @@ pub(crate) fn make_event(
         origin_kind: OriginKind::Direct,
         text: text.to_string(),
         quoted_spans: Vec::new(),
+        t3_quoted_spans: Vec::new(),
         actions: Vec::new(),
         vendor_meta: json!({"origin": "human"}),
         parser_version: 1,
@@ -644,7 +645,8 @@ fn m2a_ingest_late_author_and_same_version_conflicts() {
         .unwrap();
     assert_eq!(author, "agent");
 
-    // 3. Same versions + different content_hash -> preserved + dedupe_content_conflict issue.
+    // 3. Same versions + different content_hash -> kept text preserved, author becomes
+    //    `unknown/content_conflict` even after settled non-human, + dedupe_content_conflict issue.
     let mut ev_content_conflict = ev_late;
     ev_content_conflict.text = "Completely altered text".into();
     ev_content_conflict.quoted_spans = Vec::new();
@@ -653,17 +655,21 @@ fn m2a_ingest_late_author_and_same_version_conflicts() {
     batch.events = vec![ev_content_conflict];
     assert!(matches!(
         store.ingest_batch(&batch, 4_000).unwrap(),
-        IngestOutcome::Applied(r) if r.events_updated == 0 && r.issues_recorded == 1
+        IngestOutcome::Applied(r) if r.events_updated == 1 && r.issues_recorded == 1
     ));
-    let stored_text: String = store
+    let (stored_text, conflict_kind, conflict_basis): (String, String, String) = store
         .connection()
         .query_row(
-            "SELECT text FROM events WHERE dedupe_key = 'dk-v'",
+            "SELECT text, author_kind, author_basis FROM events WHERE dedupe_key = 'dk-v'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
     assert_eq!(stored_text, "Always run tests before push.");
+    assert_eq!(
+        (conflict_kind.as_str(), conflict_basis.as_str()),
+        ("unknown", "content_conflict")
+    );
 }
 
 #[test]
@@ -1107,12 +1113,12 @@ fn m2a_ingest_redacts_all_credentials_with_zero_bytes_in_db_and_maps_quoted_span
     assert_eq!(stored_cwd, None);
 
     // Verify `quoted_spans` was remapped to cover the redacted placeholder accurately.
-    let (stored_text, spans_json): (String, String) = store
+    let (stored_text, spans_json, t3_spans_json): (String, String, String) = store
         .connection()
         .query_row(
-            "SELECT text, quoted_spans FROM events WHERE dedupe_key = 'dk-sec'",
+            "SELECT text, quoted_spans, t3_quoted_spans FROM events WHERE dedupe_key = 'dk-sec'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
     assert!(stored_text.contains("[REDACTED:github_token]"));
@@ -1120,6 +1126,7 @@ fn m2a_ingest_redacts_all_credentials_with_zero_bytes_in_db_and_maps_quoted_span
     assert_eq!(mapped.len(), 1);
     assert_eq!(mapped[0].char_start, pasted_start);
     assert_eq!(mapped[0].char_end, stored_text.chars().count());
+    assert_eq!(t3_spans_json, "[]");
 
     store.checkpoint_wal_truncate().unwrap();
     drop(store);
@@ -1133,6 +1140,77 @@ fn m2a_ingest_redacts_all_credentials_with_zero_bytes_in_db_and_maps_quoted_span
             "raw credential {secret} leaked in files: {hits:?}"
         );
     }
+}
+
+#[test]
+fn m2a_ingest_t3_quoted_spans_map_clear_and_validate() {
+    let mut store = TruthStore::open_in_memory().unwrap();
+    let tok_text = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    let raw_text = format!("prefix {tok_text} pasted_tail");
+    let pasted_start = "prefix ".chars().count();
+    let pasted_end = raw_text.chars().count();
+
+    let mut ev_t3 = make_event("claude_code", "sec-s", "dk-t3-map", 0, &raw_text);
+    ev_t3.author_basis = "t3_user_web".into();
+    ev_t3.t3_quoted_spans = vec![QuotedSpan::new(pasted_start, pasted_end)];
+
+    let mut ev_non_t3 = make_event("claude_code", "sec-s", "dk-non-t3", 1, "plain text");
+    ev_non_t3.author_basis = "origin_human".into();
+    ev_non_t3.t3_quoted_spans = vec![QuotedSpan::new(0, 5)];
+
+    let mut ev_bad_t3 = make_event("claude_code", "sec-s", "dk-bad-t3", 2, "short");
+    ev_bad_t3.author_basis = "t3_user_web".into();
+    ev_bad_t3.t3_quoted_spans = vec![QuotedSpan::new(0, 99)];
+
+    let batch = IngestBatch {
+        provider: "claude_code".into(),
+        locator: "/logs/t3-spans.jsonl".into(),
+        expected_cursor: None,
+        next_cursor: make_cursor(10),
+        fingerprint: None,
+        parser_version: 1,
+        sessions: vec![make_session("sec-s")],
+        events: vec![ev_t3, ev_non_t3, ev_bad_t3],
+        issues: Vec::new(),
+    };
+    let IngestOutcome::Applied(report) = store.ingest_batch(&batch, 1_000).unwrap() else {
+        panic!("expected Applied");
+    };
+    assert_eq!(
+        (report.events_inserted, report.skipped_invalid_events),
+        (2, 1)
+    );
+    let (t3_text, t3_mapped_json): (String, String) = store
+        .connection()
+        .query_row(
+            "SELECT text, t3_quoted_spans FROM events WHERE dedupe_key = 'dk-t3-map'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let t3_mapped: Vec<QuotedSpan> = serde_json::from_str(&t3_mapped_json).unwrap();
+    assert_eq!(
+        t3_mapped,
+        vec![QuotedSpan::new(pasted_start, t3_text.chars().count())]
+    );
+    let non_t3_spans: String = store
+        .connection()
+        .query_row(
+            "SELECT t3_quoted_spans FROM events WHERE dedupe_key = 'dk-non-t3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(non_t3_spans, "[]");
+    let bad_reason: String = store
+        .connection()
+        .query_row(
+            "SELECT reason FROM ingest_issues WHERE position = 'event:sec-s#2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bad_reason, "invalid_span");
 }
 
 #[test]

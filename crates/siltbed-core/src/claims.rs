@@ -9,6 +9,11 @@ use crate::model::{AuthorKind, OriginKind, QuotedSpan, merge_quoted_spans};
 /// user wrote.
 const CONTENT_CONFLICT_BASIS: &str = "content_conflict";
 
+/// Whether a transcript contradicted itself on what a message says (§3.8, §3.9).
+pub fn is_content_conflict(author_basis: &str) -> bool {
+    author_basis == CONTENT_CONFLICT_BASIS
+}
+
 /// Who wrote a message, and how that is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Author {
@@ -77,6 +82,7 @@ pub struct Claim {
     pub occurred_at: Option<i64>,
     pub author: Author,
     pub quoted_spans: Vec<QuotedSpan>,
+    pub t3_quoted_spans: Vec<QuotedSpan>,
     pub versions: Versions,
 }
 
@@ -112,49 +118,52 @@ impl Claim {
                 let old = std::mem::replace(self, new);
                 if keeps_author {
                     self.author = old.author;
-                    self.quote_also(&old.quoted_spans);
+                    self.t3_quoted_spans = old.t3_quoted_spans;
+                } else if !is_t3_verdict(&self.author.basis) {
+                    self.t3_quoted_spans.clear();
                 }
                 Merged::Replaced
             }
             Ordering::Equal if is_same_text => {
-                self.settle_author(new.author, new.quoted_spans);
+                self.settle_author(new.author, &new.quoted_spans, new.t3_quoted_spans);
                 Merged::Agreed
             }
             Ordering::Equal => {
-                if self.author.weight() < Weight::Settled {
-                    self.author = Author {
-                        kind: AuthorKind::Unknown,
-                        origin: OriginKind::Unknown,
-                        basis: CONTENT_CONFLICT_BASIS.to_string(),
-                    };
-                    // None of it counts as the words of the user now, whatever is quoted. What T3
-                    // Code said is quoted would tell whether it judged before.
-                    self.quoted_spans.clear();
-                }
+                // Even if the kept wording was non-human, the discarded wording could have been
+                // quoted elsewhere; clearing T3 spans keeps the outcome independent of prior T3
+                // runs while preserving transcript-marked paste spans.
+                self.author = Author {
+                    kind: AuthorKind::Unknown,
+                    origin: OriginKind::Unknown,
+                    basis: CONTENT_CONFLICT_BASIS.to_string(),
+                };
+                self.t3_quoted_spans.clear();
                 Merged::Contradicted
             }
         }
     }
 
-    /// Decide who wrote a text and what in it is quoted, when the same rules judge it once more.
+    /// Decide who wrote a text and update both span sets when the same rules judge it once more.
     ///
-    /// T3 Code judges by all it knows each time, starting from what the transcript says is quoted,
-    /// so its last verdict replaces the one before. Otherwise a text may only turn out not to be
-    /// the words of the user, never to be them after all. Once the transcript has settled that, no
-    /// other claim leaves a trace.
-    fn settle_author(&mut self, author: Author, quoted_spans: Vec<QuotedSpan>) {
+    /// Transcript-marked `quoted_spans` always union regardless of author, so a T3 verdict never
+    /// erases pasted ranges and replaying any order changes nothing. `t3_quoted_spans` belongs
+    /// strictly to a T3 verdict and is replaced whenever the author changes.
+    fn settle_author(
+        &mut self,
+        author: Author,
+        quoted_spans: &[QuotedSpan],
+        t3_quoted_spans: Vec<QuotedSpan>,
+    ) {
+        self.quote_also(quoted_spans);
         let (old, new) = (self.author.weight(), author.weight());
-        if old == Weight::Settled && new < old {
-            return;
-        }
         let is_taken = new > old || (new == old && new == Weight::T3Verdict);
-        if is_taken && new >= Weight::T3Verdict {
-            self.quoted_spans = quoted_spans;
-        } else {
-            self.quote_also(&quoted_spans);
-        }
         if is_taken {
             self.author = author;
+            self.t3_quoted_spans = if new == Weight::T3Verdict {
+                t3_quoted_spans
+            } else {
+                Vec::new()
+            };
         }
     }
 

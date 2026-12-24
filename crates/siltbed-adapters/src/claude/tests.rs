@@ -163,6 +163,7 @@ fn make_event(spec: EventSpec<'_>) -> NormalizedEvent {
         origin_kind: spec.author.1,
         text: spec.text.into(),
         quoted_spans: vec![],
+        t3_quoted_spans: vec![],
         actions: vec![],
         vendor_meta: spec.vendor_meta,
         parser_version: 1,

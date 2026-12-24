@@ -268,13 +268,14 @@ pub fn evidence_stamp(
     h.finalize()
 }
 
-/// Combine the stamps of all readings of a message that evidence depends on. A single stamp stands
-/// for itself.
-pub fn evidence_stamp_of_all(stamps: &BTreeSet<[u8; 32]>) -> [u8; 32] {
-    if let (1, Some(only)) = (stamps.len(), stamps.first()) {
-        return *only;
+/// Combine the stamp of the bound reading with the stamps of all readings of a message that
+/// evidence depends on. A single distinct stamp stands for itself.
+pub fn evidence_stamp_of_all(bound: &[u8; 32], stamps: &BTreeSet<[u8; 32]>) -> [u8; 32] {
+    if stamps.len() == 1 && stamps.first() == Some(bound) {
+        return *bound;
     }
     let mut h = CanonicalHasher::new(DOMAIN_EVIDENCE_STAMP_SET);
+    h.update_bytes(bound);
     h.update_list_len(stamps.len());
     for stamp in stamps {
         h.update_bytes(stamp);
@@ -526,6 +527,19 @@ mod tests {
         let s3 = evidence_stamp("k1", b"hash", AuthorKind::Human, &[QuotedSpan::new(0, 5)]);
         assert_ne!(s1, s2);
         assert_ne!(s1, s3);
+
+        let only_s1 = BTreeSet::from([s1]);
+        assert_eq!(evidence_stamp_of_all(&s1, &only_s1), s1);
+
+        let pair = BTreeSet::from([s1, s3]);
+        let bound_s1 = evidence_stamp_of_all(&s1, &pair);
+        let bound_s3 = evidence_stamp_of_all(&s3, &pair);
+        assert_ne!(bound_s1, bound_s3);
+        assert_ne!(bound_s1, s1);
+        assert_ne!(bound_s3, s3);
+
+        let triple = BTreeSet::from([s1, s2, s3]);
+        assert_ne!(evidence_stamp_of_all(&s1, &triple), bound_s1);
     }
 
     #[test]

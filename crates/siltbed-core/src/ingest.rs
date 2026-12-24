@@ -58,6 +58,8 @@ pub struct NormalizedEvent {
     pub origin_kind: OriginKind,
     pub text: String,
     pub quoted_spans: Vec<QuotedSpan>,
+    #[serde(default)]
+    pub t3_quoted_spans: Vec<QuotedSpan>,
     pub actions: Vec<ToolAction>,
     /// Allowlisted single-layer vendor metadata required to recompute `author_kind` when rules evolve.
     pub vendor_meta: serde_json::Value,
@@ -224,6 +226,7 @@ pub struct EventReading<'a> {
     pub origin_kind: OriginKind,
     pub author_basis: &'a str,
     pub quoted_spans: &'a str,
+    pub t3_quoted_spans: &'a str,
     pub vendor_meta: &'a str,
     pub occurred_at: Option<i64>,
 }
@@ -240,6 +243,7 @@ pub fn derive_event_id(reading: &EventReading<'_>) -> EventId {
     h.update_str(reading.origin_kind.as_str());
     h.update_str(reading.author_basis);
     h.update_str(reading.quoted_spans);
+    h.update_str(reading.t3_quoted_spans);
     h.update_str(reading.vendor_meta);
     h.update_opt_i64(reading.occurred_at);
     EventId::from_raw(digest_to_uuid_v8(&h.finalize()).to_string())
@@ -325,9 +329,11 @@ pub fn event_content_hash(
 /// - Strips URL/SCP `userinfo@` via structural parsing (rejects ambiguous `@` or `://` in path)
 /// - Validates hostname / IPv6 and port (`1..=65535`)
 /// - Collapses protocol differences (`git@host:a/b.git`, `https://host/a/b`, `ssh://git@host:22/a/b.git`)
-/// - Strips `file://` authority userinfo (`file://alice@localhost/Repo.git` -> `file:///Repo`)
+/// - Strips `file://` authority userinfo (`file://alice@localhost/Repo.git` -> `file:///Repo.git`)
 /// - Lowercases the hostname (retains non-default port)
-/// - Strips trailing `/` and `.git`
+/// - Strips trailing `/`; strips trailing `.git` only for hosting-service URL conventions
+///   (`file://` and absolute SSH paths keep `.git` because `garden` and `garden.git` are distinct
+///   directories on disk)
 /// - Rejects `?` and `#`: Git takes them for a part of the path, so without them two repositories
 ///   could look like one
 /// - Tells apart what only a hosting service makes the same. For the user `git`, the path is the one
@@ -336,7 +342,7 @@ pub fn event_content_hash(
 ///   whose home it is depends on the user.
 ///
 /// Returns both the userinfo-stripped pre-normalization string and the canonical alias so callers
-/// can check secret redaction on both forms (§3.8, M2A-07).
+/// can check secret redaction on both forms (§3.8).
 pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -370,9 +376,9 @@ pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
             if path_part.starts_with('~') {
                 return None;
             }
-            format!("/{}", normalize_remote_repo_path(path_part)?)
+            format!("/{}", normalize_remote_repo_path(path_part, false)?)
         } else {
-            normalize_remote_repo_path(path_part)?
+            normalize_remote_repo_path(path_part, true)?
         };
         return Some(ParsedGitRemote {
             without_userinfo: format!("{scheme}://{raw_host_port}/{path_part}"),
@@ -390,9 +396,9 @@ pub fn parse_git_remote(raw: &str) -> Option<ParsedGitRemote> {
         }
         let (raw_host, host_lower) = parse_scp_host(left)?;
         let norm_path = if path_part.starts_with('/') {
-            format!("/{}", normalize_remote_repo_path(path_part)?)
+            format!("/{}", normalize_remote_repo_path(path_part, false)?)
         } else if is_hosting_service_user(left) {
-            normalize_remote_repo_path(path_part)?
+            normalize_remote_repo_path(path_part, true)?
         } else {
             return None;
         };
@@ -587,9 +593,10 @@ fn normalize_ipv6_host(inner: &str) -> Option<String> {
         .map(|addr| format!("[{addr}]"))
 }
 
-fn normalize_remote_repo_path(path: &str) -> Option<String> {
+fn normalize_remote_repo_path(path: &str, strip_git_suffix: bool) -> Option<String> {
     let mut segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    if let Some(last) = segments.last_mut()
+    if strip_git_suffix
+        && let Some(last) = segments.last_mut()
         && let Some(stem) = last.strip_suffix(".git")
     {
         *last = stem;
@@ -604,11 +611,9 @@ fn normalize_remote_repo_path(path: &str) -> Option<String> {
 }
 
 fn normalize_file_remote_path(path: &str) -> Option<String> {
-    let norm = normalize_alias_path(path)?;
-    match norm.strip_suffix(".git") {
-        Some(stem) => normalize_alias_path(stem),
-        None => Some(norm),
-    }
+    // Local filesystem paths preserve trailing `.git` because `repo` and `repo.git` can be
+    // distinct repositories on disk (§3.8).
+    normalize_alias_path(path)
 }
 
 /// Normalize an absolute filesystem path alias (`git_common_dir`, `t3_workspace`, `cwd`) per §3.8:
@@ -764,6 +769,7 @@ mod tests {
             origin_kind: OriginKind::Direct,
             author_basis: "typed",
             quoted_spans: "[]",
+            t3_quoted_spans: "[]",
             vendor_meta: "{}",
             occurred_at: None,
         };
@@ -780,7 +786,7 @@ mod tests {
         assert_eq!(parsed_e.get_variant(), uuid::Variant::RFC4122);
 
         // Whatever differs makes another event, and no text can move from one field to the next.
-        let changes: [fn(&mut EventReading<'_>); 11] = [
+        let changes: [fn(&mut EventReading<'_>); 12] = [
             |r| r.provider = "x",
             |r| (r.provider, r.dedupe_key) = ("a", "bc"),
             |r| r.native_event_id = Some(""),
@@ -789,6 +795,7 @@ mod tests {
             |r| r.origin_kind = OriginKind::Unknown,
             |r| r.author_basis = "typed_twice",
             |r| r.quoted_spans = "[1]",
+            |r| r.t3_quoted_spans = "[1]",
             |r| r.vendor_meta = "[]",
             |r| r.occurred_at = Some(0),
             |r| r.dedupe_key = "d",
@@ -865,20 +872,20 @@ mod tests {
             Some("gitlab.internal:2222/team/repo".to_string())
         );
 
-        // `file://` strips userinfo and normalizes localhost cleanly (M2A-07).
+        // `file://` strips userinfo, normalizes localhost, and keeps trailing `.git`.
         assert_eq!(
             normalize_git_remote("file://alice@localhost/Repo.git"),
-            Some("file:///Repo".to_string())
+            Some("file:///Repo.git".to_string())
         );
         assert_eq!(
             normalize_git_remote("file:///tmp/my-repo.git"),
-            Some("file:///tmp/my-repo".to_string())
+            Some("file:///tmp/my-repo.git".to_string())
         );
 
         // The raw form keeps the host name as written, for the redaction check on it.
         let file = parse_git_remote("file://alice@Build.Example/Repo.git").unwrap();
         assert_eq!(file.without_userinfo, "file://Build.Example/Repo.git");
-        assert_eq!(file.normalized, "file://build.example/Repo");
+        assert_eq!(file.normalized, "file://build.example/Repo.git");
 
         // IPv6 literals have one spelling.
         for raw in [
@@ -891,7 +898,7 @@ mod tests {
         }
         let file = parse_git_remote("file://me@[2001:DB8::1]/srv/r.git").unwrap();
         assert_eq!(file.without_userinfo, "file://[2001:DB8::1]/srv/r.git");
-        assert_eq!(file.normalized, "file://[2001:db8::1]/srv/r");
+        assert_eq!(file.normalized, "file://[2001:db8::1]/srv/r.git");
         for raw in [
             "git@[2001:db8::1]r",
             "git@[2001:db8::1:r",
@@ -927,10 +934,10 @@ mod tests {
     fn different_repositories_never_get_the_same_alias() {
         // An SSH path that is not the one of a hosting service is one on the server.
         for (raw, normalized) in [
-            ("git@host:/team/app.git", "host//team/app"),
+            ("git@host:/team/app.git", "host//team/app.git"),
             ("alice@host:/team/app", "host//team/app"),
-            ("host:/team/app/.git", "host//team/app"),
-            ("ssh://alice@host/team/app.git/", "host//team/app"),
+            ("host:/team/app/.git", "host//team/app/.git"),
+            ("ssh://alice@host/team/app.git/", "host//team/app.git"),
             ("ssh://host:2222//team/app", "host:2222//team/app"),
             ("git+ssh://alice@host:22/team/app", "host//team/app"),
             ("git@host:~alice/app", "host/~alice/app"),
@@ -1045,6 +1052,59 @@ mod tests {
         assert_eq!(
             resolve_git_common_dir("/work/a/sub/../.git", None).as_deref(),
             Some("/work/a/.git")
+        );
+    }
+
+    #[test]
+    fn local_and_absolute_ssh_remotes_preserve_dot_git_suffix() {
+        for (raw, expected) in [
+            ("file:///tmp/garden", "file:///tmp/garden"),
+            ("file:///tmp/garden.git", "file:///tmp/garden.git"),
+            ("file:///tmp/garden.git/", "file:///tmp/garden.git"),
+            ("file:///tmp/garden/.git", "file:///tmp/garden/.git"),
+            ("file://alice@localhost/garden.git", "file:///garden.git"),
+            (
+                "file://alice@Build.Example/srv/garden.git",
+                "file://build.example/srv/garden.git",
+            ),
+            ("host:/srv/garden", "host//srv/garden"),
+            ("host:/srv/garden.git", "host//srv/garden.git"),
+            ("host:/srv/garden.git/", "host//srv/garden.git"),
+            ("host:/srv/garden/.git", "host//srv/garden/.git"),
+            ("git@host:/srv/garden.git", "host//srv/garden.git"),
+            ("alice@host:/srv/garden.git", "host//srv/garden.git"),
+            ("ssh://alice@host/srv/garden.git", "host//srv/garden.git"),
+            ("ssh://alice@host/srv/garden.git/", "host//srv/garden.git"),
+            (
+                "ssh://host:2222/srv/garden.git",
+                "host:2222//srv/garden.git",
+            ),
+            (
+                "git+ssh://alice@host:22/srv/garden.git",
+                "host//srv/garden.git",
+            ),
+            // Hosting-service conventions still strip trailing `.git`.
+            ("https://github.com/org/garden.git", "github.com/org/garden"),
+            ("git@github.com:org/garden.git", "github.com/org/garden"),
+            (
+                "ssh://git@github.com/org/garden.git",
+                "github.com/org/garden",
+            ),
+            ("git://github.com/org/garden.git", "github.com/org/garden"),
+        ] {
+            assert_eq!(normalize_git_remote(raw), Some(expected.into()), "{raw}");
+        }
+        assert_ne!(
+            normalize_git_remote("file:///tmp/garden"),
+            normalize_git_remote("file:///tmp/garden.git")
+        );
+        assert_ne!(
+            normalize_git_remote("git@host:/srv/garden"),
+            normalize_git_remote("git@host:/srv/garden.git")
+        );
+        assert_ne!(
+            normalize_git_remote("ssh://alice@host/srv/garden"),
+            normalize_git_remote("ssh://alice@host/srv/garden.git")
         );
     }
 }

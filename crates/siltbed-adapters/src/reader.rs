@@ -508,6 +508,7 @@ impl Sink {
             origin_kind: author.origin,
             text: String::new(),
             quoted_spans: Vec::new(),
+            t3_quoted_spans: Vec::new(),
             actions: Vec::new(),
             vendor_meta: Value::Object(self.source_meta.clone()),
             parser_version: self.parser_version,

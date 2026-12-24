@@ -17,7 +17,7 @@ use super::m2a_ingest::{make_cursor, unwrap_resolved};
 use super::{base_project_req, event_id, insert_event, insert_project, unwrap_written};
 use crate::evidence::{
     BOUND_EVIDENCE_SQL, CANDIDATE_EVENTS_BY_PROJECT_SQL, CANDIDATE_EVENTS_WITH_SESSION_SQL,
-    READINGS_SQL, RETRY_EVIDENCE_SQL,
+    READINGS_BY_PROJECT_SQL, READINGS_WITH_SESSION_SQL, RETRY_EVIDENCE_SQL,
 };
 use crate::projects::UNASSIGNED_SESSIONS_BY_CWD_SQL;
 use crate::verify::SWEEP_PENDING_SQL;
@@ -110,12 +110,21 @@ fn verify_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
             ],
         ),
         (
-            "verify_readings_of_message",
-            READINGS_SQL,
+            "verify_readings_with_session",
+            READINGS_WITH_SESSION_SQL,
             vec![
                 Value::Text("claude_code".into()),
                 Value::Text("dk-0".into()),
-                Value::Null,
+                Value::Text("sess-1".into()),
+                Value::Text("p1".into()),
+            ],
+        ),
+        (
+            "verify_readings_by_project",
+            READINGS_BY_PROJECT_SQL,
+            vec![
+                Value::Text("claude_code".into()),
+                Value::Text("dk-0".into()),
                 Value::Text("p1".into()),
             ],
         ),
@@ -510,4 +519,133 @@ fn a_message_read_in_too_many_ways_is_not_read_to_count_what_repeats_it() {
         take_total(&steps)
     });
     assert_eq!(steps[0], steps[1]);
+}
+
+#[test]
+fn verify_query_plans_never_use_project_sessions_index() {
+    let store = seed_m2a_plan_store();
+    for (name, sql, binds) in verify_queries() {
+        let plan = explain_plan(&store, sql, &binds);
+        assert!(
+            !plan.iter().any(|line| line.contains("ix_sessions_project")),
+            "{name} unexpectedly used ix_sessions_project:\n  {plan:?}"
+        );
+    }
+}
+
+struct VerifyScalingSteps {
+    known_single: i64,
+    unknown_single: i64,
+    first_all: i64,
+    repeat_all: i64,
+}
+
+fn measure_verify_scaling_steps(n: usize) -> VerifyScalingSteps {
+    let words = "Always use the official style guide";
+
+    // 1. Single known-session and unknown-session memory verified against N readings differing
+    // only in vendor_meta.
+    let (known_single, unknown_single) = {
+        let mut store = store_with_projects(&["p1"]);
+        for i in 0..n {
+            let session = format!("s{i}");
+            let mut source = batch(&format!("/log{i}"), &session, "p1", &[("k", words)]);
+            source.events[0].vendor_meta = serde_json::json!({"n": i});
+            ingest(&mut store, &source, 1_900);
+        }
+        let known_version = remember_words(&mut store, "p1", "s0", words);
+        let mut unknown_req = base_project_req("p1", "Unknown session", words);
+        unknown_req.native_session_id = None;
+        unknown_req.quote = Some(words.into());
+        let unknown_version = unwrap_written(store.remember(&unknown_req, 2_001).unwrap()).1;
+
+        let steps = count_steps(&mut store, StatementStatus::VmStep);
+        let report = store
+            .verify_evidence(&VerifyScope::Version(known_version), None, 2_100, 10)
+            .unwrap();
+        assert_eq!(report.promoted, 1);
+        let known_steps = take_total(&steps);
+
+        let report = store
+            .verify_evidence(&VerifyScope::Version(unknown_version), None, 2_101, 10)
+            .unwrap();
+        assert_eq!(report.promoted, 1);
+        let unknown_steps = take_total(&steps);
+        (known_steps, unknown_steps)
+    };
+
+    // 2. N memories (one per session), first and repeated verification of all of them.
+    let mut store = store_with_projects(&["p1"]);
+    let mut first_event_id = None;
+    for i in 0..n {
+        let session = format!("s{i}");
+        let mut source = batch(&format!("/log{i}"), &session, "p1", &[("k", words)]);
+        source.events[0].vendor_meta = serde_json::json!({"n": i});
+        source.sessions[0].title = None;
+        source.sessions[0].vendor_meta = None;
+        let report = ingest(&mut store, &source, 1_900);
+        if first_event_id.is_none() {
+            first_event_id = report.affected_event_ids.into_iter().next();
+        }
+        remember_words(&mut store, "p1", &session, words);
+    }
+    let scope = VerifyScope::Events(vec![first_event_id.unwrap()]);
+    let steps = count_steps(&mut store, StatementStatus::VmStep);
+    let first = store.verify_evidence(&scope, None, 2_100, n + 1).unwrap();
+    assert_eq!(first.promoted, n);
+    let first_all = take_total(&steps);
+
+    let repeat = store.verify_evidence(&scope, None, 2_200, n + 1).unwrap();
+    assert_eq!(repeat.still_valid, n);
+    // Repeat verification of still-valid bindings must skip candidate search entirely (§3.9).
+    {
+        let ran = steps.lock().unwrap();
+        let searched_candidates = ran.keys().any(|sql| {
+            let trimmed = sql.trim();
+            trimmed == CANDIDATE_EVENTS_WITH_SESSION_SQL.trim()
+                || trimmed == CANDIDATE_EVENTS_BY_PROJECT_SQL.trim()
+        });
+        assert!(
+            !searched_candidates,
+            "repeat verification unexpectedly searched candidate events"
+        );
+    }
+    let repeat_all = take_total(&steps);
+
+    VerifyScalingSteps {
+        known_single,
+        unknown_single,
+        first_all,
+        repeat_all,
+    }
+}
+
+#[test]
+fn verify_steps_scale_with_readings_for_single_and_all_memories() {
+    let at_100 = measure_verify_scaling_steps(100);
+    let at_200 = measure_verify_scaling_steps(200);
+    assert!(
+        at_200.known_single * 10 <= at_100.known_single * 25,
+        "single known-session VmStep grew more than 2.5x from 100 to 200: {} -> {}",
+        at_100.known_single,
+        at_200.known_single
+    );
+    assert!(
+        at_200.unknown_single * 10 <= at_100.unknown_single * 25,
+        "single unknown-session VmStep grew more than 2.5x from 100 to 200: {} -> {}",
+        at_100.unknown_single,
+        at_200.unknown_single
+    );
+    assert!(
+        at_200.first_all <= at_100.first_all * 5,
+        "first all-memories VmStep grew more than 5x from 100 to 200: {} -> {}",
+        at_100.first_all,
+        at_200.first_all
+    );
+    assert!(
+        at_200.repeat_all <= at_100.repeat_all * 5,
+        "repeat all-memories VmStep grew more than 5x from 100 to 200: {} -> {}",
+        at_100.repeat_all,
+        at_200.repeat_all
+    );
 }

@@ -16,6 +16,7 @@ use crate::evidence::{
     BOUND_EVIDENCE_SQL, CandidateSearchResult, EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS,
     QuoteOrigin, RETRY_EVIDENCE_SQL, find_candidate_events, message_of_event,
 };
+use crate::memory::{BindingCheckSummary, check_evidence_binding_readonly};
 use crate::truth::TruthStore;
 use crate::types::{
     ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
@@ -28,9 +29,12 @@ use crate::{StoreError, parse_stored};
 pub enum VerifyScope {
     /// Immediate check for all non-purged evidence rows on a single memory version.
     Version(VersionId),
-    /// Incremental check after L1 ingestion or session-project assignment:
-    /// rechecks evidence bound to the messages of `event_ids`, however they were read, and
-    /// searches candidates for matching `pending` / `unmatched` / `stale` evidence rows.
+    /// Incremental check after a collection round finishes (all sources read to the end and
+    /// attribution committed) or after session-project assignment: rechecks evidence bound to the
+    /// messages of `event_ids`, however they were read, and searches candidates for matching
+    /// `pending` / `unmatched` / `stale` evidence rows. Callers should pass events changed during
+    /// the round together (in groups of at most 200) instead of verifying mid-round, so batch
+    /// cuts never alter bindings, promotion, or purge scope (§3.9, §3.13).
     Events(Vec<EventId>),
     /// Periodic sweep of all eligible `pending` evidence rows, transitioning those
     /// >= 24 hours old with zero candidates to `unmatched`.
@@ -121,10 +125,13 @@ struct VerificationTask {
 impl TruthStore {
     /// Enumerate evidence rows matching `scope`, locate candidates using indexed time-window
     /// queries, and invoke `recheck_evidence` / `apply_evidence_verification` (one transaction
-    /// per evidence row) for up to `limit` rows (at least 1) following `after` (§3.9).
+    /// per evidence row) for up to `limit` rows (at least 1) following `after` (§3.9, §3.13).
     ///
-    /// Checking a row often leaves it in scope, so callers page with
-    /// [`VerifyBatchReport::next`]; starting over would return the same rows again.
+    /// `VerifyScope::Version` runs once when a memory is written; `VerifyScope::Events` runs
+    /// after a collection round finishes rather than mid-round so splitting transcripts into
+    /// batches cannot change the final outcome. Checking a row often leaves it in scope, so
+    /// callers page with [`VerifyBatchReport::next`]; starting over would return the same rows
+    /// again.
     pub fn verify_evidence(
         &mut self,
         scope: &VerifyScope,
@@ -245,6 +252,20 @@ impl TruthStore {
         now_ms: i64,
         report: &mut VerifyBatchReport,
     ) -> Result<(), StoreError> {
+        // Check the existing binding read-only first so still-valid or refreshable bindings skip
+        // candidate search completely; search only when the binding is genuinely invalidated (§3.9).
+        match check_evidence_binding_readonly(self.connection(), &info.version_id, info.ord)? {
+            BindingCheckSummary::StillValid => {
+                report.still_valid += 1;
+                return Ok(());
+            }
+            BindingCheckSummary::NeedsRefresh | BindingCheckSummary::Other => {
+                let outcome = self.recheck_evidence(&vid, info.ord, now_ms)?;
+                record_recheck_outcome(&outcome, report);
+                return Ok(());
+            }
+            BindingCheckSummary::Invalidated => {}
+        }
         if trigger == TaskTrigger::BoundEventChanged && info.search_eligible {
             match info.find_candidates(self.connection())? {
                 CandidateSearchResult::Unique(event_id) => {

@@ -4,12 +4,14 @@
 //! message as a whole, for sessions may read the same message differently: a memory that names its
 //! session relies on how that one reads it, any other on how all sessions that it may come from do.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use siltbed_core::claims::is_content_conflict;
 use siltbed_core::hash::{evidence_stamp, evidence_stamp_of_all};
 use siltbed_core::ingest::is_author_pending;
-use siltbed_core::model::{AuthorKind, QuotedSpan, Scope, TranscriptRole};
+use siltbed_core::model::{AuthorKind, QuotedSpan, Scope, TranscriptRole, merge_quoted_spans};
 use siltbed_core::quote::{locate_quote, normalize_quote};
 
 use crate::types::SourceMismatchReason;
@@ -44,26 +46,58 @@ struct Source<'a> {
     until_ms: i64,
 }
 
-/// How one transcript or several identical ones read a message.
+/// One distinct reading of a message (deduplicated by individual `evidence_stamp`), holding a
+/// single copy of the text and merged spans together with all matching event IDs.
 #[derive(Debug, Clone)]
 pub(crate) struct Reading {
-    pub event_id: String,
-    pub role: TranscriptRole,
+    pub stamp: [u8; 32],
     pub author_kind: AuthorKind,
-    pub author_basis: String,
     pub text: String,
+    /// Union of transcript `quoted_spans` and T3 `t3_quoted_spans`.
     pub quoted_spans: Vec<QuotedSpan>,
-    pub content_hash: Vec<u8>,
-    pub occurred_at: Option<i64>,
+    /// `(event_id, in_time)` pairs in ascending `event_id` order.
+    pub events: Vec<(String, bool)>,
+    pub any_in_time: bool,
+}
+
+impl Reading {
+    /// Preferred event ID when binding to this reading: earliest in-time event, else earliest ID.
+    pub(crate) fn preferred_event_id(&self) -> &str {
+        self.events
+            .iter()
+            .find(|(_, in_time)| *in_time)
+            .or_else(|| self.events.first())
+            .map_or("", |(id, _)| id.as_str())
+    }
+
+    pub(crate) fn contains_event(&self, event_id: &str) -> bool {
+        self.events
+            .binary_search_by(|(id, _)| id.as_str().cmp(event_id))
+            .is_ok()
+    }
 }
 
 /// The readings of a message that a quote was found in, all of them as the words of the user.
 #[derive(Debug, Clone)]
 pub(crate) struct Testimony {
-    /// Never empty. Those from the right time come first.
+    /// Never empty. Distinct by `Reading::stamp`; readings with an in-time event come first.
     pub readings: Vec<Reading>,
-    /// Changes whenever anything does that the evidence depends on.
-    pub stamp: [u8; 32],
+    /// All distinct individual stamps across `readings`.
+    stamps: BTreeSet<[u8; 32]>,
+}
+
+impl Testimony {
+    pub(crate) fn reading(&self, event_id: &str) -> Option<&Reading> {
+        self.readings
+            .iter()
+            .find(|reading| reading.contains_event(event_id))
+    }
+
+    /// Evidence stamp when bound to `reading`: covers both the bound reading and all distinct
+    /// readings so switching the bound reading to another existing text triggers re-location.
+    pub(crate) fn stamp_for(&self, reading: &Reading) -> [u8; 32] {
+        evidence_stamp_of_all(&reading.stamp, &self.stamps)
+    }
 }
 
 impl<'a> QuoteOrigin<'a> {
@@ -92,19 +126,22 @@ impl<'a> QuoteOrigin<'a> {
 }
 
 impl Source<'_> {
-    fn is_in_time(&self, reading: &Reading) -> bool {
-        reading
-            .occurred_at
-            .is_some_and(|at| (self.from_ms..=self.until_ms).contains(&at))
+    fn is_in_time(&self, occurred_at: Option<i64>) -> bool {
+        occurred_at.is_some_and(|at| (self.from_ms..=self.until_ms).contains(&at))
     }
 
     /// What keeps a reading from being the words of the user that were quoted.
-    fn objection_to(&self, reading: &Reading, has_quote: bool) -> Option<SourceMismatchReason> {
-        if reading.role != TranscriptRole::User {
+    fn objection_to(
+        role: TranscriptRole,
+        author_kind: AuthorKind,
+        in_time: bool,
+        has_quote: bool,
+    ) -> Option<SourceMismatchReason> {
+        if role != TranscriptRole::User {
             Some(SourceMismatchReason::NotUserRole)
-        } else if reading.author_kind != AuthorKind::Human {
+        } else if author_kind != AuthorKind::Human {
             Some(SourceMismatchReason::NotHumanAuthor)
-        } else if !self.is_in_time(reading) {
+        } else if !in_time {
             Some(SourceMismatchReason::OutsideTimeWindow)
         } else if !has_quote {
             Some(SourceMismatchReason::QuoteNotFoundInEvent)
@@ -112,93 +149,176 @@ impl Source<'_> {
             None
         }
     }
-
-    /// Decide what the readings of a message amount to.
-    ///
-    /// One that has the quote and says that somebody else wrote it is enough to reject them all.
-    /// One that cannot tell who wrote it neither supports nor contradicts the others.
-    fn judge(
-        &self,
-        dedupe_key: &str,
-        readings: Vec<Reading>,
-        quote: Option<&str>,
-    ) -> Result<Testimony, SourceMismatchReason> {
-        let has_quote = |reading: &Reading| {
-            quote.is_some_and(|quote| !locate_quote(&reading.text, quote).is_empty())
-        };
-        let (mut relevant, others): (Vec<Reading>, Vec<Reading>) = readings
-            .into_iter()
-            .partition(|reading| has_quote(reading) && !is_author_pending(&reading.author_basis));
-        // The sort is stable, so they stay ordered by ID otherwise.
-        relevant.sort_by_key(|reading| !self.is_in_time(reading));
-        let Some(first) = relevant.first() else {
-            let mut objections = others
-                .iter()
-                .filter_map(|reading| self.objection_to(reading, has_quote(reading)));
-            return Err(objections
-                .next()
-                .unwrap_or(SourceMismatchReason::QuoteNotFoundInEvent));
-        };
-        if !self.is_in_time(first) {
-            return Err(self
-                .objection_to(first, true)
-                .unwrap_or(SourceMismatchReason::OutsideTimeWindow));
-        }
-        // The time matters for one of them only, for a transcript may lack it.
-        let objection = relevant
-            .iter()
-            .filter_map(|reading| self.objection_to(reading, true))
-            .find(|reason| *reason != SourceMismatchReason::OutsideTimeWindow);
-        if let Some(objection) = objection {
-            return Err(objection);
-        }
-        let stamps: BTreeSet<[u8; 32]> = relevant
-            .iter()
-            .map(|reading| {
-                evidence_stamp(
-                    dedupe_key,
-                    &reading.content_hash,
-                    reading.author_kind,
-                    &reading.quoted_spans,
-                )
-            })
-            .collect();
-        Ok(Testimony {
-            stamp: evidence_stamp_of_all(&stamps),
-            readings: relevant,
-        })
-    }
-}
-
-impl Testimony {
-    pub(crate) fn reading(&self, event_id: &str) -> Option<&Reading> {
-        self.readings
-            .iter()
-            .find(|reading| reading.event_id == event_id)
-    }
 }
 
 /// SQL kept `pub(crate)` for §4 M2a `EXPLAIN QUERY PLAN` tests, here and below.
-pub(crate) const READINGS_SQL: &str = "
+///
+/// Known-session lookup fixes join order with `CROSS JOIN`: resolve the unique
+/// `(provider, native_session_id)` session first, then probe `session_events` by primary key.
+pub(crate) const READINGS_WITH_SESSION_SQL: &str = "
 SELECT e.id, e.role, e.author_kind, e.author_basis, e.text,
-       e.quoted_spans, e.content_hash, e.occurred_at
+       e.quoted_spans, e.t3_quoted_spans, e.content_hash, e.occurred_at
+FROM events e
+WHERE e.provider = ?1
+  AND e.dedupe_key = ?2
+  AND EXISTS (
+      SELECT 1
+      FROM sessions s
+      CROSS JOIN session_events se
+        ON se.session_id = s.id AND se.event_id = e.id
+      WHERE s.provider = ?1
+        AND s.native_session_id = ?3
+        AND s.project_id IS ?4
+  )
+ORDER BY e.id
+";
+
+/// Unknown-session lookup fixes join order with `CROSS JOIN`: start from `ix_se_event` for the
+/// current event, then verify the session by primary key rather than scanning `ix_sessions_project`.
+pub(crate) const READINGS_BY_PROJECT_SQL: &str = "
+SELECT e.id, e.role, e.author_kind, e.author_basis, e.text,
+       e.quoted_spans, e.t3_quoted_spans, e.content_hash, e.occurred_at
 FROM events e
 WHERE e.provider = ?1
   AND e.dedupe_key = ?2
   AND EXISTS (
       SELECT 1
       FROM session_events se
-      JOIN sessions s ON s.id = se.session_id
+      CROSS JOIN sessions s ON s.id = se.session_id
       WHERE se.event_id = e.id
         AND s.provider = ?1
-        AND s.native_session_id = COALESCE(?3, s.native_session_id)
-        AND s.project_id IS ?4
+        AND s.project_id = ?3
   )
 ORDER BY e.id
 ";
 
+const MESSAGE_IN_SESSION_SQL: &str = "
+SELECT EXISTS (
+    SELECT 1
+    FROM events e
+    WHERE e.provider = ?1
+      AND e.dedupe_key = ?2
+      AND EXISTS (
+          SELECT 1
+          FROM sessions s
+          CROSS JOIN session_events se
+            ON se.session_id = s.id AND se.event_id = e.id
+          WHERE s.provider = ?1
+            AND s.native_session_id = ?3
+      )
+)
+";
+
+/// Incremental state for `examine_message`, keeping one text copy per distinct stamp and dropping
+/// irrelevant or rejected readings immediately (§3.9).
+#[derive(Default)]
+struct TestimonyBuilder {
+    any_row: bool,
+    relevant_objection: Option<SourceMismatchReason>,
+    fallback_objection: Option<SourceMismatchReason>,
+    readings: Vec<Reading>,
+    by_stamp: HashMap<[u8; 32], usize>,
+}
+
+impl TestimonyBuilder {
+    fn reject(&mut self, role: TranscriptRole) {
+        if self.relevant_objection.is_none() {
+            self.relevant_objection = Some(if role == TranscriptRole::User {
+                SourceMismatchReason::NotHumanAuthor
+            } else {
+                SourceMismatchReason::NotUserRole
+            });
+            self.readings.clear();
+            self.by_stamp.clear();
+        }
+    }
+
+    fn ingest_row(
+        &mut self,
+        row: &Row<'_>,
+        source: Source<'_>,
+        dedupe_key: &str,
+        quote: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.any_row = true;
+        let event_id: String = row.get(0)?;
+        let role: TranscriptRole = parse_stored(row_str(row, 1, "events.role")?, "events.role")?;
+        let author_kind: AuthorKind =
+            parse_stored(row_str(row, 2, "events.author_kind")?, "events.author_kind")?;
+        let author_basis = row_str(row, 3, "events.author_basis")?;
+        let text_ref = row_str(row, 4, "events.text")?;
+        let quoted_spans_raw = row_str(row, 5, "events.quoted_spans")?;
+        let t3_quoted_spans_raw = row_str(row, 6, "events.t3_quoted_spans")?;
+        let content_hash = row_blob(row, 7, "events.content_hash")?;
+        let occurred_at: Option<i64> = row.get(8)?;
+        let in_time = source.is_in_time(occurred_at);
+
+        // A self-contradictory reading rejects the message even if its kept text lacks the quote,
+        // because the discarded wording could have been the one quoted (§3.9).
+        if is_content_conflict(author_basis) {
+            self.reject(role);
+            return Ok(());
+        }
+        if is_author_pending(author_basis) {
+            if self.relevant_objection.is_none() && self.fallback_objection.is_none() {
+                let has_quote = quote.is_some_and(|q| !locate_quote(text_ref, q).is_empty());
+                self.fallback_objection =
+                    Source::objection_to(role, author_kind, in_time, has_quote);
+            }
+            return Ok(());
+        }
+
+        let quoted_spans = parse_merged_spans(quoted_spans_raw, t3_quoted_spans_raw)?;
+        if self.relevant_objection.is_some() {
+            return Ok(());
+        }
+        if role == TranscriptRole::User && author_kind == AuthorKind::Human {
+            let stamp = evidence_stamp(dedupe_key, content_hash, author_kind, &quoted_spans);
+            if let Some(existing) = self
+                .by_stamp
+                .get(&stamp)
+                .and_then(|&idx| self.readings.get_mut(idx))
+                && existing.text == text_ref
+            {
+                existing.events.push((event_id, in_time));
+                existing.any_in_time |= in_time;
+                return Ok(());
+            }
+            let has_quote = quote.is_some_and(|q| !locate_quote(text_ref, q).is_empty());
+            if !has_quote {
+                if self.fallback_objection.is_none() {
+                    self.fallback_objection =
+                        Source::objection_to(role, author_kind, in_time, false);
+                }
+                return Ok(());
+            }
+            let idx = self.readings.len();
+            self.readings.push(Reading {
+                stamp,
+                author_kind,
+                text: text_ref.to_string(),
+                quoted_spans,
+                events: vec![(event_id, in_time)],
+                any_in_time: in_time,
+            });
+            self.by_stamp.entry(stamp).or_insert(idx);
+        } else {
+            let has_quote = quote.is_some_and(|q| !locate_quote(text_ref, q).is_empty());
+            if has_quote {
+                self.reject(role);
+            } else if self.fallback_objection.is_none() {
+                self.fallback_objection = Source::objection_to(role, author_kind, in_time, false);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether the message holds the quote as the words of the user, going by all the sessions that the
 /// quote may come from.
+///
+/// Evaluates rows incrementally so duplicate readings with the same individual stamp keep only one
+/// copy of the text, and irrelevant or rejected readings retain no text at all (§3.9).
 pub(crate) fn examine_message(
     conn: &Connection,
     origin: &QuoteOrigin<'_>,
@@ -212,55 +332,100 @@ pub(crate) fn examine_message(
     if provider != source.provider {
         return Ok(Err(SourceMismatchReason::ProviderMismatch));
     }
-    let mut statement = conn.prepare_cached(READINGS_SQL)?;
-    let mut rows = statement.query(params![
-        provider,
-        dedupe_key,
-        source.native_session_id,
-        source.project_id
-    ])?;
-    let mut readings = Vec::new();
-    while let Some(row) = rows.next()? {
-        readings.push(reading_from_row(row)?);
-    }
-    if !readings.is_empty() {
-        return Ok(source.judge(dedupe_key, readings, quote));
-    }
-    let Some(session) = source.native_session_id else {
-        return Ok(Err(SourceMismatchReason::ProjectMismatch));
-    };
-    let is_in_session: bool = conn.query_row(
-        "SELECT EXISTS (
-            SELECT 1
-            FROM events e
-            JOIN session_events se ON se.event_id = e.id
-            JOIN sessions s ON s.id = se.session_id
-            WHERE e.provider = ?1 AND e.dedupe_key = ?2
-              AND s.provider = ?1 AND s.native_session_id = ?3)",
-        params![provider, dedupe_key, session],
-        |r| r.get(0),
-    )?;
-    Ok(Err(if is_in_session {
-        SourceMismatchReason::ProjectMismatch
+
+    let mut statement;
+    let mut rows = if let Some(session) = source.native_session_id {
+        statement = conn.prepare_cached(READINGS_WITH_SESSION_SQL)?;
+        statement.query(params![provider, dedupe_key, session, source.project_id])?
     } else {
-        SourceMismatchReason::SessionMismatch
+        statement = conn.prepare_cached(READINGS_BY_PROJECT_SQL)?;
+        statement.query(params![provider, dedupe_key, source.project_id])?
+    };
+
+    let mut builder = TestimonyBuilder::default();
+    while let Some(row) = rows.next()? {
+        builder.ingest_row(row, source, dedupe_key, quote)?;
+    }
+
+    if !builder.any_row {
+        let Some(session) = source.native_session_id else {
+            return Ok(Err(SourceMismatchReason::ProjectMismatch));
+        };
+        let is_in_session: bool = conn
+            .prepare_cached(MESSAGE_IN_SESSION_SQL)?
+            .query_row(params![provider, dedupe_key, session], |r| r.get(0))?;
+        return Ok(Err(if is_in_session {
+            SourceMismatchReason::ProjectMismatch
+        } else {
+            SourceMismatchReason::SessionMismatch
+        }));
+    }
+
+    if let Some(objection) = builder.relevant_objection {
+        return Ok(Err(objection));
+    }
+    if builder.readings.is_empty() {
+        return Ok(Err(builder
+            .fallback_objection
+            .unwrap_or(SourceMismatchReason::QuoteNotFoundInEvent)));
+    }
+    // The time matters for at least one of them only, for another transcript may lack it.
+    if !builder.readings.iter().any(|reading| reading.any_in_time) {
+        return Ok(Err(SourceMismatchReason::OutsideTimeWindow));
+    }
+    builder.readings.sort_by(|a, b| {
+        (!a.any_in_time)
+            .cmp(&(!b.any_in_time))
+            .then_with(|| a.preferred_event_id().cmp(b.preferred_event_id()))
+    });
+    let stamps: BTreeSet<[u8; 32]> = builder
+        .readings
+        .iter()
+        .map(|reading| reading.stamp)
+        .collect();
+    Ok(Ok(Testimony {
+        readings: builder.readings,
+        stamps,
     }))
 }
 
-fn reading_from_row(row: &Row<'_>) -> Result<Reading, StoreError> {
-    let role: String = row.get(1)?;
-    let author_kind: String = row.get(2)?;
-    let quoted_spans: String = row.get(5)?;
-    Ok(Reading {
-        event_id: row.get(0)?,
-        role: parse_stored(&role, "events.role")?,
-        author_kind: parse_stored(&author_kind, "events.author_kind")?,
-        author_basis: row.get(3)?,
-        text: row.get(4)?,
-        quoted_spans: parse_json(&quoted_spans, "events.quoted_spans")?,
-        content_hash: row.get(6)?,
-        occurred_at: row.get(7)?,
-    })
+fn row_str<'a>(row: &'a Row<'_>, idx: usize, context: &'static str) -> Result<&'a str, StoreError> {
+    match row.get_ref(idx)? {
+        ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map_err(|_| StoreError::CorruptData { context })
+        }
+        _ => Err(StoreError::CorruptData { context }),
+    }
+}
+
+fn row_blob<'a>(
+    row: &'a Row<'_>,
+    idx: usize,
+    context: &'static str,
+) -> Result<&'a [u8], StoreError> {
+    match row.get_ref(idx)? {
+        ValueRef::Blob(bytes) => Ok(bytes),
+        _ => Err(StoreError::CorruptData { context }),
+    }
+}
+
+fn parse_merged_spans(
+    quoted_spans_raw: &str,
+    t3_quoted_spans_raw: &str,
+) -> Result<Vec<QuotedSpan>, StoreError> {
+    if quoted_spans_raw == "[]" && t3_quoted_spans_raw == "[]" {
+        return Ok(Vec::new());
+    }
+    let mut spans: Vec<QuotedSpan> = if quoted_spans_raw == "[]" {
+        Vec::new()
+    } else {
+        parse_json(quoted_spans_raw, "events.quoted_spans")?
+    };
+    if t3_quoted_spans_raw != "[]" {
+        let t3_spans: Vec<QuotedSpan> = parse_json(t3_quoted_spans_raw, "events.t3_quoted_spans")?;
+        spans.extend(t3_spans);
+    }
+    Ok(merge_quoted_spans(&spans))
 }
 
 /// The provider and the vendor key of the message that an event is a reading of.
@@ -293,10 +458,10 @@ WHERE e.role = 'user'
   AND e.occurred_at <= ?3
   AND EXISTS (
       SELECT 1
-      FROM session_events se
-      JOIN sessions s ON s.id = se.session_id
-      WHERE se.event_id = e.id
-        AND s.provider = ?1
+      FROM sessions s
+      CROSS JOIN session_events se
+        ON se.session_id = s.id AND se.event_id = e.id
+      WHERE s.provider = ?1
         AND s.native_session_id = ?5
         AND s.project_id IS ?4
   )
@@ -314,7 +479,7 @@ WHERE e.role = 'user'
   AND EXISTS (
       SELECT 1
       FROM session_events se
-      JOIN sessions s ON s.id = se.session_id
+      CROSS JOIN sessions s ON s.id = se.session_id
       WHERE se.event_id = e.id
         AND s.provider = ?1
         AND s.project_id = ?4
@@ -339,21 +504,25 @@ pub(crate) fn find_candidate_events(
     let project_id = source.project_id;
     let mut statement;
     let mut rows = if let Some(session) = source.native_session_id {
-        statement = conn.prepare(CANDIDATE_EVENTS_WITH_SESSION_SQL)?;
+        statement = conn.prepare_cached(CANDIDATE_EVENTS_WITH_SESSION_SQL)?;
         statement.query(params![provider, from_ms, until_ms, project_id, session])?
     } else {
-        statement = conn.prepare(CANDIDATE_EVENTS_BY_PROJECT_SQL)?;
+        statement = conn.prepare_cached(CANDIDATE_EVENTS_BY_PROJECT_SQL)?;
         statement.query(params![provider, from_ms, until_ms, project_id])?
     };
 
     let mut found = CandidateSearchResult::None;
     let mut examined: HashSet<String> = HashSet::new();
     while let Some(row) = rows.next()? {
-        let dedupe_key: String = row.get(1)?;
-        let text: String = row.get(2)?;
-        if examined.contains(&dedupe_key) || locate_quote(&text, quote).is_empty() {
+        let dedupe_key = row_str(row, 1, "events.dedupe_key")?;
+        if examined.contains(dedupe_key) {
             continue;
         }
+        let text = row_str(row, 2, "events.text")?;
+        if locate_quote(text, quote).is_empty() {
+            continue;
+        }
+        let dedupe_key = dedupe_key.to_string();
         if examine_message(conn, origin, (provider, &dedupe_key), Some(quote))?.is_ok() {
             if found != CandidateSearchResult::None {
                 return Ok(CandidateSearchResult::Multiple);
@@ -377,7 +546,8 @@ LIMIT ?5
 ";
 
 /// Evidence without a valid binding that the message may prove: the inverse of the two queries for
-/// candidate events.
+/// candidate events, with separate `CROSS JOIN` subqueries for known vs unknown sessions so SQLite
+/// never scans `ix_sessions_project`.
 pub(crate) const RETRY_EVIDENCE_SQL: &str = "
 SELECT DISTINCT e.version_id, e.ord
 FROM events ev
@@ -396,16 +566,28 @@ WHERE ev.provider = ?1
   AND m.archived_at IS NULL
   AND m.superseded_by IS NULL
   AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
-  AND EXISTS (
-      SELECT 1
-      FROM session_events se
-      JOIN sessions s ON s.id = se.session_id
-      WHERE se.event_id = ev.id
-        AND s.provider = ev.provider
-        AND s.native_session_id = COALESCE(mv.native_session_id, s.native_session_id)
-        AND s.project_id IS CASE m.scope WHEN 'project' THEN m.project_id
-                                         ELSE mv.origin_project_id END
-        AND (mv.native_session_id IS NOT NULL OR s.project_id IS NOT NULL)
+  AND (
+      (mv.native_session_id IS NOT NULL AND EXISTS (
+          SELECT 1
+          FROM sessions s
+          CROSS JOIN session_events se
+            ON se.session_id = s.id AND se.event_id = ev.id
+          WHERE s.provider = ev.provider
+            AND s.native_session_id = mv.native_session_id
+            AND s.project_id IS CASE m.scope WHEN 'project' THEN m.project_id
+                                             ELSE mv.origin_project_id END
+      ))
+      OR
+      (mv.native_session_id IS NULL AND EXISTS (
+          SELECT 1
+          FROM session_events se
+          CROSS JOIN sessions s ON s.id = se.session_id
+          WHERE se.event_id = ev.id
+            AND s.provider = ev.provider
+            AND s.project_id IS NOT NULL
+            AND s.project_id = CASE m.scope WHEN 'project' THEN m.project_id
+                                            ELSE mv.origin_project_id END
+      ))
   )
 ORDER BY e.version_id ASC, e.ord ASC
 LIMIT ?5

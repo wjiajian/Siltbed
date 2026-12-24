@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use siltbed_core::model::{Lifecycle, Scope, SourceState as EvidenceState, Stance};
+use siltbed_core::model::{
+    Lifecycle, Scope, SourceState as EvidenceState, Stance, merge_quoted_spans,
+};
 use siltbed_core::trust::{
     BootstrapCandidate, BootstrapEligibility, MemoryGuardState, WriteActor,
     evaluate_bootstrap_eligibility,
@@ -193,6 +195,13 @@ pub(crate) fn assert_interruptions_change_nothing(
 
 /// Whether `quote` can become a memory without the user approving it, as far as `event` decides.
 fn passes_for_words_of_the_user(event: &NormalizedEvent, quote: &str) -> bool {
+    let quoted_spans = merge_quoted_spans(
+        &[
+            event.quoted_spans.as_slice(),
+            event.t3_quoted_spans.as_slice(),
+        ]
+        .concat(),
+    );
     let decision = evaluate_bootstrap_eligibility(&BootstrapCandidate {
         scope: Scope::Project,
         lifecycle: Lifecycle::Durable,
@@ -203,7 +212,7 @@ fn passes_for_words_of_the_user(event: &NormalizedEvent, quote: &str) -> bool {
         source_state: EvidenceState::Matched,
         evidence_author: Some(event.author_kind),
         event_text: Some(&event.text),
-        event_quoted_spans: &event.quoted_spans,
+        event_quoted_spans: &quoted_spans,
         quote: Some(quote),
         body: quote,
         allow_global_policy_override: false,

@@ -96,6 +96,7 @@ fn expected_event(
         origin_kind: author.1,
         text: text.into(),
         quoted_spans: vec![],
+        t3_quoted_spans: vec![],
         actions: vec![],
         vendor_meta: json!({}),
         parser_version: 2,
@@ -359,6 +360,7 @@ fn truncated_fixture_sets_version_1_and_truncated_meta() {
             origin_kind: OriginKind::Unknown,
             text: "Long synthetic prompt cut off before closing".into(),
             quoted_spans: vec![],
+            t3_quoted_spans: vec![],
             actions: vec![],
             vendor_meta: json!({"truncated": true}),
             parser_version: 1,
@@ -378,6 +380,7 @@ fn truncated_fixture_sets_version_1_and_truncated_meta() {
             origin_kind: OriginKind::Direct,
             text: "Finished truncated reply.".into(),
             quoted_spans: vec![],
+            t3_quoted_spans: vec![],
             actions: vec![ToolAction {
                 kind: "tool".into(),
                 tool: "edit_file".into(),

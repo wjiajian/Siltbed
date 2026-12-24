@@ -117,6 +117,7 @@ fn make_event(spec: EventSpec<'_>) -> NormalizedEvent {
         origin_kind: spec.author.origin,
         text: spec.text.into(),
         quoted_spans: Vec::new(),
+        t3_quoted_spans: Vec::new(),
         actions: spec.actions,
         vendor_meta: spec.vendor_meta,
         parser_version: PARSER_VERSION,

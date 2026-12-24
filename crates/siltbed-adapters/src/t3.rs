@@ -323,34 +323,27 @@ fn apply_verdict(events: &mut [NormalizedEvent], p: &Prompt, records: &[Record<'
     if !is_open(&events[p.indices[0]]) {
         return;
     }
-    let mut spans = Vec::new();
-    if p.indices.len() > 1 || matches!(v, Verdict::Contained(..)) {
-        for &i in &p.indices {
-            spans.extend_from_slice(&events[i].quoted_spans);
-        }
-    }
+    let mut t3_spans = Vec::new();
     let author = match v {
         Verdict::Exact(a) => a,
         Verdict::Ambiguous => AMBIGUOUS,
         Verdict::Contained(a, ri) => {
             let text = &events[p.indices[0]].text;
             if let Some(w) = find_solid(text, records[ri].text.as_deref().unwrap_or("")) {
-                spans.push(QuotedSpan::new(0, w.char_start));
-                spans.push(QuotedSpan::new(w.char_end, text.chars().count()));
+                t3_spans.push(QuotedSpan::new(0, w.char_start));
+                t3_spans.push(QuotedSpan::new(w.char_end, text.chars().count()));
                 a
             } else {
                 AMBIGUOUS
             }
         }
     };
-    let merged = (!spans.is_empty()).then(|| merge_quoted_spans(&spans));
+    let t3_spans = merge_quoted_spans(&t3_spans);
     for &ei in &p.indices {
         let ev = &mut events[ei];
         (ev.author_kind, ev.origin_kind, ev.author_basis) =
             (author.kind, author.origin, author.basis.into());
-        if let Some(s) = &merged {
-            ev.quoted_spans.clone_from(s);
-        }
+        ev.t3_quoted_spans.clone_from(&t3_spans);
     }
 }
 
@@ -433,6 +426,7 @@ mod tests {
             origin_kind: OriginKind::Unknown,
             text: text.into(),
             quoted_spans: Vec::new(),
+            t3_quoted_spans: Vec::new(),
             actions: Vec::new(),
             vendor_meta: json!({}),
             parser_version: 1,
@@ -474,6 +468,11 @@ mod tests {
                         basis: ev.author_basis.clone(),
                     },
                     quoted_spans: merge_quoted_spans(&ev.quoted_spans),
+                    t3_quoted_spans: if is_t3_verdict(&ev.author_basis) {
+                        merge_quoted_spans(&ev.t3_quoted_spans)
+                    } else {
+                        Vec::new()
+                    },
                     versions: Versions {
                         parser: ev.parser_version,
                         author_rule: ev.author_rule_version,
@@ -785,12 +784,7 @@ mod tests {
             let Some(v) = res else {
                 continue;
             };
-            let mut spans = Vec::new();
-            if p.indices.len() > 1 || matches!(v, Verdict::Contained(..)) {
-                for &i in &p.indices {
-                    spans.extend_from_slice(&events[i].quoted_spans);
-                }
-            }
+            let mut t3_spans = Vec::new();
             let author = match v {
                 Verdict::Exact(a) => a,
                 Verdict::Ambiguous => AMBIGUOUS,
@@ -798,15 +792,15 @@ mod tests {
                     let ev = &events[p.indices[0]];
                     let rt = rec_norm[ri].as_deref().unwrap();
                     if let Some(w) = find_solid(&ev.text, rt) {
-                        spans.push(QuotedSpan::new(0, w.char_start));
-                        spans.push(QuotedSpan::new(w.char_end, ev.text.chars().count()));
+                        t3_spans.push(QuotedSpan::new(0, w.char_start));
+                        t3_spans.push(QuotedSpan::new(w.char_end, ev.text.chars().count()));
                         a
                     } else {
                         AMBIGUOUS
                     }
                 }
             };
-            let merged = (!spans.is_empty()).then(|| merge_quoted_spans(&spans));
+            let t3_spans = merge_quoted_spans(&t3_spans);
             for &ei in &p.indices {
                 if !is_eligible(&events[ei]) {
                     continue;
@@ -814,9 +808,7 @@ mod tests {
                 events[ei].author_kind = author.kind;
                 events[ei].origin_kind = author.origin;
                 events[ei].author_basis = author.basis.into();
-                if let Some(s) = &merged {
-                    events[ei].quoted_spans.clone_from(s);
-                }
+                events[ei].t3_quoted_spans.clone_from(&t3_spans);
             }
         }
     }
@@ -1160,10 +1152,11 @@ mod tests {
                 &[t3_msg("m", "user", "web", false, record, 1_000)],
             );
             let spans: Vec<_> = events[0]
-                .quoted_spans
+                .t3_quoted_spans
                 .iter()
                 .map(|span| (span.char_start, span.char_end))
                 .collect();
+            assert_eq!(events[0].quoted_spans, Vec::new(), "{prompt:?} {record:?}");
             assert_eq!(
                 (events[0].author_basis.as_str(), spans),
                 (basis, quoted),
@@ -1577,6 +1570,7 @@ mod tests {
         attribute_and_verify_ref(&mut ev_short, &[long_rec]);
         assert_eq!(ev_short[0].author_kind, AuthorKind::Human);
         assert_eq!(ev_short[0].quoted_spans, Vec::new());
+        assert_eq!(ev_short[0].t3_quoted_spans, Vec::new());
 
         // 6. Absent client_id falls back to text matching.
         let mut absent = user_event("k_abs", "hello", Some(10_000));
@@ -1634,7 +1628,9 @@ mod tests {
     fn duplicate_dedupe_key_same_different_and_version_precedence() {
         let m1 = [t3_msg("m1", "user", "web", false, "hello", 10_000)];
 
-        // 1. Same key, same version, identical (text, time, client_id): union quoted_spans.
+        // 1. Same key, same version, identical (text, time, client_id): attribute leaves
+        //    transcript `quoted_spans` untouched and writes T3 wrapper spans to `t3_quoted_spans`
+        //    (the store unions `quoted_spans` across copies on ingest).
         let mut a = user_event("dup", "<ctx>hello</ctx>", Some(10_000));
         a.quoted_spans = vec![QuotedSpan::new(0, 3)];
         let mut b = user_event("dup", "<ctx>hello</ctx>", Some(10_000));
@@ -1643,9 +1639,21 @@ mod tests {
         attribute_and_verify_ref(&mut same, &m1);
         assert_eq!(same[0].author_kind, AuthorKind::Human);
         assert_eq!(same[1].author_kind, AuthorKind::Human);
-        assert_eq!(same[0].quoted_spans, same[1].quoted_spans);
+        assert_eq!(same[0].quoted_spans, vec![QuotedSpan::new(0, 3)]);
+        assert_eq!(same[1].quoted_spans, vec![QuotedSpan::new(12, 16)]);
+        assert_eq!(same[0].t3_quoted_spans, same[1].t3_quoted_spans);
         assert_eq!(
-            same[0].quoted_spans,
+            same[0].t3_quoted_spans,
+            vec![QuotedSpan::new(0, 5), QuotedSpan::new(10, 16)]
+        );
+        let mut merged_store = SimStore::default();
+        merged_store.merge_batch(&same);
+        assert_eq!(
+            merged_store.0["dup"].quoted_spans,
+            vec![QuotedSpan::new(0, 3), QuotedSpan::new(12, 16)]
+        );
+        assert_eq!(
+            merged_store.0["dup"].t3_quoted_spans,
             vec![QuotedSpan::new(0, 5), QuotedSpan::new(10, 16)]
         );
 
@@ -1700,6 +1708,7 @@ mod tests {
         attribute_and_verify_ref(&mut ev, &[human, agent]);
         assert_eq!(ev[0].author_kind, AuthorKind::Agent);
         assert_eq!(ev[0].quoted_spans, Vec::new());
+        assert_eq!(ev[0].t3_quoted_spans, Vec::new());
 
         // Distance tie breaks by earlier position in `events`.
         let m_one = [t3_msg("m1", "user", "web", false, "go", 10_000)];
@@ -1741,10 +1750,15 @@ mod tests {
             )],
         );
         assert_eq!(mb_ev[0].author_kind, AuthorKind::Human);
-        let unquoted = QuotedSpan::new(
-            mb_ev[0].quoted_spans[0].char_end,
-            mb_ev[0].quoted_spans[1].char_start,
+        assert_eq!(mb_ev[0].quoted_spans, vec![QuotedSpan::new(2, 16)]);
+        let combined = merge_quoted_spans(
+            &[
+                mb_ev[0].quoted_spans.as_slice(),
+                mb_ev[0].t3_quoted_spans.as_slice(),
+            ]
+            .concat(),
         );
+        let unquoted = QuotedSpan::new(combined[0].char_end, combined[1].char_start);
         assert_eq!(
             slice_by_char_span(raw, unquoted),
             Some("记住，  必须\t先跑测试。")
@@ -1838,6 +1852,43 @@ mod tests {
         msgs
     }
 
+    fn gen_duplicate_event(rng: &mut Rng, events: &[NormalizedEvent]) -> NormalizedEvent {
+        let mut dup = events[rng.range(events.len())].clone();
+        if dup.text.chars().count() >= 2 && rng.range(2) == 0 {
+            dup.quoted_spans = vec![QuotedSpan::new(0, 1)];
+        }
+        match rng.range(14) {
+            0 => dup.vendor_meta = json!({"client_id": "alt_cid"}),
+            1 | 2 => {
+                let flag = dup.vendor_meta["truncated"] == true;
+                dup.vendor_meta["truncated"] = (!flag).into();
+            }
+            3 | 4 => dup.text = format!("{} too", dup.text),
+            5 => dup.occurred_at = dup.occurred_at.map(|at| at + 1),
+            6 => dup.author_basis = "is_meta".into(),
+            7 => {
+                dup.author_basis = "client_id_conflict".into();
+                dup.vendor_meta = json!({});
+            }
+            8 => {
+                dup.author_kind = AuthorKind::Human;
+                dup.author_basis = "origin_human".into();
+            }
+            9 | 10 => {
+                // A newer parser reads at least as much as an older one.
+                dup.parser_version += 1;
+                for flag in ["truncated", "text_truncated"] {
+                    dup.vendor_meta.as_object_mut().unwrap().remove(flag);
+                }
+                if rng.range(2) == 0 {
+                    dup.text = format!("{} too", dup.text);
+                }
+            }
+            _ => {}
+        }
+        dup
+    }
+
     fn gen_random_case(rng: &mut Rng, seed: usize) -> (Vec<T3Message>, Vec<NormalizedEvent>) {
         let vocab: &[&str] = match rng.range(3) {
             0 => &["hi", "hi there"],
@@ -1861,40 +1912,7 @@ mod tests {
             let count = 1 + rng.range(5);
             for e in 0..count {
                 if s == 1 && !events.is_empty() && rng.range(3) == 0 {
-                    let mut dup = events[rng.range(events.len())].clone();
-                    if dup.text.chars().count() >= 2 && rng.range(2) == 0 {
-                        dup.quoted_spans = vec![QuotedSpan::new(0, 1)];
-                    }
-                    match rng.range(14) {
-                        0 => dup.vendor_meta = json!({"client_id": "alt_cid"}),
-                        1 | 2 => {
-                            let flag = dup.vendor_meta["truncated"] == true;
-                            dup.vendor_meta["truncated"] = (!flag).into();
-                        }
-                        3 | 4 => dup.text = format!("{} too", dup.text),
-                        5 => dup.occurred_at = dup.occurred_at.map(|at| at + 1),
-                        6 => dup.author_basis = "is_meta".into(),
-                        7 => {
-                            dup.author_basis = "client_id_conflict".into();
-                            dup.vendor_meta = json!({});
-                        }
-                        8 => {
-                            dup.author_kind = AuthorKind::Human;
-                            dup.author_basis = "origin_human".into();
-                        }
-                        9 | 10 => {
-                            // A newer parser reads at least as much as an older one.
-                            dup.parser_version += 1;
-                            for flag in ["truncated", "text_truncated"] {
-                                dup.vendor_meta.as_object_mut().unwrap().remove(flag);
-                            }
-                            if rng.range(2) == 0 {
-                                dup.text = format!("{} too", dup.text);
-                            }
-                        }
-                        _ => {}
-                    }
-                    events.push(dup);
+                    events.push(gen_duplicate_event(rng, &events));
                     continue;
                 }
                 let text = match rng.range(5) {
@@ -1911,6 +1929,12 @@ mod tests {
                 let ts = (rng.range(12) != 0)
                     .then(|| base_ts + i64::try_from(rng.range(span_ms)).unwrap());
                 let mut ev = user_event(&format!("k_{seed}_{s}_{e}"), &text, ts);
+                let char_len = ev.text.chars().count();
+                if char_len >= 2 && rng.range(4) == 0 {
+                    let start = rng.range(char_len - 1);
+                    let end = start + 1 + rng.range(char_len - start - 1);
+                    ev.quoted_spans = vec![QuotedSpan::new(start, end)];
+                }
                 ev.author_basis = if rng.range(2) == 0 {
                     "sdk_unattributed".into()
                 } else {

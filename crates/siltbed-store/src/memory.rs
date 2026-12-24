@@ -455,9 +455,10 @@ impl TruthStore {
                     version_id: req.version_id.clone(),
                 });
             }
-            CurrentBindingStatus::StampChangedStillValid { stamp, verdict } => {
+            CurrentBindingStatus::StampChangedStillValid { verdict } => {
                 let Verdict {
                     event_id,
+                    stamp,
                     span,
                     decision,
                 } = verdict;
@@ -569,20 +570,17 @@ impl TruthStore {
                     source_state: ev_row.source_state,
                 })
             }
-            CurrentBindingStatus::StampChangedStillValid { stamp, verdict } => {
-                commit_recheck_refresh_tx(
-                    tx,
-                    &RecheckRefreshArgs {
-                        mem: &mem,
-                        ver: &ver,
-                        ord,
-                        stamp: &stamp,
-                        verdict: &verdict,
-                        is_effective,
-                        now_ms,
-                    },
-                )
-            }
+            CurrentBindingStatus::StampChangedStillValid { verdict } => commit_recheck_refresh_tx(
+                tx,
+                &RecheckRefreshArgs {
+                    mem: &mem,
+                    ver: &ver,
+                    ord,
+                    verdict: &verdict,
+                    is_effective,
+                    now_ms,
+                },
+            ),
             CurrentBindingStatus::Invalidated { denial_reasons, .. } => {
                 commit_recheck_invalidation_tx(
                     tx,
@@ -2515,6 +2513,7 @@ fn apply_matched_evidence_tx(
 
     let Verdict {
         event_id,
+        stamp,
         span,
         decision,
     } = put_to_gate(&tx, mem, ver, ctx.ev_row, &testimony, is_effective_verbatim)?;
@@ -2525,7 +2524,7 @@ fn apply_matched_evidence_tx(
             version_id: &ver.id,
             ord: ctx.ord,
             event_id: &event_id,
-            stamp: &testimony.stamp,
+            stamp: &stamp,
             span,
             denial_reasons_json: &denial_json,
             gate_version: decision.gate_version,
@@ -2549,7 +2548,7 @@ enum CurrentBindingStatus {
     StillValid,
     /// `matched`, live event exists, stamp or event changed, BUT §3.9 source constraints + quote
     /// still hold (and §3.1 text gate still passes if active `human_verbatim`).
-    StampChangedStillValid { stamp: [u8; 32], verdict: Verdict },
+    StampChangedStillValid { verdict: Verdict },
     /// Current binding is genuinely broken (deleted/source-drifted/quote-removed/verbatim-gate-failed).
     Invalidated {
         denial_reasons: Vec<PromotionDenialReason>,
@@ -2608,12 +2607,13 @@ fn classify_current_binding(
             else {
                 return Ok(broken());
             };
-            if testimony.stamp.as_slice() == stored_stamp && testimony.reading(bound_eid).is_some()
+            if let Some(bound_reading) = testimony.reading(bound_eid)
+                && testimony.stamp_for(bound_reading).as_slice() == stored_stamp
             {
                 return Ok(CurrentBindingStatus::StillValid);
             }
 
-            // Fingerprint changed while source constraints + quote still hold (§3.9, M1-121).
+            // Fingerprint changed while source constraints + quote still hold (§3.9).
             let verdict = put_to_gate(conn, mem, ver, ev_row, &testimony, is_effective_verbatim)?;
             if is_effective_verbatim && !verdict.is_verbatim() {
                 return Ok(CurrentBindingStatus::Invalidated {
@@ -2621,10 +2621,7 @@ fn classify_current_binding(
                 });
             }
 
-            Ok(CurrentBindingStatus::StampChangedStillValid {
-                stamp: testimony.stamp,
-                verdict,
-            })
+            Ok(CurrentBindingStatus::StampChangedStillValid { verdict })
         }
     }
 }
@@ -2633,7 +2630,6 @@ struct RecheckRefreshArgs<'a> {
     mem: &'a MemoryRow,
     ver: &'a VersionRow,
     ord: i64,
-    stamp: &'a [u8; 32],
     verdict: &'a Verdict,
     is_effective: bool,
     now_ms: i64,
@@ -2663,7 +2659,7 @@ fn commit_recheck_refresh_tx(
             version_id: &ver.id,
             ord: args.ord,
             event_id: &args.verdict.event_id,
-            stamp: args.stamp,
+            stamp: &args.verdict.stamp,
             span: args.verdict.span,
             denial_reasons_json: &denial_json,
             gate_version: decision.gate_version,
@@ -2844,6 +2840,7 @@ fn handle_drifted_binding_mismatch_tx(
 /// What the trust gate makes of a message, going by the reading of it that has the most against it.
 struct Verdict {
     event_id: String,
+    stamp: [u8; 32],
     span: QuotedSpan,
     decision: BootstrapDecision,
 }
@@ -2913,7 +2910,8 @@ fn put_to_gate(
             continue;
         };
         let verdict = Verdict {
-            event_id: reading.event_id.clone(),
+            event_id: reading.preferred_event_id().to_string(),
+            stamp: testimony.stamp_for(reading),
             span,
             decision,
         };
@@ -3418,7 +3416,48 @@ pub(crate) fn blob_to_hash32(blob: &[u8], context: &'static str) -> Result<[u8; 
         .map_err(|_| StoreError::CorruptData { context })
 }
 
-/// Live §3.9 binding check reused by `purge` (`EvidenceBoundElsewhere`, M2A-05): returns
+/// Read-only summary of a `matched` binding used by `verify_evidence` to skip candidate search
+/// whenever the current binding still holds or only needs a refresh (§3.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingCheckSummary {
+    StillValid,
+    NeedsRefresh,
+    Invalidated,
+    Other,
+}
+
+/// Read-only binding check sharing `classify_current_binding`.
+pub(crate) fn check_evidence_binding_readonly(
+    conn: &Connection,
+    version_id: &str,
+    ord: i64,
+) -> Result<BindingCheckSummary, StoreError> {
+    let Some(ev_row) = load_evidence_row(conn, version_id, ord)? else {
+        return Ok(BindingCheckSummary::Other);
+    };
+    let Some(ver) = load_version(conn, version_id)? else {
+        return Ok(BindingCheckSummary::Other);
+    };
+    let Some(mem) = load_memory(conn, &ver.memory_id)? else {
+        return Ok(BindingCheckSummary::Other);
+    };
+    let is_effective_verbatim = mem.effective_version_id.as_deref() == Some(ver.id.as_str())
+        && mem.effective_basis == Some(EffectiveBasis::HumanVerbatim);
+    Ok(
+        match classify_current_binding(conn, &mem, &ver, &ev_row, is_effective_verbatim)? {
+            CurrentBindingStatus::StillValid => BindingCheckSummary::StillValid,
+            CurrentBindingStatus::StampChangedStillValid { .. } => {
+                BindingCheckSummary::NeedsRefresh
+            }
+            CurrentBindingStatus::Invalidated { .. } => BindingCheckSummary::Invalidated,
+            CurrentBindingStatus::NeverBound | CurrentBindingStatus::AlreadyInvalidated => {
+                BindingCheckSummary::Other
+            }
+        },
+    )
+}
+
+/// Live §3.9 binding check reused by `purge` (`EvidenceBoundElsewhere`): returns
 /// `true` iff `(version_id, ord)` is currently `matched` on a live event whose source
 /// constraints, time window, quote match, and (for active `human_verbatim`) §3.1 text gate
 /// STILL hold right now.
@@ -3427,20 +3466,9 @@ pub(crate) fn is_evidence_binding_live_valid(
     version_id: &str,
     ord: i64,
 ) -> Result<bool, StoreError> {
-    let Some(ev_row) = load_evidence_row(conn, version_id, ord)? else {
-        return Ok(false);
-    };
-    let Some(ver) = load_version(conn, version_id)? else {
-        return Ok(false);
-    };
-    let Some(mem) = load_memory(conn, &ver.memory_id)? else {
-        return Ok(false);
-    };
-    let is_effective_verbatim = mem.effective_version_id.as_deref() == Some(ver.id.as_str())
-        && mem.effective_basis == Some(EffectiveBasis::HumanVerbatim);
     Ok(matches!(
-        classify_current_binding(conn, &mem, &ver, &ev_row, is_effective_verbatim)?,
-        CurrentBindingStatus::StillValid | CurrentBindingStatus::StampChangedStillValid { .. }
+        check_evidence_binding_readonly(conn, version_id, ord)?,
+        BindingCheckSummary::StillValid | BindingCheckSummary::NeedsRefresh
     ))
 }
 
