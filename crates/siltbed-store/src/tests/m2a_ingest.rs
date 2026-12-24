@@ -46,13 +46,15 @@ pub(crate) fn full_snapshot(store: &TruthStore) -> FullStoreSnapshot {
     FullStoreSnapshot {
         sources: dump_rows(
             c,
-            "SELECT id, provider, locator, fingerprint, cursor, parser_version, last_ok_at, last_error
+            "SELECT id, provider, locator, fingerprint, cursor, parser_version, author_rule_version,
+                    file_len, file_mtime_ns, last_ok_at, last_error
              FROM sources ORDER BY id",
         ),
         sessions: dump_rows(
             c,
             "SELECT id, provider, native_session_id, project_id, parent_session_id,
-                    title, cwd, vendor_meta, started_at, last_event_at, text_purged_at
+                    title, cwd, vendor_meta, started_at, last_event_at, text_purged_at,
+                    attribution_due, hex(attribution_stamp)
              FROM sessions ORDER BY id",
         ),
         events: dump_rows(
@@ -123,6 +125,7 @@ pub(crate) fn make_session(nsid: &str) -> SessionInput {
         native_session_id: nsid.to_string(),
         project_id: None,
         parent_native_session_id: None,
+        parent_from_t3: false,
         title: Some(format!("Session {nsid}")),
         cwd: None,
         vendor_meta: Some(json!({"entrypoint": "cli"})),
@@ -144,7 +147,6 @@ pub(crate) fn make_event(
         dedupe_key: dedupe_key.to_string(),
         native_event_id: Some(dedupe_key.to_string()),
         ordinal,
-        inherited: false,
         role: TranscriptRole::User,
         author_kind: AuthorKind::Human,
         author_basis: "origin_human".to_string(),
@@ -227,6 +229,9 @@ fn m2a_ingest_cursor_conflict_is_zero_writes() {
         next_cursor: make_cursor(20),
         fingerprint: Some("0123456789abcdef".into()),
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s1")],
         events: vec![make_event("claude_code", "s1", "ev-1", 0, "hello")],
         issues: Vec::new(),
@@ -275,6 +280,9 @@ fn m2a_ingest_invalid_batch_is_zero_writes() {
         next_cursor: make_cursor(20),
         fingerprint: Some("0123456789abcdef".into()),
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s1")],
         events: vec![make_event("claude_code", "s1", "ev-1", 0, "hello")],
         issues: Vec::new(),
@@ -375,6 +383,9 @@ fn m2a_ingest_exact_replay_is_zero_writes_and_cursor_advance_replay_emits_no_cha
         next_cursor: make_cursor(100),
         fingerprint: Some("0123456789abcdef".into()),
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s1")],
         events: vec![make_event(
             "claude_code",
@@ -454,6 +465,9 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("parent-sess")],
         events: vec![make_event(
             "claude_code",
@@ -471,11 +485,11 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
     let expected_eid = super::event_id(&store, shared_dk);
     assert_eq!(r1.affected_event_ids, vec![expected_eid.clone()]);
 
-    // Forked session references the same event with inherited=true and a different ordinal/source.
+    // Forked session references the same event; store automatically marks `inherited = 1`
+    // because the parent session already links to the same `(provider, dedupe_key)`.
     let mut forked_sess = make_session("fork-sess");
     forked_sess.parent_native_session_id = Some("parent-sess".into());
-    let mut forked_ev = make_event("claude_code", "fork-sess", shared_dk, 5, "shared prompt");
-    forked_ev.inherited = true;
+    let forked_ev = make_event("claude_code", "fork-sess", shared_dk, 5, "shared prompt");
 
     let b2 = IngestBatch {
         provider: "claude_code".into(),
@@ -484,6 +498,9 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![forked_sess],
         events: vec![forked_ev],
         issues: Vec::new(),
@@ -516,7 +533,6 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
 
     // Where the message is only changes with the parser, so that repeating a batch changes nothing.
     let mut upd_ev = make_event("claude_code", "fork-sess", shared_dk, 7, "shared prompt");
-    upd_ev.inherited = false;
     let same_parser = IngestBatch {
         expected_cursor: Some(make_cursor(10)),
         next_cursor: make_cursor(10),
@@ -552,7 +568,8 @@ fn m2a_ingest_fork_shares_single_event_row_with_multiple_session_links() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((ord, inh), (7, 0));
+    // Parent session still links `shared_dk`, so store preserves `inherited = 1`.
+    assert_eq!((ord, inh), (7, 1));
 }
 
 #[test]
@@ -579,6 +596,9 @@ fn m2a_ingest_late_author_and_same_version_conflicts() {
         next_cursor: make_cursor(1),
         fingerprint: None,
         parser_version: 2,
+        author_rule_version: 2,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s1")],
         events: vec![ev.clone()],
         issues: Vec::new(),
@@ -686,6 +706,9 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
         next_cursor: make_cursor(1),
         fingerprint: None,
         parser_version: 2,
+        author_rule_version: 2,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s1")],
         events: vec![ev.clone()],
         issues: Vec::new(),
@@ -703,6 +726,7 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
     batch.expected_cursor = Some(make_cursor(1));
     batch.next_cursor = make_cursor(2);
     batch.parser_version = 1;
+    batch.author_rule_version = 5;
     batch.events = vec![ev_mixed_lower];
     assert!(matches!(
         store.ingest_batch(&batch, 2_000).unwrap(),
@@ -725,6 +749,7 @@ fn m2a_ingest_version_upgrades_and_downgrades() {
     batch.expected_cursor = Some(make_cursor(2));
     batch.next_cursor = make_cursor(3);
     batch.parser_version = 3;
+    batch.author_rule_version = 2;
     batch.events = vec![ev_up];
     assert!(matches!(
         store.ingest_batch(&batch, 3_000).unwrap(),
@@ -812,6 +837,9 @@ fn m2a_ingest_single_record_failures_do_not_abort_batch() {
         next_cursor: make_cursor(50),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s-ok")],
         events: vec![
             ev_good,
@@ -867,6 +895,9 @@ fn m2a_ingest_issues_validate_overwrite_and_prune_after_ttl() {
         next_cursor: make_cursor(50),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("s-ok")],
         events: Vec::new(),
         issues: vec![IngestIssue {
@@ -958,6 +989,9 @@ fn m2a_ingest_sessions_merge_parents_tombstones_and_cycle_guard() {
         next_cursor: make_cursor(1),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![child],
         events: Vec::new(),
         issues: Vec::new(),
@@ -980,7 +1014,8 @@ fn m2a_ingest_sessions_merge_parents_tombstones_and_cycle_guard() {
         native_session_id: "child-s".into(),
         project_id: None,
         parent_native_session_id: Some("child-s".into()), // self-ref ignored
-        title: None,                                      // empty must not overwrite
+        parent_from_t3: false,
+        title: None, // empty must not overwrite
         cwd: None,
         vendor_meta: None,
         started_at: Some(3_000),    // min -> 3000
@@ -1085,6 +1120,9 @@ fn m2a_ingest_redacts_all_credentials_with_zero_bytes_in_db_and_maps_quoted_span
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev],
         issues: vec![IngestIssue {
@@ -1169,6 +1207,9 @@ fn m2a_ingest_t3_quoted_spans_map_clear_and_validate() {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("sec-s")],
         events: vec![ev_t3, ev_non_t3, ev_bad_t3],
         issues: Vec::new(),
@@ -1229,6 +1270,9 @@ fn m2a_ingest_crash_injection_after_every_write_step_rolls_back_atomically() {
             next_cursor: make_cursor(10),
             fingerprint: Some("1111111111111111".into()),
             parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
             sessions: vec![declared],
             events: (0..)
                 .zip(events)
@@ -1415,6 +1459,9 @@ fn m2a_ingest_perf_200_events_2kb_each() {
             next_cursor: make_cursor(next_offset),
             fingerprint: Some("abcdef0123456789".into()),
             parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
             sessions: vec![sess],
             events,
             issues: Vec::new(),
@@ -1464,6 +1511,9 @@ fn one_event_batch(locator: &str, nsid: &str, ordinal: i64) -> IngestBatch {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session(nsid)],
         events: vec![make_event(
             "claude_code",

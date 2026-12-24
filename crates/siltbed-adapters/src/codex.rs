@@ -26,8 +26,8 @@ use crate::scan::{Entry, UUID_LEN, entries, is_uuid, open_regular_file, subdir};
 use crate::t3::CLIENT_ID_CONFLICT;
 use crate::text::join_blocks;
 use crate::{
-    AdapterError, DiscoveredSource, Discovery, SessionMeta, SourceState, TranscriptAdapter,
-    TranscriptReader, VendorHomes,
+    AdapterError, AdapterVersions, DiscoveredSource, Discovery, SessionMeta, SourceState,
+    TranscriptAdapter, TranscriptReader, VendorHomes,
 };
 
 const PROVIDER_ID: &str = "codex";
@@ -66,6 +66,7 @@ impl TranscriptAdapter for CodexAdapter {
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator,
+                native_session_id: uuid,
                 root: home.clone(),
                 path,
                 t3_managed: false,
@@ -74,6 +75,13 @@ impl TranscriptAdapter for CodexAdapter {
         Discovery {
             sources: sources.collect(),
             skipped,
+        }
+    }
+
+    fn versions(&self, _source: &DiscoveredSource) -> AdapterVersions {
+        AdapterVersions {
+            parser: PARSER_VERSION,
+            author_rule: AUTHOR_RULE_VERSION,
         }
     }
 

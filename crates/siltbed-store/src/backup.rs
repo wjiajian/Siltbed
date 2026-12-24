@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+pub use siltbed_core::api::backup::{
+    BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport,
+};
 use siltbed_core::paths::SiltbedPaths;
 use uuid::Uuid;
 
@@ -52,44 +55,6 @@ const RESTORE_TEMP_PREFIX: &str = ".store-restore-";
 const TEMP_SUFFIX: &str = ".db.tmp";
 /// What SQLite may put next to a database, for example if someone opens a backup by hand.
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
-
-/// Metadata describing one verified backup file in `<root>/backups/`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackupInfo {
-    pub path: PathBuf,
-    pub file_name: String,
-    pub timestamp_ms: i64,
-    pub size_bytes: u64,
-}
-
-/// Business outcome of [`create_backup`] (§3.11).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackupOutcome {
-    Created(BackupInfo),
-    SourceCorrupt,
-}
-
-/// Summary of [`rotate_backups`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RotateBackupsReport {
-    pub kept: Vec<BackupInfo>,
-    pub deleted: Vec<String>,
-}
-
-/// Summary of [`restore_backup`] (§3.11).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreReport {
-    pub restored_from: PathBuf,
-    pub quarantined_dir: Option<PathBuf>,
-    pub store_id: String,
-    pub previous_epoch: Option<i64>,
-    pub backup_epoch: i64,
-    pub new_epoch: i64,
-    pub index_files_removed: Vec<String>,
-    /// Set if the backup was made between a hard delete and the end of its cleanup. Then the
-    /// cleanup runs again and deletes all other backups, which whoever restores it has to know.
-    pub purge_cleanup_pending: Option<i64>,
-}
 
 /// Result of removing backups other than the freshly created one during purge cleanup.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -539,7 +504,9 @@ pub fn rotate_backups(
             kept.push(info);
             continue;
         }
-        for suffix in [""].into_iter().chain(SIDECAR_SUFFIXES) {
+        // Delete sidecars before the main file so a crash mid-rotation never orphans a sidecar
+        // without its main database file (§3.11).
+        for suffix in SIDECAR_SUFFIXES.into_iter().chain([""]) {
             let name = format!("{}{suffix}", info.file_name);
             let path = backups_dir.join(&name);
             if safe_remove_regular_file(&backups_dir, &path, &name, "rotate_backup_delete")? {
@@ -547,6 +514,8 @@ pub fn rotate_backups(
             }
         }
     }
+
+    deleted.extend(cleanup_orphaned_backup_sidecars(paths)?);
 
     if validate_existing_dir(&backups_dir, "backups_dir")? {
         op_fsync_dir(&backups_dir)?;
@@ -1385,6 +1354,60 @@ pub(crate) fn cleanup_backup_temp_files(paths: &SiltbedPaths) -> Result<Vec<Stri
     Ok(removed)
 }
 
+/// Remove orphaned SQLite sidecar files (`-wal`, `-shm`, `-journal`) in `<root>/backups/` whose
+/// strictly-named main backup file no longer exists (§3.11). Never touches non-conforming files
+/// or symlinks.
+pub(crate) fn cleanup_orphaned_backup_sidecars(
+    paths: &SiltbedPaths,
+) -> Result<Vec<String>, StoreError> {
+    if !validate_existing_dir(paths.root(), "root_dir")? {
+        return Ok(Vec::new());
+    }
+    let backups_dir = paths.backups_dir();
+    if !validate_existing_dir(&backups_dir, "backups_dir")? {
+        return Ok(Vec::new());
+    }
+
+    let mut orphans = Vec::new();
+    for entry in fs::read_dir(&backups_dir)? {
+        let entry = entry?;
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            continue;
+        };
+        let Some(base_name) = parse_backup_sidecar_filename(name) else {
+            continue;
+        };
+        let path = backups_dir.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        match fs::symlink_metadata(backups_dir.join(base_name)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                orphans.push(name.to_string());
+            }
+            Ok(_) => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
+    orphans.sort();
+
+    let mut removed = Vec::new();
+    for name in orphans {
+        let path = backups_dir.join(&name);
+        if safe_remove_regular_file(&backups_dir, &path, &name, "orphan_backup_sidecar_cleanup")? {
+            removed.push(name);
+        }
+    }
+    op_fsync_dir(&backups_dir)?;
+    Ok(removed)
+}
+
 fn remove_temp_files(dir: &Path, is_temp: fn(&str) -> bool) -> Result<Vec<String>, StoreError> {
     if !validate_existing_dir(dir, "data_dir")? {
         return Ok(Vec::new());
@@ -1426,10 +1449,21 @@ fn remove_files(dir: &Path, is_wanted: impl Fn(&str) -> bool, out: &mut RemoveBa
     if !exists {
         return;
     }
-    let Ok(names) = file_names(dir, is_wanted) else {
+    let Ok(mut names) = file_names(dir, is_wanted) else {
         out.failed.push(dir.display().to_string());
         return;
     };
+    // Delete sidecars before their main file so an interruption never leaves an orphaned sidecar.
+    names.sort_by(|a, b| {
+        let a_base = strip_sidecar_suffix(a);
+        let b_base = strip_sidecar_suffix(b);
+        let a_is_main = a_base == a;
+        let b_is_main = b_base == b;
+        a_base
+            .cmp(b_base)
+            .then_with(|| a_is_main.cmp(&b_is_main))
+            .then_with(|| a.cmp(b))
+    });
     for name in names {
         match fs::remove_file(dir.join(&name)) {
             Ok(()) => out.deleted.push(name),
@@ -1503,6 +1537,15 @@ fn strip_sidecar_suffix(name: &str) -> &str {
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name)
+}
+
+/// If `name` is a SQLite sidecar (`-wal`, `-shm`, or `-journal`) of a strictly-named backup
+/// (`store-<13 digits>.db`), return the main backup filename.
+fn parse_backup_sidecar_filename(name: &str) -> Option<&str> {
+    let base = SIDECAR_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))?;
+    parse_backup_filename(base).map(|_| base)
 }
 
 /// Match a strictly-named backup, or a file that SQLite may put next to it.

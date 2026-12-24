@@ -245,6 +245,7 @@ pub(crate) fn source_in(provider: &'static str, root: &Path, path: &Path) -> Dis
     DiscoveredSource {
         provider,
         locator: path.display().to_string(),
+        native_session_id: "test-session".to_string(),
         root: root.to_path_buf(),
         path: path.to_path_buf(),
         t3_managed: false,

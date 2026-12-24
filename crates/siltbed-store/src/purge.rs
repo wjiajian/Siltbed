@@ -14,11 +14,19 @@ use std::rc::Rc;
 
 use aho_corasick::AhoCorasick;
 use rusqlite::{Connection, OptionalExtension, Rows, Transaction, params};
+pub use siltbed_core::api::purge::{
+    DeletedMemoryNotice, DeletedMemoryReason, MAX_PURGE_PREVIEW_EXCERPT_CHARS,
+    MAX_PURGE_PREVIEW_ITEMS, PurgeEventPreview, PurgeMemoryPreview, PurgeOutcome, PurgePlan,
+    PurgePlanOutcome, PurgePlanPreview, PurgeProjectPreview, PurgeReport, PurgeSessionPreview,
+    PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason,
+};
+use siltbed_core::api::purge::{PurgePlanRows, compute_purge_plan_token};
 use siltbed_core::hash::{
     sha256, tombstone_event_hmac, tombstone_memory_dedupe_hmac, tombstone_memory_id_hmac,
     tombstone_session_hmac,
 };
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId};
+use siltbed_core::model::is_invisible_format_char;
 use siltbed_core::quote::normalize_quote;
 
 use crate::StoreError;
@@ -51,103 +59,6 @@ const PURGE_EVENT_BATCH_MAX_BYTES: usize = 1024 * 1024;
 /// Page cache while a purge runs; SQLite only allocates what it uses.
 const PURGE_CACHE_KIB: i64 = 256 * 1024;
 
-/// Entity target for [`TruthStore::plan_purge`] and [`TruthStore::purge`] (§3.10).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PurgeTarget {
-    Memory(MemoryId),
-    Event(EventId),
-    Session(SessionId),
-    Project(ProjectId),
-}
-
-/// Reason a memory is scheduled for hard deletion in [`PurgePlan`] / [`PurgeReport`] (§3.10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DeletedMemoryReason {
-    /// Directly targeted by `PurgeTarget::Memory`.
-    DirectTarget,
-    /// Project-scoped memory belonging to a purged project (or its merge group).
-    ProjectScope,
-    /// Unconfirmed memory with evidence bound to a deleted event.
-    EventEvidenceBound,
-    /// Unconfirmed memory with matching origin holding a copy of (part of) a deleted event's text.
-    EventTextCopy,
-}
-
-/// Per-memory deletion notice surfaced in preview and report (never includes text/quotes, §3.10).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedMemoryNotice {
-    pub memory_id: MemoryId,
-    pub reason: DeletedMemoryReason,
-    pub pinned: bool,
-}
-
-/// Reason a non-deleted memory is surfaced for human awareness after a purge (§3.10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RetainedMemoryReason {
-    /// Human-confirmed memory (approved or human-authored) related to a deleted event;
-    /// affected evidence is purged & quote cleared, while other fields stay for human decision.
-    HumanConfirmedCopy,
-    /// Related memory has a live-verified valid binding to a surviving event and none to deleted events.
-    EvidenceBoundElsewhere,
-    /// Global memory carries a version originating from a purged project (kept for human review).
-    GlobalOriginProjectPurged,
-}
-
-/// Summary notice for a retained memory requiring human attention (never includes text/quotes).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetainedMemoryNotice {
-    pub memory_id: MemoryId,
-    pub reason: RetainedMemoryReason,
-}
-
-/// Dry-run preview produced by [`TruthStore::plan_purge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PurgePlan {
-    pub sessions_to_delete: usize,
-    pub events_to_delete: usize,
-    pub memories_to_delete: usize,
-    pub projects_to_scrub: usize,
-    pub sessions_to_scrub_text: usize,
-    pub deleted_memories: Vec<DeletedMemoryNotice>,
-    pub superseded_to_archive: Vec<MemoryId>,
-    pub retained_memories: Vec<RetainedMemoryNotice>,
-}
-
-/// Outcome of [`TruthStore::plan_purge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PurgePlanOutcome {
-    Planned(PurgePlan),
-    NotFound,
-}
-
-/// Actual execution report returned by [`TruthStore::purge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PurgeReport {
-    pub sessions_deleted: usize,
-    pub events_deleted: usize,
-    pub memories_deleted: usize,
-    pub projects_scrubbed: usize,
-    pub sessions_text_purged: usize,
-    pub tombstones_written: usize,
-    pub issues_deleted: usize,
-    pub evidence_rows_purged: usize,
-    pub verbatim_memories_revoked: usize,
-    pub deleted_memories: Vec<DeletedMemoryNotice>,
-    pub superseded_archived: Vec<MemoryId>,
-    pub retained_memories: Vec<RetainedMemoryNotice>,
-    pub commit_seq: Option<i64>,
-    /// `false` if the rows are gone but the WAL file may still hold their old bytes, because
-    /// another connection was reading or the checkpoint failed.
-    pub wal_truncated: bool,
-}
-
-/// Business outcome of [`TruthStore::purge`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PurgeOutcome {
-    Purged(PurgeReport),
-    NotFound,
-}
-
 struct SessionPurgeMeta {
     id: String,
     provider: String,
@@ -159,10 +70,14 @@ struct InternalPurgePlan {
     /// Only event IDs are stored in the plan (never holding all event texts in memory, §3.10).
     event_ids_to_delete: Vec<String>,
     memories_to_delete: Vec<DeletedMemoryNotice>,
+    /// All version IDs of every memory in `memories_to_delete`, in deterministic order (§3.13).
+    deleted_memory_version_ids: Vec<String>,
     projects_to_scrub: BTreeSet<String>,
     /// Sessions that were linked to deleted events and stay, but lose their title, metadata and
     /// issues for good.
     surviving_sessions: BTreeSet<String>,
+    /// Surviving child sessions whose `parent_session_id` will be cleared when their parent is deleted.
+    unparented_child_sessions: Vec<String>,
     /// How many of them have any of that now.
     sessions_with_text: usize,
     /// Evidence rows `(version_id, ord, memory_id)` on retained memories to transition to `purged`.
@@ -177,8 +92,9 @@ struct InternalPurgePlan {
 }
 
 impl InternalPurgePlan {
-    fn to_public_plan(&self) -> PurgePlan {
-        PurgePlan {
+    fn to_public_plan(&self, target: &PurgeTarget) -> PurgePlan {
+        let mut plan = PurgePlan {
+            plan_token: String::new(),
             sessions_to_delete: self.sessions_to_delete.len(),
             events_to_delete: self.event_ids_to_delete.len(),
             memories_to_delete: self.memories_to_delete.len(),
@@ -199,7 +115,81 @@ impl InternalPurgePlan {
                     reason,
                 })
                 .collect(),
-        }
+            preview: Box::new(PurgePlanPreview::default()),
+        };
+        let deleted_session_ids: Vec<String> = self
+            .sessions_to_delete
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let scrubbed_project_ids: Vec<String> = self.projects_to_scrub.iter().cloned().collect();
+        let scrubbed_session_ids: Vec<String> = self.surviving_sessions.iter().cloned().collect();
+        let purged_evidence_rows: Vec<(String, i64, String)> =
+            self.evidence_to_purge.iter().cloned().collect();
+        let revoked_verbatim_memory_ids: Vec<String> =
+            self.verbatim_memories_to_revoke.iter().cloned().collect();
+        let rows = PurgePlanRows {
+            deleted_session_ids: &deleted_session_ids,
+            deleted_event_ids: &self.event_ids_to_delete,
+            deleted_memory_version_ids: &self.deleted_memory_version_ids,
+            scrubbed_project_ids: &scrubbed_project_ids,
+            scrubbed_session_ids: &scrubbed_session_ids,
+            unparented_child_session_ids: &self.unparented_child_sessions,
+            purged_evidence_rows: &purged_evidence_rows,
+            revoked_verbatim_memory_ids: &revoked_verbatim_memory_ids,
+        };
+        plan.plan_token = compute_purge_plan_token(target, &plan, &rows);
+        plan
+    }
+
+    fn to_public_plan_with_previews(
+        &self,
+        conn: &Connection,
+        target: &PurgeTarget,
+    ) -> Result<PurgePlan, StoreError> {
+        let mut plan = self.to_public_plan(target);
+        plan.preview = Box::new(PurgePlanPreview {
+            deleted_memories: load_memory_previews(
+                conn,
+                self.memories_to_delete
+                    .iter()
+                    .take(MAX_PURGE_PREVIEW_ITEMS)
+                    .map(|n| n.memory_id.as_str()),
+            )?,
+            superseded_memories: load_memory_previews(
+                conn,
+                self.superseded_to_archive
+                    .iter()
+                    .take(MAX_PURGE_PREVIEW_ITEMS)
+                    .map(String::as_str),
+            )?,
+            retained_memories: load_memory_previews(
+                conn,
+                self.retained_memories
+                    .keys()
+                    .take(MAX_PURGE_PREVIEW_ITEMS)
+                    .map(String::as_str),
+            )?,
+            projects: load_project_previews(
+                conn,
+                self.projects_to_scrub
+                    .iter()
+                    .take(MAX_PURGE_PREVIEW_ITEMS)
+                    .map(String::as_str),
+            )?,
+            sessions: load_session_previews(
+                conn,
+                self.sessions_to_delete.iter().take(MAX_PURGE_PREVIEW_ITEMS),
+            )?,
+            events: load_event_previews(
+                conn,
+                self.event_ids_to_delete
+                    .iter()
+                    .take(MAX_PURGE_PREVIEW_ITEMS)
+                    .map(String::as_str),
+            )?,
+        });
+        Ok(plan)
     }
 }
 
@@ -209,7 +199,9 @@ impl TruthStore {
         let conn = self.connection();
         let _snap = ReadSnapshotGuard::begin(conn)?;
         match build_purge_plan(conn, target)? {
-            Some(plan) => Ok(PurgePlanOutcome::Planned(plan.to_public_plan())),
+            Some(plan) => Ok(PurgePlanOutcome::Planned(
+                plan.to_public_plan_with_previews(conn, target)?,
+            )),
             None => Ok(PurgePlanOutcome::NotFound),
         }
     }
@@ -219,11 +211,32 @@ impl TruthStore {
     /// on surviving sessions, scrubbing project shells, logging `change_log`), followed by
     /// `PRAGMA wal_checkpoint(TRUNCATE)` on WAL-backed stores (§3.10).
     pub fn purge(&mut self, target: &PurgeTarget, now_ms: i64) -> Result<PurgeOutcome, StoreError> {
+        self.purge_inner(target, None, now_ms)
+    }
+
+    /// Atomically hard-delete `target` only if re-planning inside the write transaction produces
+    /// the exact `plan_token` observed in preview; otherwise returns `PurgeOutcome::PlanChanged`
+    /// with the fresh preview and zero writes (§3.13).
+    pub fn purge_planned(
+        &mut self,
+        target: &PurgeTarget,
+        plan_token: &str,
+        now_ms: i64,
+    ) -> Result<PurgeOutcome, StoreError> {
+        self.purge_inner(target, Some(plan_token), now_ms)
+    }
+
+    fn purge_inner(
+        &mut self,
+        target: &PurgeTarget,
+        expected_plan_token: Option<&str>,
+        now_ms: i64,
+    ) -> Result<PurgeOutcome, StoreError> {
         // Deleting a large project touches far more pages than the default cache holds; without
         // room for them SQLite writes and rereads the same pages over and over.
         self.connection()
             .pragma_update(None, "cache_size", -PURGE_CACHE_KIB)?;
-        let outcome = self.purge_in_tx(target, now_ms);
+        let outcome = self.purge_in_tx(target, expected_plan_token, now_ms);
         // Failing to give memory back must not hide what happened to the data.
         let _ = self
             .connection()
@@ -234,6 +247,7 @@ impl TruthStore {
     fn purge_in_tx(
         &mut self,
         target: &PurgeTarget,
+        expected_plan_token: Option<&str>,
         now_ms: i64,
     ) -> Result<PurgeOutcome, StoreError> {
         let tx = self.write_tx()?;
@@ -241,6 +255,14 @@ impl TruthStore {
         let Some(plan) = build_purge_plan(&tx, target)? else {
             return Ok(PurgeOutcome::NotFound);
         };
+
+        if let Some(expected_token) = expected_plan_token {
+            let fresh_token = plan.to_public_plan(target).plan_token;
+            if fresh_token != expected_token {
+                let fresh = plan.to_public_plan_with_previews(&tx, target)?;
+                return Ok(PurgeOutcome::PlanChanged(fresh));
+            }
+        }
 
         let hmac_key = load_tombstone_hmac_key(&tx)?;
 
@@ -314,24 +336,18 @@ impl TruthStore {
         //    that were linked to any deleted event (§3.8 & §3.10, M2A-02).
         scrub_sessions(&tx, &plan.surviving_sessions, now_ms)?;
 
-        // 8. Hard-delete sessions (`ON DELETE SET NULL` clears `parent_session_id` on children)
-        //    and delete `ingest_issues` belonging to deleted sessions (§3.10).
+        // 8. Clear `inherited` on surviving children of deleted parents, then delete sessions
+        //    and their issues (`ON DELETE SET NULL` clears `parent_session_id` on children).
+        if let Some(seq) =
+            clear_inherited_on_children_of_deleted_parents(&tx, &plan.sessions_to_delete)?
+        {
+            commit_seq = Some(seq);
+        }
         let issues_deleted = delete_issues_of_sessions(&tx, &plan.surviving_sessions)?
             + delete_sessions_and_their_issues(&tx, &plan.sessions_to_delete)?;
 
         // 9. Scrub purged project shells (clear name & aliases, force `no_egress=1, allow_l1_sync=0`).
-        for pid in &plan.projects_to_scrub {
-            tx.execute(
-                "DELETE FROM project_aliases WHERE project_id = ?1",
-                params![pid],
-            )?;
-            tx.execute(
-                "UPDATE projects
-                 SET name = '', no_egress = 1, allow_l1_sync = 0
-                 WHERE id = ?1",
-                params![pid],
-            )?;
-        }
+        scrub_purged_projects(&tx, &plan.projects_to_scrub)?;
 
         // Persist pending cleanup marker atomically with the purge (§3.11).
         mark_purge_cleanup_pending(&tx, now_ms)?;
@@ -342,23 +358,44 @@ impl TruthStore {
         //     (§3.10). The deletion is already committed, so a failure here is reported, not raised.
         let wal_truncated = self.checkpoint_wal_truncate().unwrap_or(false);
 
-        Ok(PurgeOutcome::Purged(PurgeReport {
-            sessions_deleted: plan.sessions_to_delete.len(),
-            events_deleted: plan.event_ids_to_delete.len(),
-            memories_deleted: plan.memories_to_delete.len(),
-            projects_scrubbed: plan.projects_to_scrub.len(),
-            sessions_text_purged: plan.sessions_with_text,
+        Ok(PurgeOutcome::Purged(plan.into_report(
             tombstones_written,
             issues_deleted,
             evidence_rows_purged,
             verbatim_memories_revoked,
-            deleted_memories: plan.memories_to_delete,
-            superseded_archived: plan
+            commit_seq,
+            wal_truncated,
+        )))
+    }
+}
+
+impl InternalPurgePlan {
+    fn into_report(
+        self,
+        tombstones_written: usize,
+        issues_deleted: usize,
+        evidence_rows_purged: usize,
+        verbatim_memories_revoked: usize,
+        commit_seq: Option<i64>,
+        wal_truncated: bool,
+    ) -> PurgeReport {
+        PurgeReport {
+            sessions_deleted: self.sessions_to_delete.len(),
+            events_deleted: self.event_ids_to_delete.len(),
+            memories_deleted: self.memories_to_delete.len(),
+            projects_scrubbed: self.projects_to_scrub.len(),
+            sessions_text_purged: self.sessions_with_text,
+            tombstones_written,
+            issues_deleted,
+            evidence_rows_purged,
+            verbatim_memories_revoked,
+            deleted_memories: self.memories_to_delete,
+            superseded_archived: self
                 .superseded_to_archive
                 .into_iter()
                 .map(MemoryId::from_raw)
                 .collect(),
-            retained_memories: plan
+            retained_memories: self
                 .retained_memories
                 .into_iter()
                 .map(|(mid, reason)| RetainedMemoryNotice {
@@ -368,7 +405,7 @@ impl TruthStore {
                 .collect(),
             commit_seq,
             wal_truncated,
-        }))
+        }
     }
 }
 
@@ -590,13 +627,18 @@ fn build_purge_plan(
         collect_superseded_impacts(conn, &delete_id_set)?;
 
     let deleted_notices = build_deleted_memory_notices(conn, &seeds.memories_to_delete)?;
+    let deleted_memory_version_ids =
+        collect_deleted_memory_version_ids(conn, &seeds.memories_to_delete)?;
+    let unparented_child_sessions = collect_unparented_child_sessions(conn, &seeds.session_ids)?;
 
     Ok(Some(InternalPurgePlan {
         sessions_to_delete,
         event_ids_to_delete: seeds.event_ids.into_iter().collect(),
         memories_to_delete: deleted_notices,
+        deleted_memory_version_ids,
         projects_to_scrub: seeds.projects_to_scrub,
         surviving_sessions: events.surviving_sessions,
+        unparented_child_sessions,
         sessions_with_text,
         evidence_to_purge: impacts.evidence_to_purge,
         verbatim_memories_to_revoke: impacts.verbatim_memories_to_revoke,
@@ -1464,6 +1506,41 @@ fn build_deleted_memory_notices(
     Ok(out)
 }
 
+fn collect_deleted_memory_version_ids(
+    conn: &Connection,
+    memories_to_delete: &BTreeMap<String, DeletedMemoryReason>,
+) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::new();
+    let mut stmt =
+        conn.prepare_cached("SELECT id FROM memory_versions WHERE memory_id = ?1 ORDER BY id ASC")?;
+    for mid in memories_to_delete.keys() {
+        for row in stmt.query_map(params![mid], |r| r.get::<_, String>(0))? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_unparented_child_sessions(
+    conn: &Connection,
+    deleted_session_ids: &BTreeSet<String>,
+) -> Result<Vec<String>, StoreError> {
+    if deleted_session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut children = BTreeSet::new();
+    let mut stmt = conn.prepare_cached("SELECT id FROM sessions WHERE parent_session_id = ?1")?;
+    for parent_id in deleted_session_ids {
+        for row in stmt.query_map(params![parent_id], |r| r.get::<_, String>(0))? {
+            let child_id = row?;
+            if !deleted_session_ids.contains(&child_id) {
+                children.insert(child_id);
+            }
+        }
+    }
+    Ok(children.into_iter().collect())
+}
+
 fn collect_superseded_impacts(
     conn: &Connection,
     memories_to_delete: &BTreeSet<String>,
@@ -1509,6 +1586,184 @@ fn load_session_purge_metas(
         }
     }
     Ok(out)
+}
+
+fn load_memory_previews<'a>(
+    conn: &Connection,
+    memory_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PurgeMemoryPreview>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT mv.title
+         FROM memories m
+         JOIN memory_versions mv ON mv.id = COALESCE(m.effective_version_id, m.head_version_id)
+         WHERE m.id = ?1",
+    )?;
+    let mut out = Vec::new();
+    for mid in memory_ids {
+        let title: Option<String> = stmt.query_row(params![mid], |r| r.get(0)).optional()?;
+        if let Some(title) = title {
+            out.push(PurgeMemoryPreview {
+                memory_id: MemoryId::from_raw(mid),
+                title,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn load_project_previews<'a>(
+    conn: &Connection,
+    project_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PurgeProjectPreview>, StoreError> {
+    let mut stmt = conn.prepare_cached("SELECT name FROM projects WHERE id = ?1")?;
+    let mut out = Vec::new();
+    for pid in project_ids {
+        let name: Option<String> = stmt.query_row(params![pid], |r| r.get(0)).optional()?;
+        if let Some(name) = name {
+            out.push(PurgeProjectPreview {
+                project_id: ProjectId::from_raw(pid),
+                name,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn load_session_previews<'a>(
+    conn: &Connection,
+    sessions: impl IntoIterator<Item = &'a SessionPurgeMeta>,
+) -> Result<Vec<PurgeSessionPreview>, StoreError> {
+    let mut sess_stmt = conn.prepare_cached(
+        "SELECT COALESCE(last_event_at, started_at), title FROM sessions WHERE id = ?1",
+    )?;
+    let mut ev_stmt = conn.prepare_cached(
+        "SELECT e.text
+         FROM session_events se
+         JOIN events e ON e.id = se.event_id
+         WHERE se.session_id = ?1
+         ORDER BY se.ordinal ASC, se.event_id ASC
+         LIMIT 10",
+    )?;
+    let mut out = Vec::new();
+    for sess in sessions {
+        let row: Option<(Option<i64>, Option<String>)> = sess_stmt
+            .query_row(params![sess.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((time_ms, title)) = row else {
+            continue;
+        };
+        let mut excerpt = title
+            .as_deref()
+            .map(|t| truncate_preview_excerpt(t, MAX_PURGE_PREVIEW_EXCERPT_CHARS))
+            .unwrap_or_default();
+        if excerpt.is_empty() {
+            let mut rows = ev_stmt.query(params![sess.id])?;
+            while let Some(ev_row) = rows.next()? {
+                let text: String = ev_row.get(0)?;
+                let candidate = truncate_preview_excerpt(&text, MAX_PURGE_PREVIEW_EXCERPT_CHARS);
+                if !candidate.is_empty() {
+                    excerpt = candidate;
+                    break;
+                }
+            }
+        }
+        out.push(PurgeSessionPreview {
+            session_id: SessionId::from_raw(&sess.id),
+            provider: sess.provider.clone(),
+            native_session_id: sess.native_session_id.clone(),
+            time_ms,
+            excerpt,
+        });
+    }
+    Ok(out)
+}
+
+fn load_event_previews<'a>(
+    conn: &Connection,
+    event_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PurgeEventPreview>, StoreError> {
+    let mut ev_stmt = conn.prepare_cached(
+        "SELECT provider, COALESCE(occurred_at, recorded_at), text FROM events WHERE id = ?1",
+    )?;
+    let mut sess_stmt = conn.prepare_cached(
+        "SELECT s.native_session_id
+         FROM session_events se
+         JOIN sessions s ON s.id = se.session_id
+         WHERE se.event_id = ?1
+         ORDER BY se.inherited ASC, se.session_id ASC
+         LIMIT 1",
+    )?;
+    let mut out = Vec::new();
+    for eid in event_ids {
+        let row: Option<(String, i64, String)> = ev_stmt
+            .query_row(params![eid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((provider, time_ms, text)) = row else {
+            continue;
+        };
+        let native_session_id: Option<String> =
+            sess_stmt.query_row(params![eid], |r| r.get(0)).optional()?;
+        out.push(PurgeEventPreview {
+            event_id: EventId::from_raw(eid),
+            provider,
+            native_session_id,
+            time_ms,
+            excerpt: truncate_preview_excerpt(&text, MAX_PURGE_PREVIEW_EXCERPT_CHARS),
+        });
+    }
+    Ok(out)
+}
+
+/// Sanitize and bound a single-line opening excerpt to at most `max_chars` characters in `O(max_chars)`.
+fn truncate_preview_excerpt(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut pending_ws = String::new();
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
+        let mapped = if ch == '\n' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped.is_whitespace() {
+            if char_count > 0 {
+                pending_ws.push(mapped);
+            }
+            continue;
+        }
+        if !pending_ws.is_empty() {
+            for ws in pending_ws.chars() {
+                if char_count == max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(ws);
+                char_count += 1;
+            }
+            pending_ws.clear();
+            if truncated {
+                break;
+            }
+        }
+        if char_count == max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        char_count += 1;
+    }
+    if truncated {
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 fn write_purge_tombstones(
@@ -1777,5 +2032,349 @@ fn map_store_sqlite_err(err: StoreError) -> StoreError {
     match err {
         StoreError::Sqlite(sqlite_err) => map_sqlite_err(sqlite_err),
         other => other,
+    }
+}
+
+fn scrub_purged_projects(
+    tx: &Transaction<'_>,
+    projects_to_scrub: &BTreeSet<String>,
+) -> Result<(), StoreError> {
+    for pid in projects_to_scrub {
+        tx.execute(
+            "DELETE FROM project_aliases WHERE project_id = ?1",
+            params![pid],
+        )?;
+        tx.execute(
+            "UPDATE projects
+             SET name = '', no_egress = 1, allow_l1_sync = 0
+             WHERE id = ?1",
+            params![pid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Clear `inherited = 1` on any surviving child session links whose parent is about to be
+/// deleted, appending `change_log` entries so the inherited invariant holds after parent purge.
+fn clear_inherited_on_children_of_deleted_parents(
+    tx: &Transaction<'_>,
+    deleted_sessions: &[SessionPurgeMeta],
+) -> Result<Option<i64>, StoreError> {
+    if deleted_sessions.is_empty() {
+        return Ok(None);
+    }
+    let deleted_ids: HashSet<&str> = deleted_sessions.iter().map(|s| s.id.as_str()).collect();
+    let mut child_stmt =
+        tx.prepare_cached("SELECT id FROM sessions WHERE parent_session_id = ?1")?;
+    let mut link_stmt = tx.prepare_cached(
+        "SELECT event_id FROM session_events WHERE session_id = ?1 AND inherited = 1",
+    )?;
+    let mut clear_stmt = tx.prepare_cached(
+        "UPDATE session_events SET inherited = 0 WHERE session_id = ?1 AND event_id = ?2 AND inherited = 1",
+    )?;
+    let mut clear_t3_flag_stmt = tx.prepare_cached(
+        "UPDATE sessions SET parent_from_t3 = 0 WHERE id = ?1 AND parent_from_t3 <> 0",
+    )?;
+
+    let mut changed_events: BTreeSet<String> = BTreeSet::new();
+    for parent in deleted_sessions {
+        let children: Vec<String> = child_stmt
+            .query_map(params![parent.id], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        for child_id in children {
+            if deleted_ids.contains(child_id.as_str()) {
+                continue;
+            }
+            clear_t3_flag_stmt.execute(params![child_id])?;
+            let event_ids: Vec<String> = link_stmt
+                .query_map(params![child_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+            for event_id in event_ids {
+                if clear_stmt.execute(params![child_id, event_id])? > 0 {
+                    changed_events.insert(event_id);
+                }
+            }
+        }
+    }
+
+    let mut commit_seq = None;
+    for event_id in changed_events {
+        commit_seq = Some(append_change_log(tx, "event", &event_id, "upsert")?);
+    }
+    Ok(commit_seq)
+}
+
+#[cfg(test)]
+mod plan_token_tests {
+    use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+    use siltbed_core::trust::WriteActor;
+
+    use super::*;
+    use crate::{RememberOutcome, RememberRequest};
+
+    fn table_snapshot(store: &TruthStore) -> Vec<(String, Vec<String>)> {
+        let conn = store.connection();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut out = Vec::new();
+        for table in tables {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+            let cols = stmt.column_count();
+            let mut rows_str: Vec<String> = stmt
+                .query_map([], |r| {
+                    let mut parts = Vec::with_capacity(cols);
+                    for i in 0..cols {
+                        parts.push(format!("{:?}", r.get_ref(i)?));
+                    }
+                    Ok(parts.join("|"))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            rows_str.sort();
+            out.push((table, rows_str));
+        }
+        out
+    }
+
+    fn make_req(title: &str, supersedes: Option<MemoryId>) -> RememberRequest {
+        RememberRequest {
+            actor: WriteActor::Agent,
+            scope: Scope::Global,
+            project_id: None,
+            origin_project_id: None,
+            lifecycle: Lifecycle::Durable,
+            topic_key: None,
+            memory_id: None,
+            expected_version: None,
+            supersedes_memory_id: supersedes,
+            supersede_decision: None,
+            category: Category::Fact,
+            stance: Stance::Affirmed,
+            title: title.to_string(),
+            body: format!("body for {title}"),
+            reason: "test".to_string(),
+            quote: None,
+            refs: vec![],
+            provider: Some("claude_code".to_string()),
+            native_session_id: Some("sess-1".to_string()),
+            git_branch: None,
+            confidence: 0.9,
+            valid_from: None,
+            valid_to: None,
+            expires_at: None,
+            idempotency_key: None,
+            allow_global_policy_override: false,
+        }
+    }
+
+    #[test]
+    fn purge_planned_rejects_stale_token_with_zero_writes_and_accepts_fresh_token() {
+        let mut store = TruthStore::open_in_memory().unwrap();
+        let RememberOutcome::Written { state: s1, .. } =
+            store.remember(&make_req("first", None), 1_000).unwrap()
+        else {
+            panic!("expected first memory written");
+        };
+        let target = PurgeTarget::Memory(s1.memory_id.clone());
+
+        let PurgePlanOutcome::Planned(plan1) = store.plan_purge(&target).unwrap() else {
+            panic!("expected initial plan");
+        };
+        assert_eq!(plan1.plan_token.len(), 64);
+        assert_eq!(plan1.superseded_to_archive, Vec::<MemoryId>::new());
+
+        // Mutate the store so purging `s1` would now also affect another memory (or add a superseded survivor).
+        let RememberOutcome::Written { state: s2, .. } = store
+            .remember(&make_req("second", Some(s1.memory_id.clone())), 2_000)
+            .unwrap()
+        else {
+            panic!("expected second memory written");
+        };
+        let target_s2 = PurgeTarget::Memory(s2.memory_id.clone());
+        let PurgePlanOutcome::Planned(plan2) = store.plan_purge(&target_s2).unwrap() else {
+            panic!("expected plan for s2");
+        };
+        assert_eq!(plan2.superseded_to_archive, vec![s1.memory_id.clone()]);
+        assert_ne!(plan1.plan_token, plan2.plan_token);
+
+        // Passing stale token `plan1.plan_token` for `target_s2` must return PlanChanged with ZERO writes.
+        let before_snap = table_snapshot(&store);
+        let before_changes = store.connection().total_changes();
+        let outcome = store
+            .purge_planned(&target_s2, &plan1.plan_token, 3_000)
+            .unwrap();
+        let PurgeOutcome::PlanChanged(fresh_plan) = outcome else {
+            panic!("expected PlanChanged, got {outcome:?}");
+        };
+        assert_eq!(fresh_plan, plan2);
+        assert_eq!(store.connection().total_changes(), before_changes);
+        assert_eq!(table_snapshot(&store), before_snap);
+
+        // Passing the fresh token succeeds and executes the planned purge.
+        let PurgeOutcome::Purged(report) = store
+            .purge_planned(&target_s2, &fresh_plan.plan_token, 3_001)
+            .unwrap()
+        else {
+            panic!("expected Purged");
+        };
+        assert_eq!(report.memories_deleted, 1);
+        assert_eq!(report.superseded_archived, vec![s1.memory_id]);
+    }
+
+    #[test]
+    fn purge_planned_rejects_stale_token_when_memory_content_changes() {
+        let mut store = TruthStore::open_in_memory().unwrap();
+        let RememberOutcome::Written { state: v1, .. } = store
+            .remember(&make_req("initial title", None), 1_000)
+            .unwrap()
+        else {
+            panic!("expected v1 written");
+        };
+        let target = PurgeTarget::Memory(v1.memory_id.clone());
+
+        let PurgePlanOutcome::Planned(plan_v1) = store.plan_purge(&target).unwrap() else {
+            panic!("expected plan for v1");
+        };
+
+        // Update the memory to a new version V2 with different body while keeping pin state intact.
+        let mut update_req = make_req("updated title", None);
+        update_req.memory_id = Some(v1.memory_id.clone());
+        update_req.expected_version = Some(v1.version_id.clone());
+        update_req.body = "completely new body content in v2".to_string();
+        let RememberOutcome::Written { state: v2, .. } =
+            store.remember(&update_req, 2_000).unwrap()
+        else {
+            panic!("expected v2 written");
+        };
+        assert_ne!(v1.version_id, v2.version_id);
+
+        // Executing with V1's plan_token must be rejected with PlanChanged and zero writes.
+        let before_snap = table_snapshot(&store);
+        let before_changes = store.connection().total_changes();
+        let outcome = store
+            .purge_planned(&target, &plan_v1.plan_token, 3_000)
+            .unwrap();
+        let PurgeOutcome::PlanChanged(fresh_plan) = outcome else {
+            panic!("expected PlanChanged after content update, got {outcome:?}");
+        };
+        assert_ne!(fresh_plan.plan_token, plan_v1.plan_token);
+        assert_eq!(store.connection().total_changes(), before_changes);
+        assert_eq!(table_snapshot(&store), before_snap);
+
+        // Executing with the fresh token deletes both versions.
+        let PurgeOutcome::Purged(report) = store
+            .purge_planned(&target, &fresh_plan.plan_token, 3_001)
+            .unwrap()
+        else {
+            panic!("expected Purged with fresh token");
+        };
+        assert_eq!(report.memories_deleted, 1);
+    }
+
+    #[test]
+    fn purge_planned_rejects_stale_token_when_session_event_is_replaced_with_same_count() {
+        use siltbed_core::ingest::{NormalizedEvent, SourceCursor, derive_session_id};
+        use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole};
+
+        use crate::{IngestBatch, IngestOutcome, SessionInput};
+
+        let mut store = TruthStore::open_in_memory().unwrap();
+        let make_batch =
+            |parser_version: i64, text: &str, expected: Option<SourceCursor>| IngestBatch {
+                provider: "claude_code".into(),
+                locator: "/logs/s-b4.jsonl".into(),
+                expected_cursor: expected,
+                next_cursor: SourceCursor {
+                    byte_offset: 100,
+                    item: 0,
+                },
+                fingerprint: None,
+                parser_version,
+                author_rule_version: 1,
+                file: None,
+                reread: false,
+                sessions: vec![SessionInput {
+                    native_session_id: "s-b4".into(),
+                    project_id: None,
+                    parent_native_session_id: None,
+                    parent_from_t3: false,
+                    title: None,
+                    cwd: None,
+                    vendor_meta: None,
+                    started_at: Some(1_000),
+                    last_event_at: Some(1_000),
+                }],
+                events: vec![NormalizedEvent {
+                    provider: "claude_code".into(),
+                    native_session_id: "s-b4".into(),
+                    dedupe_key: "ev-1".into(),
+                    native_event_id: Some("ev-1".into()),
+                    ordinal: 0,
+                    role: TranscriptRole::User,
+                    author_kind: AuthorKind::Human,
+                    origin_kind: OriginKind::Direct,
+                    author_basis: "user_message".into(),
+                    text: text.into(),
+                    actions: Vec::new(),
+                    quoted_spans: Vec::new(),
+                    t3_quoted_spans: Vec::new(),
+                    vendor_meta: serde_json::json!({}),
+                    occurred_at: Some(1_000),
+                    parser_version,
+                    author_rule_version: 1,
+                }],
+                issues: Vec::new(),
+            };
+
+        assert!(matches!(
+            store
+                .ingest_batch(&make_batch(1, "original prompt text", None), 1_000)
+                .unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+        let target = PurgeTarget::Session(derive_session_id("claude_code", "s-b4"));
+        let PurgePlanOutcome::Planned(plan1) = store.plan_purge(&target).unwrap() else {
+            panic!("expected session purge plan");
+        };
+        assert_eq!(plan1.events_to_delete, 1);
+
+        // Parser upgrade replaces the event row with a new event ID while event count stays 1.
+        assert!(matches!(
+            store
+                .ingest_batch(
+                    &make_batch(
+                        2,
+                        "re-parsed prompt text",
+                        Some(SourceCursor {
+                            byte_offset: 100,
+                            item: 0,
+                        }),
+                    ),
+                    2_000,
+                )
+                .unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+
+        let before_snap = table_snapshot(&store);
+        let before_changes = store.connection().total_changes();
+        let PurgeOutcome::PlanChanged(plan2) = store
+            .purge_planned(&target, &plan1.plan_token, 3_000)
+            .unwrap()
+        else {
+            panic!("expected PlanChanged when session event ID changed");
+        };
+        assert_eq!(plan2.events_to_delete, 1);
+        assert_ne!(plan1.plan_token, plan2.plan_token);
+        assert_eq!(store.connection().total_changes(), before_changes);
+        assert_eq!(table_snapshot(&store), before_snap);
     }
 }

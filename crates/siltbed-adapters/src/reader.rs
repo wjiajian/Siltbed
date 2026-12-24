@@ -500,7 +500,6 @@ impl Sink {
             dedupe_key: at.key,
             native_event_id: at.native_event_id,
             ordinal: at.ordinal,
-            inherited: false,
             role: TranscriptRole::Assistant,
             author_kind: author.kind,
             author_basis: author.basis.into(),
@@ -1379,6 +1378,13 @@ mod tests {
 
         fn discover(&self, _homes: &VendorHomes) -> Discovery {
             Discovery::default()
+        }
+
+        fn versions(&self, _source: &DiscoveredSource) -> crate::AdapterVersions {
+            crate::AdapterVersions {
+                parser: 1,
+                author_rule: 1,
+            }
         }
 
         fn open(

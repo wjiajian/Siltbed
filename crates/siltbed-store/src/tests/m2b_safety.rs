@@ -1649,7 +1649,7 @@ fn m2b_04_rotation_takes_the_files_next_to_an_old_backup_with_it() {
     let report = rotate_backups(&home.paths, 1).unwrap();
     assert_eq!(
         report.deleted,
-        [old.file_name.clone(), format!("{}-wal", old.file_name)]
+        [format!("{}-wal", old.file_name), old.file_name.clone()]
     );
     assert!(!old.path.exists() && !old_wal.exists());
     assert!(new.path.exists() && new_wal.exists());
@@ -1857,6 +1857,9 @@ fn m2b_07_a_hit_names_only_sessions_of_the_projects_asked_for() {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: sessions.to_vec(),
         events: events.to_vec(),
         issues: Vec::new(),
@@ -2100,6 +2103,9 @@ fn found_behind(count: usize) -> usize {
             next_cursor: make_cursor(10),
             fingerprint: None,
             parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
             sessions: vec![make_session(session)],
             events: numbers
                 .map(|n| {

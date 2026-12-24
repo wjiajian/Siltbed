@@ -155,7 +155,6 @@ fn make_event(spec: EventSpec<'_>) -> NormalizedEvent {
         dedupe_key: spec.key.into(),
         native_event_id: Some(spec.native_id.into()),
         ordinal: spec.ordinal,
-        inherited: false,
         role: spec.role,
         author_kind: spec.author.0,
         author_basis: spec.author.2.into(),
@@ -447,7 +446,6 @@ fn fixture_fork_parent_and_child_exact_and_shared_events_match() {
         assert_eq!(p.native_session_id, UUID_FORK_PARENT);
         assert_eq!(c.native_session_id, UUID_FORK_CHILD);
         assert_ne!(p.ordinal, c.ordinal);
-        assert!(!p.inherited && !c.inherited);
         p.native_session_id.clear();
         c.native_session_id.clear();
         p.ordinal = 0;
@@ -908,12 +906,16 @@ fn discover_finds_main_and_subagent_sources_and_ignores_other_entries() {
     expected_paths.sort_by(|a, b| a.to_str().unwrap().cmp(b.to_str().unwrap()));
     let expected: Vec<DiscoveredSource> = expected_paths
         .into_iter()
-        .map(|p| DiscoveredSource {
-            provider: "claude_code",
-            locator: p.to_str().unwrap().to_owned(),
-            root: dir.path().to_path_buf(),
-            path: p,
-            t3_managed: false,
+        .map(|p| {
+            let native_session_id = Identity::of(&p).unwrap().session_id;
+            DiscoveredSource {
+                provider: "claude_code",
+                locator: p.to_str().unwrap().to_owned(),
+                native_session_id,
+                root: dir.path().to_path_buf(),
+                path: p,
+                t3_managed: false,
+            }
         })
         .collect();
     assert_eq!(discovery.sources, expected);
@@ -1103,6 +1105,7 @@ fn open_rejects_swapped_file_project_dir_and_subagents_dir_symlinks_and_allows_s
     let escaped = DiscoveredSource {
         provider: PROVIDER_ID,
         locator: "outside".into(),
+        native_session_id: UUID_NORMAL.into(),
         root: home_sub.clone(),
         path: outside_proj.join(format!("{UUID_NORMAL}.jsonl")),
         t3_managed: false,
@@ -1114,6 +1117,7 @@ fn open_rejects_swapped_file_project_dir_and_subagents_dir_symlinks_and_allows_s
     let dotdot = DiscoveredSource {
         provider: PROVIDER_ID,
         locator: "dotdot".into(),
+        native_session_id: UUID_NORMAL.into(),
         root: home_sub.clone(),
         path: home_sub.join(format!("projects/../../outside_proj/{UUID_NORMAL}.jsonl")),
         t3_managed: false,

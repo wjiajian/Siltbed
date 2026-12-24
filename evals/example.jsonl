@@ -1,0 +1,18 @@
+{"id":"zh-en-01","split":"tune","category":"zh_to_en","queries":["连接池超时配置","pool_acquire_timeout_ms"],"cwd":"proj-alpha","layer":"all","expect":[{"contains":"pool_acquire_timeout_ms"}],"related":[{"contains":"retry backoff"}]}
+{"id":"zh-en-02","split":"tune","category":"zh_to_en","queries":["磁盘写入检查点","wal_checkpoint_interval"],"cwd":"proj-alpha","layer":"all","expect":[{"contains":"wal_checkpoint_interval"}]}
+{"id":"zh-en-03","split":"holdout","category":"zh_to_en","queries":["异步任务队列上限","max_inflight_jobs"],"cwd":"proj-alpha","layer":"all","expect":[{"contains":"max_inflight_jobs"}]}
+{"id":"exact-01","split":"tune","category":"exact","queries":["ERR_RINGBUF_OVERFLOW_409"],"cwd":"proj-alpha","layer":"transcripts","expect":[{"contains":"ERR_RINGBUF_OVERFLOW_409"}]}
+{"id":"exact-02","split":"tune","category":"exact","queries":["LedgerCompactor::compact_segment"],"cwd":"proj-alpha","layer":"all","expect":[{"contains":"LedgerCompactor::compact_segment"}]}
+{"id":"exact-03","split":"holdout","category":"exact","queries":["SQLITE_BUSY_SNAPSHOT_771"],"cwd":"proj-alpha","layer":"transcripts","expect":[{"contains":"SQLITE_BUSY_SNAPSHOT_771"}]}
+{"id":"decision-01","split":"tune","category":"decision","queries":["rejected msgpack wire encoding"],"cwd":"proj-alpha","layer":"refined","expect":[{"contains":"msgpack"}],"related":[{"contains":"canonical json"}]}
+{"id":"decision-02","split":"tune","category":"decision","queries":["single writer thread architecture"],"cwd":"proj-alpha","layer":"refined","expect":[{"contains":"single writer thread"}]}
+{"id":"decision-03","split":"holdout","category":"decision","queries":["rejected mmap shared index"],"cwd":"proj-alpha","layer":"refined","expect":[{"contains":"mmap"}]}
+{"id":"handoff-01","split":"tune","category":"handoff","queries":["handoff shard rebalance cursor"],"cwd":"proj-alpha","layer":"refined","expect":[{"contains":"shard rebalance cursor"}]}
+{"id":"handoff-02","split":"tune","category":"handoff","queries":["handoff flaky drain test"],"cwd":"proj-alpha","layer":"refined","expect":[{"contains":"drain test"}]}
+{"id":"handoff-03","split":"holdout","category":"handoff","queries":["handoff telemetry histogram export"],"cwd":"proj-alpha","layer":"refined","expect":[{"contains":"histogram export"}]}
+{"id":"no-answer-01","split":"tune","category":"no_answer","queries":["quantum consensus protocol raft election"],"cwd":"proj-alpha","layer":"all"}
+{"id":"no-answer-02","split":"tune","category":"no_answer","queries":["cuda tensor kernel warp scheduling"],"cwd":"proj-alpha","layer":"all"}
+{"id":"no-answer-03","split":"holdout","category":"no_answer","queries":["bluetooth low energy gatt pairing"],"cwd":"proj-alpha","layer":"all"}
+{"id":"cross-proj-01","split":"tune","category":"cross_project","queries":["CanvasGridLayout::render_axis_ticks"],"cwd":"proj-alpha","layer":"all"}
+{"id":"cross-proj-02","split":"tune","category":"cross_project","queries":["svg palette contrast calibration"],"cwd":"proj-alpha","layer":"all"}
+{"id":"cross-proj-03","split":"holdout","category":"cross_project","queries":["beta chart bezier spline tension"],"cwd":"proj-alpha","layer":"all"}

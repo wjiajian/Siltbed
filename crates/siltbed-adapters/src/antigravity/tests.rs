@@ -42,6 +42,7 @@ fn make_source(root: &Path, brain_id: &str, file_name: &str, t3_managed: bool) -
     DiscoveredSource {
         provider: "antigravity",
         locator: path.to_str().unwrap().to_owned(),
+        native_session_id: brain_id.to_owned(),
         root: root.to_path_buf(),
         path,
         t3_managed,
@@ -89,7 +90,6 @@ fn expected_event(
         dedupe_key: dedupe_key.into(),
         native_event_id: None,
         ordinal,
-        inherited: false,
         role,
         author_kind: author.0,
         author_basis: author.2.into(),
@@ -353,7 +353,6 @@ fn truncated_fixture_sets_version_1_and_truncated_meta() {
             dedupe_key: "brain-trunc-03:0".into(),
             native_event_id: None,
             ordinal: 0,
-            inherited: false,
             role: TranscriptRole::User,
             author_kind: AuthorKind::Unknown,
             author_basis: "t3_unattributed".into(),
@@ -373,7 +372,6 @@ fn truncated_fixture_sets_version_1_and_truncated_meta() {
             dedupe_key: "brain-trunc-03:2".into(),
             native_event_id: None,
             ordinal: 2,
-            inherited: false,
             role: TranscriptRole::Assistant,
             author_kind: AuthorKind::Agent,
             author_basis: "role_assistant".into(),
@@ -574,6 +572,7 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
         DiscoveredSource {
             provider: "antigravity",
             locator: r1_full.to_str().unwrap().into(),
+            native_session_id: "shared-id".into(),
             root: gemini.clone(),
             path: r1_full,
             t3_managed: false,
@@ -581,6 +580,7 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
         DiscoveredSource {
             provider: "antigravity",
             locator: r1_only_trunc.to_str().unwrap().into(),
+            native_session_id: "trunc-only".into(),
             root: gemini.clone(),
             path: r1_only_trunc,
             t3_managed: false,
@@ -588,6 +588,7 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
         DiscoveredSource {
             provider: "antigravity",
             locator: r2_full.to_str().unwrap().into(),
+            native_session_id: "shared-id".into(),
             root: gemini.clone(),
             path: r2_full,
             t3_managed: false,
@@ -595,6 +596,7 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
         DiscoveredSource {
             provider: "antigravity",
             locator: r3_a.to_str().unwrap().into(),
+            native_session_id: "shared-id".into(),
             root: t3.clone(),
             path: r3_a,
             t3_managed: true,
@@ -602,6 +604,7 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
         DiscoveredSource {
             provider: "antigravity",
             locator: r3_b.to_str().unwrap().into(),
+            native_session_id: "t3-only".into(),
             root: t3.clone(),
             path: r3_b,
             t3_managed: true,
@@ -1764,6 +1767,7 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let link_source = DiscoveredSource {
         provider: "antigravity",
         locator: link_path.to_str().unwrap().into(),
+        native_session_id: "brain-ok".into(),
         root: dir.path().to_path_buf(),
         path: link_path,
         t3_managed: false,
@@ -1775,6 +1779,7 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let dir_source = DiscoveredSource {
         provider: "antigravity",
         locator: dir.path().to_str().unwrap().into(),
+        native_session_id: "dir".into(),
         root: dir.path().parent().unwrap().to_path_buf(),
         path: dir.path().to_path_buf(),
         t3_managed: false,
@@ -1788,6 +1793,7 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let bad_source = DiscoveredSource {
         provider: "antigravity",
         locator: bad_path.to_str().unwrap().into(),
+        native_session_id: "bad".into(),
         root: dir.path().to_path_buf(),
         path: bad_path,
         t3_managed: false,

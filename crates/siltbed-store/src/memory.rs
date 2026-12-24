@@ -29,6 +29,7 @@ use crate::evidence::{
     CandidateSearchResult, EVIDENCE_WINDOW_BEFORE_MS, QuoteOrigin, Reading, Testimony,
     examine_message, find_candidate_events, message_of_event,
 };
+use crate::ingest::is_session_tombstoned;
 use crate::truth::{TruthStore, load_tombstone_hmac_key};
 #[cfg(test)]
 use crate::types::{
@@ -1475,15 +1476,22 @@ pub(crate) fn has_memory_tombstone(conn: &Connection, mac: &[u8; 32]) -> Result<
     Ok(found.is_some())
 }
 
-/// Whether the request would bring back a deleted memory (§3.10): by its ID when it names one,
-/// otherwise by its content. New words for an existing memory are a new decision, whichever way
-/// that memory is named. Applies to both Agent and Human writes.
+/// Whether the request would bring back a deleted memory (§3.10) or originates from a
+/// hard-deleted agent session (§3.13): by memory ID when named, otherwise by content.
+/// Human writes are unaffected by session tombstones.
 fn is_remember_tombstoned(
     tx: &Transaction<'_>,
     req: &RememberRequest,
     redacted: &RedactedRemember,
 ) -> Result<bool, StoreError> {
     let hmac_key = load_tombstone_hmac_key(tx)?;
+    if req.actor == WriteActor::Agent
+        && let (Some(provider), Some(native_session_id)) =
+            (req.provider.as_deref(), req.native_session_id.as_deref())
+        && is_session_tombstoned(tx, &hmac_key, provider, native_session_id)?
+    {
+        return Ok(true);
+    }
     let mac = if let Some(memory_id) = &req.memory_id {
         tombstone_memory_id_hmac(&hmac_key, memory_id.as_str())
     } else if let (Some(topic), Some(_)) = (&req.topic_key, &req.expected_version)

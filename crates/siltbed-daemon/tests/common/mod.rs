@@ -76,6 +76,7 @@ impl StoreEnv {
         now_ms: i64,
     ) -> IngestReport {
         let parser_version = events.first().map_or(1, |ev| ev.parser_version);
+        let author_rule_version = events.first().map_or(1, |ev| ev.author_rule_version);
         let batch = IngestBatch {
             provider: self.provider.clone(),
             locator: locator.into(),
@@ -83,10 +84,14 @@ impl StoreEnv {
             next_cursor,
             fingerprint: None,
             parser_version,
+            author_rule_version,
+            file: None,
+            reread: false,
             sessions: vec![SessionInput {
                 native_session_id: self.session_id.clone(),
                 project_id: Some(self.project_id.clone()),
                 parent_native_session_id: None,
+                parent_from_t3: false,
                 title: None,
                 cwd: Some("/work/siltbed-test".into()),
                 vendor_meta: None,
@@ -158,6 +163,7 @@ impl StoreEnv {
                     &self.provider,
                     &self.session_id,
                     judged,
+                    &[0u8; 32],
                     after.as_deref(),
                     now_ms,
                 )
@@ -329,7 +335,6 @@ pub fn make_codex_prompt(
         dedupe_key: dedupe_key.into(),
         native_event_id: None,
         ordinal,
-        inherited: false,
         role: TranscriptRole::User,
         author_kind: AuthorKind::Unknown,
         author_basis: "t3_unattributed".into(),

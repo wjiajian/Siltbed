@@ -13,6 +13,8 @@ pub const MAX_UDS_PATH_BYTES: usize = 103;
 pub enum PathError {
     #[error("unable to determine Siltbed home directory (set {SILTBED_HOME_ENV} or HOME)")]
     MissingHomeDir,
+    #[error("{SILTBED_HOME_ENV} / HOME must be an absolute path: {path}")]
+    RelativeHomeDir { path: String },
     #[error(
         "UDS socket path exceeds platform byte limit ({len} > {max}): {path}. \
          Set {SILTBED_HOME_ENV} to a shorter directory path."
@@ -36,6 +38,9 @@ impl SiltbedPaths {
     }
 
     /// Resolve paths purely from provided env values (keeping `siltbed-core` free of I/O).
+    ///
+    /// Rejects relative `SILTBED_HOME` / `HOME` values so child processes spawned with a changed
+    /// working directory never re-interpret a relative root against itself.
     pub fn resolve_from_env(
         siltbed_home: Option<&str>,
         user_home: Option<&str>,
@@ -43,12 +48,24 @@ impl SiltbedPaths {
         if let Some(custom) = siltbed_home
             && !custom.trim().is_empty()
         {
-            return Ok(Self::from_root(PathBuf::from(custom)));
+            let path = PathBuf::from(custom);
+            if !path.is_absolute() {
+                return Err(PathError::RelativeHomeDir {
+                    path: custom.to_owned(),
+                });
+            }
+            return Ok(Self::from_root(path));
         }
         let home = user_home
             .filter(|v| !v.trim().is_empty())
             .ok_or(PathError::MissingHomeDir)?;
-        Ok(Self::from_root(Path::new(home).join(".siltbed")))
+        let home_path = Path::new(home);
+        if !home_path.is_absolute() {
+            return Err(PathError::RelativeHomeDir {
+                path: home.to_owned(),
+            });
+        }
+        Ok(Self::from_root(home_path.join(".siltbed")))
     }
 
     pub fn root(&self) -> &Path {
@@ -167,6 +184,18 @@ mod tests {
         assert!(matches!(
             p.validated_daemon_socket(),
             Err(PathError::SocketPathTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_relative_siltbed_home_and_home() {
+        assert!(matches!(
+            SiltbedPaths::resolve_from_env(Some("rel/siltbed"), Some("/Users/alice")),
+            Err(PathError::RelativeHomeDir { .. })
+        ));
+        assert!(matches!(
+            SiltbedPaths::resolve_from_env(None, Some("relative-home")),
+            Err(PathError::RelativeHomeDir { .. })
         ));
     }
 }

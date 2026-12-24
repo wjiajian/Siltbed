@@ -1,0 +1,51 @@
+//! Shared request and response size/count limits enforced by both daemon and clients (§3.14).
+
+pub use crate::api::read::{
+    MAX_NEIGHBOR_CHARS, MAX_NEIGHBOR_EVENTS, MAX_OPEN_EVENT_CHARS, MAX_OTHER_VERSIONS,
+};
+pub use crate::model::{
+    MAX_BODY_BYTES, MAX_GIT_BRANCH_LEN, MAX_NATIVE_SESSION_ID_LEN, MAX_PROVIDER_LEN,
+    MAX_QUOTE_BYTES, MAX_REASON_CHARS, MAX_REFS_COUNT, MAX_TITLE_CHARS, MAX_TOPIC_KEY_LEN,
+};
+pub use crate::recall::{
+    MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, MAX_SNIPPET_CHARS,
+};
+
+/// Maximum JSON request body accepted by `memoryd` (512 KiB, §3.14).
+pub const MAX_REQUEST_BODY_BYTES: usize = 512 * 1024;
+
+/// Maximum HTTP response body read by RPC clients (8 MiB, §3.14).
+pub const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default per-request RPC timeout in milliseconds (10 s, §3.14).
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
+
+/// Default deadline for on-demand daemon startup in milliseconds (5 s, §3.14).
+pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = 5_000;
+
+/// Retry interval when polling for a newly spawned daemon socket (25 ms, §3.14).
+pub const SPAWN_POLL_INTERVAL_MS: u64 = 25;
+
+/// Delay before attempting a second spawn if the first child exited early (200 ms, §3.14).
+pub const SPAWN_RESPAWN_DELAY_MS: u64 = 200;
+
+/// Truncation threshold for `<root>/run/memoryd.log` on open (5 MiB, §3.13).
+pub const MAX_DAEMON_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Default page size for `recall`.
+pub const DEFAULT_RECALL_LIMIT: usize = 20;
+
+/// Default token budget for `bootstrap` rendering.
+pub const DEFAULT_BOOTSTRAP_TOKEN_BUDGET: usize = 800;
+
+/// Upper bound on `bootstrap` token budget accepted over RPC.
+pub const MAX_BOOTSTRAP_TOKEN_BUDGET: usize = 32_000;
+
+/// Upper bound on items returned by `/v1/human/review` in one response.
+pub const MAX_PENDING_REVIEWS_LIMIT: usize = 500;
+
+/// Size at which a page of `/v1/human/review` ends, well below [`MAX_RESPONSE_BODY_BYTES`].
+pub const REVIEW_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper bound on a single context metadata string (`cwd`, `git_remote`, `git_common_dir`, etc.).
+pub const MAX_CONTEXT_FIELD_BYTES: usize = 4 * 1024;

@@ -578,7 +578,7 @@ impl TruthStore {
 
 /// Read `meta.verified_seq` and `meta.verified_nonce`, falling back to `(0, None)` unless both
 /// are present, well-formed, and match the live `change_log` row's `nonce` (§3.9).
-fn read_verified_position(
+pub(crate) fn read_verified_position(
     conn: &Connection,
 ) -> Result<(i64, Option<[u8; CHANGE_LOG_NONCE_BYTES]>), StoreError> {
     let raw_seq: Option<Value> = conn

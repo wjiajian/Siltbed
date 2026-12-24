@@ -21,8 +21,8 @@ use crate::reader::{
 use crate::scan::{entries, is_uuid, open_regular_file, subdir};
 use crate::text::{join_blocks, tag_blocks};
 use crate::{
-    AdapterError, DiscoveredSource, Discovery, SessionMeta, SourceState, ToolAction,
-    TranscriptAdapter, TranscriptReader, VendorHomes,
+    AdapterError, AdapterVersions, DiscoveredSource, Discovery, SessionMeta, SourceState,
+    ToolAction, TranscriptAdapter, TranscriptReader, VendorHomes,
 };
 
 const PROVIDER_ID: &str = "claude_code";
@@ -111,6 +111,13 @@ impl TranscriptAdapter for ClaudeAdapter {
         found
     }
 
+    fn versions(&self, _source: &DiscoveredSource) -> AdapterVersions {
+        AdapterVersions {
+            parser: PARSER_VERSION,
+            author_rule: AUTHOR_RULE_VERSION,
+        }
+    }
+
     fn open(
         &self,
         source: &DiscoveredSource,
@@ -147,8 +154,14 @@ fn add_transcript(found: &mut Discovery, root: &Path, path: &Path) {
     if path.extension().is_none_or(|ext| ext != "jsonl") {
         return;
     }
-    if Identity::of(path).is_some() {
-        found.add_file(PROVIDER_ID, root, path.to_path_buf(), false);
+    if let Some(identity) = Identity::of(path) {
+        found.add_file(
+            PROVIDER_ID,
+            root,
+            path.to_path_buf(),
+            identity.session_id,
+            false,
+        );
     } else {
         found.skipped += 1;
     }

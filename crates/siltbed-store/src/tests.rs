@@ -22,6 +22,7 @@ mod m2b_search;
 mod m2b_search_edges;
 mod m2b_search_followup;
 mod m3_t3;
+mod m4_store;
 mod query_plans;
 mod randomized;
 mod regressions;

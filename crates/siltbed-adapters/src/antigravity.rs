@@ -23,8 +23,8 @@ use crate::reader::{
 use crate::scan::{entries, is_regular_file, open_regular_file, subdir};
 use crate::text::{join_blocks, tag_blocks};
 use crate::{
-    AdapterError, DiscoveredSource, Discovery, SessionMeta, SourceState, TranscriptAdapter,
-    TranscriptReader, VendorHomes,
+    AdapterError, AdapterVersions, DiscoveredSource, Discovery, SessionMeta, SourceState,
+    TranscriptAdapter, TranscriptReader, VendorHomes,
 };
 
 const PROVIDER_ID: &str = "antigravity";
@@ -99,6 +99,14 @@ impl TranscriptAdapter for AntigravityAdapter {
         found
     }
 
+    fn versions(&self, source: &DiscoveredSource) -> AdapterVersions {
+        let is_short = identify(&source.path).is_some_and(|(_, short)| short);
+        AdapterVersions {
+            parser: 2 * PARSER_VERSION - i64::from(is_short),
+            author_rule: AUTHOR_RULE_VERSION,
+        }
+    }
+
     fn open(
         &self,
         source: &DiscoveredSource,
@@ -145,7 +153,7 @@ fn add_sessions(found: &mut Discovery, root: &Path, base: &Path, names: &[&str],
             continue;
         };
         if is_valid_native_session_id(&session.name) {
-            found.add_file(PROVIDER_ID, root, path, t3_managed);
+            found.add_file(PROVIDER_ID, root, path, session.name.clone(), t3_managed);
         } else {
             found.skipped += 1;
         }

@@ -54,6 +54,9 @@ pub(super) fn batch(
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![declared],
         events: events
             .iter()

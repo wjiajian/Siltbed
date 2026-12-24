@@ -1,0 +1,22 @@
+[package]
+name = "siltbed-human-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What only a person may ask of memoryd (HumanApi): review, approval, locking, hard delete, upkeep."
+
+[lints]
+workspace = true
+
+[dependencies]
+siltbed-core = { workspace = true }
+siltbed-rpc = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+siltbed-api = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,54 @@
+//! Data types shared by the store, the daemon and its clients (§3.14).
+
+pub mod agent;
+pub mod backup;
+pub mod human;
+pub mod limits;
+pub mod maintenance;
+pub mod memory;
+pub mod purge;
+pub mod read;
+pub mod rpc;
+pub mod search;
+mod serde_ext;
+
+#[cfg(test)]
+mod tests;
+
+pub use agent::{
+    AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentRecallRequest,
+    AgentRememberRequest,
+};
+pub use backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
+pub use human::{
+    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ScanReport,
+    SourceErrorBrief,
+};
+pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
+pub use memory::{
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
+    DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
+    MemoryRefInput, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem, PinOutcome,
+    RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
+    SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
+};
+pub use purge::{
+    DeletedMemoryNotice, DeletedMemoryReason, MAX_PURGE_PREVIEW_EXCERPT_CHARS,
+    MAX_PURGE_PREVIEW_ITEMS, PurgeEventPreview, PurgeMemoryPreview, PurgeOutcome, PurgePlan,
+    PurgePlanOutcome, PurgePlanPreview, PurgePlanRows, PurgeProjectPreview, PurgeReport,
+    PurgeSessionPreview, PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason,
+    compute_purge_plan_token,
+};
+pub use rpc::{
+    BootstrapProjectSelector, BootstrapResponse, EmptyRequest, ErrorBody, ErrorEnvelope,
+    HelloResponse, OpenOutcome, OpenTarget, RPC_VERSION, ReadProjectSelector, ShutdownRequest,
+    ShutdownResponse,
+};
+pub use search::{
+    EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
+    RecallResult,
+};

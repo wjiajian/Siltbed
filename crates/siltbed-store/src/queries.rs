@@ -212,6 +212,21 @@ fn query_bootstrap_scope(
     Ok(out)
 }
 
+/// Count all memories currently requiring human review inside an active read snapshot,
+/// reusing the exact same candidate queries and review criteria as
+/// [`TruthStore::list_pending_reviews`].
+pub(crate) fn count_pending_reviews_in_snapshot(conn: &Connection) -> Result<usize, StoreError> {
+    let candidate_ids = collect_pending_review_memory_ids(conn)?;
+    let filter = PendingReviewFilter::default();
+    let mut count = 0usize;
+    for mid in candidate_ids {
+        if load_review_item_if_pending(conn, &mid, &filter)?.is_some() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn collect_pending_review_memory_ids(conn: &Connection) -> Result<BTreeSet<String>, StoreError> {
     let mut ids = BTreeSet::new();
 
@@ -280,6 +295,9 @@ struct RawReviewRow {
     head_reason: String,
     head_content_hash: Vec<u8>,
     head_recorded_at: i64,
+    head_valid_from: Option<i64>,
+    head_valid_to: Option<i64>,
+    head_expires_at: Option<i64>,
     head_supersedes_memory_id: Option<String>,
     head_provider: Option<String>,
     head_native_session_id: Option<String>,
@@ -321,7 +339,8 @@ fn load_raw_review_row(
             m.id, m.scope, m.project_id, m.lifecycle, m.topic_key,
             m.head_version_id, m.head_state,
             hv.category, hv.stance, hv.title, hv.body, hv.reason,
-            hv.content_hash, hv.recorded_at, hv.supersedes_memory_id,
+            hv.content_hash, hv.recorded_at, hv.valid_from, hv.valid_to, hv.expires_at,
+            hv.supersedes_memory_id,
             hv.provider, hv.native_session_id,
             m.effective_version_id, m.effective_basis, m.pinned_at
          FROM memories m
@@ -346,12 +365,15 @@ fn load_raw_review_row(
                 head_reason: r.get(11)?,
                 head_content_hash: r.get(12)?,
                 head_recorded_at: r.get(13)?,
-                head_supersedes_memory_id: r.get(14)?,
-                head_provider: r.get(15)?,
-                head_native_session_id: r.get(16)?,
-                effective_version_id: r.get(17)?,
-                effective_basis: r.get(18)?,
-                pinned_at: r.get(19)?,
+                head_valid_from: r.get(14)?,
+                head_valid_to: r.get(15)?,
+                head_expires_at: r.get(16)?,
+                head_supersedes_memory_id: r.get(17)?,
+                head_provider: r.get(18)?,
+                head_native_session_id: r.get(19)?,
+                effective_version_id: r.get(20)?,
+                effective_basis: r.get(21)?,
+                pinned_at: r.get(22)?,
             })
         },
     )
@@ -471,8 +493,15 @@ fn load_review_item_if_pending(
     let effective_detail = match raw.effective_version_id.as_deref() {
         Some(eff_vid) if eff_vid == raw.head_version_id => Some(EffectiveVersionReviewInfo {
             version_id: VersionId::from_raw(eff_vid.to_string()),
+            category: head_category,
+            stance: head_stance,
             title: raw.head_title.clone(),
             body: raw.head_body.clone(),
+            reason: raw.head_reason.clone(),
+            recorded_at: raw.head_recorded_at,
+            valid_from: raw.head_valid_from,
+            valid_to: raw.head_valid_to,
+            expires_at: raw.head_expires_at,
             content_hash: head_content_hash,
             evidence: head_evidence.clone(),
         }),
@@ -495,6 +524,9 @@ fn load_review_item_if_pending(
         head_reason: raw.head_reason,
         head_content_hash,
         head_recorded_at: raw.head_recorded_at,
+        head_valid_from: raw.head_valid_from,
+        head_valid_to: raw.head_valid_to,
+        head_expires_at: raw.head_expires_at,
         head_supersedes_memory_id: raw.head_supersedes_memory_id.map(MemoryId::from_raw),
         effective_version_id: raw.effective_version_id.map(VersionId::from_raw),
         effective_basis,
@@ -508,26 +540,64 @@ fn load_review_item_if_pending(
     }))
 }
 
+struct RawEffectiveReviewRow {
+    category: String,
+    stance: String,
+    title: String,
+    body: String,
+    reason: String,
+    recorded_at: i64,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    expires_at: Option<i64>,
+    hash_blob: Vec<u8>,
+}
+
 fn load_effective_review_info(
     conn: &Connection,
     version_id: &str,
 ) -> Result<EffectiveVersionReviewInfo, StoreError> {
-    let (title, body, hash_blob): (String, String, Vec<u8>) = conn
+    let raw = conn
         .query_row(
-            "SELECT title, body, content_hash FROM memory_versions WHERE id = ?1",
+            "SELECT category, stance, title, body, reason, recorded_at,
+                    valid_from, valid_to, expires_at, content_hash
+             FROM memory_versions
+             WHERE id = ?1",
             params![version_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok(RawEffectiveReviewRow {
+                    category: r.get(0)?,
+                    stance: r.get(1)?,
+                    title: r.get(2)?,
+                    body: r.get(3)?,
+                    reason: r.get(4)?,
+                    recorded_at: r.get(5)?,
+                    valid_from: r.get(6)?,
+                    valid_to: r.get(7)?,
+                    expires_at: r.get(8)?,
+                    hash_blob: r.get(9)?,
+                })
+            },
         )
         .optional()?
         .ok_or(StoreError::CorruptData {
             context: "memories.effective_version_id",
         })?;
-    let content_hash = blob_to_hash32(&hash_blob, "memory_versions.content_hash")?;
+    let category = parse_stored::<Category>(&raw.category, "memory_versions.category")?;
+    let stance = parse_stored::<Stance>(&raw.stance, "memory_versions.stance")?;
+    let content_hash = blob_to_hash32(&raw.hash_blob, "memory_versions.content_hash")?;
     let evidence = load_version_evidence(conn, version_id)?;
     Ok(EffectiveVersionReviewInfo {
         version_id: VersionId::from_raw(version_id.to_string()),
-        title,
-        body,
+        category,
+        stance,
+        title: raw.title,
+        body: raw.body,
+        reason: raw.reason,
+        recorded_at: raw.recorded_at,
+        valid_from: raw.valid_from,
+        valid_to: raw.valid_to,
+        expires_at: raw.expires_at,
         content_hash,
         evidence,
     })

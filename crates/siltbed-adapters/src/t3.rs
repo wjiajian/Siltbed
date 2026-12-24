@@ -24,20 +24,16 @@ pub(crate) const CLIENT_ID_CONFLICT: Author = Author::new(
     "client_id_conflict",
 );
 
-/// Fill in the title and the parent session if the transcript named none.
+/// Fill in the title if the transcript named none.
+///
+/// Parent sessions from T3 are kept separate from transcript-declared parents so the store can
+/// replace or revoke T3 lineage without touching transcript lineage (§3.13).
 pub fn enrich(meta: &mut SessionMeta, session: &T3Session) {
     let missing = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
     if missing(meta.title.as_deref())
         && let Some(title) = session.title.as_deref().filter(|s| !s.trim().is_empty())
     {
         meta.title = Some(title.to_owned());
-    }
-    if missing(meta.parent_native_session_id.as_deref())
-        && !missing(session.parent_native_session_id.as_deref())
-        && session.parent_native_session_id.as_ref() != Some(&meta.native_session_id)
-    {
-        meta.parent_native_session_id
-            .clone_from(&session.parent_native_session_id);
     }
 }
 
@@ -457,7 +453,6 @@ mod tests {
             dedupe_key: dedupe_key.into(),
             native_event_id: None,
             ordinal: 1,
-            inherited: false,
             role: TranscriptRole::User,
             author_kind: AuthorKind::Unknown,
             author_basis: "sdk_unattributed".into(),
@@ -2105,7 +2100,7 @@ mod tests {
             Some("记住，  必须\t先跑测试。")
         );
 
-        // `enrich` only fills missing title and non-self parent.
+        // `enrich` only fills missing title and never mixes T3 parent into transcript metadata.
         let session = T3Session {
             provider: "claude_code".into(),
             native_session_id: "sess-child".into(),
@@ -2120,10 +2115,7 @@ mod tests {
         };
         enrich(&mut meta, &session);
         assert_eq!(meta.title.as_deref(), Some("T3 Title"));
-        assert_eq!(
-            meta.parent_native_session_id.as_deref(),
-            Some("sess-parent")
-        );
+        assert_eq!(meta.parent_native_session_id, None);
         assert_eq!(meta.cwd, None);
     }
 

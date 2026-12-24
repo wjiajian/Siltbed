@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 rmcp = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 siltbed-api = { workspace = true }
 siltbed-core = { workspace = true }
 thiserror = { workspace = true }

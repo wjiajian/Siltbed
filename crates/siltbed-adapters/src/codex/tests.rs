@@ -42,6 +42,7 @@ fn codex_source(uuid: &str, path: &Path) -> DiscoveredSource {
     DiscoveredSource {
         provider: PROVIDER_ID,
         locator: format!("rollout:{uuid}"),
+        native_session_id: uuid.to_owned(),
         root: path.parent().unwrap_or(path).to_path_buf(),
         path: path.to_path_buf(),
         t3_managed: false,
@@ -109,7 +110,6 @@ fn make_event(spec: EventSpec<'_>) -> NormalizedEvent {
         dedupe_key: spec.dedupe_key,
         native_event_id: Some(spec.native_event_id.into()),
         ordinal: spec.ordinal,
-        inherited: false,
         role: spec.role,
         author_kind: spec.author.kind,
         author_basis: spec.author.basis.into(),
@@ -136,7 +136,6 @@ fn assert_all_invariants(events: &[NormalizedEvent], issues: &[IngestIssue]) {
         assert_eq!(ev.provider, PROVIDER_ID);
         assert_eq!(ev.parser_version, PARSER_VERSION);
         assert_eq!(ev.author_rule_version, AUTHOR_RULE_VERSION);
-        assert!(!ev.inherited);
         assert!(
             is_valid_event_key(&ev.dedupe_key),
             "invalid dedupe_key: {:?}",
@@ -1151,6 +1150,7 @@ fn discover_sessions_three_level_and_archived_depth_six_and_priority() {
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_1}"),
+                native_session_id: UUID_1.into(),
                 root: root.to_path_buf(),
                 path: s1_plain,
                 t3_managed: false,
@@ -1158,6 +1158,7 @@ fn discover_sessions_three_level_and_archived_depth_six_and_priority() {
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_2}"),
+                native_session_id: UUID_2.into(),
                 root: root.to_path_buf(),
                 path: s2_zst,
                 t3_managed: false,
@@ -1165,6 +1166,7 @@ fn discover_sessions_three_level_and_archived_depth_six_and_priority() {
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_3}"),
+                native_session_id: UUID_3.into(),
                 root: root.to_path_buf(),
                 path: a3_plain,
                 t3_managed: false,
@@ -1172,6 +1174,7 @@ fn discover_sessions_three_level_and_archived_depth_six_and_priority() {
             DiscoveredSource {
                 provider: PROVIDER_ID,
                 locator: format!("rollout:{UUID_4}"),
+                native_session_id: UUID_4.into(),
                 root: root.to_path_buf(),
                 path: a4_d6,
                 t3_managed: false,

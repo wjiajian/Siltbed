@@ -3,11 +3,15 @@
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+pub use siltbed_core::api::maintenance::{
+    CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport,
+};
 use siltbed_core::paths::SiltbedPaths;
 
 use crate::backup::{
     BackupOutcome, RemoveBackupsResult, backups_except, cleanup_backup_temp_files,
-    clear_pending_in_backup, create_backup, list_quarantine_entries, remove_all_backups_except,
+    cleanup_orphaned_backup_sidecars, clear_pending_in_backup, create_backup,
+    list_quarantine_entries, remove_all_backups_except,
 };
 use crate::index::IndexStore;
 use crate::purge::check_purged_content;
@@ -16,57 +20,6 @@ use crate::{StoreError, backup};
 
 /// `meta` key persisted inside the hard-delete transaction until [`finish_purge`] completes (§3.11).
 const META_KEY_PURGE_CLEANUP_PENDING: &str = "purge_cleanup_pending";
-
-/// Completion status of an individual cleanup step inside [`PurgeCleanupReport`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CleanupStepStatus {
-    Done,
-    Skipped { reason: &'static str },
-    Failed { reason: &'static str },
-}
-
-impl CleanupStepStatus {
-    pub fn is_done(&self) -> bool {
-        matches!(self, Self::Done)
-    }
-}
-
-/// Detailed step-by-step report returned by [`finish_purge`] (§3.10, §3.11).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PurgeCleanupReport {
-    pub index_caught_up: CleanupStepStatus,
-    pub index_applied_seq: Option<i64>,
-    pub truth_wal_truncated: CleanupStepStatus,
-    pub index_wal_truncated: CleanupStepStatus,
-    pub new_backup: CleanupStepStatus,
-    pub new_backup_path: Option<PathBuf>,
-    pub old_backups_removed: CleanupStepStatus,
-    pub deleted_backups: Vec<String>,
-    /// Backups that are still there, and directories that may hold more of them.
-    pub undeleted_backups: Vec<String>,
-    pub pending_flag_cleared: CleanupStepStatus,
-    pub quarantine_listed: CleanupStepStatus,
-    /// Quarantined database directories that may still hold deleted bytes; never auto-deleted
-    /// (§3.11). The quarantine itself if it could not be read.
-    pub quarantine_entries: Vec<PathBuf>,
-    /// Nothing is left to clean up: every step succeeded and `meta.purge_cleanup_pending` was
-    /// cleared, or it was not set in the first place.
-    pub complete: bool,
-}
-
-/// Result returned by [`TruthStore::startup_maintenance`] (§3.11).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartupMaintenanceReport {
-    pub wal_truncated: bool,
-    pub temp_files_removed: Vec<String>,
-    pub purge_cleanup_pending: Option<i64>,
-}
-
-impl StartupMaintenanceReport {
-    pub fn has_pending_purge_cleanup(&self) -> bool {
-        self.purge_cleanup_pending.is_some()
-    }
-}
 
 /// A step of [`finish_purge`], so that tests can make it fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +58,9 @@ impl TruthStore {
             Err(StoreError::Sqlite(ref err)) if is_busy_or_locked(err) => false,
             Err(err) => return Err(err),
         };
-        let temp_files_removed = cleanup_backup_temp_files(paths)?;
+        let mut temp_files_removed = cleanup_backup_temp_files(paths)?;
+        temp_files_removed.extend(cleanup_orphaned_backup_sidecars(paths)?);
+        temp_files_removed.sort();
         let purge_cleanup_pending = self.purge_cleanup_pending()?;
 
         Ok(StartupMaintenanceReport {

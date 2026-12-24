@@ -1,0 +1,56 @@
+//! Route path constants and fixed wire error codes for the local `/v1/*` RPC API (§3.14).
+
+pub const HELLO: &str = "/v1/hello";
+pub const SHUTDOWN: &str = "/v1/shutdown";
+
+// Agent routes (5 orthogonal tools)
+pub const AGENT_BOOTSTRAP: &str = "/v1/agent/bootstrap";
+pub const AGENT_RECALL: &str = "/v1/agent/recall";
+pub const AGENT_OPEN: &str = "/v1/agent/open";
+pub const AGENT_REMEMBER: &str = "/v1/agent/remember";
+pub const AGENT_ARCHIVE: &str = "/v1/agent/archive";
+
+// Human approval & review routes
+pub const HUMAN_REVIEW: &str = "/v1/human/review";
+pub const HUMAN_APPROVE: &str = "/v1/human/approve";
+pub const HUMAN_DISMISS: &str = "/v1/human/dismiss";
+pub const HUMAN_DISMISS_SESSION: &str = "/v1/human/dismiss_session";
+pub const HUMAN_REVOKE: &str = "/v1/human/revoke";
+pub const HUMAN_ARCHIVE: &str = "/v1/human/archive";
+pub const HUMAN_RESTORE: &str = "/v1/human/restore";
+pub const HUMAN_PIN: &str = "/v1/human/pin";
+pub const HUMAN_UNPIN: &str = "/v1/human/unpin";
+pub const HUMAN_DISMISS_ARCHIVE: &str = "/v1/human/dismiss_archive";
+
+// Human read & preview routes
+pub const HUMAN_RECALL: &str = "/v1/human/recall";
+pub const HUMAN_OPEN: &str = "/v1/human/open";
+pub const HUMAN_BOOTSTRAP: &str = "/v1/human/bootstrap";
+
+// Human hard-delete routes
+pub const HUMAN_PURGE_PLAN: &str = "/v1/human/purge_plan";
+pub const HUMAN_PURGE: &str = "/v1/human/purge";
+
+// Human maintenance routes
+pub const HUMAN_STATUS: &str = "/v1/human/status";
+pub const HUMAN_BACKUP: &str = "/v1/human/backup";
+pub const HUMAN_SCAN: &str = "/v1/human/scan";
+pub const HUMAN_SHUTDOWN: &str = "/v1/human/shutdown";
+
+/// Fixed wire error codes returned inside `{ "error": { "code", "message" } }` (§3.14).
+pub mod error_codes {
+    pub const INVALID_JSON: &str = "invalid_json";
+    pub const UNKNOWN_FIELD: &str = "unknown_field";
+    pub const BAD_REQUEST: &str = "bad_request";
+    pub const FORBIDDEN_ORIGIN: &str = "forbidden_origin";
+    pub const INVALID_HOST: &str = "invalid_host";
+    pub const NOT_FOUND: &str = "not_found";
+    pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+    pub const PROJECT_REQUIRED: &str = "project_required";
+    pub const AMBIGUOUS_PROJECT: &str = "ambiguous_project";
+    pub const UPGRADE_REJECTED: &str = "upgrade_rejected";
+    pub const INDEX_NOT_READY: &str = "index_not_ready";
+    pub const STORE_CORRUPT: &str = "store_corrupt";
+    pub const SHUTTING_DOWN: &str = "shutting_down";
+    pub const INTERNAL: &str = "internal";
+}

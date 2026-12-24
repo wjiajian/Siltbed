@@ -18,16 +18,17 @@ use std::ops::{ControlFlow, Range};
 
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use serde_json::json;
+pub use siltbed_core::api::search::{
+    EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
+    RecallResult,
+};
 use siltbed_core::chunk::{effective_event_text, format_memory_index_text};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
 use siltbed_core::ingest::ToolAction;
-use siltbed_core::model::{
-    AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, MatchQuality, Scope, Stance,
-    TranscriptRole,
-};
+use siltbed_core::model::{AuthorKind, EffectiveBasis, HeadState};
 use siltbed_core::recall::{
-    ExcludeSession, MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS,
-    MAX_SNIPPET_CHARS, RecallCursorPosition, RecallInvalidReason, RecallLayer, RecallProjectFilter,
+    MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, MAX_SNIPPET_CHARS,
+    RecallCursorPosition, RecallInvalidReason, RecallLayer, RecallProjectFilter,
     RecallQueryHashInput, RecallTrustTier, Snippet, decode_recall_cursor, encode_recall_cursor,
     extract_snippet, recall_query_hash,
 };
@@ -39,148 +40,33 @@ use crate::queries::load_reverified_verbatim_excerpt;
 use crate::truth::{ReadSnapshotGuard, TruthStore};
 use crate::{StoreError, parse_json, parse_stored};
 
-const DEFAULT_RECALL_LIMIT: usize = 20;
-
-/// Input specification for [`recall`] (§3.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecallRequest {
-    pub queries: Vec<String>,
-    pub layer: RecallLayer,
-    pub projects: RecallProjectFilter,
-    pub after: Option<i64>,
-    pub before: Option<i64>,
-    pub as_of: Option<i64>,
-    pub include_human_only_states: bool,
-    pub exclude_session: Option<ExcludeSession>,
-    pub limit: usize,
-    pub cursor: Option<String>,
-}
-
-impl Default for RecallRequest {
-    fn default() -> Self {
-        Self {
-            queries: Vec::new(),
-            layer: RecallLayer::All,
-            projects: RecallProjectFilter::All,
-            after: None,
-            before: None,
-            as_of: None,
-            include_human_only_states: false,
-            exclude_session: None,
-            limit: DEFAULT_RECALL_LIMIT,
-            cursor: None,
-        }
+fn memory_hit_summary(hit: &MemoryHit) -> Summary {
+    let id = hit.memory_id.as_str().to_string();
+    Summary {
+        result: ResultKey::Memory(id.clone()),
+        id,
+        version_id: Some(hit.version_id.as_str().to_string()),
+        time: hit.recorded_at,
+        trust_tier: hit.trust_tier,
     }
 }
 
-/// Business outcome of [`recall`] (§2, §3.6).
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecallOutcome {
-    Ok(RecallResult),
-    InvalidRequest(RecallInvalidReason),
-}
-
-/// Successful retrieval or queryless enumeration result (§3.6).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecallResult {
-    pub hits: Vec<RecallHit>,
-    /// `None` when enumerating without queries; `Some(Strong | Weak | None)` for search queries.
-    pub match_quality: Option<MatchQuality>,
-    pub next_cursor: Option<String>,
-    /// `max(change_log.seq) - index.applied_seq()` observed at the query snapshot.
-    pub index_lag: i64,
-}
-
-/// One scored or enumerated retrieval hit (§3.6).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecallHit {
-    pub item: RecallHitItem,
-    pub score: f64,
-    pub coverage: f64,
-}
-
-/// Payload of a single `recall` hit (L2 memory or L1 event, §3.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecallHitItem {
-    Memory(MemoryHit),
-    Event(EventHit),
-}
-
-/// Re-hydrated L2 memory hit returned by [`recall`] (§3.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryHit {
-    pub memory_id: MemoryId,
-    pub version_id: VersionId,
-    pub scope: Scope,
-    pub project_id: Option<ProjectId>,
-    pub title: String,
-    pub category: Category,
-    pub stance: Stance,
-    pub lifecycle: Lifecycle,
-    pub trust_tier: RecallTrustTier,
-    pub head_state: HeadState,
-    pub effective_basis: Option<EffectiveBasis>,
-    pub pinned: bool,
-    pub archived: bool,
-    pub supersedes_memory_id: Option<MemoryId>,
-    pub superseded_by: Option<MemoryId>,
-    pub recorded_at: i64,
-    pub snippet: Snippet,
-}
-
-impl MemoryHit {
-    fn summary(&self) -> Summary {
-        let id = self.memory_id.as_str().to_string();
-        Summary {
-            result: ResultKey::Memory(id.clone()),
-            id,
-            version_id: Some(self.version_id.as_str().to_string()),
-            time: self.recorded_at,
-            trust_tier: self.trust_tier,
-        }
+fn hit_item_id(item: &RecallHitItem) -> &str {
+    match item {
+        RecallHitItem::Memory(memory) => memory.memory_id.as_str(),
+        RecallHitItem::Event(event) => event.event_id.as_str(),
     }
 }
 
-/// Session membership metadata attached to an [`EventHit`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventSessionRef {
-    pub session_id: SessionId,
-    pub provider: String,
-    pub native_session_id: String,
-    pub project_id: Option<ProjectId>,
-    pub ordinal: i64,
+const fn hit_item_is_memory(item: &RecallHitItem) -> bool {
+    matches!(item, RecallHitItem::Memory(_))
 }
 
-/// Re-hydrated L1 transcript event hit returned by [`recall`] (§3.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventHit {
-    pub event_id: EventId,
-    pub sessions: Vec<EventSessionRef>,
-    pub role: TranscriptRole,
-    pub author_kind: AuthorKind,
-    pub occurred_at: Option<i64>,
-    pub recorded_at: i64,
-    pub snippet: Snippet,
-}
-
-impl RecallHitItem {
-    fn id(&self) -> &str {
-        match self {
-            Self::Memory(memory) => memory.memory_id.as_str(),
-            Self::Event(event) => event.event_id.as_str(),
-        }
-    }
-
-    const fn is_memory(&self) -> bool {
-        matches!(self, Self::Memory(_))
-    }
-
-    /// When it was written or said.
-    fn time(&self) -> i64 {
-        match self {
-            Self::Memory(memory) => memory.recorded_at,
-            Self::Event(event) => event.occurred_at.unwrap_or(event.recorded_at),
-        }
+/// When it was written or said.
+fn hit_item_time(item: &RecallHitItem) -> i64 {
+    match item {
+        RecallHitItem::Memory(memory) => memory.recorded_at,
+        RecallHitItem::Event(event) => event.occurred_at.unwrap_or(event.recorded_at),
     }
 }
 
@@ -255,6 +141,10 @@ pub fn recall(
         (page, Some(quality))
     };
     search.reverify_page_verbatim_hits(&mut page.hits)?;
+    let project_id = match &req.projects {
+        RecallProjectFilter::Only(pid) => Some(pid.clone()),
+        RecallProjectFilter::GlobalOnly | RecallProjectFilter::All => None,
+    };
     Ok(RecallOutcome::Ok(RecallResult {
         hits: page.hits,
         match_quality,
@@ -262,6 +152,7 @@ pub fn recall(
             .next
             .map(|next| encode_recall_cursor(&query_hash, &next)),
         index_lag: truth.max_change_seq()?.saturating_sub(index.applied_seq()?),
+        project_id,
     }))
 }
 

@@ -1,63 +1,57 @@
-//! Single-writer `memoryd` daemon for Siltbed.
+//! Single-writer `memoryd` daemon for Siltbed (§3.13, §3.14).
 //!
 //! Enforces:
 //! - `0700` directory and `0600` socket/lock/database permissions with owner UID check.
 //! - OS-level `flock` single-instance lock prior to unlinking stale sockets or opening DBs.
 //! - `peer_cred` UID verification on every accepted Unix Domain Socket connection.
-//! - Rejection of browser `Origin` headers.
+//! - Strict `Origin`, `Host: localhost`, 512 KiB body cap, and content-free error envelopes.
+//! - Dedicated writer, indexer, collector, and bounded read-only pool threads.
 //! - Exclusive `/v1/*` RPC surface (MCP terminates in `siltbed-mcp`, not here).
+
+pub mod clock;
+pub mod collect;
+pub mod config;
+pub mod cwd;
+mod error;
+mod index_thread;
+mod maintenance;
+mod readers;
+mod routes;
+mod state;
+pub mod writer;
+
+pub use config::{
+    DEFAULT_BACKUP_CHECK_INTERVAL, DEFAULT_BACKUP_INITIAL_DELAY, DEFAULT_BACKUP_MIN_AGE_MS,
+    DEFAULT_INDEX_RETRY_INITIAL, DEFAULT_INDEX_RETRY_MAX, DEFAULT_SHUTDOWN_GRACE,
+    DEFAULT_SWEEP_INTERVAL, DaemonConfig, vendor_homes_from_home,
+};
+pub use error::DaemonError;
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
-use siltbed_api::{HelloResponse, RPC_VERSION};
-use siltbed_core::paths::{PathError, SiltbedPaths};
-use siltbed_store::{
-    IndexStore, STORE_SCHEMA_VERSION, StoreError, TruthStore, assert_sqlite_version,
-};
-use thiserror::Error;
-use tracing::{info, warn};
+use siltbed_core::paths::SiltbedPaths;
+use siltbed_store::{StoreIdentity, TruthStore, assert_sqlite_version};
+use tokio::sync::Notify;
+use tracing::{error, info, warn};
 
-#[derive(Debug, Error)]
-pub enum DaemonError {
-    #[error(transparent)]
-    Path(#[from] PathError),
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    #[error("another memoryd instance already holds lock {lock_path}")]
-    AlreadyRunning { lock_path: PathBuf },
-    #[error("directory {path} is owned by uid {actual_uid}, expected current uid {expected_uid}")]
-    InvalidDirOwner {
-        path: PathBuf,
-        actual_uid: u32,
-        expected_uid: u32,
-    },
-    #[error("daemon I/O error: {0}")]
-    Io(#[from] io::Error),
-    #[error("Unix Domain Socket daemon is only supported on Unix platforms in Phase 0/1A")]
-    UnsupportedPlatform,
-}
+use crate::collect::CollectorConfig;
+use crate::maintenance::Maintenance;
+use crate::readers::ReaderPool;
+use crate::state::AppState;
+use crate::writer::Priority;
 
-#[derive(Clone)]
-struct AppState {
-    sqlite_version: Arc<String>,
-    store_schema_version: u32,
-    pid: u32,
-}
-
-/// Guard holding the OS exclusive lock and cleaning up the socket file on drop.
+/// Guard holding the OS exclusive lock and removing the socket file before releasing the lock.
+///
+/// Rust always runs `Drop::drop` before dropping struct fields, so `socket_path` is guaranteed
+/// to be unlinked while `_lock_file` still holds `flock` (§3.13).
 pub struct DaemonGuard {
-    _lock_file: File,
     socket_path: PathBuf,
+    _lock_file: File,
 }
 
 impl Drop for DaemonGuard {
@@ -66,28 +60,39 @@ impl Drop for DaemonGuard {
     }
 }
 
-/// Prepare directories, acquire single-instance `flock`, open `store.db` + `index.db`,
-/// and bind the UDS listener ready to serve `/v1/*`.
+/// Prepared daemon instance holding `flock`, `TruthStore`, and the bound UDS listener,
+/// ready to start background threads and serve `/v1/*`.
 #[cfg(unix)]
 pub struct BoundDaemon {
+    config: DaemonConfig,
+    truth: TruthStore,
+    identity: StoreIdentity,
+    sqlite_version: Arc<String>,
+    store_schema_version: u32,
     listener: PeerCredUnixListener,
-    router: Router,
     guard: DaemonGuard,
 }
 
 #[cfg(unix)]
 impl BoundDaemon {
+    /// Bind with default [`DaemonConfig::new`] (no vendor directory scanning).
     pub fn bind(paths: &SiltbedPaths) -> Result<Self, DaemonError> {
+        Self::bind_with_config(DaemonConfig::new(paths.clone()))
+    }
+
+    /// Startup sequence (§3.13): validate paths/dirs -> `flock` -> remove stale socket ->
+    /// `TruthStore::open_or_init` -> bind UDS socket (without waiting for `index.db`).
+    pub fn bind_with_config(config: DaemonConfig) -> Result<Self, DaemonError> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        let socket_path = paths.validated_daemon_socket()?;
+        let socket_path = config.paths.validated_daemon_socket()?;
         let sqlite_version = assert_sqlite_version()?;
 
-        ensure_private_dir(paths.root())?;
-        ensure_private_dir(&paths.run_dir())?;
+        ensure_private_dir(config.paths.root())?;
+        ensure_private_dir(&config.paths.run_dir())?;
 
         // Acquire exclusive OS lock BEFORE touching any stale socket or SQLite file.
-        let lock_path = paths.daemon_lock();
+        let lock_path = config.paths.daemon_lock();
         let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -105,17 +110,16 @@ impl BoundDaemon {
             Err(fs::TryLockError::Error(err)) => return Err(DaemonError::Io(err)),
         }
 
-        // Only the lock holder may remove a stale socket and open/migrate SQLite.
-        if socket_path.exists() {
+        // Only the lock holder may remove a stale socket and open/initialize SQLite.
+        if fs::symlink_metadata(&socket_path).is_ok() {
             fs::remove_file(&socket_path)?;
         }
 
-        let store = TruthStore::open(&paths.store_db())?;
-        let store_schema_version = store.schema_version()?;
-        let (_index, _index_outcome) = IndexStore::open(paths, &store.identity()?)?;
+        let truth = TruthStore::open_or_init(&config.paths)?;
+        let store_schema_version = truth.schema_version()?;
+        let identity = truth.identity()?;
 
-        set_file_mode_0600_if_exists(&paths.store_db())?;
-        set_file_mode_0600_if_exists(&paths.index_db())?;
+        set_file_mode_0600_if_exists(&config.paths.store_db())?;
 
         let raw_listener = tokio::net::UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
@@ -126,25 +130,18 @@ impl BoundDaemon {
             expected_uid,
         };
 
-        let state = AppState {
-            sqlite_version: Arc::new(sqlite_version),
-            store_schema_version,
-            pid: std::process::id(),
-        };
-
-        let router = Router::new()
-            .route("/v1/hello", get(handle_hello))
-            .layer(middleware::from_fn(reject_browser_origin))
-            .with_state(state);
-
         let guard = DaemonGuard {
-            _lock_file: lock_file,
             socket_path,
+            _lock_file: lock_file,
         };
 
         Ok(Self {
+            config,
+            truth,
+            identity,
+            sqlite_version: Arc::new(sqlite_version),
+            store_schema_version,
             listener,
-            router,
             guard,
         })
     }
@@ -153,17 +150,148 @@ impl BoundDaemon {
         &self.guard.socket_path
     }
 
+    /// Start background threads and serve `/v1/*` until `shutdown` resolves or an RPC shutdown
+    /// request arrives, then execute the ordered §3.13 shutdown sequence.
+    #[allow(clippy::too_many_lines)]
     pub async fn serve_until<F>(self, shutdown: F) -> Result<(), DaemonError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        info!(socket = %self.guard.socket_path.display(), "memoryd listening on UDS");
-        let _guard = self.guard;
-        axum::serve(self.listener, self.router)
-            .with_graceful_shutdown(shutdown)
-            .await?;
+        let guard = self.guard;
+        let config = self.config;
+
+        // 1. Writer thread + first low-priority task: `startup_maintenance` (§3.13).
+        let (writer, writer_thread) = writer::spawn(self.truth)?;
+        let startup_rx = {
+            let paths = config.paths.clone();
+            let now_ms = config.now_ms();
+            writer.enqueue(Priority::Low, move |truth| {
+                truth.startup_maintenance(&paths, now_ms)
+            })
+        };
+
+        // 2. Bounded read-only pool + indexer thread (non-blocking open/catch_up).
+        let readers = ReaderPool::new(config.paths.clone(), self.identity.clone());
+        let (index, index_thread) = match index_thread::spawn(
+            config.paths.clone(),
+            self.identity,
+            readers.clone(),
+            &writer,
+            config.index_retry_initial,
+            config.index_retry_max,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || writer_thread.shut_down()).await;
+                drop(guard);
+                return Err(DaemonError::Io(err));
+            }
+        };
+
+        // 3. Collector thread (seam implemented by M4 block 4).
+        let collector_config = CollectorConfig {
+            paths: config.paths.clone(),
+            home: config.home.clone(),
+            homes: config.homes.clone(),
+            clock: Arc::clone(&config.clock),
+        };
+        let (collector, collector_thread) = match collect::spawn(collector_config, writer.clone()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    writer_thread.shut_down();
+                    index_thread.shut_down();
+                })
+                .await;
+                drop(guard);
+                return Err(DaemonError::Collect(err));
+            }
+        };
+
+        // 4. Maintenance scheduler (startup pending purge retry, hourly sweep, daily backup).
+        let maintenance = Maintenance::new(&config, writer.clone(), index.clone(), readers.clone());
+        let maintenance_task = maintenance.clone().spawn(startup_rx);
+
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let state = AppState {
+            paths: config.paths.clone(),
+            home: config.home.clone(),
+            homes: config.homes.clone(),
+            clock: Arc::clone(&config.clock),
+            sqlite_version: self.sqlite_version,
+            store_schema_version: self.store_schema_version,
+            pid: std::process::id(),
+            writer,
+            index,
+            readers,
+            collector,
+            maintenance,
+            shutdown_notify: Arc::clone(&shutdown_notify),
+            shutting_down,
+            last_api_write_seq: Arc::new(AtomicI64::new(0)),
+        };
+
+        let router = routes::build_router(state.clone());
+        info!(pid = state.pid, "memoryd listening on UDS");
+
+        let server_notify = Arc::clone(&shutdown_notify);
+        let mut server_task = tokio::spawn(async move {
+            axum::serve(self.listener, router)
+                .with_graceful_shutdown(async move {
+                    server_notify.notified().await;
+                })
+                .await
+        });
+
+        let mut serve_result = tokio::select! {
+            () = shutdown => {
+                state.trigger_shutdown();
+                None
+            }
+            () = shutdown_notify.notified() => {
+                state.mark_shutting_down();
+                None
+            }
+            res = &mut server_task => {
+                state.mark_shutting_down();
+                Some(res)
+            }
+        };
+
+        // Wait up to `shutdown_grace` (default 5 s) for in-flight requests to finish (§3.13).
+        if serve_result.is_none() {
+            if let Ok(res) = tokio::time::timeout(config.shutdown_grace, &mut server_task).await {
+                serve_result = Some(res);
+            } else {
+                warn!(
+                    code = "shutdown_grace_elapsed",
+                    "in-flight requests exceeded shutdown grace period"
+                );
+                server_task.abort();
+                let _ = server_task.await;
+            }
+        }
+
+        // Ordered teardown (§3.13): maintenance -> collector -> writer (drains High, drops Low)
+        // -> indexer -> reader pool -> unlink socket -> release flock.
+        maintenance_task.shut_down().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            collector_thread.shut_down();
+            writer_thread.shut_down();
+            index_thread.shut_down();
+        })
+        .await;
+        drop(state);
+        drop(guard);
+
         info!("memoryd stopped cleanly");
-        Ok(())
+
+        match serve_result {
+            Some(Ok(Ok(()))) | None => Ok(()),
+            Some(Ok(Err(io_err))) => Err(DaemonError::Io(io_err)),
+            Some(Err(_join_err)) => Ok(()),
+        }
     }
 }
 
@@ -176,6 +304,10 @@ impl BoundDaemon {
         Err(DaemonError::UnsupportedPlatform)
     }
 
+    pub fn bind_with_config(_config: DaemonConfig) -> Result<Self, DaemonError> {
+        Err(DaemonError::UnsupportedPlatform)
+    }
+
     pub async fn serve_until<F>(self, _shutdown: F) -> Result<(), DaemonError>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -184,36 +316,23 @@ impl BoundDaemon {
     }
 }
 
-/// Convenience entry point for `silt daemon` running until `SIGINT` or `SIGTERM`.
+/// Convenience entry point for running `memoryd` with default config until `SIGINT` or `SIGTERM`.
 pub async fn run_until_signal(paths: &SiltbedPaths) -> Result<(), DaemonError> {
-    let daemon = BoundDaemon::bind(paths)?;
+    run_until_signal_with_config(DaemonConfig::new(paths.clone())).await
+}
+
+/// Run `memoryd` with an explicit [`DaemonConfig`] until `SIGINT` or `SIGTERM`.
+pub async fn run_until_signal_with_config(config: DaemonConfig) -> Result<(), DaemonError> {
+    let daemon = match BoundDaemon::bind_with_config(config) {
+        Ok(d) => d,
+        Err(err) => {
+            if !matches!(err, DaemonError::AlreadyRunning { .. }) {
+                error!(code = err.error_code(), "memoryd failed to start");
+            }
+            return Err(err);
+        }
+    };
     daemon.serve_until(shutdown_signal()).await
-}
-
-async fn handle_hello(State(state): State<AppState>) -> Json<HelloResponse> {
-    Json(HelloResponse {
-        service: "siltbed-memoryd".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        rpc_version: RPC_VERSION,
-        store_schema_version: state.store_schema_version.max(STORE_SCHEMA_VERSION),
-        sqlite_version: (*state.sqlite_version).clone(),
-        pid: state.pid,
-    })
-}
-
-async fn reject_browser_origin(
-    headers: HeaderMap,
-    req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    if headers.contains_key(http::header::ORIGIN) {
-        return (
-            StatusCode::FORBIDDEN,
-            "browser Origin header is forbidden on local UDS API",
-        )
-            .into_response();
-    }
-    next.run(req).await
 }
 
 async fn shutdown_signal() {
@@ -297,24 +416,27 @@ impl axum::serve::Listener for PeerCredUnixListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            match self.inner.accept().await {
-                Ok((stream, addr)) => match stream.peer_cred() {
+            if let Ok((stream, addr)) = self.inner.accept().await {
+                match stream.peer_cred() {
                     Ok(cred) if cred.uid() == self.expected_uid => return (stream, addr),
                     Ok(cred) => {
                         warn!(
+                            code = "peer_uid_mismatch",
                             peer_uid = cred.uid(),
                             expected_uid = self.expected_uid,
                             "rejected UDS peer with mismatched UID"
                         );
                     }
-                    Err(err) => {
-                        warn!(error = %err, "failed to read UDS peer credentials; dropping connection");
+                    Err(_) => {
+                        warn!(
+                            code = "peer_cred_failed",
+                            "failed to read UDS peer credentials; dropping connection"
+                        );
                     }
-                },
-                Err(err) => {
-                    warn!(error = %err, "UDS accept error");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
+            } else {
+                warn!(code = "uds_accept_error", "UDS accept error");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
     }
@@ -327,6 +449,9 @@ impl axum::serve::Listener for PeerCredUnixListener {
 #[cfg(all(test, unix))]
 mod tests {
     use siltbed_api::agent::AgentClient;
+    use siltbed_core::api::rpc::{ErrorEnvelope, ShutdownRequest, ShutdownResponse};
+    use siltbed_rpc::{RPC_VERSION, routes};
+    use siltbed_store::STORE_SCHEMA_VERSION;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -371,5 +496,928 @@ mod tests {
         let _ = tx.send(());
         server.await.unwrap();
         assert!(!paths.daemon_socket().exists());
+    }
+
+    #[tokio::test]
+    async fn upgrade_shutdown_only_accepts_newer_client_rpc_version() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        async fn post_shutdown(sock: PathBuf, client_rpc_version: u32) -> (u16, String) {
+            tokio::task::spawn_blocking(move || {
+                let mut stream = UnixStream::connect(&sock).unwrap();
+                let body = serde_json::to_string(&ShutdownRequest { client_rpc_version }).unwrap();
+                let req = format!(
+                    "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    routes::SHUTDOWN,
+                    body.len(),
+                    body
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).unwrap();
+                let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap();
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                (code, resp_body.to_string())
+            })
+            .await
+            .unwrap()
+        }
+
+        let (_tmp, paths) = short_temp_paths();
+        let bound = BoundDaemon::bind(&paths).unwrap();
+        let sock = bound.socket_path().to_path_buf();
+        let server = tokio::spawn(async move {
+            bound.serve_until(std::future::pending()).await.unwrap();
+        });
+
+        // Same or older version must be rejected with 403 upgrade_rejected, keeping daemon alive.
+        let (status, body) = post_shutdown(sock.clone(), RPC_VERSION).await;
+        assert_eq!(status, 403);
+        let env: ErrorEnvelope = serde_json::from_str(&body).unwrap();
+        assert_eq!(env.error.code, routes::error_codes::UPGRADE_REJECTED);
+
+        // Newer version must be accepted and stop the daemon cleanly.
+        let (status, body) = post_shutdown(sock, RPC_VERSION + 1).await;
+        assert_eq!(status, 200);
+        let resp: ShutdownResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.accepted);
+
+        server.await.unwrap();
+        assert!(!paths.daemon_socket().exists());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn remember_runs_immediate_verify_and_returns_post_verification_state() {
+        use siltbed_core::api::agent::{AgentContext, AgentRememberRequest};
+        use siltbed_core::api::memory::RememberOutcome;
+        use siltbed_core::api::rpc::BootstrapProjectSelector;
+        use siltbed_core::ingest::{NormalizedEvent, SourceCursor};
+        use siltbed_core::model::{
+            AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, OriginKind, Scope,
+            SourceState, Stance, TranscriptRole,
+        };
+        use siltbed_store::{EnsureProjectOutcome, IngestBatch, ProjectIdentity, SessionInput};
+
+        let (_tmp, paths) = short_temp_paths();
+        let quote = "Always run cargo test before opening a pull request.";
+        let cwd = "/work/verify-immediate";
+
+        let mut truth = TruthStore::open_or_init(&paths).unwrap();
+        let EnsureProjectOutcome::Resolved(proj) = truth
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some(cwd.to_string()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap()
+        else {
+            panic!("expected resolved project");
+        };
+        let batch = IngestBatch {
+            provider: "claude_code".to_string(),
+            locator: "/synthetic/verify-immediate.jsonl".to_string(),
+            expected_cursor: None,
+            next_cursor: SourceCursor {
+                byte_offset: 64,
+                item: 0,
+            },
+            fingerprint: None,
+            parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
+            sessions: vec![SessionInput {
+                native_session_id: "sess-imm-1".to_string(),
+                parent_native_session_id: None,
+                parent_from_t3: false,
+                project_id: Some(proj.project_id),
+                title: None,
+                cwd: Some(cwd.to_string()),
+                vendor_meta: None,
+                started_at: Some(1_000),
+                last_event_at: Some(1_000),
+            }],
+            events: vec![NormalizedEvent {
+                provider: "claude_code".to_string(),
+                native_session_id: "sess-imm-1".to_string(),
+                native_event_id: Some("ev-imm-1".to_string()),
+                dedupe_key: "dk-imm-1".to_string(),
+                ordinal: 0,
+                role: TranscriptRole::User,
+                author_kind: AuthorKind::Human,
+                origin_kind: OriginKind::Direct,
+                author_basis: "user_message".to_string(),
+                text: quote.to_string(),
+                actions: Vec::new(),
+                quoted_spans: Vec::new(),
+                t3_quoted_spans: Vec::new(),
+                vendor_meta: serde_json::Value::Null,
+                occurred_at: Some(1_000),
+                parser_version: 1,
+                author_rule_version: 1,
+            }],
+            issues: Vec::new(),
+        };
+        truth.ingest_batch(&batch, 1_000).unwrap();
+
+        let identity = truth.identity().unwrap();
+        let store_schema_version = truth.schema_version().unwrap();
+        let sqlite_version = Arc::new(assert_sqlite_version().unwrap());
+
+        fs::create_dir_all(paths.run_dir()).unwrap();
+        let sock = paths.validated_daemon_socket().unwrap();
+        let raw_listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+        let config = DaemonConfig::new(paths.clone()).with_clock(Arc::new(|| 2_000));
+        let (writer, writer_thread) = writer::spawn(truth).unwrap();
+        // Complete an end-of-round verification pass so immediate `verify_written_version` runs.
+        loop {
+            let progress = writer
+                .run(Priority::Low, |t| t.verify_changed_events(1_500))
+                .await
+                .unwrap();
+            if !progress.more {
+                break;
+            }
+        }
+
+        let readers = ReaderPool::new(paths.clone(), identity.clone());
+        let (index, index_thread) = index_thread::spawn(
+            paths.clone(),
+            identity,
+            readers.clone(),
+            &writer,
+            config.index_retry_initial,
+            config.index_retry_max,
+        )
+        .unwrap();
+        let (collector, collector_thread) = collect::spawn(
+            CollectorConfig {
+                paths: paths.clone(),
+                home: None,
+                homes: siltbed_adapters::VendorHomes::default(),
+                clock: Arc::clone(&config.clock),
+            },
+            writer.clone(),
+        )
+        .unwrap();
+        let maintenance = Maintenance::new(&config, writer.clone(), index.clone(), readers.clone());
+        let shutdown_notify = Arc::new(Notify::new());
+        let state = AppState {
+            paths: paths.clone(),
+            home: None,
+            homes: siltbed_adapters::VendorHomes::default(),
+            clock: Arc::clone(&config.clock),
+            sqlite_version,
+            store_schema_version,
+            pid: std::process::id(),
+            writer,
+            index,
+            readers,
+            collector,
+            maintenance,
+            shutdown_notify: Arc::clone(&shutdown_notify),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            last_api_write_seq: Arc::new(AtomicI64::new(0)),
+        };
+
+        let router = crate::routes::build_router(state);
+        let notify = Arc::clone(&shutdown_notify);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(raw_listener, router)
+                .with_graceful_shutdown(async move {
+                    notify.notified().await;
+                })
+                .await;
+        });
+
+        let client = AgentClient::new(paths.clone());
+        let outcome = client
+            .remember(&AgentRememberRequest {
+                context: AgentContext {
+                    provider: "claude_code".to_string(),
+                    native_session_id: Some("sess-imm-1".to_string()),
+                    t3_thread_id: None,
+                    cwd: Some(cwd.to_string()),
+                    git_remote: None,
+                    git_common_dir: None,
+                    git_branch: None,
+                },
+                scope: Scope::Project,
+                project: BootstrapProjectSelector::Current,
+                lifecycle: Lifecycle::Durable,
+                topic_key: Some("tests/policy".to_string()),
+                memory_id: None,
+                expected_version: None,
+                supersedes_memory_id: None,
+                category: Category::Workflow,
+                stance: Stance::Affirmed,
+                title: "Run tests before PR".to_string(),
+                body: quote.to_string(),
+                reason: "user instruction".to_string(),
+                quote: Some(quote.to_string()),
+                refs: Vec::new(),
+                confidence: 1.0,
+                valid_from: None,
+                valid_to: None,
+                expires_at: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+
+        let RememberOutcome::Written {
+            state: written,
+            source_state,
+            ..
+        } = outcome
+        else {
+            panic!("expected Written, got {outcome:?}");
+        };
+        assert_eq!(written.head_state, HeadState::Active);
+        assert!(written.is_effective);
+        assert_eq!(written.effective_version_id, Some(written.version_id));
+        assert_eq!(written.effective_basis, Some(EffectiveBasis::HumanVerbatim));
+        assert_eq!(source_state, Some(SourceState::Matched));
+
+        shutdown_notify.notify_waiters();
+        server.await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            collector_thread.shut_down();
+            writer_thread.shut_down();
+            index_thread.shut_down();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn bootstrap_is_read_only_and_registers_git_project_after_replying_and_human_routes_work()
+    {
+        use siltbed_core::api::agent::{
+            AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentRememberRequest,
+        };
+        use siltbed_core::api::human::{
+            HumanApproveRequest, HumanArchiveRequest, HumanDismissArchiveRequest,
+            HumanDismissRequest, HumanDismissSessionRequest, HumanPinRequest, HumanRestoreRequest,
+            HumanReviewRequest, HumanRevokeRequest, HumanUnpinRequest,
+        };
+        use siltbed_core::api::memory::{
+            ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome,
+            DismissOutcome, PinOutcome, RememberOutcome, RestoreOutcome, RevokeOutcome,
+            UnpinOutcome,
+        };
+        use siltbed_core::api::rpc::BootstrapProjectSelector;
+        use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+        use siltbed_human_api::HumanClient;
+        use siltbed_rpc::ApiError;
+
+        let (tmp, paths) = short_temp_paths();
+        let fake_home = tmp.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let config = DaemonConfig::new(paths.clone())
+            .with_home(Some(fake_home.clone()))
+            .with_clock(Arc::new(|| 10_000));
+        let bound = BoundDaemon::bind_with_config(config).unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            bound
+                .serve_until(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let agent = AgentClient::new(paths.clone());
+        let human = HumanClient::new(paths.clone());
+
+        // 1. `cwd = home` is filtered out by `project_cwd`; project-scoped remember fails with
+        //    `project_required` and zero writes.
+        let err = agent
+            .remember(&AgentRememberRequest {
+                context: AgentContext {
+                    provider: "claude_code".to_string(),
+                    native_session_id: Some("s1".to_string()),
+                    t3_thread_id: None,
+                    cwd: Some(fake_home.to_string_lossy().into_owned()),
+                    git_remote: None,
+                    git_common_dir: None,
+                    git_branch: None,
+                },
+                scope: Scope::Project,
+                project: BootstrapProjectSelector::Current,
+                lifecycle: Lifecycle::Durable,
+                topic_key: None,
+                memory_id: None,
+                expected_version: None,
+                supersedes_memory_id: None,
+                category: Category::Fact,
+                stance: Stance::Affirmed,
+                title: "t".to_string(),
+                body: "b".to_string(),
+                reason: "r".to_string(),
+                quote: None,
+                refs: Vec::new(),
+                confidence: 1.0,
+                valid_from: None,
+                valid_to: None,
+                expires_at: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::Remote { status, ref code, .. }
+                if status.as_u16() == 400 && code == routes::error_codes::PROJECT_REQUIRED
+        ));
+        assert_eq!(human.status().await.unwrap().projects, Vec::new());
+
+        // 2. `bootstrap` without Git info performs zero writes.
+        let boot_no_git = agent
+            .bootstrap(&AgentBootstrapRequest {
+                context: AgentContext {
+                    provider: "claude_code".to_string(),
+                    native_session_id: Some("s1".to_string()),
+                    t3_thread_id: None,
+                    cwd: Some("/work/no-git-dir".to_string()),
+                    git_remote: None,
+                    git_common_dir: None,
+                    git_branch: None,
+                },
+                project: BootstrapProjectSelector::Current,
+                token_budget: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(boot_no_git.project_id, None);
+        assert_eq!(human.status().await.unwrap().projects, Vec::new());
+
+        // 3. `bootstrap` WITH Git info replies immediately with None, then registers project async.
+        let boot_git = agent
+            .bootstrap(&AgentBootstrapRequest {
+                context: AgentContext {
+                    provider: "claude_code".to_string(),
+                    native_session_id: Some("s1".to_string()),
+                    t3_thread_id: None,
+                    cwd: Some("/work/git-repo".to_string()),
+                    git_remote: Some("https://example.com/org/git-repo.git".to_string()),
+                    git_common_dir: Some("/work/git-repo/.git".to_string()),
+                    git_branch: Some("main".to_string()),
+                },
+                project: BootstrapProjectSelector::Current,
+                token_budget: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(boot_git.project_id, None);
+
+        // Wait briefly for background `ensure_project` to finish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if !human.status().await.unwrap().projects.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git project was not registered in background"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // 4. Exercise approval & lifecycle routes: approve, pin, unpin, agent propose_archive,
+        //    dismiss_archive, revoke, human archive, restore, dismiss, dismiss_session.
+        let mk_ctx = |sid: &str| AgentContext {
+            provider: "claude_code".to_string(),
+            native_session_id: Some(sid.to_string()),
+            t3_thread_id: None,
+            cwd: Some("/work/git-repo".to_string()),
+            git_remote: None,
+            git_common_dir: None,
+            git_branch: None,
+        };
+        let RememberOutcome::Written { state: m1, .. } = agent
+            .remember(&AgentRememberRequest {
+                context: mk_ctx("s-life"),
+                scope: Scope::Project,
+                project: BootstrapProjectSelector::Current,
+                lifecycle: Lifecycle::Durable,
+                topic_key: Some("life/m1".to_string()),
+                memory_id: None,
+                expected_version: None,
+                supersedes_memory_id: None,
+                category: Category::Decision,
+                stance: Stance::Affirmed,
+                title: "Lifecycle memory".to_string(),
+                body: "Body for lifecycle test".to_string(),
+                reason: "test".to_string(),
+                quote: None,
+                refs: Vec::new(),
+                confidence: 1.0,
+                valid_from: None,
+                valid_to: None,
+                expires_at: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Written");
+        };
+
+        let rev = human.review(&HumanReviewRequest::default()).await.unwrap();
+        assert!(matches!(
+            human
+                .approve(&HumanApproveRequest {
+                    memory_id: m1.memory_id.clone(),
+                    version_id: m1.version_id.clone(),
+                    content_hash: rev.items[0].head_content_hash,
+                    supersede_decision: None,
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            ApproveOutcome::Approved { .. }
+        ));
+        assert!(matches!(
+            human
+                .pin(&HumanPinRequest {
+                    memory_id: m1.memory_id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            PinOutcome::Pinned { .. }
+        ));
+        assert!(matches!(
+            human
+                .unpin(&HumanUnpinRequest {
+                    memory_id: m1.memory_id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            UnpinOutcome::Unpinned { .. }
+        ));
+        assert!(matches!(
+            agent
+                .archive(&AgentArchiveRequest {
+                    context: mk_ctx("s-life"),
+                    memory_id: m1.memory_id.clone(),
+                    expected_version: Some(m1.version_id.clone()),
+                    reason: "propose".to_string(),
+                })
+                .await
+                .unwrap(),
+            ArchiveOutcome::ProposedArchive { .. }
+        ));
+        assert!(matches!(
+            human
+                .dismiss_archive(&HumanDismissArchiveRequest {
+                    memory_id: m1.memory_id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            DismissArchiveOutcome::Dismissed { .. }
+        ));
+        assert!(matches!(
+            human
+                .revoke(&HumanRevokeRequest {
+                    memory_id: m1.memory_id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            RevokeOutcome::Revoked { .. }
+        ));
+        assert!(matches!(
+            human
+                .archive(&HumanArchiveRequest {
+                    memory_id: m1.memory_id.clone(),
+                    expected_version: None,
+                    reason: "human archive".to_string(),
+                })
+                .await
+                .unwrap(),
+            ArchiveOutcome::Archived { .. }
+        ));
+        assert!(matches!(
+            human
+                .restore(&HumanRestoreRequest {
+                    memory_id: m1.memory_id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            RestoreOutcome::Restored { .. }
+        ));
+        assert!(matches!(
+            human
+                .dismiss(&HumanDismissRequest {
+                    memory_id: m1.memory_id.clone(),
+                    version_id: m1.version_id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap(),
+            DismissOutcome::Dismissed { .. }
+        ));
+
+        let _ = agent
+            .remember(&AgentRememberRequest {
+                context: mk_ctx("s-batch"),
+                scope: Scope::Global,
+                project: BootstrapProjectSelector::Global,
+                lifecycle: Lifecycle::Durable,
+                topic_key: None,
+                memory_id: None,
+                expected_version: None,
+                supersedes_memory_id: None,
+                category: Category::Fact,
+                stance: Stance::Affirmed,
+                title: "Batch dismiss target".to_string(),
+                body: "Body".to_string(),
+                reason: "r".to_string(),
+                quote: None,
+                refs: Vec::new(),
+                confidence: 1.0,
+                valid_from: None,
+                valid_to: None,
+                expires_at: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        let batch_out = human
+            .dismiss_session(&HumanDismissSessionRequest {
+                provider: "claude_code".to_string(),
+                native_session_id: "s-batch".to_string(),
+                reason: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            batch_out,
+            BatchDismissOutcome::Completed {
+                dismissed_count: 1,
+                ..
+            }
+        ));
+
+        let _ = tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn startup_index_open_failure_retries_and_finishes_pending_purge_without_new_writes() {
+        use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+        use siltbed_human_api::HumanClient;
+        use siltbed_store::RememberOutcome;
+
+        let (_tmp, paths) = short_temp_paths();
+
+        // 1. Seed a memory, take a formal backup, then commit a purge WITHOUT `finish_purge`.
+        let old_backup_name = {
+            let mut truth = TruthStore::open_or_init(&paths).unwrap();
+            let RememberOutcome::Written { state, .. } = truth
+                .remember(
+                    &siltbed_store::RememberRequest {
+                        actor: siltbed_core::trust::WriteActor::Human,
+                        scope: Scope::Global,
+                        project_id: None,
+                        origin_project_id: None,
+                        lifecycle: Lifecycle::Durable,
+                        topic_key: None,
+                        memory_id: None,
+                        expected_version: None,
+                        supersedes_memory_id: None,
+                        supersede_decision: None,
+                        category: Category::Fact,
+                        stance: Stance::Affirmed,
+                        title: "Secret pending purge".to_string(),
+                        body: "Unique B5 purge body marker".to_string(),
+                        reason: "seed".to_string(),
+                        quote: None,
+                        refs: Vec::new(),
+                        provider: None,
+                        native_session_id: None,
+                        git_branch: None,
+                        confidence: 1.0,
+                        valid_from: None,
+                        valid_to: None,
+                        expires_at: None,
+                        idempotency_key: None,
+                        allow_global_policy_override: false,
+                    },
+                    1_000_000,
+                )
+                .unwrap()
+            else {
+                panic!("expected Written");
+            };
+            let siltbed_store::BackupOutcome::Created(info) =
+                siltbed_store::create_backup(&truth, &paths, 1_000_100).unwrap()
+            else {
+                panic!("expected backup created");
+            };
+            let outcome = truth
+                .purge(
+                    &siltbed_core::api::purge::PurgeTarget::Memory(state.memory_id),
+                    1_000_200,
+                )
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                siltbed_core::api::purge::PurgeOutcome::Purged(_)
+            ));
+            assert!(truth.purge_cleanup_pending().unwrap().is_some());
+            info.file_name
+        };
+
+        // 2. Make initial `IndexStore::open` fail by placing a directory at `index.db`.
+        fs::create_dir_all(paths.index_db()).unwrap();
+
+        let mut cfg = DaemonConfig::new(paths.clone());
+        cfg.clock = Arc::new(|| 1_000_500);
+        cfg.sweep_interval = std::time::Duration::from_millis(50);
+        cfg.backup_initial_delay = std::time::Duration::from_millis(50);
+        cfg.backup_check_interval = std::time::Duration::from_millis(50);
+        cfg.backup_min_age_ms = 100;
+        cfg.index_retry_initial = std::time::Duration::from_millis(25);
+        cfg.index_retry_max = std::time::Duration::from_millis(100);
+
+        let daemon = BoundDaemon::bind_with_config(cfg).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            daemon
+                .serve_until(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let human = HumanClient::new(paths.clone());
+        let status = human.status().await.unwrap();
+        assert!(!status.index_ready, "index must initially fail to open");
+
+        // 2b. Verify maintenance loop runs from startup without waiting for index readiness:
+        //     `backup_tick` must create a scheduled backup while `index.db` is still blocked.
+        let sched_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let backups = siltbed_store::list_backups(&paths).unwrap();
+            if backups.len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < sched_deadline,
+                "scheduled backup was blocked while index failed to open"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            !human.status().await.unwrap().index_ready,
+            "index must still be unavailable before removing blocking directory"
+        );
+
+        // 3. Remove the blocking directory so `index.db` becomes usable, with NO new writes and
+        //    NO explicit reopen/recall call.
+        fs::remove_dir(paths.index_db()).unwrap();
+
+        // 4. Within a short timeout, the indexer must retry with backoff, open the index, and
+        //    maintenance must finish the pending purge cleanup (replacing all old backups and
+        //    clearing `purge_cleanup_pending`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let status = human.status().await.unwrap();
+            let backups = siltbed_store::list_backups(&paths).unwrap();
+            let old_gone = !backups.iter().any(|b| b.file_name == old_backup_name);
+            let pending_cleared = TruthStore::open_read_only(&paths.store_db())
+                .unwrap()
+                .purge_cleanup_pending()
+                .unwrap()
+                .is_none();
+            if status.index_ready && old_gone && backups.len() == 1 && pending_cleared {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "index retry / pending purge cleanup stalled: index_ready={}, old_gone={}, backups={}, pending_cleared={}",
+                status.index_ready,
+                old_gone,
+                backups.len(),
+                pending_cleared
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+
+        let _ = tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn tombstoned_session_agent_bootstrap_and_remember_do_not_recreate_project() {
+        use siltbed_core::api::agent::{AgentBootstrapRequest, AgentContext, AgentRememberRequest};
+        use siltbed_core::api::rpc::BootstrapProjectSelector;
+        use siltbed_core::ingest::derive_session_id;
+        use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+        use siltbed_human_api::HumanClient;
+        use siltbed_store::{EnsureProjectOutcome, ProjectIdentity, RememberOutcome};
+
+        let (_tmp, paths) = short_temp_paths();
+        let sess_id = "sess-purged-http";
+        {
+            let mut truth = TruthStore::open_or_init(&paths).unwrap();
+            let EnsureProjectOutcome::Resolved(p) = truth
+                .ensure_project(
+                    &ProjectIdentity {
+                        cwd: Some("/work/b1-http".into()),
+                        git_remote: Some("https://example.invalid/org/b1-http.git".into()),
+                        ..ProjectIdentity::default()
+                    },
+                    1_000,
+                )
+                .unwrap()
+            else {
+                panic!("expected project");
+            };
+            let _ = truth
+                .ingest_batch(
+                    &siltbed_store::IngestBatch {
+                        provider: "claude_code".into(),
+                        locator: "/logs/b1.jsonl".into(),
+                        expected_cursor: None,
+                        next_cursor: siltbed_core::ingest::SourceCursor {
+                            byte_offset: 10,
+                            item: 0,
+                        },
+                        fingerprint: None,
+                        parser_version: 1,
+                        author_rule_version: 1,
+                        file: None,
+                        reread: false,
+                        sessions: vec![siltbed_store::SessionInput {
+                            native_session_id: sess_id.into(),
+                            project_id: Some(p.project_id.clone()),
+                            parent_native_session_id: None,
+                            parent_from_t3: false,
+                            title: None,
+                            cwd: Some("/work/b1-http".into()),
+                            vendor_meta: None,
+                            started_at: Some(1_000),
+                            last_event_at: Some(1_000),
+                        }],
+                        events: Vec::new(),
+                        issues: Vec::new(),
+                    },
+                    1_000,
+                )
+                .unwrap();
+            let sid = derive_session_id("claude_code", sess_id);
+            assert!(matches!(
+                truth
+                    .purge(
+                        &siltbed_core::api::purge::PurgeTarget::Project(p.project_id),
+                        2_000
+                    )
+                    .unwrap(),
+                siltbed_core::api::purge::PurgeOutcome::Purged(_)
+            ));
+            assert!(truth.is_session_tombstoned("claude_code", sess_id).unwrap());
+            let _ = sid;
+        }
+
+        let daemon = BoundDaemon::bind(&paths).unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            daemon
+                .serve_until(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let agent = AgentClient::new(paths.clone());
+        let human = HumanClient::new(paths.clone());
+        let purged_ctx = AgentContext {
+            provider: "claude_code".into(),
+            native_session_id: Some(sess_id.into()),
+            t3_thread_id: None,
+            cwd: Some("/work/b1-http".into()),
+            git_remote: Some("https://example.invalid/org/b1-http.git".into()),
+            git_common_dir: None,
+            git_branch: None,
+        };
+
+        // `bootstrap` with Git info must NOT register a project in the background.
+        let boot = agent
+            .bootstrap(&AgentBootstrapRequest {
+                context: purged_ctx.clone(),
+                project: BootstrapProjectSelector::Current,
+                token_budget: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(boot.project_id, None);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // `remember` from the tombstoned session must return `RejectedPurged` without creating a project.
+        let rem = agent
+            .remember(&AgentRememberRequest {
+                context: purged_ctx,
+                scope: Scope::Project,
+                project: BootstrapProjectSelector::Current,
+                lifecycle: Lifecycle::Durable,
+                topic_key: Some("rule/b1".into()),
+                memory_id: None,
+                expected_version: None,
+                supersedes_memory_id: None,
+                category: Category::Fact,
+                stance: Stance::Affirmed,
+                title: "Purged replay".into(),
+                body: "Must not recreate project or write memory".into(),
+                reason: "test".into(),
+                quote: None,
+                refs: Vec::new(),
+                confidence: 1.0,
+                valid_from: None,
+                valid_to: None,
+                expires_at: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rem, RememberOutcome::RejectedPurged);
+
+        // Verify zero projects named or aliased.
+        let status = human.status().await.unwrap();
+        assert!(
+            status.projects.iter().all(|p| p.name.is_empty()),
+            "purged session must not recreate any project: {:?}",
+            status.projects
+        );
+
+        let _ = tx.send(());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn cleanup_source_corrupt_halts_writer_immediately() {
+        use siltbed_core::api::maintenance::{CleanupStepStatus, PurgeCleanupReport};
+
+        let (_tmp, paths) = short_temp_paths();
+        let truth = TruthStore::open_or_init(&paths).unwrap();
+        let (writer, writer_thread) = writer::spawn(truth).unwrap();
+
+        let report = PurgeCleanupReport {
+            complete: false,
+            index_caught_up: CleanupStepStatus::Done,
+            index_applied_seq: Some(0),
+            truth_wal_truncated: CleanupStepStatus::Done,
+            index_wal_truncated: CleanupStepStatus::Done,
+            new_backup: CleanupStepStatus::Failed {
+                reason: "source_corrupt",
+            },
+            new_backup_path: None,
+            old_backups_removed: CleanupStepStatus::Skipped {
+                reason: "new_backup_not_created",
+            },
+            deleted_backups: Vec::new(),
+            undeleted_backups: Vec::new(),
+            pending_flag_cleared: CleanupStepStatus::Skipped {
+                reason: "previous_steps_incomplete",
+            },
+            quarantine_listed: CleanupStepStatus::Done,
+            quarantine_entries: Vec::new(),
+        };
+
+        assert_eq!(writer.halted_reason(), None);
+        maintenance::halt_if_cleanup_saw_corruption(&writer, &report);
+        assert_eq!(writer.halted_reason(), Some("source_corrupt"));
+        assert!(matches!(
+            writer.run_blocking(Priority::High, |t| t.max_change_seq()),
+            Err(writer::WriterError::Halted)
+        ));
+
+        writer_thread.shut_down();
     }
 }

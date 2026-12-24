@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use siltbed_core::claims::{Author, Claim, Merged, Versions};
 use siltbed_core::hash::{sha256_hex_prefixed, tombstone_event_hmac, tombstone_session_hmac};
 use siltbed_core::ids::{EventId, ProjectId};
@@ -32,7 +32,9 @@ use crate::maintenance::mark_purge_cleanup_pending;
 use crate::memory::append_change_log;
 use crate::projects::{resolve_merged_project, resolve_project_by_normalized_path};
 use crate::purge::delete_issues_of_session;
-use crate::truth::{TOMBSTONE_HMAC_KEY_BYTES, TruthStore, load_tombstone_hmac_key};
+use crate::truth::{
+    ReadSnapshotGuard, TOMBSTONE_HMAC_KEY_BYTES, TruthStore, load_tombstone_hmac_key,
+};
 use crate::{StoreError, parse_json, parse_stored};
 
 const LOCATOR_DIGEST_PREFIX: &str = "sha256:";
@@ -51,7 +53,7 @@ const FINISH_ATTRIBUTION_SCAN_LIMIT: usize = 1_000;
 /// `(session_id, event_id)`, avoiding re-scanning prior pages or touching other sessions (§3.8).
 pub(crate) const FINISH_ATTRIBUTION_SCAN_SQL: &str = "
 SELECT e.id, e.dedupe_key, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
-       e.author_basis, se.ordinal, se.inherited, se.source_id,
+       e.author_basis, se.ordinal, se.source_id,
        se.parser_version, se.author_rule_version, se.redactor_version,
        e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans,
        e.role, e.provider
@@ -63,12 +65,84 @@ ORDER BY se.event_id ASC
 LIMIT ?3
 ";
 
+/// Queries all sessions that either need attribution (`attribution_due = 1`) or already carry
+/// an attribution stamp (`attribution_stamp IS NOT NULL`), using the two partial indexes (§3.13).
+pub(crate) const ATTRIBUTION_CANDIDATES_SQL: &str = "
+SELECT provider, native_session_id, attribution_due, attribution_stamp, last_event_at
+FROM sessions INDEXED BY ix_sessions_attribution_due
+WHERE attribution_due = 1
+UNION
+SELECT provider, native_session_id, attribution_due, attribution_stamp, last_event_at
+FROM sessions INDEXED BY ix_sessions_attribution_stamp
+WHERE attribution_stamp IS NOT NULL
+";
+
+/// Looks up one source row by its unique `(provider, locator)` key (§3.13).
+pub(crate) const SOURCE_STATE_SQL: &str = "
+SELECT id, fingerprint, cursor, parser_version, author_rule_version,
+       file_len, file_mtime_ns, last_error
+FROM sources
+WHERE provider = ?1 AND locator = ?2
+";
+
+/// Checks whether `session_id` links to any reading of `(provider, dedupe_key)` (§3.13).
+pub(crate) const SESSION_HAS_MESSAGE_SQL: &str = "
+SELECT EXISTS (
+    SELECT 1
+    FROM events e
+    JOIN session_events se ON se.event_id = e.id AND se.session_id = ?1
+    WHERE e.provider = ?2 AND e.dedupe_key = ?3
+)
+";
+
+/// Finds direct children of `parent_session_id` that already link to `(provider, dedupe_key)`
+/// with `inherited = 0`, using `ix_sessions_parent`, `ix_events_key_id`, and `session_events` PK.
+pub(crate) const PROPAGATE_INHERITED_TO_CHILDREN_SQL: &str = "
+SELECT se.session_id, se.event_id
+FROM sessions child
+CROSS JOIN events e ON e.provider = ?2 AND e.dedupe_key = ?3
+CROSS JOIN session_events se ON se.session_id = child.id AND se.event_id = e.id
+WHERE child.parent_session_id = ?1
+  AND se.inherited = 0
+";
+
+/// On-disk file metadata recorded when a source has been read to the end (§3.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceFile {
+    pub len: u64,
+    pub mtime_ns: i64,
+}
+
+/// Persisted source checkpoint and version state returned by [`TruthStore::source_state`] (§3.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceState {
+    pub source_id: i64,
+    pub cursor: SourceCursor,
+    pub fingerprint: Option<String>,
+    pub parser_version: i64,
+    pub author_rule_version: i64,
+    pub file: Option<SourceFile>,
+}
+
+/// Session requiring T3 attribution or re-check against its stored stamp (§3.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionCandidate {
+    pub provider: String,
+    pub native_session_id: String,
+    pub due: bool,
+    pub stamp: Option<[u8; 32]>,
+    pub last_event_at: Option<i64>,
+}
+
 /// Session metadata declared in an [`IngestBatch`] (§3.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInput {
     pub native_session_id: String,
     pub project_id: Option<ProjectId>,
     pub parent_native_session_id: Option<String>,
+    /// `true` when `parent_native_session_id` came from T3 lineage rather than the transcript itself
+    /// (§3.13). Transcript-declared parents (`false`) take precedence and are never overwritten by T3.
+    pub parent_from_t3: bool,
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub vendor_meta: Option<serde_json::Value>,
@@ -86,6 +160,11 @@ pub struct IngestBatch {
     pub next_cursor: SourceCursor,
     pub fingerprint: Option<String>,
     pub parser_version: i64,
+    pub author_rule_version: i64,
+    /// Set only on the final batch that reached EOF; `None` writes `NULL` (§3.13).
+    pub file: Option<SourceFile>,
+    /// `true` for the first batch when restarting a source from the beginning (§3.13).
+    pub reread: bool,
     pub sessions: Vec<SessionInput>,
     pub events: Vec<NormalizedEvent>,
     pub issues: Vec<IngestIssue>,
@@ -195,29 +274,34 @@ struct StoredSourceRow {
     fingerprint: Option<String>,
     cursor: SourceCursor,
     parser_version: i64,
+    author_rule_version: i64,
+    file: Option<SourceFile>,
     last_error: Option<String>,
 }
 
 struct StoredSessionRow {
     project_id: Option<String>,
     parent_session_id: Option<String>,
+    parent_from_t3: bool,
     title: Option<String>,
     cwd: Option<String>,
     vendor_meta: String,
     started_at: Option<i64>,
     last_event_at: Option<i64>,
     text_purged_at: Option<i64>,
+    attribution_due: bool,
+    attribution_stamp: Option<Vec<u8>>,
 }
 
 /// How a session reads a message: its event, and what its link to it says.
 struct Reading<'a> {
     claim: Claim,
+    role: TranscriptRole,
     /// Role, text and actions. `None` if they are those of the stored event.
     content: Option<&'a PreparedEvent>,
     native_event_id: Option<String>,
     vendor_meta: String,
     ordinal: i64,
-    inherited: bool,
     /// `None` if the source was deleted.
     source_id: Option<i64>,
 }
@@ -269,6 +353,8 @@ struct BatchAccum {
     dropped_event_ids: BTreeSet<String>,
     /// Memories with evidence that now points to another event.
     changed_memory_ids: BTreeSet<String>,
+    /// Sessions whose `attribution_due` must be set to 1 in this ingest transaction (§3.13).
+    sessions_attribution_due: BTreeSet<String>,
     judged_keys: BTreeSet<String>,
     internal_issues: Vec<SafeIssueRecord>,
 }
@@ -333,18 +419,290 @@ impl TruthStore {
         )
     }
 
+    /// Look up the stored checkpoint and version state for `(provider, locator)` using the
+    /// exact same locator redaction/digest rule as [`Self::ingest_batch`] (§3.8, §3.13).
+    pub fn source_state(
+        &self,
+        provider: &str,
+        locator: &str,
+    ) -> Result<Option<SourceState>, StoreError> {
+        if provider.contains('\0')
+            || !is_valid_provider(provider)
+            || self.redact_text(provider)?.redaction_count() > 0
+            || locator.contains('\0')
+            || locator.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        let stored_locator = self.canonical_stored_locator(locator)?;
+        let Some(row) = load_source(self.connection(), provider, &stored_locator)? else {
+            return Ok(None);
+        };
+        Ok(Some(SourceState {
+            source_id: row.id,
+            cursor: row.cursor,
+            fingerprint: row.fingerprint,
+            parser_version: row.parser_version,
+            author_rule_version: row.author_rule_version,
+            file: row.file,
+        }))
+    }
+
+    /// List sessions that either have `attribution_due = 1` or carry a stored
+    /// `attribution_stamp` (§3.13).
+    pub fn attribution_candidates(&self) -> Result<Vec<AttributionCandidate>, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        let mut stmt = conn.prepare_cached(ATTRIBUTION_CANDIDATES_SQL)?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let stamp_blob: Option<Vec<u8>> = row.get(3)?;
+            let stamp = match stamp_blob {
+                Some(bytes) => {
+                    let arr: [u8; 32] = bytes.try_into().map_err(|_| StoreError::CorruptData {
+                        context: "sessions.attribution_stamp",
+                    })?;
+                    Some(arr)
+                }
+                None => None,
+            };
+            out.push(AttributionCandidate {
+                provider: row.get(0)?,
+                native_session_id: row.get(1)?,
+                due: row.get(2)?,
+                stamp,
+                last_event_at: row.get(4)?,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.native_session_id.cmp(&b.native_session_id))
+        });
+        Ok(out)
+    }
+
+    /// Whether `(provider, native_session_id)` has a hard-delete session tombstone (§3.13).
+    pub fn is_session_tombstoned(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+    ) -> Result<bool, StoreError> {
+        if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
+            return Ok(false);
+        }
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        let hmac_key = load_tombstone_hmac_key(conn)?;
+        is_session_tombstoned(conn, &hmac_key, provider, native_session_id)
+    }
+
+    /// Walk transcript-declared `sessions.parent_session_id` links (`parent_from_t3 = 0`) upward
+    /// and return same-provider ancestor native session IDs (nearest parent first, excluding self),
+    /// guarding against cycles (§3.13).
+    pub fn session_ancestor_native_ids(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.id, p.provider, p.native_session_id
+             FROM sessions s
+             JOIN sessions p ON p.id = s.parent_session_id
+             WHERE s.id = ?1 AND s.parent_from_t3 = 0",
+        )?;
+        let mut current = derive_session_id(provider, native_session_id)
+            .as_str()
+            .to_owned();
+        let mut visited = HashSet::from([current.clone()]);
+        let mut ancestors = Vec::new();
+        while let Some((parent_id, parent_provider, parent_native_id)) = stmt
+            .query_row(params![current], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?
+        {
+            if parent_provider != provider || !visited.insert(parent_id.clone()) {
+                break;
+            }
+            ancestors.push(parent_native_id);
+            current = parent_id;
+        }
+        Ok(ancestors)
+    }
+
+    /// Whether `(provider, native_session_id)` has an `attribution_stamp` or any linked event
+    /// whose `author_basis` is pending T3 attribution or carries a T3 verdict (§3.13).
+    pub fn session_has_t3_attribution(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+    ) -> Result<bool, StoreError> {
+        if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
+            return Ok(false);
+        }
+        let session_id = derive_session_id(provider, native_session_id);
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        let has_stamp: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND attribution_stamp IS NOT NULL",
+                params![session_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_stamp.is_some() {
+            return Ok(true);
+        }
+        let has_t3_event: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM session_events se
+                 JOIN events e ON e.id = se.event_id
+                 WHERE se.session_id = ?1
+                   AND (e.author_basis = 'sdk_unattributed' OR e.author_basis GLOB 't3_*')
+                 LIMIT 1",
+                params![session_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(has_t3_event.is_some())
+    }
+
+    /// Synchronize a session's T3-supplemented parent link to match T3's current mapping (§3.13).
+    ///
+    /// Sets, replaces, or revokes a T3-supplemented parent (`parent_from_t3 = 1`) and recomputes
+    /// `session_events.inherited` in the same transaction. Never overwrites or clears a
+    /// transcript-declared parent (`parent_from_t3 = 0`). Applies the same tombstone,
+    /// self-reference, and cycle rules as transcript parent linking, and performs zero writes when
+    /// nothing changes.
+    pub fn sync_t3_parent_session(
+        &mut self,
+        provider: &str,
+        native_session_id: &str,
+        parent_native_session_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
+            return Ok(false);
+        }
+        let requested_parent = match parent_native_session_id {
+            None => None,
+            Some(p) => {
+                if p.contains('\0')
+                    || p == native_session_id
+                    || !is_valid_native_session_id(p)
+                    || !self.redact_text(p).is_ok_and(|r| r.redaction_count() == 0)
+                {
+                    return Ok(false);
+                }
+                Some(p)
+            }
+        };
+
+        let child_id = derive_session_id(provider, native_session_id);
+        let tx = self.write_tx()?;
+        let hmac_key = load_tombstone_hmac_key(&tx)?;
+        if is_session_tombstoned(&tx, &hmac_key, provider, native_session_id)? {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let Some(child_row) = load_session(&tx, child_id.as_str())? else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        if child_row.parent_session_id.is_some() && !child_row.parent_from_t3 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+
+        let mut acc = BatchAccum::default();
+        match requested_parent {
+            None => {
+                if child_row.parent_session_id.is_none() && !child_row.parent_from_t3 {
+                    tx.rollback()?;
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE sessions
+                     SET parent_session_id = NULL, parent_from_t3 = 0
+                     WHERE id = ?1",
+                    params![child_id.as_str()],
+                )?;
+                acc.sessions_updated += 1;
+                reconcile_child_inherited(&tx, child_id.as_str(), None, &mut acc)?;
+            }
+            Some(parent_native) => {
+                link_parent_session(
+                    &tx,
+                    provider,
+                    child_id.as_str(),
+                    parent_native,
+                    true,
+                    &hmac_key,
+                    &mut acc,
+                )?;
+                if acc.sessions_inserted == 0
+                    && acc.sessions_updated == 0
+                    && acc.links_upserted == 0
+                {
+                    tx.rollback()?;
+                    return Ok(false);
+                }
+            }
+        }
+        let _ = flush_change_log(&tx, &acc)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Clear `attribution_due` for a non-T3 session without modifying authors or writing a stamp
+    /// (§3.13). Zero writes when already clear or session does not exist.
+    pub fn skip_attribution(
+        &mut self,
+        provider: &str,
+        native_session_id: &str,
+    ) -> Result<bool, StoreError> {
+        if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
+            return Ok(false);
+        }
+        let session_id = derive_session_id(provider, native_session_id);
+        let tx = self.write_tx()?;
+        let changed = tx.execute(
+            "UPDATE sessions SET attribution_due = 0 WHERE id = ?1 AND attribution_due <> 0",
+            params![session_id.as_str()],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Finalize one T3 attribution pass for a session (§3.8, §3.13).
     ///
     /// Any user message linked to `(provider, native_session_id)` whose current author is pending
     /// or a T3 verdict and whose `dedupe_key` is not in `judged` is revoked to `t3_unmatched` with
     /// empty `t3_quoted_spans` (preserving text, transcript-marked `quoted_spans`, versions,
-    /// `ordinal`, and `source_id`). Runs one transaction per page, updating at most 200 messages
-    /// and rolling back with zero writes when nothing changes.
+    /// `ordinal`, and `source_id`). Runs one transaction per page, updating at most 200 messages,
+    /// clears `attribution_due` and writes `stamp` atomically on the final page, and rolls back
+    /// with zero writes when nothing changes.
     pub fn finish_attribution(
         &mut self,
         provider: &str,
         native_session_id: &str,
         judged: &HashSet<String>,
+        stamp: &[u8; 32],
         after: Option<&str>,
         now_ms: i64,
     ) -> Result<AttributionReport, StoreError> {
@@ -355,9 +713,11 @@ impl TruthStore {
         let session_id = derive_session_id(provider, native_session_id);
         let tx = self.write_tx()?;
         let hmac_key = load_tombstone_hmac_key(&tx)?;
-        if is_session_tombstoned(&tx, &hmac_key, provider, native_session_id)?
-            || load_session(&tx, session_id.as_str())?.is_none()
-        {
+        let Some(stored_session) = load_session(&tx, session_id.as_str())? else {
+            tx.rollback()?;
+            return Ok(AttributionReport::default());
+        };
+        if is_session_tombstoned(&tx, &hmac_key, provider, native_session_id)? {
             tx.rollback()?;
             return Ok(AttributionReport::default());
         }
@@ -369,7 +729,12 @@ impl TruthStore {
             judged,
             after.unwrap_or(""),
         )?;
-        if revocations.is_empty() {
+        let is_final_page = next.is_none();
+        let needs_session_update = is_final_page
+            && (stored_session.attribution_due
+                || stored_session.attribution_stamp.as_deref() != Some(stamp.as_slice()));
+
+        if revocations.is_empty() && !needs_session_update {
             tx.rollback()?;
             return Ok(AttributionReport {
                 next,
@@ -377,26 +742,37 @@ impl TruthStore {
             });
         }
 
-        let messages: Vec<ReadMessage<'_>> = revocations
-            .into_iter()
-            .map(|(dedupe_key, event_id, reading)| ReadMessage {
-                dedupe_key,
-                session_id: session_id.as_str(),
-                stored_as: Some(event_id),
-                reading,
-            })
-            .collect();
-
         let mut acc = BatchAccum::default();
-        let _ = apply_event_readings(
-            &tx,
-            provider,
-            now_ms,
-            &messages,
-            &mut acc,
-            #[cfg(test)]
-            None,
-        )?;
+        if !revocations.is_empty() {
+            let messages: Vec<ReadMessage<'_>> = revocations
+                .into_iter()
+                .map(|(dedupe_key, event_id, reading)| ReadMessage {
+                    dedupe_key,
+                    session_id: session_id.as_str(),
+                    stored_as: Some(event_id),
+                    reading,
+                })
+                .collect();
+
+            let _ = apply_event_readings(
+                &tx,
+                provider,
+                now_ms,
+                &messages,
+                &mut acc,
+                #[cfg(test)]
+                None,
+            )?;
+        }
+        if needs_session_update {
+            tx.execute(
+                "UPDATE sessions
+                 SET attribution_due = 0, attribution_stamp = ?1
+                 WHERE id = ?2
+                   AND (attribution_due <> 0 OR attribution_stamp IS NOT ?1)",
+                params![stamp.as_slice(), session_id.as_str()],
+            )?;
+        }
         let (affected_event_ids, commit_seq) = flush_change_log(&tx, &acc)?;
         tx.commit()?;
         Ok(AttributionReport {
@@ -500,13 +876,12 @@ impl TruthStore {
             return Ok(Some(InvalidBatchReason::SeveralSessions));
         }
         let declared = batch.sessions.first();
-        let first = batch.events.first();
         for ev in &batch.events {
             if ev.provider != batch.provider {
                 return Ok(Some(InvalidBatchReason::ProviderMismatch));
             }
             if ev.parser_version != batch.parser_version
-                || first.is_some_and(|first| first.author_rule_version != ev.author_rule_version)
+                || ev.author_rule_version != batch.author_rule_version
             {
                 return Ok(Some(InvalidBatchReason::MixedVersions));
             }
@@ -518,21 +893,25 @@ impl TruthStore {
         Ok(None)
     }
 
+    /// Canonical locator stored in `sources.locator`, shared by `ingest_batch` and `source_state`.
+    fn canonical_stored_locator(&self, locator: &str) -> Result<String, StoreError> {
+        // A locator that already looks like a digest is digested too, so it can never take the
+        // place of another source's digest.
+        if locator.starts_with(LOCATOR_DIGEST_PREFIX)
+            || self.redact_text(locator)?.redaction_count() > 0
+        {
+            Ok(sha256_hex_prefixed(locator))
+        } else {
+            Ok(locator.to_string())
+        }
+    }
+
     fn prepare_batch_data(&self, batch: &IngestBatch) -> Result<PreparedBatchData, StoreError> {
         let next_cursor_json =
             serde_json::to_string(&batch.next_cursor).map_err(|_| StoreError::CorruptData {
                 context: "ingest.next_cursor",
             })?;
-
-        // A locator that already looks like a digest is digested too, so it can never take the
-        // place of another source's digest.
-        let stored_locator = if batch.locator.starts_with(LOCATOR_DIGEST_PREFIX)
-            || self.redact_text(&batch.locator)?.redaction_count() > 0
-        {
-            sha256_hex_prefixed(&batch.locator)
-        } else {
-            batch.locator.clone()
-        };
+        let stored_locator = self.canonical_stored_locator(&batch.locator)?;
 
         Ok(PreparedBatchData {
             stored_locator,
@@ -687,6 +1066,7 @@ impl TruthStore {
 
             out.push(PreparedSessionInput::Valid {
                 parent_native_session_id: valid_parent,
+                parent_from_t3: sess.parent_from_t3,
                 fields: RedactedSessionFields {
                     title,
                     cwd,
@@ -895,6 +1275,7 @@ enum PreparedSessionInput {
     Invalid,
     Valid {
         parent_native_session_id: Option<String>,
+        parent_from_t3: bool,
         fields: RedactedSessionFields,
         issues: Vec<SafeIssueRecord>,
     },
@@ -920,6 +1301,8 @@ struct PreparedCallerIssue {
 struct DeferredLink {
     session_id: String,
     event_id: String,
+    dedupe_key: String,
+    role: TranscriptRole,
     replaces: Option<String>,
     ordinal: i64,
     inherited: bool,
@@ -1015,6 +1398,8 @@ fn execute_ingest_tx(
     #[cfg(not(test))]
     let _ = crashed;
 
+    mark_due_sessions_in_tx(&tx, batch, &session_resolutions, &mut acc)?;
+
     let pruned_issues = record_all_issues_in_tx(&tx, &ctx, &session_resolutions, &mut acc)?;
     #[cfg(test)]
     if crash_after == Some(CrashAfterStep::UpsertIssues) {
@@ -1109,33 +1494,98 @@ fn simulate_abrupt_crash(mut tx: Transaction<'_>) -> Result<IngestOutcome, Store
 }
 
 fn load_source(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     provider: &str,
     locator: &str,
 ) -> Result<Option<StoredSourceRow>, StoreError> {
-    let Some((mut row, cursor_json)) = tx
-        .query_row(
-            "SELECT id, fingerprint, cursor, parser_version, last_error
-             FROM sources
-             WHERE provider = ?1 AND locator = ?2",
-            params![provider, locator],
-            |r| {
-                let row = StoredSourceRow {
-                    id: r.get(0)?,
-                    fingerprint: r.get(1)?,
-                    cursor: SourceCursor::default(),
-                    parser_version: r.get(3)?,
-                    last_error: r.get(4)?,
-                };
-                Ok((row, r.get::<_, String>(2)?))
-            },
-        )
+    let Some((mut row, cursor_json, file_len, file_mtime_ns)) = conn
+        .query_row(SOURCE_STATE_SQL, params![provider, locator], |r| {
+            let row = StoredSourceRow {
+                id: r.get(0)?,
+                fingerprint: r.get(1)?,
+                cursor: SourceCursor::default(),
+                parser_version: r.get(3)?,
+                author_rule_version: r.get(4)?,
+                file: None,
+                last_error: r.get(7)?,
+            };
+            Ok((
+                row,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })
         .optional()?
     else {
         return Ok(None);
     };
     row.cursor = parse_json(&cursor_json, "sources.cursor")?;
+    row.file = match (file_len, file_mtime_ns) {
+        (Some(len), Some(mtime_ns)) => Some(SourceFile {
+            len: u64::try_from(len).map_err(|_| StoreError::CorruptData {
+                context: "sources.file_len",
+            })?,
+            mtime_ns,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(StoreError::CorruptData {
+                context: "sources.file",
+            });
+        }
+    };
     Ok(Some(row))
+}
+
+fn source_file_columns(file: Option<SourceFile>) -> Result<(Option<i64>, Option<i64>), StoreError> {
+    match file {
+        Some(f) => {
+            let len = i64::try_from(f.len).map_err(|_| StoreError::CorruptData {
+                context: "ingest.file_len",
+            })?;
+            Ok((Some(len), Some(f.mtime_ns)))
+        }
+        None => Ok((None, None)),
+    }
+}
+
+fn mark_due_sessions_in_tx(
+    tx: &Transaction<'_>,
+    batch: &IngestBatch,
+    session_resolutions: &HashMap<String, SessionResolution>,
+    acc: &mut BatchAccum,
+) -> Result<(), StoreError> {
+    // Cursor-advancing transcript batches carrying user messages always mark `attribution_due = 1`
+    // even when deduplication left `session_events` unchanged (e.g. a second copy with a
+    // conflicting `client_id`). Attribution write-back keeps old and new cursor equal (§3.13).
+    let cursor_advanced = batch.expected_cursor.as_ref() != Some(&batch.next_cursor);
+    if batch.reread {
+        for res in session_resolutions.values() {
+            if let SessionResolution::Active { session_id, .. } = res {
+                acc.sessions_attribution_due.insert(session_id.clone());
+            }
+        }
+    } else if cursor_advanced {
+        for ev in &batch.events {
+            if ev.role == TranscriptRole::User
+                && let Some(SessionResolution::Active { session_id, .. }) =
+                    session_resolutions.get(&ev.native_session_id)
+            {
+                acc.sessions_attribution_due.insert(session_id.clone());
+            }
+        }
+    }
+    if acc.sessions_attribution_due.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
+        "UPDATE sessions SET attribution_due = 1 WHERE id = ?1 AND attribution_due = 0",
+    )?;
+    for sid in &acc.sessions_attribution_due {
+        acc.sessions_updated += stmt.execute(params![sid])?;
+    }
+    Ok(())
 }
 
 fn cursor_conflict(
@@ -1187,16 +1637,21 @@ fn ensure_source_row(
     if let Some(src) = existing_source {
         return Ok((src.id, false));
     }
+    let (file_len, file_mtime_ns) = source_file_columns(batch.file)?;
     tx.execute(
         "INSERT INTO sources(
-            provider, locator, fingerprint, cursor, parser_version, last_ok_at, last_error
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            provider, locator, fingerprint, cursor, parser_version, author_rule_version,
+            file_len, file_mtime_ns, last_ok_at, last_error
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
         params![
             batch.provider,
             stored_locator,
             batch.fingerprint.as_deref(),
             next_cursor_json,
             batch.parser_version,
+            batch.author_rule_version,
+            file_len,
+            file_mtime_ns,
             now_ms,
         ],
     )?;
@@ -1223,6 +1678,8 @@ fn maybe_advance_source_cursor(
     let meta_changed = src.cursor != ctx.batch.next_cursor
         || src.fingerprint != ctx.batch.fingerprint
         || src.parser_version != ctx.batch.parser_version
+        || src.author_rule_version != ctx.batch.author_rule_version
+        || src.file != ctx.batch.file
         || src.last_error.is_some();
     let data_changed = acc.sessions_inserted > 0
         || acc.sessions_updated > 0
@@ -1233,18 +1690,25 @@ fn maybe_advance_source_cursor(
     if !(meta_changed || data_changed) {
         return Ok(false);
     }
+    let (file_len, file_mtime_ns) = source_file_columns(ctx.batch.file)?;
     tx.execute(
         "UPDATE sources
          SET fingerprint = ?1,
              cursor = ?2,
              parser_version = ?3,
-             last_ok_at = ?4,
+             author_rule_version = ?4,
+             file_len = ?5,
+             file_mtime_ns = ?6,
+             last_ok_at = ?7,
              last_error = NULL
-         WHERE id = ?5",
+         WHERE id = ?8",
         params![
             ctx.batch.fingerprint.as_deref(),
             ctx.prep.next_cursor_json,
             ctx.batch.parser_version,
+            ctx.batch.author_rule_version,
+            file_len,
+            file_mtime_ns,
             ctx.now_ms,
             ctx.source_id,
         ],
@@ -1336,6 +1800,7 @@ fn upsert_sessions_in_tx(
         };
         let PreparedSessionInput::Valid {
             parent_native_session_id,
+            parent_from_t3,
             fields,
             issues,
         } = prep
@@ -1402,6 +1867,7 @@ fn upsert_sessions_in_tx(
                 &batch.provider,
                 &session_id,
                 parent_native,
+                *parent_from_t3,
                 hmac_key,
                 acc,
             )?;
@@ -1577,37 +2043,151 @@ fn insert_new_session_row(
 }
 
 /// Make a session the child of the one it names, unless that was deleted or descends from it.
+///
+/// Transcript-declared parents (`parent_from_t3 = false`) take precedence over T3-supplemented
+/// ones (`parent_from_t3 = true`) and are never overwritten by T3 (§3.13).
 fn link_parent_session(
     tx: &Transaction<'_>,
     provider: &str,
     child: &str,
     parent_native: &str,
+    parent_from_t3: bool,
     hmac_key: &[u8; TOMBSTONE_HMAC_KEY_BYTES],
     acc: &mut BatchAccum,
 ) -> Result<(), StoreError> {
     if is_session_tombstoned(tx, hmac_key, provider, parent_native)? {
         return Ok(());
     }
+    let Some(child_row) = load_session(tx, child)? else {
+        return Ok(());
+    };
+    if parent_from_t3 && child_row.parent_session_id.is_some() && !child_row.parent_from_t3 {
+        return Ok(());
+    }
     let parent = derive_session_id(provider, parent_native);
     let parent = parent.as_str();
-    if load_session(tx, parent)?.is_none() {
-        tx.execute(
-            "INSERT INTO sessions(
-                id, provider, native_session_id, project_id, parent_session_id,
-                title, cwd, vendor_meta, started_at, last_event_at, text_purged_at
-             ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, '{}', NULL, NULL, NULL)",
-            params![parent, provider, parent_native],
-        )?;
-        acc.sessions_inserted += 1;
+    if child_row.parent_session_id.as_deref() == Some(parent)
+        && child_row.parent_from_t3 == parent_from_t3
+    {
+        return Ok(());
     }
     if leads_to(tx, parent, child)? {
         return Ok(());
     }
-    acc.sessions_updated += tx.execute(
-        "UPDATE sessions SET parent_session_id = ?1
-         WHERE id = ?2 AND parent_session_id IS NOT ?1",
-        params![parent, child],
+    if load_session(tx, parent)?.is_none() {
+        tx.execute(
+            "INSERT INTO sessions(
+                id, provider, native_session_id, project_id, parent_session_id,
+                parent_from_t3, title, cwd, vendor_meta, started_at, last_event_at, text_purged_at
+             ) VALUES (?1, ?2, ?3, NULL, NULL, 0, NULL, NULL, '{}', NULL, NULL, NULL)",
+            params![parent, provider, parent_native],
+        )?;
+        acc.sessions_inserted += 1;
+    }
+    let parent_changed = child_row.parent_session_id.as_deref() != Some(parent);
+    let updated = tx.execute(
+        "UPDATE sessions SET parent_session_id = ?1, parent_from_t3 = ?2
+         WHERE id = ?3 AND (parent_session_id IS NOT ?1 OR parent_from_t3 <> ?2)",
+        params![parent, i64::from(parent_from_t3), child],
     )?;
+    if updated > 0 {
+        acc.sessions_updated += updated;
+        if parent_changed {
+            reconcile_child_inherited(tx, child, Some(parent), acc)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recompute `inherited` for every existing link of `child` after its parent link changed (§3.13).
+fn reconcile_child_inherited(
+    tx: &Transaction<'_>,
+    child: &str,
+    parent: Option<&str>,
+    acc: &mut BatchAccum,
+) -> Result<(), StoreError> {
+    let rows: Vec<(String, bool, String, String)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT se.event_id, se.inherited, e.provider, e.dedupe_key
+             FROM session_events se
+             JOIN events e ON e.id = se.event_id
+             WHERE se.session_id = ?1",
+        )?;
+        stmt.query_map(params![child], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    let mut update_stmt = tx.prepare_cached(
+        "UPDATE session_events SET inherited = ?1 WHERE session_id = ?2 AND event_id = ?3",
+    )?;
+    for (event_id, current_inherited, provider, dedupe_key) in rows {
+        let should_inherit = match parent {
+            Some(pid) => session_has_message(tx, pid, &provider, &dedupe_key)?,
+            None => false,
+        };
+        if should_inherit != current_inherited {
+            update_stmt.execute(params![i64::from(should_inherit), child, event_id])?;
+            acc.links_upserted += 1;
+            acc.changed_event_ids.insert(event_id);
+        }
+    }
+    Ok(())
+}
+
+fn session_has_message(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    provider: &str,
+    dedupe_key: &str,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .prepare_cached(SESSION_HAS_MESSAGE_SQL)?
+        .query_row(params![session_id, provider, dedupe_key], |r| r.get(0))?)
+}
+
+fn propagate_inherited_to_children(
+    tx: &Transaction<'_>,
+    provider: &str,
+    links: &[DeferredLink],
+    acc: &mut BatchAccum,
+) -> Result<(), StoreError> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let mut has_children_cache: HashMap<&str, bool> = HashMap::new();
+    let mut has_child_stmt =
+        tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM sessions WHERE parent_session_id = ?1)")?;
+    let mut prop_stmt = tx.prepare_cached(PROPAGATE_INHERITED_TO_CHILDREN_SQL)?;
+    let mut update_stmt = tx.prepare_cached(
+        "UPDATE session_events
+         SET inherited = 1
+         WHERE session_id = ?1 AND event_id = ?2 AND inherited = 0",
+    )?;
+
+    for link in links {
+        let has_children = if let Some(&v) = has_children_cache.get(link.session_id.as_str()) {
+            v
+        } else {
+            let v: bool = has_child_stmt.query_row(params![link.session_id], |r| r.get(0))?;
+            has_children_cache.insert(link.session_id.as_str(), v);
+            v
+        };
+        if !has_children {
+            continue;
+        }
+        let targets: Vec<(String, String)> = prop_stmt
+            .query_map(params![link.session_id, provider, link.dedupe_key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (child_sid, child_eid) in targets {
+            if update_stmt.execute(params![child_sid, child_eid])? > 0 {
+                acc.links_upserted += 1;
+                acc.changed_event_ids.insert(child_eid);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1639,6 +2219,7 @@ fn apply_event_readings(
     acc: &mut BatchAccum,
     #[cfg(test)] crash_after: Option<CrashAfterStep>,
 ) -> Result<bool, StoreError> {
+    let mut parent_cache: HashMap<&str, Option<String>> = HashMap::new();
     let mut deferred_links = Vec::with_capacity(messages.len());
     for message in messages {
         let (event_id, is_new) = insert_event_if_missing(tx, provider, now_ms, message)?;
@@ -1650,12 +2231,28 @@ fn apply_event_readings(
         } else {
             acc.events_unchanged += 1;
         }
+        let parent_id = if let Some(cached) = parent_cache.get(message.session_id) {
+            cached.as_deref()
+        } else {
+            let loaded =
+                load_session(tx, message.session_id)?.and_then(|row| row.parent_session_id);
+            parent_cache.insert(message.session_id, loaded);
+            parent_cache
+                .get(message.session_id)
+                .and_then(|v| v.as_deref())
+        };
+        let inherited = match parent_id {
+            Some(pid) => session_has_message(tx, pid, provider, &message.dedupe_key)?,
+            None => false,
+        };
         deferred_links.push(DeferredLink {
             session_id: message.session_id.to_string(),
             event_id,
+            dedupe_key: message.dedupe_key.clone(),
+            role: message.reading.role,
             replaces,
             ordinal: message.reading.ordinal,
-            inherited: message.reading.inherited,
+            inherited,
             source_id: message.reading.source_id,
             versions: message.reading.claim.versions,
         });
@@ -1668,6 +2265,7 @@ fn apply_event_readings(
     for link in &deferred_links {
         upsert_session_event_link(tx, link, acc)?;
     }
+    propagate_inherited_to_children(tx, provider, &deferred_links, acc)?;
     #[cfg(test)]
     if crash_after == Some(CrashAfterStep::UpsertLinks) {
         return Ok(true);
@@ -1712,8 +2310,8 @@ fn collect_unjudged_revocations(
         scanned += 1;
         let event_id: String = row.get(0)?;
 
-        let role: String = row.get(17)?;
-        let row_provider: String = row.get(18)?;
+        let role: String = row.get(16)?;
+        let row_provider: String = row.get(17)?;
         if role == "user" && row_provider == provider {
             let dedupe_key: String = row.get(1)?;
             if !judged.contains(&dedupe_key) {
@@ -1889,11 +2487,11 @@ impl<'a> Reading<'a> {
     fn new(ev: &NormalizedEvent, prep: &'a PreparedEvent, source_id: i64) -> Self {
         Self {
             claim: prep.claim.clone(),
+            role: ev.role,
             content: Some(prep),
             native_event_id: prep.native_event_id.clone(),
             vendor_meta: prep.vendor_meta_json.clone(),
             ordinal: ev.ordinal,
-            inherited: ev.inherited,
             source_id: Some(source_id),
         }
     }
@@ -2090,6 +2688,9 @@ fn upsert_session_event_link(
     if changed > 0 {
         acc.links_upserted += 1;
         acc.changed_event_ids.insert(link.event_id.clone());
+        if link.role == TranscriptRole::User {
+            acc.sessions_attribution_due.insert(link.session_id.clone());
+        }
     }
     Ok(())
 }
@@ -2261,8 +2862,9 @@ fn load_session(
     session_id: &str,
 ) -> Result<Option<StoredSessionRow>, StoreError> {
     tx.query_row(
-        "SELECT project_id, parent_session_id, title, cwd, vendor_meta,
-                started_at, last_event_at, text_purged_at
+        "SELECT project_id, parent_session_id, parent_from_t3, title, cwd, vendor_meta,
+                started_at, last_event_at, text_purged_at,
+                attribution_due, attribution_stamp
          FROM sessions
          WHERE id = ?1",
         params![session_id],
@@ -2270,12 +2872,15 @@ fn load_session(
             Ok(StoredSessionRow {
                 project_id: r.get(0)?,
                 parent_session_id: r.get(1)?,
-                title: r.get(2)?,
-                cwd: r.get(3)?,
-                vendor_meta: r.get(4)?,
-                started_at: r.get(5)?,
-                last_event_at: r.get(6)?,
-                text_purged_at: r.get(7)?,
+                parent_from_t3: r.get(2)?,
+                title: r.get(3)?,
+                cwd: r.get(4)?,
+                vendor_meta: r.get(5)?,
+                started_at: r.get(6)?,
+                last_event_at: r.get(7)?,
+                text_purged_at: r.get(8)?,
+                attribution_due: r.get(9)?,
+                attribution_stamp: r.get(10)?,
             })
         },
     )
@@ -2284,9 +2889,9 @@ fn load_session(
 }
 
 /// Parse a `Reading` whose 15 columns start at `base`:
-/// `(content_hash, occurred_at, native_event_id, vendor_meta, author_basis, ordinal, inherited,
+/// `(content_hash, occurred_at, native_event_id, vendor_meta, author_basis, ordinal,
 ///   source_id, parser_version, author_rule_version, redactor_version, author_kind, origin_kind,
-///   quoted_spans, t3_quoted_spans)`.
+///   quoted_spans, t3_quoted_spans, role)`.
 fn parse_reading_row(row: &Row<'_>, base: usize) -> Result<Reading<'static>, StoreError> {
     let mut reading = Reading {
         claim: Claim {
@@ -2300,26 +2905,28 @@ fn parse_reading_row(row: &Row<'_>, base: usize) -> Result<Reading<'static>, Sto
             quoted_spans: Vec::new(),
             t3_quoted_spans: Vec::new(),
             versions: Versions {
-                parser: row.get(base + 8)?,
-                author_rule: row.get(base + 9)?,
-                redactor: row.get(base + 10)?,
+                parser: row.get(base + 7)?,
+                author_rule: row.get(base + 8)?,
+                redactor: row.get(base + 9)?,
             },
         },
+        role: TranscriptRole::User,
         content: None,
         native_event_id: row.get(base + 2)?,
         vendor_meta: row.get(base + 3)?,
         ordinal: row.get(base + 5)?,
-        inherited: row.get(base + 6)?,
-        source_id: row.get(base + 7)?,
+        source_id: row.get(base + 6)?,
     };
-    let kind: String = row.get(base + 11)?;
-    let origin: String = row.get(base + 12)?;
-    let quoted_spans: String = row.get(base + 13)?;
-    let t3_quoted_spans: String = row.get(base + 14)?;
+    let kind: String = row.get(base + 10)?;
+    let origin: String = row.get(base + 11)?;
+    let quoted_spans: String = row.get(base + 12)?;
+    let t3_quoted_spans: String = row.get(base + 13)?;
+    let role: String = row.get(base + 14)?;
     reading.claim.author.kind = parse_stored(&kind, "events.author_kind")?;
     reading.claim.author.origin = parse_stored(&origin, "events.origin_kind")?;
     reading.claim.quoted_spans = parse_json(&quoted_spans, "events.quoted_spans")?;
     reading.claim.t3_quoted_spans = parse_json(&t3_quoted_spans, "events.t3_quoted_spans")?;
+    reading.role = parse_stored(&role, "events.role")?;
     Ok(reading)
 }
 
@@ -2332,9 +2939,9 @@ fn load_reading(
 ) -> Result<Option<(String, Reading<'static>)>, StoreError> {
     let mut stmt = tx.prepare_cached(
         "SELECT e.id, e.content_hash, e.occurred_at, e.native_event_id, e.vendor_meta,
-                e.author_basis, se.ordinal, se.inherited, se.source_id,
+                e.author_basis, se.ordinal, se.source_id,
                 se.parser_version, se.author_rule_version, se.redactor_version,
-                e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans
+                e.author_kind, e.origin_kind, e.quoted_spans, e.t3_quoted_spans, e.role
          FROM events e
          JOIN session_events se ON se.event_id = e.id AND se.session_id = ?1
          WHERE e.provider = ?2 AND e.dedupe_key = ?3",

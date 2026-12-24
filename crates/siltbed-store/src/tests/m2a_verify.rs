@@ -48,6 +48,9 @@ fn ingest_one(store: &mut TruthStore, spec: &OneEventSpec<'_>) -> EventId {
         next_cursor: make_cursor(spec.cursor_out),
         fingerprint: None,
         parser_version: spec.parser_version,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev],
         issues: Vec::new(),
@@ -555,6 +558,9 @@ fn m2a_verify_archived_skips_search_but_rechecks_existing_bindings() {
         next_cursor: make_cursor(3),
         fingerprint: None,
         parser_version: 2,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("sess-1")],
         events: vec![ev_broken],
         issues: Vec::new(),
@@ -816,6 +822,9 @@ fn m2a_verify_paging_visits_every_row_once_and_ends() {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev],
         issues: Vec::new(),
@@ -1580,7 +1589,14 @@ fn m2a_verify_backup_restore_reopen_completes_attribution_revocation_and_unpins(
 
         // Attribution finalization revokes `k` to `t3_unmatched`.
         let attr = store
-            .finish_attribution("claude_code", "s1", &HashSet::new(), None, 2_100)
+            .finish_attribution(
+                "claude_code",
+                "s1",
+                &HashSet::new(),
+                &[0x11u8; 32],
+                None,
+                2_100,
+            )
             .unwrap();
         assert_eq!(attr.events_updated, 1);
         let boot_q = BootstrapQuery {
@@ -1769,16 +1785,18 @@ fn compare_store_outcomes_and_all_four_purges(
         let mut sa = TruthStore::open(&ca).unwrap();
         let mut sb = TruthStore::open(&cb).unwrap();
 
-        let plan_a = normalize(
-            format!("{:?}", sa.plan_purge(&target_a).unwrap()),
-            mid_a,
-            vid_a,
-        );
-        let plan_b = normalize(
-            format!("{:?}", sb.plan_purge(&target_b).unwrap()),
-            mid_b,
-            vid_b,
-        );
+        let mut raw_plan_a = sa.plan_purge(&target_a).unwrap();
+        let mut raw_plan_b = sb.plan_purge(&target_b).unwrap();
+        if let crate::PurgePlanOutcome::Planned(ref mut p) = raw_plan_a {
+            assert_eq!(p.plan_token.len(), 64);
+            p.plan_token = "<TOKEN>".to_string();
+        }
+        if let crate::PurgePlanOutcome::Planned(ref mut p) = raw_plan_b {
+            assert_eq!(p.plan_token.len(), 64);
+            p.plan_token = "<TOKEN>".to_string();
+        }
+        let plan_a = normalize(format!("{raw_plan_a:?}"), mid_a, vid_a);
+        let plan_b = normalize(format!("{raw_plan_b:?}"), mid_b, vid_b);
         assert_eq!(plan_a, plan_b, "{label} purge plan ({tname}) diverged");
 
         let exec_a = normalize(
@@ -1882,13 +1900,27 @@ fn m2a_verify_round_start_always_defers_immediate_and_sweep_across_all_triggers(
                 MidRoundTrigger::FinishAttributionNoop => {
                     let judged = HashSet::from(["k".to_string()]);
                     let rep = split
-                        .finish_attribution("claude_code", "s1", &judged, None, 1_900)
+                        .finish_attribution(
+                            "claude_code",
+                            "s1",
+                            &judged,
+                            &[0x22u8; 32],
+                            None,
+                            1_900,
+                        )
                         .unwrap();
                     assert_eq!(rep.events_updated, 0, "{label}");
                 }
                 MidRoundTrigger::FinishAttributionChanged => {
                     let rep = split
-                        .finish_attribution("claude_code", "s1", &HashSet::new(), None, 1_900)
+                        .finish_attribution(
+                            "claude_code",
+                            "s1",
+                            &HashSet::new(),
+                            &[0x22u8; 32],
+                            None,
+                            1_900,
+                        )
                         .unwrap();
                     assert_eq!(rep.events_updated, 1, "{label}");
                 }
@@ -1937,7 +1969,14 @@ fn m2a_verify_round_start_always_defers_immediate_and_sweep_across_all_triggers(
             // (where the memory is written AFTER the whole round, before end-of-round verify).
             if matches!(trigger, MidRoundTrigger::FinishAttributionChanged) {
                 let rep = whole
-                    .finish_attribution("claude_code", "s1", &HashSet::new(), None, 1_900)
+                    .finish_attribution(
+                        "claude_code",
+                        "s1",
+                        &HashSet::new(),
+                        &[0x22u8; 32],
+                        None,
+                        1_900,
+                    )
                     .unwrap();
                 assert_eq!(rep.events_updated, 1, "{label}");
             } else {
@@ -2231,7 +2270,14 @@ fn m2a_verify_boundary_matrix_matches_single_page_uninterrupted_baseline() {
 
             // Attribution finalization produces 1 event/upsert revoking `k_old`!
             let attr = s
-                .finish_attribution("claude_code", "s1", &HashSet::new(), None, 1_920)
+                .finish_attribution(
+                    "claude_code",
+                    "s1",
+                    &HashSet::new(),
+                    &[0x33u8; 32],
+                    None,
+                    1_920,
+                )
                 .unwrap();
             assert_eq!(attr.events_updated, 1);
 
@@ -2658,6 +2704,9 @@ fn m2a_verify_100k_events_no_evidence_perf() {
             next_cursor: next.clone(),
             fingerprint: None,
             parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
             sessions: vec![sess],
             events,
             issues: Vec::new(),

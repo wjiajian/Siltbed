@@ -1,0 +1,526 @@
+//! Human administrative RPC handlers (`/v1/human/*`, §3.14).
+
+use std::cmp::Reverse;
+
+use axum::Json;
+use axum::extract::State;
+use siltbed_core::api::human::{
+    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ReviewCursor,
+    ScanReport,
+};
+use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
+use siltbed_core::api::memory::{
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
+    DismissArchiveOutcome, DismissOutcome, PendingReviewItem, PinOutcome, RestoreOutcome,
+    RevokeOutcome, UnpinOutcome,
+};
+use siltbed_core::api::purge::{PurgeOutcome, PurgePlanOutcome};
+use siltbed_core::api::rpc::{BootstrapResponse, EmptyRequest, OpenOutcome, ShutdownResponse};
+use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::bootstrap::render_bootstrap;
+use siltbed_core::budget::estimate_tokens;
+use siltbed_core::ids::MemoryId;
+use siltbed_core::trust::WriteActor;
+use siltbed_rpc::RPC_VERSION;
+use siltbed_store::{count_events_sharing_text, finish_purge, recall};
+use tracing::warn;
+
+use crate::collect::CollectError;
+use crate::error::{HttpError, StrictJson, store_error_code};
+use crate::maintenance::halt_if_cleanup_saw_corruption;
+use crate::routes::{execute_open_target, resolve_bootstrap_budget};
+use crate::state::{AppState, RECALL_INDEX_WAIT_TIMEOUT};
+use crate::writer::Priority;
+
+pub(crate) async fn handle_review(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanReviewRequest>,
+) -> Result<Json<HumanReviewResponse>, HttpError> {
+    let limit = req
+        .limit
+        .unwrap_or(MAX_PENDING_REVIEWS_LIMIT)
+        .min(MAX_PENDING_REVIEWS_LIMIT);
+    let filter = req.filter;
+
+    let items = state
+        .readers
+        .with_truth(move |truth| truth.list_pending_reviews(&filter))
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(review_page(
+        items,
+        req.memory_id.as_ref(),
+        req.cursor.as_ref(),
+        limit,
+    )))
+}
+
+/// Cut one page out of the whole queue, which is sorted newest first and then by ID.
+fn review_page(
+    mut items: Vec<PendingReviewItem>,
+    memory_id: Option<&MemoryId>,
+    cursor: Option<&ReviewCursor>,
+    limit: usize,
+) -> HumanReviewResponse {
+    if let Some(wanted) = memory_id {
+        items.retain(|item| item.memory_id == *wanted);
+    }
+    let total = items.len();
+    if let Some(last) = cursor {
+        items.retain(|item| {
+            (Reverse(item.head_recorded_at), &item.memory_id)
+                > (Reverse(last.head_recorded_at), &last.memory_id)
+        });
+    }
+    let mut bytes = 0;
+    let fitting = items
+        .iter()
+        .take(limit.max(1))
+        .take_while(|item| {
+            let first = bytes == 0;
+            bytes += serde_json::to_vec(item).map_or(0, |json| json.len());
+            first || bytes <= REVIEW_PAGE_BYTES
+        })
+        .count();
+    let more = fitting < items.len();
+    items.truncate(fitting);
+    let next_cursor = items.last().filter(|_| more).map(|item| ReviewCursor {
+        head_recorded_at: item.head_recorded_at,
+        memory_id: item.memory_id.clone(),
+    });
+    HumanReviewResponse {
+        items,
+        total,
+        next_cursor,
+    }
+}
+
+pub(crate) async fn handle_approve(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanApproveRequest>,
+) -> Result<Json<ApproveOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.approve(
+                &req.memory_id,
+                &req.version_id,
+                &req.content_hash,
+                req.supersede_decision.as_ref(),
+                req.reason.as_deref(),
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let ApproveOutcome::Approved { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_dismiss(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanDismissRequest>,
+) -> Result<Json<DismissOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.dismiss(
+                &req.memory_id,
+                &req.version_id,
+                req.reason.as_deref(),
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let DismissOutcome::Dismissed { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_dismiss_session(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanDismissSessionRequest>,
+) -> Result<Json<BatchDismissOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.dismiss_by_session(
+                &req.provider,
+                &req.native_session_id,
+                req.reason.as_deref(),
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let BatchDismissOutcome::Completed {
+        commit_seq: Some(seq),
+        ..
+    } = &outcome
+    {
+        state.record_api_write_seq(*seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_revoke(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanRevokeRequest>,
+) -> Result<Json<RevokeOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.revoke(&req.memory_id, req.reason.as_deref(), now_ms)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let RevokeOutcome::Revoked { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_archive(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanArchiveRequest>,
+) -> Result<Json<ArchiveOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let store_req = ArchiveRequest {
+        memory_id: req.memory_id,
+        actor: WriteActor::Human,
+        expected_version: req.expected_version,
+        reason: req.reason,
+    };
+
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.archive(&store_req, now_ms)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    match &outcome {
+        ArchiveOutcome::Archived { commit_seq, .. }
+        | ArchiveOutcome::ProposedArchive { commit_seq, .. } => {
+            state.record_api_write_seq(*commit_seq);
+        }
+        _ => {}
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_restore(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanRestoreRequest>,
+) -> Result<Json<RestoreOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.restore(&req.memory_id, req.reason.as_deref(), now_ms)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let RestoreOutcome::Restored { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_pin(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanPinRequest>,
+) -> Result<Json<PinOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.pin(&req.memory_id, req.reason.as_deref(), now_ms)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let PinOutcome::Pinned { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_unpin(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanUnpinRequest>,
+) -> Result<Json<UnpinOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.unpin(&req.memory_id, req.reason.as_deref(), now_ms)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let UnpinOutcome::Unpinned { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_dismiss_archive(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanDismissArchiveRequest>,
+) -> Result<Json<DismissArchiveOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.dismiss_archive(&req.memory_id, req.reason.as_deref(), now_ms)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let DismissArchiveOutcome::Dismissed { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_recall(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<RecallRequest>,
+) -> Result<Json<RecallOutcome>, HttpError> {
+    let Some(progress) = state
+        .index
+        .wait_for_seq(state.last_api_write_seq(), RECALL_INDEX_WAIT_TIMEOUT)
+        .await
+    else {
+        return Err(HttpError::index_not_ready());
+    };
+
+    let now_ms = state.now_ms();
+    let outcome = state
+        .readers
+        .with_truth_and_index(progress.generation, move |truth, index| {
+            recall(truth, index, &req, now_ms)
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_open(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanOpenRequest>,
+) -> Result<Json<OpenOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .readers
+        .with_truth(move |truth| {
+            execute_open_target(truth, req.target, req.include_human_only_states, now_ms)
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_bootstrap(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanBootstrapRequest>,
+) -> Result<Json<BootstrapResponse>, HttpError> {
+    let budget = resolve_bootstrap_budget(req.token_budget)?;
+    let now_ms = state.now_ms();
+    let project_id = req.project_id;
+    let query_pid = project_id.clone();
+
+    let entries = state
+        .readers
+        .with_truth(move |truth| {
+            truth.query_bootstrap_candidates(
+                &BootstrapQuery {
+                    project_id: query_pid,
+                },
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    let text = render_bootstrap(&entries, budget, now_ms);
+    let estimated_tokens = estimate_tokens(&text);
+
+    Ok(Json(BootstrapResponse {
+        text,
+        project_id,
+        estimated_tokens,
+    }))
+}
+
+pub(crate) async fn handle_purge_plan(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanPurgePlanRequest>,
+) -> Result<Json<HumanPurgePlanResponse>, HttpError> {
+    let target = req.target;
+    let (outcome, events_sharing_text) = state
+        .readers
+        .with_truth(move |truth| {
+            let outcome = truth.plan_purge(&target)?;
+            let sharing = match &outcome {
+                PurgePlanOutcome::Planned(_) => count_events_sharing_text(truth, &target)?,
+                PurgePlanOutcome::NotFound => None,
+            };
+            Ok((outcome, sharing))
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(HumanPurgePlanResponse {
+        outcome,
+        events_sharing_text,
+    }))
+}
+
+pub(crate) async fn handle_purge(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanPurgeRequest>,
+) -> Result<Json<HumanPurgeResponse>, HttpError> {
+    // Lock order (§3.13): maintenance_lock -> writer job -> index_lock.
+    let guard = state.maintenance.lock().await;
+    let now_ms = state.now_ms();
+    let paths = state.paths.clone();
+    let index = state.index.clone();
+    let writer_for_corrupt = state.writer.clone();
+
+    let response = state
+        .writer
+        .run(Priority::High, move |truth| {
+            let _guard = guard;
+            let outcome = truth.purge_planned(&req.target, &req.plan_token, now_ms)?;
+            let cleanup = if matches!(&outcome, PurgeOutcome::Purged(_)) {
+                index.borrow_for_cleanup(|idx_opt| match idx_opt.as_mut() {
+                    Some(idx) => match finish_purge(truth, idx, &paths, now_ms) {
+                        Ok(report) => {
+                            halt_if_cleanup_saw_corruption(&writer_for_corrupt, &report);
+                            Some(report)
+                        }
+                        Err(err) => {
+                            if let Some(reason) = err.corruption() {
+                                writer_for_corrupt.halt(reason);
+                            }
+                            warn!(
+                                code = store_error_code(&err),
+                                "finish_purge failed after purge commit"
+                            );
+                            None
+                        }
+                    },
+                    // Index not open yet: leave cleanup to startup/maintenance retry (§3.13).
+                    None => None,
+                })
+            } else {
+                None
+            };
+            Ok(HumanPurgeResponse { outcome, cleanup })
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let PurgeOutcome::Purged(ref report) = response.outcome
+        && let Some(seq) = report.commit_seq
+    {
+        state.record_api_write_seq(seq);
+    }
+
+    Ok(Json(response))
+}
+
+pub(crate) async fn handle_status(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<DaemonStatus>, HttpError> {
+    let (store, projects) = state
+        .readers
+        .with_truth(|truth| Ok((truth.store_status()?, truth.list_projects()?)))
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    let idx = state.index.progress();
+    let index_lag = idx
+        .applied_seq
+        .map(|applied| store.latest_seq.saturating_sub(applied));
+
+    Ok(Json(DaemonStatus {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        rpc_version: RPC_VERSION,
+        pid: state.pid,
+        store,
+        index_ready: idx.ready,
+        index_applied_seq: idx.applied_seq,
+        index_lag,
+        writes_halted_reason: state.writer.halted_reason().map(str::to_string),
+        source_errors: state.collector.source_errors(),
+        projects,
+    }))
+}
+
+pub(crate) async fn handle_backup(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanBackupRequest>,
+) -> Result<Json<HumanBackupResponse>, HttpError> {
+    let resp = state.maintenance.run_backup(req.rotate_keep).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn handle_scan(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<ScanReport>, HttpError> {
+    match state.collector.scan().await {
+        Ok(report) => {
+            let _ = state.maintenance.retry_pending_purge_cleanup().await;
+            Ok(Json(report))
+        }
+        Err(CollectError::Stopped) => {
+            if state.writer.halted_reason().is_some() {
+                Err(HttpError::store_corrupt())
+            } else if state.is_shutting_down() {
+                Err(HttpError::shutting_down())
+            } else {
+                Err(HttpError::internal())
+            }
+        }
+        Err(CollectError::Store(err)) => {
+            if let Some(reason) = err.corruption() {
+                state.writer.halt(reason);
+            }
+            Err(HttpError::from_store(&err))
+        }
+    }
+}
+
+pub(crate) async fn handle_shutdown(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Json<ShutdownResponse> {
+    state.trigger_shutdown();
+    Json(ShutdownResponse { accepted: true })
+}

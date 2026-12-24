@@ -156,6 +156,7 @@ impl Discovery {
         provider: &'static str,
         root: &Path,
         path: PathBuf,
+        native_session_id: String,
         t3_managed: bool,
     ) {
         let Some(locator) = path.to_str().map(str::to_owned) else {
@@ -165,6 +166,7 @@ impl Discovery {
         self.sources.push(DiscoveredSource {
             provider,
             locator,
+            native_session_id,
             root: root.to_path_buf(),
             path,
             t3_managed,

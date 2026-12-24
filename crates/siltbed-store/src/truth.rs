@@ -444,7 +444,7 @@ impl TruthStore {
         })
     }
 
-    pub(crate) fn max_change_seq(&self) -> Result<i64, StoreError> {
+    pub fn max_change_seq(&self) -> Result<i64, StoreError> {
         Ok(self
             .conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {

@@ -43,11 +43,15 @@ CREATE TABLE sources (
     fingerprint TEXT,
     cursor TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cursor)),
     parser_version INTEGER NOT NULL,
+    author_rule_version INTEGER NOT NULL,
+    file_len INTEGER CHECK (file_len IS NULL OR file_len >= 0),
+    file_mtime_ns INTEGER,
     last_ok_at INTEGER,
     last_error TEXT CHECK (
         last_error IS NULL
         OR (length(last_error) BETWEEN 1 AND 64 AND last_error NOT GLOB '*[^a-z0-9_]*')
     ),
+    CHECK ((file_len IS NULL) = (file_mtime_ns IS NULL)),
     UNIQUE (provider, locator)
 ) STRICT;
 
@@ -57,12 +61,15 @@ CREATE TABLE sessions (
     native_session_id TEXT NOT NULL,
     project_id TEXT REFERENCES projects(id),
     parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    parent_from_t3 INTEGER NOT NULL DEFAULT 0 CHECK (parent_from_t3 IN (0, 1)),
     title TEXT,
     cwd TEXT,
     vendor_meta TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(vendor_meta)),
     started_at INTEGER,
     last_event_at INTEGER,
     text_purged_at INTEGER,
+    attribution_due INTEGER NOT NULL DEFAULT 0 CHECK (attribution_due IN (0, 1)),
+    attribution_stamp BLOB CHECK (attribution_stamp IS NULL OR length(attribution_stamp) = 32),
     UNIQUE (provider, native_session_id)
 ) STRICT;
 
@@ -73,6 +80,12 @@ WHERE project_id IS NULL AND cwd IS NOT NULL;
 CREATE INDEX ix_sessions_parent
 ON sessions(parent_session_id)
 WHERE parent_session_id IS NOT NULL;
+CREATE INDEX ix_sessions_attribution_due
+ON sessions(provider, native_session_id)
+WHERE attribution_due = 1;
+CREATE INDEX ix_sessions_attribution_stamp
+ON sessions(provider, native_session_id)
+WHERE attribution_stamp IS NOT NULL;
 
 -- What a transcript says about a message. A row never changes: `id` is derived from all of it, and a
 -- session that comes to read the message differently is linked to another row (§3.8).
@@ -176,6 +189,11 @@ WHERE superseded_by IS NOT NULL;
 CREATE INDEX ix_memories_proposed
 ON memories(id)
 WHERE head_state = 'proposed' AND archived_at IS NULL AND superseded_by IS NULL;
+
+-- Partial index for active (effective, non-archived, non-superseded) memory count.
+CREATE INDEX ix_memories_active
+ON memories(id)
+WHERE effective_version_id IS NOT NULL AND archived_at IS NULL AND superseded_by IS NULL;
 
 -- Partial index for project-scoped memory lookup (e.g. project purge).
 CREATE INDEX ix_memories_project
@@ -396,6 +414,7 @@ CREATE TABLE ingest_issues (
 ) STRICT;
 
 CREATE INDEX ix_ingest_issues_expires ON ingest_issues(expires_at);
+CREATE INDEX ix_ingest_issues_reason ON ingest_issues(reason);
 CREATE INDEX ix_ingest_issues_session
 ON ingest_issues(native_session_id)
 WHERE native_session_id IS NOT NULL;

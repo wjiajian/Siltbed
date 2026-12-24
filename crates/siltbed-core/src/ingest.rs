@@ -50,7 +50,6 @@ pub struct NormalizedEvent {
     pub dedupe_key: String,
     pub native_event_id: Option<String>,
     pub ordinal: i64,
-    pub inherited: bool,
     pub role: TranscriptRole,
     pub author_kind: AuthorKind,
     pub author_basis: String,

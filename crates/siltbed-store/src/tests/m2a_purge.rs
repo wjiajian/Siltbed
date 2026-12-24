@@ -203,6 +203,9 @@ fn seed_fork_batches(
         },
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![s_parent],
         events: vec![ev1, ev_shared],
         issues: vec![IngestIssue {
@@ -223,7 +226,6 @@ fn seed_fork_batches(
     s_child.project_id = Some(pid.clone());
     s_child.parent_native_session_id = Some("s-parent".into());
     let mut ev_fork_link = make_event("claude_code", "s-child", "dk-shared", 0, q_shared);
-    ev_fork_link.inherited = true;
     ev_fork_link.occurred_at = Some(9_600);
     let mut s_other = make_session("s-other");
     s_other.project_id = Some(pid.clone());
@@ -239,6 +241,9 @@ fn seed_fork_batches(
         },
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![s_child],
         events: vec![ev_fork_link],
         issues: Vec::new(),
@@ -504,6 +509,9 @@ fn seed_merged_project_fixture(store: &mut TruthStore) -> (ProjectId, ProjectId,
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![make_event(
             "claude_code",
@@ -642,6 +650,9 @@ fn seed_byte_residue_fixture(
         },
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev],
         issues: vec![IngestIssue {
@@ -802,6 +813,9 @@ fn m2a_purge_single_event_purges_stale_bound_evidence_and_blocks_rescan() {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev],
         issues: Vec::new(),
@@ -903,6 +917,9 @@ fn copies_batch(locator: &str, nsid: &str, tag: &str, with_event: bool) -> Inges
         },
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session(nsid)],
         events: with_event
             .then(|| make_event("claude_code", nsid, &format!("dk-{nsid}"), 0, &text))
@@ -1011,6 +1028,9 @@ fn memories_deleted_with(event_text: &str, memories: &[(&str, &str, Option<&str>
         next_cursor: make_cursor(1),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session("words")],
         events: vec![make_event("claude_code", "words", "dk", 0, event_text)],
         issues: Vec::new(),
@@ -1101,4 +1121,171 @@ fn m2a_purge_common_words_and_mentioned_names_do_not_take_unrelated_memories() {
         ),
         ["eight"]
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2a_purge_plan_populates_bounded_sanitized_previews_without_changing_plan_token() {
+    use siltbed_core::api::purge::{
+        MAX_PURGE_PREVIEW_EXCERPT_CHARS, MAX_PURGE_PREVIEW_ITEMS, PurgePlan, PurgePlanRows,
+        compute_purge_plan_token,
+    };
+    use siltbed_core::model::{Category, Lifecycle, Stance};
+
+    use crate::{EnsureProjectOutcome, RememberRequest, SessionInput};
+
+    let mut store = TruthStore::open_in_memory().unwrap();
+    let EnsureProjectOutcome::Resolved(proj) = store
+        .ensure_project(
+            &ProjectIdentity {
+                name: Some("alpha-preview-proj".to_string()),
+                cwd: Some("/work/alpha-preview".to_string()),
+                ..ProjectIdentity::default()
+            },
+            1_000,
+        )
+        .unwrap()
+    else {
+        panic!("expected project");
+    };
+
+    // Seed 25 sessions (each with 1 event whose text > 80 chars and has control/invisible chars)
+    // and 25 project memories, so every category exceeds the 20-item preview cap.
+    let long_tail = "x".repeat(120);
+    for i in 0..25usize {
+        let sid = format!("sess-prev-{i:02}");
+        let ts = 1_700_000_000_000 + i64::try_from(i).unwrap() * 1_000;
+        let mut ev = make_event(
+            "claude_code",
+            &sid,
+            &format!("dk-prev-{i:02}"),
+            0,
+            &format!("Opening\x1b[31m\u{200B} line #{i:02}\n{long_tail}"),
+        );
+        ev.occurred_at = Some(ts);
+        ev.native_event_id = Some(format!("nev-prev-{i:02}"));
+        let batch = IngestBatch {
+            provider: "claude_code".to_string(),
+            locator: format!("/synthetic/prev-{i:02}.jsonl"),
+            expected_cursor: None,
+            next_cursor: SourceCursor {
+                byte_offset: 64,
+                item: 0,
+            },
+            fingerprint: None,
+            parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
+            sessions: vec![SessionInput {
+                native_session_id: sid,
+                parent_native_session_id: None,
+                parent_from_t3: false,
+                project_id: Some(proj.project_id.clone()),
+                title: (i % 2 == 0).then(|| format!("Title #{i:02} {long_tail}")),
+                cwd: Some("/work/alpha-preview".to_string()),
+                vendor_meta: None,
+                started_at: Some(1_700_000_000_000 + i64::try_from(i).unwrap() * 1_000),
+                last_event_at: Some(1_700_000_000_500 + i64::try_from(i).unwrap() * 1_000),
+            }],
+            events: vec![ev],
+            issues: Vec::new(),
+        };
+        assert!(matches!(
+            store.ingest_batch(&batch, 2_000).unwrap(),
+            IngestOutcome::Applied(_)
+        ));
+
+        let mut req = RememberRequest {
+            actor: WriteActor::Agent,
+            scope: Scope::Project,
+            project_id: Some(proj.project_id.clone()),
+            origin_project_id: Some(proj.project_id.clone()),
+            lifecycle: Lifecycle::Durable,
+            topic_key: Some(format!("prev/mem-{i:02}")),
+            memory_id: None,
+            expected_version: None,
+            supersedes_memory_id: None,
+            supersede_decision: None,
+            category: Category::Fact,
+            stance: Stance::Affirmed,
+            title: format!("Preview Memory Title #{i:02}"),
+            body: format!("Distinct memory body {i:02}"),
+            reason: "preview test".to_string(),
+            quote: None,
+            refs: Vec::new(),
+            provider: Some("claude_code".to_string()),
+            native_session_id: None,
+            git_branch: None,
+            confidence: 1.0,
+            valid_from: None,
+            valid_to: None,
+            expires_at: None,
+            idempotency_key: None,
+            allow_global_policy_override: false,
+        };
+        req.idempotency_key = None;
+        assert!(matches!(
+            store
+                .remember(&req, 3_000 + i64::try_from(i).unwrap())
+                .unwrap(),
+            RememberOutcome::Written { .. }
+        ));
+    }
+
+    let target = PurgeTarget::Project(proj.project_id.clone());
+    let PurgePlanOutcome::Planned(plan) = store.plan_purge(&target).unwrap() else {
+        panic!("expected Planned");
+    };
+
+    assert_eq!(plan.projects_to_scrub, 1);
+    assert_eq!(plan.sessions_to_delete, 25);
+    assert_eq!(plan.events_to_delete, 25);
+    assert_eq!(plan.memories_to_delete, 25);
+
+    assert_eq!(plan.preview.projects.len(), 1);
+    assert_eq!(plan.preview.projects[0].project_id, proj.project_id);
+    assert_eq!(plan.preview.projects[0].name, "alpha-preview-proj");
+
+    assert_eq!(plan.preview.sessions.len(), MAX_PURGE_PREVIEW_ITEMS);
+    for sess in &plan.preview.sessions {
+        assert_eq!(sess.provider, "claude_code");
+        assert!(sess.time_ms.is_some());
+        assert_ne!(sess.excerpt, "");
+        assert!(sess.excerpt.chars().count() <= MAX_PURGE_PREVIEW_EXCERPT_CHARS);
+        assert!(!sess.excerpt.contains('\x1b'));
+        assert!(!sess.excerpt.contains('\u{200B}'));
+        assert!(!sess.excerpt.contains('\n'));
+    }
+
+    assert_eq!(plan.preview.events.len(), MAX_PURGE_PREVIEW_ITEMS);
+    for ev in &plan.preview.events {
+        assert_eq!(ev.provider, "claude_code");
+        assert!(ev.native_session_id.is_some());
+        assert!(ev.time_ms >= 1_700_000_000_000);
+        assert!(ev.excerpt.starts_with("Opening"));
+        assert!(ev.excerpt.chars().count() <= MAX_PURGE_PREVIEW_EXCERPT_CHARS);
+        assert!(!ev.excerpt.contains('\x1b'));
+        assert!(!ev.excerpt.contains('\u{200B}'));
+        assert!(!ev.excerpt.contains('\n'));
+    }
+
+    assert_eq!(plan.preview.deleted_memories.len(), MAX_PURGE_PREVIEW_ITEMS);
+    for mem in &plan.preview.deleted_memories {
+        assert!(mem.title.starts_with("Preview Memory Title #"));
+    }
+
+    // `plan_token` must not depend on the preview fields.
+    let stripped = PurgePlan {
+        preview: Box::default(),
+        ..plan.clone()
+    };
+    assert_eq!(
+        compute_purge_plan_token(&target, &plan, &PurgePlanRows::default()),
+        compute_purge_plan_token(&target, &stripped, &PurgePlanRows::default())
+    );
+
+    // Wire payload stays well below 8 MiB.
+    let json = serde_json::to_vec(&plan).unwrap();
+    assert!(json.len() < 8 * 1024 * 1024, "json len={}", json.len());
 }

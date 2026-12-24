@@ -12,7 +12,7 @@ use siltbed_core::ingest::{
 use siltbed_core::model::ProjectKind;
 
 use crate::memory::append_change_log;
-use crate::truth::TruthStore;
+use crate::truth::{ReadSnapshotGuard, TruthStore};
 use crate::{StoreError, parse_stored};
 
 /// Maximum hop depth allowed when following `projects.merged_into` (§3.8).
@@ -60,9 +60,33 @@ pub enum EnsureProjectOutcome {
     InvalidIdentity,
 }
 
+struct ProjectLookup {
+    chosen_project_id: Option<String>,
+    matched_by_prefix: bool,
+    alias_matches: Vec<(ProjectAliasKind, String, Option<String>)>,
+}
+
 impl TruthStore {
+    /// Read-only project lookup sharing the exact matching rules of [`Self::ensure_project`]
+    /// (§3.13). Never creates projects or mutates aliases.
+    pub fn find_project(
+        &self,
+        identity: &ProjectIdentity,
+    ) -> Result<Option<ProjectId>, StoreError> {
+        let normalized_aliases = self.normalize_and_filter_aliases(identity)?;
+        if normalized_aliases.is_empty() {
+            return Ok(None);
+        }
+        let has_git_info = has_git_alias(&normalized_aliases);
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        let lookup = lookup_project(conn, normalized_aliases, has_git_info)?;
+        Ok(lookup.chosen_project_id.map(ProjectId::from_raw))
+    }
+
     /// Resolve or create a logical project from `identity`, backfill missing non-conflicting
-    /// aliases, follow `merged_into` (depth <= 16), and assign matching unassigned sessions (§3.8).
+    /// aliases, follow `merged_into` (depth <= 16), upgrade `dir` to `repo` when Git info arrives,
+    /// and assign matching unassigned sessions (§3.8, §3.13).
     pub fn ensure_project(
         &mut self,
         identity: &ProjectIdentity,
@@ -72,45 +96,46 @@ impl TruthStore {
         if normalized_aliases.is_empty() {
             return Ok(EnsureProjectOutcome::InvalidIdentity);
         }
-        let has_git_info = normalized_aliases.iter().any(|(kind, _)| {
-            matches!(
-                kind,
-                ProjectAliasKind::GitRemote | ProjectAliasKind::GitCommonDir
-            )
-        });
+        let has_git_info = has_git_alias(&normalized_aliases);
         let derived_name =
             self.derive_project_name(identity.name.as_deref(), &normalized_aliases)?;
 
         let tx = self.write_tx()?;
 
-        // 1. Lookup each normalized alias in strict priority order (§3.8).
-        let mut alias_matches: Vec<(ProjectAliasKind, String, Option<String>)> =
-            Vec::with_capacity(normalized_aliases.len());
-        let mut chosen_project_id: Option<String> = None;
+        // 1. Lookup using the exact same read logic as `find_project` (§3.13).
+        let lookup = lookup_project(&tx, normalized_aliases, has_git_info)?;
 
-        for (kind, value) in normalized_aliases {
-            let raw_pid: Option<String> = tx
-                .query_row(
-                    "SELECT project_id FROM project_aliases WHERE kind = ?1 AND value = ?2",
-                    params![kind.as_str(), value],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let resolved_pid = match raw_pid {
-                Some(pid) => Some(resolve_merged_project(&tx, &pid)?),
-                None => None,
-            };
-            if chosen_project_id.is_none()
-                && let Some(ref pid) = resolved_pid
-            {
-                chosen_project_id = Some(pid.clone());
-            }
-            alias_matches.push((kind, value, resolved_pid));
+        // §3.13: non-Git identity matched an ancestor `repo` by prefix — do NOT register the
+        // subdirectory as a new alias; return the matched repo with zero writes.
+        if lookup.matched_by_prefix
+            && let Some(pid) = lookup.chosen_project_id
+        {
+            let kind = load_project_kind(&tx, &pid)?;
+            tx.rollback()?;
+            return Ok(EnsureProjectOutcome::Resolved(EnsureProjectReport {
+                project_id: ProjectId::from_raw(pid),
+                kind,
+                created: false,
+                added_aliases: Vec::new(),
+                conflicting_aliases: Vec::new(),
+                backfilled_sessions: 0,
+                backfilled_event_ids: Vec::new(),
+                commit_seq: None,
+            }));
         }
 
-        // 2. Create project if no alias matched; otherwise load canonical project's kind.
-        let (project_id_str, project_kind, created) = if let Some(pid) = chosen_project_id {
-            let kind = load_project_kind(&tx, &pid)?;
+        // 2. Create project if nothing matched; upgrade `dir` -> `repo` when Git info arrives.
+        let mut promoted_to_repo = false;
+        let (project_id_str, project_kind, created) = if let Some(pid) = lookup.chosen_project_id {
+            let mut kind = load_project_kind(&tx, &pid)?;
+            if has_git_info && kind == ProjectKind::Dir {
+                tx.execute(
+                    "UPDATE projects SET kind = 'repo' WHERE id = ?1 AND kind = 'dir'",
+                    params![pid],
+                )?;
+                kind = ProjectKind::Repo;
+                promoted_to_repo = true;
+            }
             (pid, kind, false)
         } else {
             let new_pid = ProjectId::new();
@@ -132,7 +157,7 @@ impl TruthStore {
         let mut conflicting_aliases = Vec::new();
         let mut new_path_aliases: Vec<String> = Vec::new();
 
-        for (kind, value, matched_pid) in alias_matches {
+        for (kind, value, matched_pid) in lookup.alias_matches {
             match matched_pid {
                 None => {
                     tx.execute(
@@ -155,15 +180,22 @@ impl TruthStore {
             }
         }
 
-        // 4. Backfill unassigned sessions matching newly added `cwd` / `t3_workspace` aliases.
-        let (backfilled_sessions, backfilled_event_ids, commit_seq) = if new_path_aliases.is_empty()
+        // 4. Backfill unassigned sessions matching path aliases (`repo`: prefix; `dir`: exact).
+        // When a `dir` upgrades to `repo`, all existing path aliases of its merge group now
+        // qualify for prefix matching too.
+        let backfill_aliases = if promoted_to_repo {
+            collect_project_group_path_aliases(&tx, &project_id_str)?
+        } else {
+            new_path_aliases
+        };
+        let (backfilled_sessions, backfilled_event_ids, commit_seq) = if backfill_aliases.is_empty()
         {
             (0, Vec::new(), None)
         } else {
-            backfill_unassigned_sessions(&tx, &new_path_aliases)?
+            backfill_unassigned_sessions(&tx, &backfill_aliases, project_kind == ProjectKind::Repo)?
         };
 
-        if created || !added_aliases.is_empty() || backfilled_sessions > 0 {
+        if created || promoted_to_repo || !added_aliases.is_empty() || backfilled_sessions > 0 {
             tx.commit()?;
         }
 
@@ -179,8 +211,9 @@ impl TruthStore {
         }))
     }
 
-    /// Resolve a filesystem path (`cwd` or `t3_workspace`) to the canonical project whose
-    /// `cwd` or `t3_workspace` alias is the longest segment-aligned prefix of `path` (§3.8).
+    /// Resolve a filesystem path (`cwd` or `t3_workspace`) to the canonical project matching
+    /// exact path (`repo` or `dir`) or longest segment-aligned ancestor prefix (`repo` only,
+    /// §3.8, §3.13).
     pub fn resolve_project_by_path(&self, path: &str) -> Result<Option<ProjectId>, StoreError> {
         if path.contains('\0') || self.redact_text(path)?.redaction_count() > 0 {
             return Ok(None);
@@ -188,7 +221,7 @@ impl TruthStore {
         let Some(norm) = normalize_alias_path(path) else {
             return Ok(None);
         };
-        if self.redact_text(&norm)?.redaction_count() > 0 {
+        if norm == "/" || self.redact_text(&norm)?.redaction_count() > 0 {
             return Ok(None);
         }
         resolve_project_by_normalized_path(self.connection(), &norm)
@@ -200,27 +233,51 @@ impl TruthStore {
     ) -> Result<Vec<(ProjectAliasKind, String)>, StoreError> {
         // Resolve and redact-check `cwd` first (both raw and normalized, §3.8 / M2A-07)
         // so relative `git_common_dir` can use it as its lexical base (M2A-10).
-        let valid_abs_cwd = self.normalize_and_check_abs_path(identity.cwd.as_deref())?;
-        let valid_t3_workspace =
-            self.normalize_and_check_abs_path(identity.t3_workspace.as_deref())?;
+        let raw_abs_cwd = self.normalize_and_check_abs_path(identity.cwd.as_deref())?;
+        // §3.13: discard `/` as a project path alias.
+        let valid_abs_cwd = raw_abs_cwd
+            .as_deref()
+            .filter(|p| *p != "/")
+            .map(str::to_string);
+        let valid_t3_workspace = self
+            .normalize_and_check_abs_path(identity.t3_workspace.as_deref())?
+            .filter(|p| p != "/");
         let valid_git_common_dir = self.normalize_and_check_git_common_dir(
             identity.git_common_dir.as_deref(),
-            valid_abs_cwd.as_deref(),
+            raw_abs_cwd.as_deref(),
         )?;
         let valid_git_remote =
             self.normalize_and_check_git_remote(identity.git_remote.as_deref())?;
 
-        let mut out = Vec::with_capacity(4);
+        // §3.13: when `git_common_dir` ends with `/.git`, its parent directory is an implicit
+        // `cwd` alias ranked after `git_common_dir` and before `t3_workspace` so worktrees and
+        // the main checkout map to the same project.
+        let implied_repo_root = match valid_git_common_dir.as_deref() {
+            Some(dir) => match dir.strip_suffix("/.git") {
+                Some(parent) if !parent.is_empty() => self
+                    .normalize_and_check_abs_path(Some(parent))?
+                    .filter(|p| p != "/"),
+                _ => None,
+            },
+            None => None,
+        };
+
+        let mut out = Vec::with_capacity(5);
         if let Some(v) = valid_git_remote {
             out.push((ProjectAliasKind::GitRemote, v));
         }
         if let Some(v) = valid_git_common_dir {
             out.push((ProjectAliasKind::GitCommonDir, v));
         }
+        if let Some(ref v) = implied_repo_root {
+            out.push((ProjectAliasKind::Cwd, v.clone()));
+        }
         if let Some(v) = valid_t3_workspace {
             out.push((ProjectAliasKind::T3Workspace, v));
         }
-        if let Some(v) = valid_abs_cwd {
+        if let Some(v) = valid_abs_cwd
+            && implied_repo_root.as_deref() != Some(v.as_str())
+        {
             out.push((ProjectAliasKind::Cwd, v));
         }
         Ok(out)
@@ -401,29 +458,121 @@ pub(crate) fn collect_project_merge_group(
     Ok(group)
 }
 
-/// Longest segment-aligned prefix lookup over `project_aliases(kind IN ('t3_workspace', 'cwd'))`
-/// using O(depth) primary-key lookups with O(1) extra memory (zero table scans, §3.8 / M2A-11).
+/// Exact path match (`repo` or `dir`) or longest segment-aligned ancestor prefix match (`repo`
+/// only) over `project_aliases(kind IN ('t3_workspace', 'cwd'))` using O(depth) primary-key
+/// lookups with O(1) extra memory (zero table scans, §3.8 / §3.13 / M2A-11).
 pub(crate) fn resolve_project_by_normalized_path(
     conn: &Connection,
     normalized_path: &str,
 ) -> Result<Option<ProjectId>, StoreError> {
-    for prefix in iter_path_ancestor_prefixes(normalized_path) {
+    if normalized_path == "/" {
+        return Ok(None);
+    }
+    for (depth, prefix) in iter_path_ancestor_prefixes(normalized_path).enumerate() {
+        let is_exact = depth == 0;
         // Tie-break equal-length prefix by priority: `t3_workspace` before `cwd`.
         for kind in [ProjectAliasKind::T3Workspace, ProjectAliasKind::Cwd] {
             let raw_pid: Option<String> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT project_id FROM project_aliases WHERE kind = ?1 AND value = ?2",
-                    params![kind.as_str(), prefix],
-                    |r| r.get(0),
-                )
+                )?
+                .query_row(params![kind.as_str(), prefix], |r| r.get(0))
                 .optional()?;
             if let Some(pid) = raw_pid {
                 let canonical = resolve_merged_project(conn, &pid)?;
-                return Ok(Some(ProjectId::from_raw(canonical)));
+                if is_exact || load_project_kind(conn, &canonical)? == ProjectKind::Repo {
+                    return Ok(Some(ProjectId::from_raw(canonical)));
+                }
             }
         }
     }
     Ok(None)
+}
+
+fn has_git_alias(aliases: &[(ProjectAliasKind, String)]) -> bool {
+    aliases.iter().any(|(kind, _)| {
+        matches!(
+            kind,
+            ProjectAliasKind::GitRemote | ProjectAliasKind::GitCommonDir
+        )
+    })
+}
+
+/// Shared read-only project lookup used by both [`TruthStore::find_project`] and
+/// [`TruthStore::ensure_project`] (§3.13).
+fn lookup_project(
+    conn: &Connection,
+    normalized_aliases: Vec<(ProjectAliasKind, String)>,
+    has_git_info: bool,
+) -> Result<ProjectLookup, StoreError> {
+    let mut alias_matches: Vec<(ProjectAliasKind, String, Option<String>)> =
+        Vec::with_capacity(normalized_aliases.len());
+    let mut chosen_project_id: Option<String> = None;
+
+    let mut stmt = conn
+        .prepare_cached("SELECT project_id FROM project_aliases WHERE kind = ?1 AND value = ?2")?;
+    for (kind, value) in normalized_aliases {
+        let raw_pid: Option<String> = stmt
+            .query_row(params![kind.as_str(), value], |r| r.get(0))
+            .optional()?;
+        let resolved_pid = match raw_pid {
+            Some(pid) => Some(resolve_merged_project(conn, &pid)?),
+            None => None,
+        };
+        if chosen_project_id.is_none()
+            && let Some(ref pid) = resolved_pid
+        {
+            chosen_project_id = Some(pid.clone());
+        }
+        alias_matches.push((kind, value, resolved_pid));
+    }
+
+    if chosen_project_id.is_some() || has_git_info {
+        return Ok(ProjectLookup {
+            chosen_project_id,
+            matched_by_prefix: false,
+            alias_matches,
+        });
+    }
+
+    // No exact alias matched and identity has no Git info: try ancestor `repo` prefix match
+    // in alias priority order (`t3_workspace` before `cwd`, §3.13).
+    for (kind, value, _) in &alias_matches {
+        if matches!(kind, ProjectAliasKind::T3Workspace | ProjectAliasKind::Cwd)
+            && let Some(pid) = resolve_project_by_normalized_path(conn, value)?
+        {
+            return Ok(ProjectLookup {
+                chosen_project_id: Some(pid.as_str().to_string()),
+                matched_by_prefix: true,
+                alias_matches,
+            });
+        }
+    }
+
+    Ok(ProjectLookup {
+        chosen_project_id: None,
+        matched_by_prefix: false,
+        alias_matches,
+    })
+}
+
+fn collect_project_group_path_aliases(
+    conn: &Connection,
+    canonical_project_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let group = collect_project_merge_group(conn, canonical_project_id)?;
+    let mut aliases: BTreeSet<String> = BTreeSet::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT value FROM project_aliases
+         WHERE project_id = ?1 AND kind IN ('cwd', 't3_workspace')",
+    )?;
+    for pid in group {
+        let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            aliases.insert(row?);
+        }
+    }
+    Ok(aliases.into_iter().collect())
 }
 
 fn load_project_kind(conn: &Connection, project_id: &str) -> Result<ProjectKind, StoreError> {
@@ -435,17 +584,23 @@ fn load_project_kind(conn: &Connection, project_id: &str) -> Result<ProjectKind,
     parse_stored::<ProjectKind>(&kind_s, "projects.kind")
 }
 
-/// Find unassigned sessions whose `cwd` matches any newly added path alias using
-/// `ix_sessions_unassigned_cwd`, assign each to its longest matching project, and
-/// append `change_log('event', eid, 'upsert')` for all events linked to those sessions (§3.8).
+/// Find unassigned sessions whose `cwd` matches any path alias using `ix_sessions_unassigned_cwd`,
+/// assign each to its resolved project (`repo`: prefix; `dir`: exact), and append
+/// `change_log('event', eid, 'upsert')` for all events linked to those sessions (§3.8, §3.13).
 fn backfill_unassigned_sessions(
     tx: &Transaction<'_>,
-    new_path_aliases: &[String],
+    path_aliases: &[String],
+    include_subdirectories: bool,
 ) -> Result<(usize, Vec<EventId>, Option<i64>), StoreError> {
     let mut candidate_sessions: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for alias in new_path_aliases {
-        collect_unassigned_sessions_for_prefix(tx, alias, &mut candidate_sessions)?;
+    for alias in path_aliases {
+        collect_unassigned_sessions_for_alias(
+            tx,
+            alias,
+            include_subdirectories,
+            &mut candidate_sessions,
+        )?;
     }
 
     let mut backfilled_sessions = 0usize;
@@ -488,17 +643,19 @@ pub(crate) const UNASSIGNED_SESSIONS_BY_CWD_SQL: &str = "
     SELECT id, cwd FROM sessions INDEXED BY ix_sessions_unassigned_cwd
     WHERE project_id IS NULL AND cwd IS NOT NULL AND cwd >= ?1 AND cwd < ?2";
 
-fn collect_unassigned_sessions_for_prefix(
+fn collect_unassigned_sessions_for_alias(
     tx: &Transaction<'_>,
     alias_path: &str,
+    include_subdirectories: bool,
     out: &mut BTreeSet<(String, String)>,
 ) -> Result<(), StoreError> {
-    // The path itself, then everything below it ('0' is the character after '/').
-    let base = alias_path.trim_end_matches('/');
-    let ranges = [
-        (alias_path.to_string(), format!("{alias_path}\0")),
-        (format!("{base}/"), format!("{base}0")),
-    ];
+    // Exact path always; subdirectories only for `repo` projects ('0' is the character after '/').
+    let exact_range = (alias_path.to_string(), format!("{alias_path}\0"));
+    let mut ranges = vec![exact_range];
+    if include_subdirectories {
+        let base = alias_path.trim_end_matches('/');
+        ranges.push((format!("{base}/"), format!("{base}0")));
+    }
     let mut stmt = tx.prepare_cached(UNASSIGNED_SESSIONS_BY_CWD_SQL)?;
     for (from, to) in ranges {
         let rows = stmt.query_map(params![from, to], |r| {
@@ -506,7 +663,12 @@ fn collect_unassigned_sessions_for_prefix(
         })?;
         for row in rows {
             let (sid, cwd) = row?;
-            if path_matches_prefix(&cwd, alias_path) {
+            let matched = if include_subdirectories {
+                path_matches_prefix(&cwd, alias_path)
+            } else {
+                normalize_alias_path(&cwd).as_deref() == Some(alias_path)
+            };
+            if matched {
                 out.insert((sid, cwd));
             }
         }

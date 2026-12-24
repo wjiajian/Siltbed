@@ -11,4 +11,5 @@ Cargo.lock.bak
 *.sock
 evals/local/
 evals/*.jsonl
+!evals/example.jsonl
 fixtures/local/

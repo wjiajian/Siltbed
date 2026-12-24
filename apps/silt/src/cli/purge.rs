@@ -1,0 +1,400 @@
+//! Interactive hard-delete command (`silt purge memory|event|session|project <id>`, §3.10, §3.15).
+
+use std::collections::HashMap;
+use std::process::ExitCode;
+
+use clap::{Args, ValueEnum};
+use siltbed_core::api::human::{HumanPurgePlanRequest, HumanPurgeRequest};
+use siltbed_core::api::maintenance::{CleanupStepStatus, PurgeCleanupReport};
+use siltbed_core::api::purge::{
+    MAX_PURGE_PREVIEW_EXCERPT_CHARS, MAX_PURGE_PREVIEW_ITEMS, PurgeMemoryPreview, PurgeOutcome,
+    PurgePlan, PurgePlanOutcome, PurgeReport, PurgeTarget,
+};
+use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId};
+use siltbed_core::paths::SiltbedPaths;
+
+use crate::cli::format::{format_opt_ts, format_ts, human_client, report_api_error};
+use crate::cli::terminal;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PurgeKind {
+    Memory,
+    Event,
+    Session,
+    Project,
+}
+
+#[derive(Debug, Args)]
+pub struct PurgeArgs {
+    /// Entity kind to permanently purge.
+    #[arg(value_enum)]
+    pub kind: PurgeKind,
+
+    /// Full ID of the memory, event, session, or project to purge.
+    pub id: String,
+}
+
+pub async fn run_purge(paths: &SiltbedPaths, args: PurgeArgs) -> ExitCode {
+    if terminal::require_interactive().is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    let target = match args.kind {
+        PurgeKind::Memory => PurgeTarget::Memory(MemoryId::from_raw(args.id)),
+        PurgeKind::Event => PurgeTarget::Event(EventId::from_raw(args.id)),
+        PurgeKind::Session => PurgeTarget::Session(SessionId::from_raw(args.id)),
+        PurgeKind::Project => PurgeTarget::Project(ProjectId::from_raw(args.id)),
+    };
+
+    let client = human_client(paths);
+    let plan_resp = match client
+        .purge_plan(&HumanPurgePlanRequest {
+            target: target.clone(),
+        })
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => return report_api_error(&err),
+    };
+
+    let mut plan = match plan_resp.outcome {
+        PurgePlanOutcome::Planned(p) => p,
+        PurgePlanOutcome::NotFound => {
+            terminal::eprintln("error: not_found: purge target not found");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut events_sharing = plan_resp.events_sharing_text;
+    let mut sharing_known = true;
+
+    loop {
+        print_purge_plan(&target, &plan, events_sharing, sharing_known);
+
+        match terminal::confirm_word("Type 'delete' to permanently purge:", "delete") {
+            Ok(true) => {}
+            Ok(false) => {
+                terminal::println("Cancelled (nothing was deleted).");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                terminal::eprintln(&format!("error: failed to read input: {err}"));
+                return ExitCode::FAILURE;
+            }
+        }
+
+        let exec_resp = match client
+            .purge(&HumanPurgeRequest {
+                target: target.clone(),
+                plan_token: plan.plan_token.clone(),
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return report_api_error(&err),
+        };
+
+        match exec_resp.outcome {
+            PurgeOutcome::Purged(report) => {
+                print_purge_report(&report, exec_resp.cleanup.as_ref());
+                return ExitCode::SUCCESS;
+            }
+            PurgeOutcome::PlanChanged(updated_plan) => {
+                terminal::blank_line();
+                terminal::println(
+                    "Purge plan changed before execution; review the updated plan and confirm again:",
+                );
+                plan = updated_plan;
+                events_sharing = None;
+                sharing_known = false;
+            }
+            PurgeOutcome::NotFound => {
+                terminal::eprintln("error: not_found: purge target no longer exists");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
+
+fn target_label(target: &PurgeTarget) -> (&'static str, &str) {
+    match target {
+        PurgeTarget::Memory(id) => ("memory", id.as_str()),
+        PurgeTarget::Event(id) => ("event", id.as_str()),
+        PurgeTarget::Session(id) => ("session", id.as_str()),
+        PurgeTarget::Project(id) => ("project", id.as_str()),
+    }
+}
+
+fn print_purge_plan(
+    target: &PurgeTarget,
+    plan: &PurgePlan,
+    events_sharing: Option<usize>,
+    sharing_known: bool,
+) {
+    let (kind, id) = target_label(target);
+    terminal::println(&format!("Purge preview for {kind} {id}:"));
+    terminal::println(&format!(
+        "  sessions_to_delete={} events_to_delete={} memories_to_delete={}",
+        plan.sessions_to_delete, plan.events_to_delete, plan.memories_to_delete
+    ));
+    if plan.projects_to_scrub > 0 || plan.sessions_to_scrub_text > 0 {
+        terminal::println(&format!(
+            "  projects_to_scrub={} sessions_to_scrub_text={}",
+            plan.projects_to_scrub, plan.sessions_to_scrub_text
+        ));
+    }
+
+    print_preview_entities(plan);
+    print_preview_memories(plan);
+
+    if sharing_known && plan.events_to_delete > 0 {
+        match events_sharing {
+            Some(0) => {}
+            Some(n) => terminal::println(&format!(
+                "  note: {n} other surviving event(s) contain matching text and will not be deleted"
+            )),
+            None => terminal::println(
+                "  note: surviving events sharing text were not counted (> 200 events targeted)",
+            ),
+        }
+    }
+}
+
+fn print_preview_entities(plan: &PurgePlan) {
+    if !plan.preview.projects.is_empty() {
+        terminal::println("  projects to scrub:");
+        let shown = plan.preview.projects.len().min(MAX_PURGE_PREVIEW_ITEMS);
+        for proj in plan.preview.projects.iter().take(shown) {
+            let name = terminal::sanitize_inline(&proj.name);
+            if name.is_empty() {
+                terminal::println(&format!("    {}", proj.project_id));
+            } else {
+                terminal::println(&format!("    {} ({name})", proj.project_id));
+            }
+        }
+        print_remaining_count(plan.projects_to_scrub, shown);
+    }
+
+    if !plan.preview.sessions.is_empty() {
+        terminal::println("  sessions to delete:");
+        let shown = plan.preview.sessions.len().min(MAX_PURGE_PREVIEW_ITEMS);
+        for sess in plan.preview.sessions.iter().take(shown) {
+            let source = format!(
+                "{}:{}",
+                terminal::sanitize_inline(&sess.provider),
+                terminal::sanitize_inline(&sess.native_session_id)
+            );
+            let time = format_opt_ts(sess.time_ms);
+            let excerpt = clean_excerpt(&sess.excerpt);
+            if excerpt.is_empty() {
+                terminal::println(&format!("    {} ({source}, {time})", sess.session_id));
+            } else {
+                terminal::println(&format!(
+                    "    {} ({source}, {time}) \"{excerpt}\"",
+                    sess.session_id
+                ));
+            }
+        }
+        print_remaining_count(plan.sessions_to_delete, shown);
+    }
+
+    if !plan.preview.events.is_empty() {
+        terminal::println("  events to delete:");
+        let shown = plan.preview.events.len().min(MAX_PURGE_PREVIEW_ITEMS);
+        for ev in plan.preview.events.iter().take(shown) {
+            let source = match ev.native_session_id.as_deref() {
+                Some(ns) => format!(
+                    "{}:{}",
+                    terminal::sanitize_inline(&ev.provider),
+                    terminal::sanitize_inline(ns)
+                ),
+                None => terminal::sanitize_inline(&ev.provider),
+            };
+            let time = format_ts(ev.time_ms);
+            let excerpt = clean_excerpt(&ev.excerpt);
+            if excerpt.is_empty() {
+                terminal::println(&format!("    {} ({source}, {time})", ev.event_id));
+            } else {
+                terminal::println(&format!(
+                    "    {} ({source}, {time}) \"{excerpt}\"",
+                    ev.event_id
+                ));
+            }
+        }
+        print_remaining_count(plan.events_to_delete, shown);
+    }
+}
+
+fn print_preview_memories(plan: &PurgePlan) {
+    if !plan.deleted_memories.is_empty() {
+        let titles = title_map(&plan.preview.deleted_memories);
+        terminal::println("  memories to delete:");
+        for (idx, notice) in plan.deleted_memories.iter().enumerate() {
+            let pin_tag = if notice.pinned { " [pinned]" } else { "" };
+            let title_suffix = if idx < MAX_PURGE_PREVIEW_ITEMS {
+                titles
+                    .get(notice.memory_id.as_str())
+                    .map(|t| format!(": {}", terminal::sanitize_inline(t)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            terminal::println(&format!(
+                "    {} ({}){pin_tag}{title_suffix}",
+                notice.memory_id,
+                notice.reason.as_str()
+            ));
+        }
+    }
+
+    if !plan.superseded_to_archive.is_empty() {
+        let titles = title_map(&plan.preview.superseded_memories);
+        terminal::println("  superseded memories to archive:");
+        for (idx, mid) in plan.superseded_to_archive.iter().enumerate() {
+            let title_suffix = if idx < MAX_PURGE_PREVIEW_ITEMS {
+                titles
+                    .get(mid.as_str())
+                    .map(|t| format!(": {}", terminal::sanitize_inline(t)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            terminal::println(&format!("    {mid}{title_suffix}"));
+        }
+    }
+
+    if !plan.retained_memories.is_empty() {
+        let titles = title_map(&plan.preview.retained_memories);
+        terminal::println("  retained memories requiring attention:");
+        for (idx, notice) in plan.retained_memories.iter().enumerate() {
+            let title_suffix = if idx < MAX_PURGE_PREVIEW_ITEMS {
+                titles
+                    .get(notice.memory_id.as_str())
+                    .map(|t| format!(": {}", terminal::sanitize_inline(t)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            terminal::println(&format!(
+                "    {} ({}){title_suffix}",
+                notice.memory_id,
+                notice.reason.as_str()
+            ));
+        }
+    }
+}
+
+fn print_purge_report(report: &PurgeReport, cleanup: Option<&PurgeCleanupReport>) {
+    terminal::println(&format!(
+        "Purge complete: sessions_deleted={} events_deleted={} memories_deleted={} tombstones_written={}",
+        report.sessions_deleted,
+        report.events_deleted,
+        report.memories_deleted,
+        report.tombstones_written
+    ));
+    if report.evidence_rows_purged > 0 || report.verbatim_memories_revoked > 0 {
+        terminal::println(&format!(
+            "  evidence_rows_purged={} verbatim_memories_revoked={}",
+            report.evidence_rows_purged, report.verbatim_memories_revoked
+        ));
+    }
+    if !report.wal_truncated {
+        terminal::println(
+            "Warning: WAL was not truncated immediately (another reader may be active); memoryd will retry cleanup.",
+        );
+    }
+    if !report.retained_memories.is_empty() {
+        terminal::println("Retained memories requiring manual review:");
+        for notice in &report.retained_memories {
+            terminal::println(&format!(
+                "  {} ({})",
+                notice.memory_id,
+                notice.reason.as_str()
+            ));
+        }
+    }
+
+    match cleanup {
+        Some(c) if c.complete => {
+            terminal::println(
+                "Cleanup: complete (index caught up, WAL truncated, backups rotated).",
+            );
+            if !c.quarantine_entries.is_empty() {
+                terminal::println(
+                    "Notice: quarantined directories are never auto-deleted and may still contain old bytes:",
+                );
+                for entry in &c.quarantine_entries {
+                    terminal::println(&format!("  {}", entry.display()));
+                }
+            }
+        }
+        Some(c) => {
+            terminal::println(&format!(
+                "Cleanup: incomplete (index={} truth_wal={} index_wal={} backup={} old_backups={} pending_cleared={}); memoryd will retry.",
+                step_label(&c.index_caught_up),
+                step_label(&c.truth_wal_truncated),
+                step_label(&c.index_wal_truncated),
+                step_label(&c.new_backup),
+                step_label(&c.old_backups_removed),
+                step_label(&c.pending_flag_cleared),
+            ));
+            if !c.undeleted_backups.is_empty() {
+                terminal::println(&format!(
+                    "  undeleted backups: {}",
+                    c.undeleted_backups.join(", ")
+                ));
+            }
+            if !c.quarantine_entries.is_empty() {
+                terminal::println("  quarantined directories (manual removal if desired):");
+                for entry in &c.quarantine_entries {
+                    terminal::println(&format!("    {}", entry.display()));
+                }
+            }
+        }
+        None => {
+            terminal::println(
+                "Cleanup: deferred (index was not open yet; memoryd will finish cleanup automatically).",
+            );
+        }
+    }
+}
+
+fn step_label(status: &CleanupStepStatus) -> String {
+    match status {
+        CleanupStepStatus::Done => "done".to_string(),
+        CleanupStepStatus::Skipped { reason } => format!("skipped({reason})"),
+        CleanupStepStatus::Failed { reason } => format!("failed({reason})"),
+    }
+}
+
+fn title_map(previews: &[PurgeMemoryPreview]) -> HashMap<&str, &str> {
+    previews
+        .iter()
+        .take(MAX_PURGE_PREVIEW_ITEMS)
+        .map(|p| (p.memory_id.as_str(), p.title.as_str()))
+        .collect()
+}
+
+fn clean_excerpt(raw: &str) -> String {
+    let clean = terminal::sanitize_inline(raw);
+    let trimmed = clean.trim();
+    let mut chars = trimmed.chars();
+    let mut out = String::new();
+    for _ in 0..MAX_PURGE_PREVIEW_EXCERPT_CHARS {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+fn print_remaining_count(total: usize, shown: usize) {
+    let remaining = total.saturating_sub(shown);
+    if remaining > 0 {
+        terminal::println(&format!("    ... and {remaining} more"));
+    }
+}

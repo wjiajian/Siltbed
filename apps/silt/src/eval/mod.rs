@@ -1,0 +1,620 @@
+//! Retrieval evaluation runner (`silt eval check` and `silt eval run`, §3.16).
+
+pub mod cases;
+pub mod metrics;
+pub mod report;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use clap::{Args, Subcommand};
+use siltbed_api::ApiError;
+use siltbed_api::agent::AgentClient;
+use siltbed_api::scene;
+use siltbed_core::api::agent::AgentRecallRequest;
+use siltbed_core::api::rpc::ReadProjectSelector;
+use siltbed_core::api::search::{RecallOutcome, RecallResult};
+use siltbed_core::ids::ProjectId;
+use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
+use siltbed_core::paths::SiltbedPaths;
+use siltbed_store::{INDEX_RENDER_VERSION, TruthStore};
+
+use crate::cli::format::report_api_error;
+use crate::eval::cases::{
+    EvalCase, EvalCategory, EvalSplit, EvalSplitFilter, LoadCasesError, LoadedCases,
+    is_in_git_repo_outside_public_example, load_cases,
+};
+use crate::eval::metrics::{
+    CaseProjectScope, EVAL_MEASURED_RUNS, EVAL_TOP_K, EVAL_WARMUP_RUNS, EvaluatedCaseInput,
+    aggregate_report_metrics, compute_baseline_diff, evaluate_case, percentile_p95,
+};
+use crate::eval::report::{
+    CaseErrorEntry, CaseReportEntry, EVAL_REPORT_VERSION, EvalReport, EvalReportMeta,
+    check_output_path_available, format_scored_case_mismatch_warning, read_baseline_report,
+    render_summary_table, write_report_atomic_exclusive,
+};
+
+const EVAL_PROVIDER_NAME: &str = "silt_eval";
+
+/// Top-level arguments for `silt eval`.
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    #[command(subcommand)]
+    pub command: EvalSubcommand,
+}
+
+/// Subcommands under `silt eval`.
+#[derive(Debug, Subcommand)]
+pub enum EvalSubcommand {
+    /// Validate an evaluation cases JSONL file without connecting to memoryd.
+    Check(EvalCheckArgs),
+    /// Run retrieval evaluation through `AgentClient::recall` (read-only, zero writes).
+    Run(EvalRunArgs),
+}
+
+/// Arguments for `silt eval check`.
+#[derive(Debug, Args)]
+pub struct EvalCheckArgs {
+    /// Path to the JSONL evaluation cases file (max 16 MiB, 64 KiB/line).
+    #[arg(long)]
+    pub cases: PathBuf,
+}
+
+/// Arguments for `silt eval run`.
+#[derive(Debug, Args)]
+pub struct EvalRunArgs {
+    /// Path to the JSONL evaluation cases file (max 16 MiB, 64 KiB/line).
+    #[arg(long)]
+    pub cases: PathBuf,
+
+    /// Dataset split to run (`tune` by default; `holdout` only runs when explicitly requested).
+    #[arg(long, value_enum, default_value_t = EvalSplitFilter::Tune)]
+    pub split: EvalSplitFilter,
+
+    /// Optional path to write the JSON report (mode 0600, refuses to overwrite existing files).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Optional baseline JSON report path for metric diff comparison (same cases hash required).
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+}
+
+/// Entry point dispatched from `apps/silt/src/main.rs`.
+pub async fn run(args: EvalArgs, paths: SiltbedPaths) -> ExitCode {
+    match args.command {
+        EvalSubcommand::Check(check_args) => run_check(&check_args),
+        EvalSubcommand::Run(run_args) => run_eval(&run_args, &paths).await,
+    }
+}
+
+fn run_check(args: &EvalCheckArgs) -> ExitCode {
+    warn_if_cases_in_repo(&args.cases);
+    let loaded = match load_cases(&args.cases) {
+        Ok(loaded) => loaded,
+        Err(err) => return report_load_error(&err),
+    };
+
+    let mut split_counts: BTreeMap<EvalSplit, usize> = BTreeMap::new();
+    let mut cat_counts: BTreeMap<EvalCategory, usize> = BTreeMap::new();
+    for case in &loaded.cases {
+        *split_counts.entry(case.split).or_insert(0) += 1;
+        *cat_counts.entry(case.category).or_insert(0) += 1;
+    }
+
+    println!(
+        "ok: {} cases valid (sha256={})",
+        loaded.cases.len(),
+        loaded.sha256
+    );
+    println!(
+        "  splits:     tune={} holdout={}",
+        split_counts.get(&EvalSplit::Tune).copied().unwrap_or(0),
+        split_counts.get(&EvalSplit::Holdout).copied().unwrap_or(0)
+    );
+    let mut cat_parts = Vec::with_capacity(EvalCategory::ALL.len());
+    for cat in EvalCategory::ALL {
+        let n = cat_counts.get(&cat).copied().unwrap_or(0);
+        cat_parts.push(format!("{}={n}", cat.as_str()));
+    }
+    println!("  categories: {}", cat_parts.join(" "));
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
+    warn_if_cases_in_repo(&args.cases);
+
+    let loaded = match load_cases(&args.cases) {
+        Ok(loaded) => loaded,
+        Err(err) => return report_load_error(&err),
+    };
+
+    if let Some(out_path) = args.out.as_deref()
+        && let Err(err) = check_output_path_available(out_path)
+    {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let baseline = match args.baseline.as_deref() {
+        Some(base_path) => match load_and_verify_baseline(base_path, &loaded, args.split) {
+            Ok(report) => Some(report),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let (selected, skipped_tune, skipped_holdout) = filter_cases(&loaded.cases, args.split);
+    if skipped_holdout > 0 {
+        eprintln!(
+            "note: skipped {skipped_holdout} holdout case(s) (pass --split holdout or --split all to include)"
+        );
+    }
+    if skipped_tune > 0 {
+        eprintln!(
+            "note: skipped {skipped_tune} tune case(s) (pass --split tune or --split all to include)"
+        );
+    }
+
+    // Use `AgentClient` without a daemon executable so evaluation never starts or restarts
+    // memoryd (which would create the store or ingest transcripts, §3.16).
+    let client = AgentClient::new(paths.clone());
+    let hello = match client.hello().await {
+        Ok(h) => h,
+        Err(ApiError::DaemonUnavailable { log }) => {
+            eprintln!(
+                "error: daemon_unavailable: memoryd is not running, or is older than this program. An evaluation never starts it, because it would begin to collect transcripts. Run `silt status` first, which does (log: {})",
+                log.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => return report_api_error(&err),
+    };
+
+    // Open `store.db` read-only solely to inspect project merge groups and corpus counts
+    // (not exposed on `AgentClient`). Zero writes occur.
+    let readonly_snapshot = match ReadOnlyStoreSnapshot::open(paths) {
+        Ok(snap) => snap,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let process_cwd = std::env::current_dir().ok();
+
+    let mut scored_cases = Vec::with_capacity(selected.len());
+    let mut case_reports = Vec::with_capacity(selected.len());
+    let mut errors = Vec::new();
+
+    for case in &selected {
+        match run_single_case(&client, &readonly_snapshot, case, process_cwd.as_deref()).await {
+            Ok(input) => {
+                let metrics = evaluate_case(&input);
+                case_reports.push(CaseReportEntry {
+                    id: metrics.id.clone(),
+                    split: metrics.split,
+                    category: metrics.category,
+                    hit_count: metrics.hit_count_top10,
+                    first_expected_rank: metrics.first_expected_rank,
+                    match_quality: metrics.match_quality,
+                    expected_hits_top5: metrics.expected_hits_top5,
+                    related_hits_top5: metrics.related_hits_top5,
+                    noise_hits_top5: metrics.noise_hits_top5,
+                    wrong_project_hits: metrics.wrong_project_hits_top10,
+                    p95_latency_ms: percentile_p95(&metrics.latencies_ms),
+                });
+                scored_cases.push(metrics);
+            }
+            Err(error_code) => {
+                errors.push(CaseErrorEntry {
+                    id: case.id.clone(),
+                    split: case.split,
+                    category: case.category,
+                    error_code: error_code.to_string(),
+                });
+            }
+        }
+    }
+
+    let after_latest_seq = match ReadOnlyStoreSnapshot::read_latest_seq(paths) {
+        Ok(seq) => seq,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let corpus_changed_during_eval = readonly_snapshot.latest_seq != after_latest_seq;
+
+    let metrics_report = aggregate_report_metrics(&scored_cases);
+    let current_scored_ids: BTreeSet<String> = case_reports.iter().map(|c| c.id.clone()).collect();
+    let baseline_diff = baseline.as_ref().map(|base| {
+        let baseline_scored_ids: BTreeSet<String> =
+            base.cases.iter().map(|c| c.id.clone()).collect();
+        compute_baseline_diff(
+            &metrics_report,
+            &current_scored_ids,
+            &base.metrics,
+            &baseline_scored_ids,
+        )
+    });
+    if let Some(warning) = baseline_diff
+        .as_ref()
+        .and_then(format_scored_case_mismatch_warning)
+    {
+        eprintln!("{warning}");
+    }
+
+    let report = EvalReport {
+        meta: EvalReportMeta {
+            report_version: EVAL_REPORT_VERSION,
+            cases_sha256: loaded.sha256,
+            split: args.split,
+            total_cases_in_file: loaded.cases.len(),
+            selected_cases: selected.len(),
+            skipped_cases: skipped_tune + skipped_holdout,
+            evaluated_cases: scored_cases.len(),
+            error_cases: errors.len(),
+            silt_version: env!("CARGO_PKG_VERSION").to_string(),
+            daemon_version: hello.version,
+            tokenizer_version: INDEX_TOKENIZER_VERSION,
+            index_render_version: INDEX_RENDER_VERSION,
+            store_schema_version: hello.store_schema_version,
+            sqlite_version: hello.sqlite_version,
+            event_count: readonly_snapshot.event_count,
+            active_memory_count: readonly_snapshot.active_memory_count,
+            pending_review_count: readonly_snapshot.pending_review_count,
+            corpus_changed_during_eval,
+            corpus_latest_seq_before: readonly_snapshot.latest_seq,
+            corpus_latest_seq_after: after_latest_seq,
+            warmup_runs: EVAL_WARMUP_RUNS,
+            measured_runs: EVAL_MEASURED_RUNS,
+            top_k: EVAL_TOP_K,
+        },
+        metrics: metrics_report,
+        cases: case_reports,
+        errors,
+        baseline_diff,
+    };
+
+    print!("{}", render_summary_table(&report));
+
+    if let Some(out_path) = args.out.as_deref()
+        && let Err(err) = write_report_atomic_exclusive(out_path, &report)
+    {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if report.meta.error_cases > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+struct ReadOnlyStoreSnapshot {
+    merge_groups: HashMap<ProjectId, BTreeSet<ProjectId>>,
+    event_count: Option<usize>,
+    active_memory_count: Option<usize>,
+    pending_review_count: Option<usize>,
+    latest_seq: Option<i64>,
+}
+
+impl ReadOnlyStoreSnapshot {
+    fn open(paths: &SiltbedPaths) -> Result<Self, String> {
+        let store_path = paths.store_db();
+        if !store_path.exists() {
+            return Ok(Self {
+                merge_groups: HashMap::new(),
+                event_count: None,
+                active_memory_count: None,
+                pending_review_count: None,
+                latest_seq: None,
+            });
+        }
+        let truth = TruthStore::open_read_only(&store_path)
+            .map_err(|err| format!("failed to open truth store read-only: {err}"))?;
+        let status = truth
+            .store_status()
+            .map_err(|err| format!("failed to read store status: {err}"))?;
+        let projects = truth
+            .list_projects()
+            .map_err(|err| format!("failed to read project list: {err}"))?;
+        let merge_groups = build_project_merge_groups(&projects);
+
+        Ok(Self {
+            merge_groups,
+            event_count: Some(status.events),
+            active_memory_count: Some(status.active_memories),
+            pending_review_count: Some(status.pending_reviews),
+            latest_seq: Some(status.latest_seq),
+        })
+    }
+
+    fn read_latest_seq(paths: &SiltbedPaths) -> Result<Option<i64>, String> {
+        let store_path = paths.store_db();
+        if !store_path.exists() {
+            return Ok(None);
+        }
+        let truth = TruthStore::open_read_only(&store_path)
+            .map_err(|err| format!("failed to open truth store read-only: {err}"))?;
+        let status = truth
+            .store_status()
+            .map_err(|err| format!("failed to read store status: {err}"))?;
+        Ok(Some(status.latest_seq))
+    }
+
+    fn project_group(&self, project_id: &ProjectId) -> BTreeSet<ProjectId> {
+        self.merge_groups
+            .get(project_id)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([project_id.clone()]))
+    }
+}
+
+fn build_project_merge_groups(
+    projects: &[siltbed_core::api::read::ProjectSummary],
+) -> HashMap<ProjectId, BTreeSet<ProjectId>> {
+    let mut parent: HashMap<ProjectId, Option<ProjectId>> = HashMap::with_capacity(projects.len());
+    for proj in projects {
+        parent.insert(proj.project_id.clone(), proj.merged_into.clone());
+    }
+
+    let mut groups_by_root: HashMap<ProjectId, BTreeSet<ProjectId>> = HashMap::new();
+    let mut root_of: HashMap<ProjectId, ProjectId> = HashMap::with_capacity(projects.len());
+    for proj in projects {
+        let mut current = proj.project_id.clone();
+        for _ in 0..siltbed_store::MAX_MERGE_CHAIN_DEPTH {
+            let Some(Some(next)) = parent.get(&current) else {
+                break;
+            };
+            if next == &current {
+                break;
+            }
+            current = next.clone();
+        }
+        groups_by_root
+            .entry(current.clone())
+            .or_default()
+            .insert(proj.project_id.clone());
+        root_of.insert(proj.project_id.clone(), current);
+    }
+
+    let mut by_member = HashMap::with_capacity(projects.len());
+    for (member, root) in root_of {
+        if let Some(group) = groups_by_root.get(&root) {
+            by_member.insert(member, group.clone());
+        }
+    }
+    by_member
+}
+
+async fn run_single_case(
+    client: &AgentClient,
+    snapshot: &ReadOnlyStoreSnapshot,
+    case: &EvalCase,
+    process_cwd: Option<&Path>,
+) -> Result<EvaluatedCaseInput, &'static str> {
+    let resolved_cwd = case.cwd.as_deref().map(|raw| {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = process_cwd {
+            base.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    });
+
+    // Empty env closure keeps session IDs unset so `include_current_session` is never affected.
+    let context = scene::collect(resolved_cwd.as_deref(), EVAL_PROVIDER_NAME, &|_| None);
+
+    let project_selector = if case.cwd.is_some() {
+        ReadProjectSelector::Current
+    } else {
+        ReadProjectSelector::Global
+    };
+
+    let req = AgentRecallRequest {
+        context,
+        queries: case.queries.clone(),
+        layer: case.layer,
+        project: project_selector,
+        after: None,
+        before: None,
+        as_of: None,
+        include_current_session: false,
+        limit: EVAL_TOP_K,
+        cursor: None,
+    };
+
+    // 1 warmup run (unmeasured) followed by 5 timed runs (§3.16).
+    for _ in 0..EVAL_WARMUP_RUNS {
+        let warmup = execute_recall(client, &req).await?;
+        if case.cwd.is_some() && warmup.project_id.is_none() {
+            return Err("project_not_found");
+        }
+    }
+
+    let mut latencies_ms = Vec::with_capacity(EVAL_MEASURED_RUNS);
+    let mut last_result: Option<RecallResult> = None;
+    for _ in 0..EVAL_MEASURED_RUNS {
+        let started = Instant::now();
+        let res = execute_recall(client, &req).await?;
+        latencies_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        last_result = Some(res);
+    }
+
+    let result = last_result.ok_or("no_measured_runs")?;
+    let project_scope = if case.cwd.is_some() {
+        let Some(pid) = result.project_id.as_ref() else {
+            return Err("project_not_found");
+        };
+        CaseProjectScope::ProjectGroup(snapshot.project_group(pid))
+    } else {
+        CaseProjectScope::Global
+    };
+
+    Ok(EvaluatedCaseInput {
+        id: case.id.clone(),
+        split: case.split,
+        category: case.category,
+        project_scope,
+        expect: case.expect.clone(),
+        related: case.related.clone(),
+        hits: result.hits,
+        match_quality: result.match_quality,
+        latencies_ms,
+    })
+}
+
+async fn execute_recall(
+    client: &AgentClient,
+    req: &AgentRecallRequest,
+) -> Result<RecallResult, &'static str> {
+    match client.recall(req).await {
+        Ok(RecallOutcome::Ok(result)) => Ok(result),
+        Ok(RecallOutcome::InvalidRequest(_)) => Err("invalid_request"),
+        Err(err) => Err(classify_api_error(&err)),
+    }
+}
+
+fn classify_api_error(err: &ApiError) -> &'static str {
+    match err {
+        ApiError::SandboxBlocked { .. } => "sandbox_blocked",
+        ApiError::DaemonUnavailable { .. } => "daemon_unavailable",
+        ApiError::ClientOutdated { .. } => "client_outdated",
+        ApiError::Timeout { .. } => "timeout",
+        ApiError::Remote { code, .. } => match code.as_str() {
+            "index_not_ready" => "index_not_ready",
+            "store_corrupt" => "store_corrupt",
+            "shutting_down" => "shutting_down",
+            "bad_request" => "bad_request",
+            _ => "remote_error",
+        },
+        _ => "rpc_error",
+    }
+}
+
+fn filter_cases(cases: &[EvalCase], filter: EvalSplitFilter) -> (Vec<&EvalCase>, usize, usize) {
+    let mut selected = Vec::new();
+    let mut skipped_tune = 0usize;
+    let mut skipped_holdout = 0usize;
+
+    for case in cases {
+        if filter.matches(case.split) {
+            selected.push(case);
+        } else {
+            match case.split {
+                EvalSplit::Tune => skipped_tune += 1,
+                EvalSplit::Holdout => skipped_holdout += 1,
+            }
+        }
+    }
+
+    (selected, skipped_tune, skipped_holdout)
+}
+
+fn load_and_verify_baseline(
+    path: &Path,
+    loaded: &LoadedCases,
+    split: EvalSplitFilter,
+) -> Result<EvalReport, String> {
+    let baseline = read_baseline_report(path).map_err(|err| err.to_string())?;
+    if baseline.meta.cases_sha256 != loaded.sha256 {
+        return Err(
+            "baseline cases_sha256 does not match current cases file (refusing to compare different datasets)"
+                .to_string(),
+        );
+    }
+    if baseline.meta.split != split {
+        return Err(format!(
+            "baseline split ({}) does not match current split ({})",
+            baseline.meta.split.as_str(),
+            split.as_str()
+        ));
+    }
+    Ok(baseline)
+}
+
+fn warn_if_cases_in_repo(path: &Path) {
+    if is_in_git_repo_outside_public_example(path) {
+        eprintln!(
+            "warning: cases file is inside a git repository (only evals/example.jsonl is exempt); keep real user eval sets under ~/.siltbed/evals/"
+        );
+    }
+}
+
+fn report_load_error(err: &LoadCasesError) -> ExitCode {
+    match err {
+        LoadCasesError::Validation(list) => {
+            for item in list {
+                eprintln!("error: {item}");
+            }
+        }
+        other => eprintln!("error: {other}"),
+    }
+    ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use siltbed_core::api::memory::{RememberOutcome, RememberRequest};
+    use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+    use siltbed_core::trust::WriteActor;
+
+    use super::*;
+
+    #[test]
+    fn readonly_snapshot_detects_latest_seq_change() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+        let mut truth = TruthStore::init_new(&paths).expect("init store");
+
+        let before = ReadOnlyStoreSnapshot::open(&paths).expect("snapshot before");
+        assert!(before.latest_seq.is_some());
+
+        let req = RememberRequest {
+            actor: WriteActor::Human,
+            scope: Scope::Global,
+            project_id: None,
+            origin_project_id: None,
+            lifecycle: Lifecycle::Durable,
+            topic_key: Some("eval/seq-check".to_string()),
+            memory_id: None,
+            expected_version: None,
+            supersedes_memory_id: None,
+            supersede_decision: None,
+            category: Category::Fact,
+            stance: Stance::Affirmed,
+            title: "Seq change check".to_string(),
+            body: "Synthetic memory advancing latest_seq.".to_string(),
+            reason: "unit test".to_string(),
+            quote: None,
+            refs: Vec::new(),
+            provider: None,
+            native_session_id: None,
+            git_branch: None,
+            confidence: 1.0,
+            valid_from: None,
+            valid_to: None,
+            expires_at: None,
+            idempotency_key: None,
+            allow_global_policy_override: false,
+        };
+        assert!(matches!(
+            truth.remember(&req, 1_000).unwrap(),
+            RememberOutcome::Written { .. }
+        ));
+
+        let after_seq = ReadOnlyStoreSnapshot::read_latest_seq(&paths).expect("seq after");
+        assert_ne!(before.latest_seq, after_seq);
+    }
+}

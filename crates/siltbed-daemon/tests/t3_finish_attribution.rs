@@ -575,13 +575,14 @@ fn oversized_session_finishes_with_empty_judged_and_revokes_all_t3_verdicts() {
     want.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
     assert_eq!(rows, want);
 
-    // Repeating with empty `judged` is zero-write.
+    // Repeating with empty `judged` and same stamp is zero-write.
     let repeat = env
         .truth
         .finish_attribution(
             "claude_code",
             "sess-oversized",
             &HashSet::new(),
+            &[0u8; 32],
             None,
             ts + 20,
         )
@@ -616,10 +617,11 @@ fn unchanged_sources_reattribute_and_finish_is_zero_write() {
     attribute(&mut first, &records);
     let r1 = env.ingest("/s1", Some(cursor(50)), cursor(50), first, ts + 2);
     assert_eq!(r1.judged_keys, vec!["k1", "k2"]);
+    let stamp = [0x44u8; 32];
     let j1: HashSet<String> = r1.judged_keys.into_iter().collect();
     let f1 = env
         .truth
-        .finish_attribution("codex", "sess-idempotent", &j1, None, ts + 3)
+        .finish_attribution("codex", "sess-idempotent", &j1, &stamp, None, ts + 3)
         .unwrap();
     assert_eq!(f1.events_updated, 0);
     assert_eq!(f1.commit_seq, None);
@@ -640,7 +642,7 @@ fn unchanged_sources_reattribute_and_finish_is_zero_write() {
     let j2: HashSet<String> = r2.judged_keys.into_iter().collect();
     let f2 = env
         .truth
-        .finish_attribution("codex", "sess-idempotent", &j2, None, ts + 11)
+        .finish_attribution("codex", "sess-idempotent", &j2, &stamp, None, ts + 11)
         .unwrap();
     assert_eq!(f2.events_updated, 0);
     assert_eq!(f2.next, None);
@@ -738,7 +740,7 @@ fn finish_attribution_paginates_over_200_and_resumes_from_start_identically() {
     // Re-running after completion must do zero writes.
     let done = straight
         .truth
-        .finish_attribution("codex", "sess-big", &judged, None, ts + 20_001)
+        .finish_attribution("codex", "sess-big", &judged, &[0u8; 32], None, ts + 20_001)
         .unwrap();
     assert_eq!(done.events_updated, 0);
     assert_eq!(done.next, None);
@@ -751,7 +753,7 @@ fn finish_attribution_paginates_over_200_and_resumes_from_start_identically() {
     assert_eq!(judged, judged_b);
     let first_page = interrupted
         .truth
-        .finish_attribution("codex", "sess-big", &judged, None, ts + 20_000)
+        .finish_attribution("codex", "sess-big", &judged, &[0u8; 32], None, ts + 20_000)
         .unwrap();
     assert!(first_page.events_updated > 0 && first_page.events_updated <= 200);
     assert!(first_page.next.is_some());
@@ -953,6 +955,7 @@ impl MultiSessionEnv {
         events: Vec<NormalizedEvent>,
         now_ms: i64,
     ) -> siltbed_store::IngestReport {
+        let author_rule_version = events.first().map_or(1, |ev| ev.author_rule_version);
         let batch = IngestBatch {
             provider: provider.into(),
             locator: locator.into(),
@@ -960,10 +963,14 @@ impl MultiSessionEnv {
             next_cursor,
             fingerprint: None,
             parser_version,
+            author_rule_version,
+            file: None,
+            reread: false,
             sessions: vec![SessionInput {
                 native_session_id: session_id.into(),
                 project_id: Some(project_id.clone()),
                 parent_native_session_id: None,
+                parent_from_t3: false,
                 title: None,
                 cwd: Some(format!("/work/rand-{session_id}")),
                 vendor_meta: None,
@@ -991,7 +998,14 @@ impl MultiSessionEnv {
         loop {
             let rep = self
                 .truth
-                .finish_attribution(provider, session_id, judged, after.as_deref(), now_ms)
+                .finish_attribution(
+                    provider,
+                    session_id,
+                    judged,
+                    &[0u8; 32],
+                    after.as_deref(),
+                    now_ms,
+                )
                 .unwrap();
             assert!(rep.events_updated <= 200);
             affected.extend(rep.affected_event_ids);
@@ -1385,7 +1399,6 @@ fn make_rand_event(
         dedupe_key,
         native_event_id: None,
         ordinal,
-        inherited: false,
         role: TranscriptRole::User,
         author_kind,
         author_basis: author_basis.into(),

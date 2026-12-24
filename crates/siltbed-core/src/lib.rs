@@ -2,6 +2,7 @@
 //!
 //! This crate intentionally performs **no I/O** (no filesystem, database, or network access).
 
+pub mod api;
 pub mod bootstrap;
 pub mod budget;
 pub mod chunk;

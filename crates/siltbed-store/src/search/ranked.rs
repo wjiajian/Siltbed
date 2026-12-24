@@ -20,7 +20,10 @@ use siltbed_core::recall::{
     compute_coverage, compute_hybrid_score, compute_idf, normalize_bm25,
 };
 
-use super::{EventText, Page, RecallHit, ResultKey, Search, Summary, WHOLE_TEXT, read_event_text};
+use super::{
+    EventText, Page, RecallHit, ResultKey, Search, Summary, WHOLE_TEXT, memory_hit_summary,
+    read_event_text,
+};
 use crate::StoreError;
 
 macro_rules! by_word_sql {
@@ -355,7 +358,7 @@ impl<'s> Matcher<'s> {
     fn scan_memories(&mut self) -> Result<(), StoreError> {
         let search = self.search;
         search.for_each_memory(|memory, text| {
-            let doc = self.doc(memory.summary(), WHOLE_TEXT, &tokenize(&text));
+            let doc = self.doc(memory_hit_summary(&memory), WHOLE_TEXT, &tokenize(&text));
             // The first of the queries that it matches best.
             let queries = doc.coverage.iter().copied().enumerate().rev();
             if let Some((query, coverage)) = queries.max_by(|(_, a), (_, b)| a.total_cmp(b))
@@ -457,8 +460,9 @@ impl<'s> Matcher<'s> {
             Layer::Memories => {
                 let version_id: String = row.get("version_id")?;
                 let memory = self.search.memory(&version_id)?;
-                memory
-                    .map(|(memory, text)| self.doc(memory.summary(), WHOLE_TEXT, &tokenize(&text)))
+                memory.map(|(memory, text)| {
+                    self.doc(memory_hit_summary(&memory), WHOLE_TEXT, &tokenize(&text))
+                })
             }
             Layer::Events => {
                 let focus = row.get("char_start")?..row.get("char_end")?;

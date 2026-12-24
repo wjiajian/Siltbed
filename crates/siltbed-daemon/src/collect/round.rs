@@ -1,0 +1,1478 @@
+//! Execution of a single collection round: discover -> ingest -> attribute -> verify (§3.13).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use siltbed_adapters::t3::{attribute, enrich};
+use siltbed_adapters::{
+    AdapterError, AdapterVersions, AntigravityAdapter, ClaudeAdapter, CodexAdapter,
+    DiscoveredSource, ParseLimits, SessionMeta, SourceState as AdapterSourceState,
+    TranscriptAdapter, VendorHomes,
+};
+use siltbed_core::api::human::{ScanReport, SourceErrorBrief};
+use siltbed_core::ingest::{MAX_INGEST_BATCH_EVENTS, NormalizedEvent, SourceCursor, is_t3_verdict};
+use siltbed_core::model::TranscriptRole;
+use siltbed_core::t3::{T3Session, T3Sessions};
+use siltbed_store::{
+    AttributionCandidate, EnsureProjectOutcome, IngestBatch, IngestOutcome, ProjectIdentity,
+    SessionInput, SourceFile, StoreError, T3Reader, T3Unavailable, TruthStore,
+};
+use tracing::warn;
+
+use crate::clock::Clock;
+use crate::collect::CollectError;
+use crate::collect::logic::{
+    AttributionCheckInput, AttributionCheckState, FileSig, ReadPlan, SourceOrderKey, T3FileSig,
+    backoff_duration_ms, compute_attribution_stamp, plan_source_read, project_identity_from_meta,
+    should_check_attribution, should_submit_batch, sort_sources_by_mtime_desc,
+};
+use crate::writer::{Priority, WriterError, WriterHandle};
+
+/// Maximum memory budget for re-parsing a session's user prompts during T3 attribution (§3.13).
+const MAX_ATTRIBUTION_BYTES: usize = 64 << 20;
+const PER_USER_EVENT_OVERHEAD_BYTES: usize = 512;
+
+/// Canonicalize existing vendor root directories before discovery and watching (§3.13 step 1).
+pub(crate) fn resolve_vendor_homes(homes: &VendorHomes) -> VendorHomes {
+    let resolve = |opt: &Option<PathBuf>| -> Option<PathBuf> {
+        opt.as_ref()
+            .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+    };
+    VendorHomes {
+        claude: resolve(&homes.claude),
+        codex: resolve(&homes.codex),
+        gemini: resolve(&homes.gemini),
+        t3: resolve(&homes.t3),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BackoffEntry {
+    provider: String,
+    error_code: &'static str,
+    failures: u32,
+    backoff_until_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum T3RoundStatus {
+    Unavailable,
+    Cached(T3FileSig),
+    Live(T3FileSig),
+}
+
+struct T3Cache {
+    cached_sig: Option<T3FileSig>,
+    cached_sessions: Option<T3Sessions>,
+    cached_unplaced: Arc<[String]>,
+    round_status: T3RoundStatus,
+    round_reader: Option<T3Reader>,
+}
+
+impl T3Cache {
+    fn new() -> Self {
+        Self {
+            cached_sig: None,
+            cached_sessions: None,
+            cached_unplaced: Arc::from([]),
+            round_status: T3RoundStatus::Unavailable,
+            round_reader: None,
+        }
+    }
+
+    /// Inspect `statev2.sqlite` and its `-wal` sidecar at the start of a round, reusing cached
+    /// sessions when both file signatures are unchanged (§3.13).
+    fn begin_round(&mut self, db_path: Option<&Path>) {
+        self.round_reader = None;
+        let Some(db_path) = db_path else {
+            self.clear_cache();
+            return;
+        };
+        let sig = stat_t3_db(db_path);
+        if sig.main.is_none() {
+            self.clear_cache();
+            return;
+        }
+        if self.cached_sig == Some(sig) && self.cached_sessions.is_some() {
+            self.round_status = T3RoundStatus::Cached(sig);
+            return;
+        }
+        self.refresh_live(db_path, sig);
+    }
+
+    /// Open `T3Reader` and verify it is currently readable (catching `BEGIN EXCLUSIVE` locks even
+    /// when file mtime/length did not change).
+    fn ensure_live(&mut self, db_path: Option<&Path>) -> bool {
+        match self.round_status {
+            T3RoundStatus::Live(_) => true,
+            T3RoundStatus::Unavailable => false,
+            T3RoundStatus::Cached(sig) => {
+                let Some(db_path) = db_path else {
+                    self.clear_cache();
+                    return false;
+                };
+                self.refresh_live(db_path, sig)
+            }
+        }
+    }
+
+    fn refresh_live(&mut self, db_path: &Path, sig: T3FileSig) -> bool {
+        match T3Reader::open(db_path).and_then(|reader| {
+            let sessions = reader.sessions()?;
+            Ok((reader, sessions))
+        }) {
+            Ok((reader, sessions)) => {
+                self.cached_sig = Some(sig);
+                self.cached_unplaced = Arc::from(sessions.unplaced_thread_ids.as_slice());
+                self.cached_sessions = Some(sessions);
+                self.round_reader = Some(reader);
+                self.round_status = T3RoundStatus::Live(sig);
+                true
+            }
+            Err(err) => {
+                log_t3_unavailable(err);
+                self.clear_cache();
+                false
+            }
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.cached_sig = None;
+        self.cached_sessions = None;
+        self.cached_unplaced = Arc::from([]);
+        self.round_reader = None;
+        self.round_status = T3RoundStatus::Unavailable;
+    }
+
+    fn end_round(&mut self) {
+        // Never hold a SQLite reader open against T3's database while idle between rounds.
+        self.round_reader = None;
+        if let T3RoundStatus::Live(sig) = self.round_status {
+            self.round_status = T3RoundStatus::Cached(sig);
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        !matches!(self.round_status, T3RoundStatus::Unavailable)
+    }
+
+    fn current_sig(&self) -> Option<T3FileSig> {
+        match self.round_status {
+            T3RoundStatus::Unavailable => None,
+            T3RoundStatus::Cached(sig) | T3RoundStatus::Live(sig) => Some(sig),
+        }
+    }
+
+    fn sessions(&self) -> Option<&T3Sessions> {
+        self.cached_sessions.as_ref()
+    }
+}
+
+pub(crate) struct CollectorRunner {
+    ro_truth: TruthStore,
+    writer: WriterHandle,
+    home: Option<PathBuf>,
+    homes: VendorHomes,
+    clock: Clock,
+    limits: ParseLimits,
+    stop_flag: Arc<AtomicBool>,
+    shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
+    backoff: HashMap<(String, String), BackoffEntry>,
+    t3_cache: T3Cache,
+    last_checks: HashMap<(String, String), AttributionCheckState>,
+}
+
+impl CollectorRunner {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        ro_truth: TruthStore,
+        writer: WriterHandle,
+        home: Option<PathBuf>,
+        homes: VendorHomes,
+        clock: Clock,
+        limits: ParseLimits,
+        stop_flag: Arc<AtomicBool>,
+        shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
+    ) -> Self {
+        Self {
+            ro_truth,
+            writer,
+            home,
+            homes,
+            clock,
+            limits,
+            stop_flag,
+            shared_errors,
+            backoff: HashMap::new(),
+            t3_cache: T3Cache::new(),
+            last_checks: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn resolved_homes(&self) -> VendorHomes {
+        resolve_vendor_homes(&self.homes)
+    }
+
+    /// Execute one complete collection round (§3.13):
+    /// discover -> ingest batches -> T3 attribution -> `verify_changed_events` until done.
+    pub(crate) fn run_round(&mut self) -> Result<ScanReport, CollectError> {
+        self.check_can_run()?;
+
+        let resolved_homes = self.resolved_homes();
+        let t3_db_path = resolved_homes
+            .t3
+            .as_ref()
+            .map(|root| root.join("userdata").join("statev2.sqlite"));
+
+        let discovered = discover_all_sources(&resolved_homes);
+        self.prune_vanished_errors(&discovered);
+
+        self.t3_cache.begin_round(t3_db_path.as_deref());
+        let outcome = self.run_round_inner(&discovered, t3_db_path.as_deref());
+        self.t3_cache.end_round();
+        self.publish_errors();
+        outcome
+    }
+
+    fn run_round_inner(
+        &mut self,
+        discovered: &[DiscoveredWithMeta],
+        t3_db_path: Option<&Path>,
+    ) -> Result<ScanReport, CollectError> {
+        let mut report = ScanReport {
+            sources_scanned: 0,
+            batches_ingested: 0,
+            attributions_updated: 0,
+            verifications_run: 0,
+            source_errors: Vec::new(),
+        };
+
+        let mut incomplete_sessions: HashSet<(String, String)> = HashSet::new();
+
+        // Steps 2–3: ingest each discovered source in newest-first order.
+        for item in discovered {
+            self.check_can_run()?;
+            let key = (item.source.provider.to_owned(), item.source.locator.clone());
+            let now_ms = (self.clock)();
+            if self
+                .backoff
+                .get(&key)
+                .is_some_and(|entry| now_ms < entry.backoff_until_ms)
+            {
+                incomplete_sessions.insert((
+                    item.source.provider.to_owned(),
+                    item.source.native_session_id.clone(),
+                ));
+                continue;
+            }
+            report.sources_scanned += 1;
+
+            let status = contain(|| self.ingest_one_source(&item.source, t3_db_path))?
+                .unwrap_or_else(|code| SourceIngestStatus::Failed { code });
+            match status {
+                SourceIngestStatus::Done { batches } => {
+                    report.batches_ingested += batches;
+                    self.backoff.remove(&key);
+                }
+                SourceIngestStatus::Deferred | SourceIngestStatus::ConflictAbandoned => {
+                    incomplete_sessions.insert((
+                        item.source.provider.to_owned(),
+                        item.source.native_session_id.clone(),
+                    ));
+                }
+                SourceIngestStatus::Failed { code } => {
+                    self.record_source_error(key, item.source.provider, code);
+                    incomplete_sessions.insert((
+                        item.source.provider.to_owned(),
+                        item.source.native_session_id.clone(),
+                    ));
+                }
+            }
+        }
+
+        // Step 4: T3 author attribution once all sources of each session reached EOF.
+        self.check_can_run()?;
+        if self.t3_cache.is_available() {
+            let updated =
+                self.run_attribution_phase(discovered, &incomplete_sessions, t3_db_path)?;
+            report.attributions_updated = updated;
+        }
+
+        // Step 5: drain `verify_changed_events` at the end of every round (even empty ones, §3.13).
+        loop {
+            self.check_can_run()?;
+            let now_ms = (self.clock)();
+            let progress = self.run_writer_job(move |truth| truth.verify_changed_events(now_ms))?;
+            report.verifications_run += progress.report.processed;
+            if !progress.more {
+                break;
+            }
+        }
+
+        report.source_errors = self.snapshot_errors();
+        Ok(report)
+    }
+
+    fn ingest_one_source(
+        &mut self,
+        source: &DiscoveredSource,
+        t3_db_path: Option<&Path>,
+    ) -> Result<SourceIngestStatus, CollectError> {
+        let adapter = adapter_for_provider(source.provider);
+        let current_versions = adapter.versions(source);
+
+        let mut retried_conflict = false;
+        let mut total_batches = 0usize;
+
+        loop {
+            match self.ingest_source_attempt(source, adapter, current_versions, t3_db_path)? {
+                SourceAttempt::Finished(status) => {
+                    return Ok(match status {
+                        SourceIngestStatus::Done { batches } => SourceIngestStatus::Done {
+                            batches: total_batches + batches,
+                        },
+                        other => other,
+                    });
+                }
+                SourceAttempt::Conflict { batches } => {
+                    total_batches += batches;
+                    if retried_conflict {
+                        return Ok(SourceIngestStatus::ConflictAbandoned);
+                    }
+                    retried_conflict = true;
+                }
+            }
+        }
+    }
+
+    fn ingest_source_attempt(
+        &mut self,
+        source: &DiscoveredSource,
+        adapter: &dyn TranscriptAdapter,
+        current_versions: AdapterVersions,
+        t3_db_path: Option<&Path>,
+    ) -> Result<SourceAttempt, CollectError> {
+        self.check_can_run()?;
+
+        // Record file length and mtime BEFORE opening the file (§3.13 step 2).
+        let file_before = match stat_regular_file(&source.path) {
+            Ok(file) => file,
+            Err(FileStatError::NotFound) => {
+                return Ok(SourceAttempt::Finished(SourceIngestStatus::Done {
+                    batches: 0,
+                }));
+            }
+            Err(FileStatError::Other(code)) => {
+                return Ok(SourceAttempt::Finished(SourceIngestStatus::Failed { code }));
+            }
+        };
+
+        let stored = self
+            .ro_truth
+            .source_state(source.provider, &source.locator)?;
+        let is_t3_hosted = self.is_source_t3_hosted(source)?;
+
+        // When `author_rule_version` is behind on a T3-hosted session, confirm T3 is live
+        // right now (not merely cached from an earlier round) so a lock defers the reread.
+        let author_rule_behind = stored
+            .as_ref()
+            .is_some_and(|st| st.author_rule_version < current_versions.author_rule);
+        let t3_available = if author_rule_behind && is_t3_hosted {
+            self.t3_cache.ensure_live(t3_db_path)
+        } else {
+            self.t3_cache.is_available()
+        };
+
+        let plan = plan_source_read(
+            stored.as_ref(),
+            file_before,
+            current_versions,
+            is_t3_hosted,
+            t3_available,
+        );
+        if plan == ReadPlan::Skip {
+            let status = if author_rule_behind && is_t3_hosted && !t3_available {
+                SourceIngestStatus::Deferred
+            } else {
+                SourceIngestStatus::Done { batches: 0 }
+            };
+            return Ok(SourceAttempt::Finished(status));
+        }
+
+        let reader_state = match plan {
+            ReadPlan::Incremental => stored
+                .as_ref()
+                .map(|st| AdapterSourceState {
+                    cursor: st.cursor.clone(),
+                    fingerprint: st.fingerprint.clone(),
+                })
+                .unwrap_or_default(),
+            ReadPlan::RereadFromStart => AdapterSourceState::default(),
+            ReadPlan::Skip => unreachable!(),
+        };
+
+        let mut reader = match adapter.open(source, &reader_state) {
+            Ok(reader) => reader,
+            Err(err) => {
+                return Ok(SourceAttempt::Finished(SourceIngestStatus::Failed {
+                    code: error_code_for_adapter(&err),
+                }));
+            }
+        };
+
+        let t3_session = self.find_t3_session(source.provider, &source.native_session_id);
+        self.drain_source_batches(
+            source,
+            reader.as_mut(),
+            stored.as_ref(),
+            file_before,
+            current_versions,
+            plan,
+            t3_session.as_ref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_source_batches(
+        &self,
+        source: &DiscoveredSource,
+        reader: &mut dyn siltbed_adapters::TranscriptReader,
+        stored: Option<&siltbed_store::SourceState>,
+        file_before: SourceFile,
+        current_versions: AdapterVersions,
+        plan: ReadPlan,
+        t3_session: Option<&T3Session>,
+    ) -> Result<SourceAttempt, CollectError> {
+        let mut expected_cursor = stored.map(|st| st.cursor.clone());
+        let mut is_first_batch = true;
+        let mut batches = 0usize;
+
+        loop {
+            self.check_can_run()?;
+            let parsed = match reader.next_batch(&self.limits) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    return Ok(SourceAttempt::Finished(SourceIngestStatus::Failed {
+                        code: error_code_for_adapter(&err),
+                    }));
+                }
+            };
+            let batch_reread =
+                is_first_batch && (parsed.restarted || plan == ReadPlan::RereadFromStart);
+
+            if should_submit_batch(
+                &parsed,
+                stored,
+                expected_cursor.as_ref(),
+                file_before,
+                current_versions,
+                is_first_batch,
+                batch_reread,
+            ) {
+                let (mut ingest_batch, project_identity) = self.build_ingest_batch(
+                    source,
+                    &parsed,
+                    expected_cursor.clone(),
+                    current_versions,
+                    parsed.at_end.then_some(file_before),
+                    batch_reread,
+                    t3_session,
+                );
+                let now_ms = (self.clock)();
+                let outcome = self.run_writer_job(move |truth| {
+                    resolve_and_attach_project(
+                        truth,
+                        &mut ingest_batch,
+                        project_identity.as_ref(),
+                        now_ms,
+                    )?;
+                    truth.ingest_batch(&ingest_batch, now_ms)
+                })?;
+
+                match outcome {
+                    IngestOutcome::Applied(rep) => {
+                        batches += 1;
+                        if rep.cleanup_needed {
+                            self.writer.request_cleanup();
+                        }
+                        expected_cursor = Some(rep.cursor);
+                    }
+                    IngestOutcome::CursorConflict { .. } => {
+                        return Ok(SourceAttempt::Conflict { batches });
+                    }
+                    IngestOutcome::InvalidBatch(_) => {
+                        warn!(
+                            code = "invalid_ingest_batch",
+                            provider = source.provider,
+                            "rejected ingest batch"
+                        );
+                        return Ok(SourceAttempt::Finished(SourceIngestStatus::Failed {
+                            code: "invalid_batch",
+                        }));
+                    }
+                }
+            }
+
+            is_first_batch = false;
+            if parsed.at_end {
+                return Ok(SourceAttempt::Finished(SourceIngestStatus::Done {
+                    batches,
+                }));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_ingest_batch(
+        &self,
+        source: &DiscoveredSource,
+        parsed: &siltbed_adapters::ParseBatch,
+        expected_cursor: Option<SourceCursor>,
+        current_versions: AdapterVersions,
+        file: Option<SourceFile>,
+        reread: bool,
+        t3_session: Option<&T3Session>,
+    ) -> (IngestBatch, Option<ProjectIdentity>) {
+        let mut session_meta = parsed.session.clone();
+        if session_meta.is_none() && reread {
+            // An emptied file has no parsed lines, but must still name its session so
+            // `ingest_batch` marks `attribution_due = 1` (§3.13).
+            session_meta = Some(SessionMeta {
+                native_session_id: source.native_session_id.clone(),
+                ..SessionMeta::default()
+            });
+        }
+        if let (Some(meta), Some(t3)) = (session_meta.as_mut(), t3_session) {
+            enrich(meta, t3);
+        }
+        let project_identity =
+            project_identity_from_meta(session_meta.as_ref(), t3_session, self.home.as_deref());
+        let sessions = session_meta
+            .map(|meta| session_input_from_meta(meta, t3_session))
+            .into_iter()
+            .collect();
+
+        let batch = IngestBatch {
+            provider: source.provider.to_owned(),
+            locator: source.locator.clone(),
+            expected_cursor,
+            next_cursor: parsed.next.cursor.clone(),
+            fingerprint: parsed.next.fingerprint.clone(),
+            parser_version: parsed.parser_version,
+            author_rule_version: current_versions.author_rule,
+            file,
+            reread,
+            sessions,
+            events: parsed.events.clone(),
+            issues: parsed.issues.clone(),
+        };
+        (batch, project_identity)
+    }
+
+    fn run_attribution_phase(
+        &mut self,
+        discovered: &[DiscoveredWithMeta],
+        incomplete_sessions: &HashSet<(String, String)>,
+        t3_db_path: Option<&Path>,
+    ) -> Result<usize, CollectError> {
+        let Some(t3_sig) = self.t3_cache.current_sig() else {
+            return Ok(0);
+        };
+
+        // Group discovered sources by `(provider, native_session_id)` in `locator` order (§3.12).
+        let mut sources_by_session: BTreeMap<(String, String), Vec<&DiscoveredSource>> =
+            BTreeMap::new();
+        for item in discovered {
+            sources_by_session
+                .entry((
+                    item.source.provider.to_owned(),
+                    item.source.native_session_id.clone(),
+                ))
+                .or_default()
+                .push(&item.source);
+        }
+        for sources in sources_by_session.values_mut() {
+            sources.sort_by(|a, b| a.locator.cmp(&b.locator));
+        }
+
+        let candidates: BTreeMap<(String, String), AttributionCandidate> = self
+            .ro_truth
+            .attribution_candidates()?
+            .into_iter()
+            .map(|cand| {
+                (
+                    (cand.provider.clone(), cand.native_session_id.clone()),
+                    cand,
+                )
+            })
+            .collect();
+
+        let mut session_keys: BTreeSet<(String, String)> = candidates.keys().cloned().collect();
+        if let Some(t3_sessions) = self.t3_cache.sessions() {
+            for s in &t3_sessions.sessions {
+                session_keys.insert((s.provider.clone(), s.native_session_id.clone()));
+            }
+        }
+
+        let mut updated_sessions = 0usize;
+
+        for key in session_keys {
+            self.check_can_run()?;
+            let step = contain(|| {
+                self.maybe_attribute_session(
+                    &key,
+                    candidates.get(&key),
+                    &sources_by_session,
+                    incomplete_sessions,
+                    t3_sig,
+                    t3_db_path,
+                )
+            })?
+            .unwrap_or_else(|code| {
+                warn!(code, provider = key.0.as_str(), "attribution failed");
+                SessionAttributionStep::Skipped
+            });
+            match step {
+                SessionAttributionStep::Updated => updated_sessions += 1,
+                SessionAttributionStep::Skipped => {}
+                SessionAttributionStep::T3Unavailable => break,
+            }
+        }
+
+        Ok(updated_sessions)
+    }
+
+    fn maybe_attribute_session(
+        &mut self,
+        key: &(String, String),
+        cand: Option<&AttributionCandidate>,
+        sources_by_session: &BTreeMap<(String, String), Vec<&DiscoveredSource>>,
+        incomplete_sessions: &HashSet<(String, String)>,
+        t3_sig: T3FileSig,
+        t3_db_path: Option<&Path>,
+    ) -> Result<SessionAttributionStep, CollectError> {
+        let (provider, native_session_id) = key;
+        if self
+            .ro_truth
+            .is_session_tombstoned(provider, native_session_id)?
+        {
+            return Ok(SessionAttributionStep::Skipped);
+        }
+        let has_t3_session = self
+            .t3_cache
+            .sessions()
+            .is_some_and(|s| lookup_t3_session(s, provider, native_session_id).is_some());
+
+        let is_t3_managed = has_t3_session
+            || cand.is_some_and(|c| c.stamp.is_some())
+            || self
+                .ro_truth
+                .session_has_t3_attribution(provider, native_session_id)?;
+
+        if !is_t3_managed {
+            if cand.is_some_and(|c| c.due) {
+                let p = provider.clone();
+                let sid = native_session_id.clone();
+                let _ = self.run_writer_job(move |truth| truth.skip_attribution(&p, &sid))?;
+            }
+            return Ok(SessionAttributionStep::Skipped);
+        }
+
+        // Sessions whose sources all vanished keep their existing verdicts (§3.13).
+        let Some(session_sources) = sources_by_session.get(key) else {
+            return Ok(SessionAttributionStep::Skipped);
+        };
+        if incomplete_sessions.contains(key) {
+            return Ok(SessionAttributionStep::Skipped);
+        }
+
+        let readable_locators: Vec<String> = session_sources
+            .iter()
+            .map(|src| src.locator.clone())
+            .collect();
+        let ancestor_ids = self.collect_ancestor_native_ids(provider, native_session_id)?;
+
+        let Some((own_thread_ids, unplaced_thread_ids)) =
+            self.session_thread_ids(provider, native_session_id, &ancestor_ids)
+        else {
+            return Ok(SessionAttributionStep::T3Unavailable);
+        };
+
+        let now_ms = (self.clock)();
+        let check_input = AttributionCheckInput {
+            due: cand.is_some_and(|c| c.due),
+            has_stored_stamp: cand.is_some_and(|c| c.stamp.is_some()),
+            last_check: self.last_checks.get(key),
+            current_locators: &readable_locators,
+            current_own_thread_ids: &own_thread_ids,
+            current_unplaced_thread_ids: &unplaced_thread_ids,
+            current_t3_sig: t3_sig,
+            last_event_at: cand.and_then(|c| c.last_event_at),
+            now_ms,
+        };
+        if !should_check_attribution(&check_input) {
+            return Ok(SessionAttributionStep::Skipped);
+        }
+
+        if !self.t3_cache.ensure_live(t3_db_path) {
+            return Ok(SessionAttributionStep::T3Unavailable);
+        }
+
+        let Some(live) =
+            self.load_live_t3_inputs(provider, native_session_id, &ancestor_ids, t3_sig)
+        else {
+            return Ok(SessionAttributionStep::T3Unavailable);
+        };
+
+        // Sync any T3-supplemented parent link to T3's current mapping before attribution (§3.13).
+        self.sync_t3_parent(provider, native_session_id, live.t3_session.as_ref())?;
+
+        let stamp = compute_attribution_stamp(
+            &readable_locators,
+            &live.own_thread_ids,
+            &live.unplaced_thread_ids,
+            &live.messages,
+        );
+        let check_state = AttributionCheckState {
+            locators: readable_locators,
+            own_thread_ids: live.own_thread_ids,
+            unplaced_thread_ids: live.unplaced_thread_ids,
+            t3_sig: live.sig,
+            checked_at_ms: now_ms,
+        };
+
+        if !cand.is_some_and(|c| c.due) && cand.and_then(|c| c.stamp) == Some(stamp) {
+            self.last_checks.insert(key.clone(), check_state);
+            return Ok(SessionAttributionStep::Skipped);
+        }
+
+        let attributed = self.attribute_one_session(
+            provider,
+            native_session_id,
+            session_sources,
+            live.t3_session.as_ref(),
+            &live.messages,
+            &stamp,
+        )?;
+        if attributed {
+            self.last_checks.insert(key.clone(), check_state);
+            Ok(SessionAttributionStep::Updated)
+        } else {
+            Ok(SessionAttributionStep::Skipped)
+        }
+    }
+
+    fn sync_t3_parent(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+        t3_session: Option<&T3Session>,
+    ) -> Result<(), CollectError> {
+        let p = provider.to_owned();
+        let sid = native_session_id.to_owned();
+        let t3_parent = t3_session.and_then(|s| s.parent_native_session_id.clone());
+        let _ = self.run_writer_job(move |truth| {
+            truth.sync_t3_parent_session(&p, &sid, t3_parent.as_deref())
+        })?;
+        Ok(())
+    }
+
+    fn session_thread_ids(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+        ancestor_ids: &[String],
+    ) -> Option<(Vec<String>, Arc<[String]>)> {
+        let t3_sessions = self.t3_cache.sessions()?;
+        let own = collect_own_t3_sessions(t3_sessions, provider, native_session_id, ancestor_ids);
+        let mut own_tids: BTreeSet<String> = BTreeSet::new();
+        for s in own {
+            for tid in &s.thread_ids {
+                own_tids.insert(tid.clone());
+            }
+        }
+        Some((
+            own_tids.into_iter().collect(),
+            Arc::clone(&self.t3_cache.cached_unplaced),
+        ))
+    }
+
+    fn load_live_t3_inputs(
+        &mut self,
+        provider: &str,
+        native_session_id: &str,
+        ancestor_ids: &[String],
+        fallback_sig: T3FileSig,
+    ) -> Option<LiveT3Inputs> {
+        let t3_sessions = self.t3_cache.sessions()?;
+        let reader = self.t3_cache.round_reader.as_ref()?;
+        let own = collect_own_t3_sessions(t3_sessions, provider, native_session_id, ancestor_ids);
+        let messages = match reader.messages(t3_sessions, &own) {
+            Ok(msgs) => msgs,
+            Err(err) => {
+                log_t3_unavailable(err);
+                self.t3_cache.clear_cache();
+                return None;
+            }
+        };
+        let mut own_tids: BTreeSet<String> = BTreeSet::new();
+        for s in &own {
+            for tid in &s.thread_ids {
+                own_tids.insert(tid.clone());
+            }
+        }
+        let t3_session = lookup_t3_session(t3_sessions, provider, native_session_id).cloned();
+        let unplaced_thread_ids = Arc::clone(&self.t3_cache.cached_unplaced);
+        let sig = self.t3_cache.current_sig().unwrap_or(fallback_sig);
+        Some(LiveT3Inputs {
+            messages,
+            t3_session,
+            own_thread_ids: own_tids.into_iter().collect(),
+            unplaced_thread_ids,
+            sig,
+        })
+    }
+
+    fn attribute_one_session(
+        &mut self,
+        provider: &str,
+        native_session_id: &str,
+        session_sources: &[&DiscoveredSource],
+        t3_session: Option<&T3Session>,
+        messages: &[siltbed_core::t3::T3Message],
+        stamp: &[u8; 32],
+    ) -> Result<bool, CollectError> {
+        let Some(reparsed) = self.reparse_session_user_events(session_sources)? else {
+            return Ok(false);
+        };
+        let mut judged = HashSet::new();
+
+        if !reparsed.over_budget {
+            let mut flat_events = reparsed.events;
+            attribute(&mut flat_events, messages);
+
+            let mut by_source: Vec<Vec<NormalizedEvent>> = vec![Vec::new(); session_sources.len()];
+            for (src_idx, ev) in reparsed.source_indices.into_iter().zip(flat_events) {
+                if is_t3_verdict(&ev.author_basis) {
+                    by_source[src_idx].push(ev);
+                }
+            }
+
+            if !self.commit_attributed_events(
+                native_session_id,
+                session_sources,
+                &reparsed.source_metas,
+                t3_session,
+                by_source,
+                &mut judged,
+            )? {
+                return Ok(false);
+            }
+        }
+
+        self.finalize_session_attribution(provider, native_session_id, judged, stamp)?;
+        Ok(true)
+    }
+
+    fn reparse_session_user_events(
+        &self,
+        session_sources: &[&DiscoveredSource],
+    ) -> Result<Option<ReparsedSession>, CollectError> {
+        let mut events = Vec::new();
+        let mut source_indices = Vec::new();
+        let mut source_metas: Vec<Option<SessionMeta>> = vec![None; session_sources.len()];
+        let mut total_bytes = 0usize;
+
+        for (src_idx, source) in session_sources.iter().enumerate() {
+            self.check_can_run()?;
+            let adapter = adapter_for_provider(source.provider);
+            let Ok(mut reader) = adapter.open(source, &AdapterSourceState::default()) else {
+                return Ok(None);
+            };
+            loop {
+                self.check_can_run()?;
+                let Ok(parsed) = reader.next_batch(&self.limits) else {
+                    return Ok(None);
+                };
+                if source_metas[src_idx].is_none()
+                    && let Some(meta) = parsed.session
+                {
+                    source_metas[src_idx] = Some(meta);
+                }
+                for ev in parsed.events {
+                    if ev.role != TranscriptRole::User {
+                        continue;
+                    }
+                    total_bytes = total_bytes
+                        .saturating_add(ev.text.len())
+                        .saturating_add(PER_USER_EVENT_OVERHEAD_BYTES);
+                    if total_bytes > MAX_ATTRIBUTION_BYTES {
+                        return Ok(Some(ReparsedSession {
+                            events: Vec::new(),
+                            source_indices: Vec::new(),
+                            source_metas,
+                            over_budget: true,
+                        }));
+                    }
+                    source_indices.push(src_idx);
+                    events.push(ev);
+                }
+                if parsed.at_end {
+                    break;
+                }
+            }
+        }
+
+        Ok(Some(ReparsedSession {
+            events,
+            source_indices,
+            source_metas,
+            over_budget: false,
+        }))
+    }
+
+    fn commit_attributed_events(
+        &self,
+        native_session_id: &str,
+        session_sources: &[&DiscoveredSource],
+        source_metas: &[Option<SessionMeta>],
+        t3_session: Option<&T3Session>,
+        by_source: Vec<Vec<NormalizedEvent>>,
+        judged: &mut HashSet<String>,
+    ) -> Result<bool, CollectError> {
+        for (src_idx, events) in by_source.into_iter().enumerate() {
+            if events.is_empty() {
+                continue;
+            }
+            let source = session_sources[src_idx];
+            let Some(cur_state) = self
+                .ro_truth
+                .source_state(source.provider, &source.locator)?
+            else {
+                continue;
+            };
+            let mut session_meta = source_metas[src_idx]
+                .clone()
+                .unwrap_or_else(|| SessionMeta {
+                    native_session_id: native_session_id.to_owned(),
+                    ..SessionMeta::default()
+                });
+            if let Some(t3) = t3_session {
+                enrich(&mut session_meta, t3);
+            }
+            let project_identity =
+                project_identity_from_meta(Some(&session_meta), t3_session, self.home.as_deref());
+            let session_input = session_input_from_meta(session_meta, t3_session);
+
+            for chunk in events.chunks(MAX_INGEST_BATCH_EVENTS) {
+                self.check_can_run()?;
+                let Some(first) = chunk.first() else {
+                    continue;
+                };
+                let mut batch = IngestBatch {
+                    provider: source.provider.to_owned(),
+                    locator: source.locator.clone(),
+                    expected_cursor: Some(cur_state.cursor.clone()),
+                    next_cursor: cur_state.cursor.clone(),
+                    fingerprint: cur_state.fingerprint.clone(),
+                    parser_version: first.parser_version,
+                    author_rule_version: first.author_rule_version,
+                    file: cur_state.file,
+                    reread: false,
+                    sessions: vec![session_input.clone()],
+                    events: chunk.to_vec(),
+                    issues: Vec::new(),
+                };
+                let identity_for_job = project_identity.clone();
+                let now_ms = (self.clock)();
+                let outcome = self.run_writer_job(move |truth| {
+                    resolve_and_attach_project(
+                        truth,
+                        &mut batch,
+                        identity_for_job.as_ref(),
+                        now_ms,
+                    )?;
+                    truth.ingest_batch(&batch, now_ms)
+                })?;
+                match outcome {
+                    IngestOutcome::Applied(rep) => {
+                        if rep.cleanup_needed {
+                            self.writer.request_cleanup();
+                        }
+                        judged.extend(rep.judged_keys);
+                    }
+                    IngestOutcome::CursorConflict { .. } | IngestOutcome::InvalidBatch(_) => {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn finalize_session_attribution(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+        judged: HashSet<String>,
+        stamp: &[u8; 32],
+    ) -> Result<(), CollectError> {
+        let judged = Arc::new(judged);
+        let mut after: Option<String> = None;
+        loop {
+            self.check_can_run()?;
+            let provider = provider.to_owned();
+            let sid = native_session_id.to_owned();
+            let judged_ref = Arc::clone(&judged);
+            let stamp_copy = *stamp;
+            let after_page = after.clone();
+            let now_ms = (self.clock)();
+            let rep = self.run_writer_job(move |truth| {
+                truth.finish_attribution(
+                    &provider,
+                    &sid,
+                    &judged_ref,
+                    &stamp_copy,
+                    after_page.as_deref(),
+                    now_ms,
+                )
+            })?;
+            match rep.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect all same-provider ancestor native session IDs from transcript-declared
+    /// `sessions.parent_session_id` (`parent_from_t3 = 0`) and T3's current
+    /// `parent_native_session_id` mapping, giving transcript-declared parents precedence (§3.13).
+    fn collect_ancestor_native_ids(
+        &self,
+        provider: &str,
+        native_session_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut seen: HashSet<String> = HashSet::from([native_session_id.to_owned()]);
+        let mut queue: Vec<String> = vec![native_session_id.to_owned()];
+        let mut ancestors: Vec<String> = Vec::new();
+
+        while let Some(cur) = queue.pop() {
+            let log_ancestors = self.ro_truth.session_ancestor_native_ids(provider, &cur)?;
+            let has_log_parent = !log_ancestors.is_empty();
+            for parent in log_ancestors {
+                if seen.insert(parent.clone()) {
+                    ancestors.push(parent.clone());
+                    queue.push(parent);
+                }
+            }
+            if !has_log_parent
+                && let Some(t3_sessions) = self.t3_cache.sessions()
+                && let Some(t3_s) = lookup_t3_session(t3_sessions, provider, &cur)
+                && let Some(parent) = t3_s.parent_native_session_id.as_ref()
+                && seen.insert(parent.clone())
+            {
+                ancestors.push(parent.clone());
+                queue.push(parent.clone());
+            }
+        }
+        Ok(ancestors)
+    }
+
+    fn is_source_t3_hosted(&self, source: &DiscoveredSource) -> Result<bool, StoreError> {
+        if source.t3_managed {
+            return Ok(true);
+        }
+        if self
+            .find_t3_session(source.provider, &source.native_session_id)
+            .is_some()
+        {
+            return Ok(true);
+        }
+        self.ro_truth
+            .session_has_t3_attribution(source.provider, &source.native_session_id)
+    }
+
+    fn find_t3_session(&self, provider: &str, native_session_id: &str) -> Option<T3Session> {
+        self.t3_cache
+            .sessions()
+            .and_then(|s| lookup_t3_session(s, provider, native_session_id))
+            .cloned()
+    }
+
+    fn record_source_error(
+        &mut self,
+        key: (String, String),
+        provider: &'static str,
+        code: &'static str,
+    ) {
+        let now_ms = (self.clock)();
+        let entry = self.backoff.entry(key).or_insert_with(|| BackoffEntry {
+            provider: provider.to_owned(),
+            error_code: code,
+            failures: 0,
+            backoff_until_ms: now_ms,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.error_code = code;
+        entry.backoff_until_ms = now_ms.saturating_add(backoff_duration_ms(entry.failures));
+        warn!(
+            code = entry.error_code,
+            provider = entry.provider.as_str(),
+            failures = entry.failures,
+            backoff_until_ms = entry.backoff_until_ms,
+            "collector source failed; backing off"
+        );
+    }
+
+    fn prune_vanished_errors(&mut self, discovered: &[DiscoveredWithMeta]) {
+        let live: HashSet<(&str, &str)> = discovered
+            .iter()
+            .map(|d| (d.source.provider, d.source.locator.as_str()))
+            .collect();
+        self.backoff
+            .retain(|(provider, locator), _| live.contains(&(provider.as_str(), locator.as_str())));
+    }
+
+    fn snapshot_errors(&self) -> Vec<SourceErrorBrief> {
+        let mut out: Vec<SourceErrorBrief> = self
+            .backoff
+            .values()
+            .map(|entry| SourceErrorBrief {
+                provider: entry.provider.clone(),
+                error_code: entry.error_code.to_owned(),
+                backoff_until_ms: Some(entry.backoff_until_ms),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.error_code.cmp(&b.error_code))
+                .then_with(|| a.backoff_until_ms.cmp(&b.backoff_until_ms))
+        });
+        out
+    }
+
+    fn publish_errors(&self) {
+        let snapshot = self.snapshot_errors();
+        let mut guard = self
+            .shared_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = snapshot;
+    }
+
+    fn check_can_run(&self) -> Result<(), CollectError> {
+        if self.stop_flag.load(Ordering::Relaxed) || self.writer.halted_reason().is_some() {
+            return Err(CollectError::Stopped);
+        }
+        Ok(())
+    }
+
+    fn run_writer_job<T, F>(&self, job: F) -> Result<T, CollectError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut TruthStore) -> Result<T, StoreError> + Send + 'static,
+    {
+        match self.writer.run_blocking(Priority::Low, job) {
+            Ok(val) => Ok(val),
+            Err(WriterError::ShuttingDown | WriterError::Halted) => Err(CollectError::Stopped),
+            Err(WriterError::Store(err)) => {
+                if err.corruption().is_some() {
+                    Err(CollectError::Stopped)
+                } else {
+                    Err(CollectError::Store(err))
+                }
+            }
+            Err(WriterError::JobPanicked) => Err(CollectError::Store(StoreError::CorruptData {
+                context: "writer_job_panicked",
+            })),
+        }
+    }
+}
+
+/// Run the work on one source or session, so that bad data there fails only that work.
+///
+/// The inner error is a code for `status`. The outer one ends the round.
+pub(crate) fn contain<T>(
+    work: impl FnOnce() -> Result<T, CollectError>,
+) -> Result<Result<T, &'static str>, CollectError> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(done)) => Ok(Ok(done)),
+        Ok(Err(CollectError::Store(err))) if err.concerns_only_the_data() => {
+            Ok(Err("rejected_by_store"))
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Ok(Err("collector_panicked")),
+    }
+}
+
+enum SourceIngestStatus {
+    Done { batches: usize },
+    Deferred,
+    ConflictAbandoned,
+    Failed { code: &'static str },
+}
+
+enum SourceAttempt {
+    Finished(SourceIngestStatus),
+    Conflict { batches: usize },
+}
+
+enum SessionAttributionStep {
+    Updated,
+    Skipped,
+    T3Unavailable,
+}
+
+struct LiveT3Inputs {
+    messages: Vec<siltbed_core::t3::T3Message>,
+    t3_session: Option<T3Session>,
+    own_thread_ids: Vec<String>,
+    unplaced_thread_ids: Arc<[String]>,
+    sig: T3FileSig,
+}
+
+struct ReparsedSession {
+    events: Vec<NormalizedEvent>,
+    source_indices: Vec<usize>,
+    source_metas: Vec<Option<SessionMeta>>,
+    over_budget: bool,
+}
+
+struct DiscoveredWithMeta {
+    source: DiscoveredSource,
+    mtime_ns: Option<i64>,
+}
+
+fn discover_all_sources(homes: &VendorHomes) -> Vec<DiscoveredWithMeta> {
+    let adapters: [&dyn TranscriptAdapter; 3] =
+        [&ClaudeAdapter, &CodexAdapter, &AntigravityAdapter];
+    let mut items = Vec::new();
+    for adapter in adapters {
+        let discovery = adapter.discover(homes);
+        for source in discovery.sources {
+            let mtime_ns = stat_regular_file(&source.path).ok().map(|f| f.mtime_ns);
+            items.push(DiscoveredWithMeta { source, mtime_ns });
+        }
+    }
+    sort_sources_by_mtime_desc(&mut items, |item| SourceOrderKey {
+        provider: item.source.provider,
+        locator: &item.source.locator,
+        mtime_ns: item.mtime_ns,
+    });
+    items
+}
+
+fn adapter_for_provider(provider: &str) -> &'static dyn TranscriptAdapter {
+    match provider {
+        "claude_code" => &ClaudeAdapter,
+        "codex" => &CodexAdapter,
+        _ => &AntigravityAdapter,
+    }
+}
+
+fn lookup_t3_session<'a>(
+    sessions: &'a T3Sessions,
+    provider: &str,
+    native_session_id: &str,
+) -> Option<&'a T3Session> {
+    sessions
+        .sessions
+        .binary_search_by(|s| {
+            s.provider
+                .as_str()
+                .cmp(provider)
+                .then_with(|| s.native_session_id.as_str().cmp(native_session_id))
+        })
+        .ok()
+        .and_then(|idx| sessions.sessions.get(idx))
+}
+
+fn collect_own_t3_sessions<'a>(
+    t3_sessions: &'a T3Sessions,
+    provider: &str,
+    native_session_id: &str,
+    ancestor_ids: &[String],
+) -> Vec<&'a T3Session> {
+    let mut own = Vec::new();
+    if let Some(self_session) = lookup_t3_session(t3_sessions, provider, native_session_id) {
+        own.push(self_session);
+    }
+    for ancestor in ancestor_ids {
+        if let Some(anc_session) = lookup_t3_session(t3_sessions, provider, ancestor) {
+            own.push(anc_session);
+        }
+    }
+    own.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then_with(|| a.native_session_id.cmp(&b.native_session_id))
+    });
+    own.dedup_by(|a, b| a.provider == b.provider && a.native_session_id == b.native_session_id);
+    own
+}
+
+fn session_input_from_meta(meta: SessionMeta, t3_session: Option<&T3Session>) -> SessionInput {
+    let vendor_meta = (!meta.vendor_meta.is_empty()).then(|| meta.vendor_meta.into());
+    let log_parent = meta
+        .parent_native_session_id
+        .filter(|s| !s.trim().is_empty());
+    let (parent_native_session_id, parent_from_t3) = match log_parent {
+        Some(parent) => (Some(parent), false),
+        None => match t3_session
+            .and_then(|s| s.parent_native_session_id.as_deref())
+            .filter(|p| !p.trim().is_empty() && *p != meta.native_session_id.as_str())
+        {
+            Some(parent) => (Some(parent.to_owned()), true),
+            None => (None, false),
+        },
+    };
+    SessionInput {
+        native_session_id: meta.native_session_id,
+        project_id: None,
+        parent_native_session_id,
+        parent_from_t3,
+        title: meta.title,
+        cwd: meta.cwd,
+        vendor_meta,
+        started_at: meta.started_at,
+        last_event_at: meta.last_event_at,
+    }
+}
+
+fn resolve_and_attach_project(
+    truth: &mut TruthStore,
+    batch: &mut IngestBatch,
+    project_identity: Option<&ProjectIdentity>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let Some(identity) = project_identity else {
+        return Ok(());
+    };
+    let Some(session) = batch.sessions.first() else {
+        return Ok(());
+    };
+    if truth.is_session_tombstoned(&batch.provider, &session.native_session_id)? {
+        return Ok(());
+    }
+    if let EnsureProjectOutcome::Resolved(report) = truth.ensure_project(identity, now_ms)?
+        && let Some(session) = batch.sessions.first_mut()
+    {
+        session.project_id = Some(report.project_id);
+    }
+    Ok(())
+}
+
+enum FileStatError {
+    NotFound,
+    Other(&'static str),
+}
+
+fn stat_regular_file(path: &Path) -> Result<SourceFile, FileStatError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(FileStatError::Other("not_a_file"));
+            }
+            Ok(source_file_from_meta(&meta))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(FileStatError::NotFound),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            Err(FileStatError::Other("permission_denied"))
+        }
+        Err(_) => Err(FileStatError::Other("io_error")),
+    }
+}
+
+fn stat_t3_db(db_path: &Path) -> T3FileSig {
+    let wal_path = sidecar_path(db_path, "-wal");
+    T3FileSig {
+        main: stat_file_sig(db_path),
+        wal: stat_file_sig(&wal_path),
+    }
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn stat_file_sig(path: &Path) -> Option<FileSig> {
+    let meta = fs::metadata(path).ok()?;
+    let sf = source_file_from_meta(&meta);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileSig {
+            len: sf.len,
+            mtime_ns: sf.mtime_ns,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileSig {
+            len: sf.len,
+            mtime_ns: sf.mtime_ns,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn source_file_from_meta(meta: &fs::Metadata) -> SourceFile {
+    use std::os::unix::fs::MetadataExt;
+    let mtime_ns = meta
+        .mtime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec());
+    SourceFile {
+        len: meta.len(),
+        mtime_ns,
+    }
+}
+
+#[cfg(not(unix))]
+fn source_file_from_meta(meta: &fs::Metadata) -> SourceFile {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0);
+    SourceFile {
+        len: meta.len(),
+        mtime_ns,
+    }
+}
+
+fn error_code_for_adapter(err: &AdapterError) -> &'static str {
+    match err {
+        AdapterError::NotAFile => "not_a_file",
+        AdapterError::Io(io_err) => match io_err.kind() {
+            ErrorKind::PermissionDenied => "permission_denied",
+            ErrorKind::NotFound => "not_found",
+            _ => "io_error",
+        },
+    }
+}
+
+fn log_t3_unavailable(err: T3Unavailable) {
+    let code = match err {
+        T3Unavailable::NotInstalled => "t3_not_installed",
+        T3Unavailable::SchemaMismatch => "t3_schema_mismatch",
+        T3Unavailable::Busy => "t3_busy",
+        T3Unavailable::Failed => "t3_failed",
+    };
+    if err != T3Unavailable::NotInstalled {
+        warn!(code, "T3 database unavailable; skipping attribution");
+    }
+}

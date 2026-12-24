@@ -13,14 +13,18 @@ workspace = true
 axum = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
-siltbed-api = { workspace = true }
+notify = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+siltbed-adapters = { workspace = true }
 siltbed-core = { workspace = true }
+siltbed-rpc = { workspace = true }
 siltbed-store = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
-siltbed-adapters = { workspace = true }
+siltbed-api = { workspace = true }
+siltbed-human-api = { workspace = true }
 tempfile = { workspace = true }

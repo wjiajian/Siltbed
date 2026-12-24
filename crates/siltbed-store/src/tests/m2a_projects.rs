@@ -15,6 +15,7 @@ use crate::{
 };
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn m2a_projects_alias_priority_conflicts_never_auto_merge_and_idempotency() {
     let mut store = TruthStore::open_in_memory().unwrap();
 
@@ -67,7 +68,10 @@ fn m2a_projects_alias_priority_conflicts_never_auto_merge_and_idempotency() {
     assert_eq!(res.project_id, a.project_id);
     assert_eq!(
         res.added_aliases,
-        vec![(ProjectAliasKind::GitCommonDir, "/work/alpha/.git".into())]
+        vec![
+            (ProjectAliasKind::GitCommonDir, "/work/alpha/.git".into()),
+            (ProjectAliasKind::Cwd, "/work/alpha".into()),
+        ]
     );
     assert_eq!(res.conflicting_aliases.len(), 1);
     assert_eq!(res.conflicting_aliases[0].kind, ProjectAliasKind::Cwd);
@@ -166,6 +170,9 @@ fn m2a_projects_longest_segment_prefix_matching_and_backfill_only_unassigned_ses
         next_cursor: make_cursor(1),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![s_match, s_nonmatch, s_already],
         events: vec![
             make_event("claude_code", "s-match", "dk-m1", 0, "event 1"),
@@ -187,6 +194,7 @@ fn m2a_projects_longest_segment_prefix_matching_and_backfill_only_unassigned_ses
         store
             .ensure_project(
                 &ProjectIdentity {
+                    git_remote: Some("https://github.com/acme/ab".into()),
                     cwd: Some("/a/b/".into()),
                     ..ProjectIdentity::default()
                 },
@@ -217,6 +225,7 @@ fn m2a_projects_longest_segment_prefix_matching_and_backfill_only_unassigned_ses
         store
             .ensure_project(
                 &ProjectIdentity {
+                    git_remote: Some("https://github.com/acme/abc".into()),
                     t3_workspace: Some("/a/b/c".into()),
                     ..ProjectIdentity::default()
                 },
@@ -316,8 +325,8 @@ fn m2a_projects_merge_chain_depth_limit_and_cycle_detection() {
         .connection()
         .execute_batch(
             "INSERT INTO projects(id, name, kind, no_egress, allow_l1_sync, merged_into, created_at)
-             VALUES ('cyc-a', 'a', 'dir', 0, 0, NULL, 1000),
-                    ('cyc-b', 'b', 'dir', 0, 0, 'cyc-a', 1000);
+             VALUES ('cyc-a', 'a', 'repo', 0, 0, NULL, 1000),
+                    ('cyc-b', 'b', 'repo', 0, 0, 'cyc-a', 1000);
              UPDATE projects SET merged_into = 'cyc-b' WHERE id = 'cyc-a';
              INSERT INTO project_aliases(kind, value, project_id) VALUES ('cwd', '/cycle', 'cyc-a');",
         )
@@ -390,6 +399,9 @@ fn m2a_projects_trailing_space_remote_and_path_aliases_stay_isolated() {
             next_cursor: make_cursor(1),
             fingerprint: None,
             parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
             sessions: vec![sess],
             events: vec![make_event(
                 "claude_code",

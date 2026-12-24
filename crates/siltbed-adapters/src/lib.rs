@@ -36,12 +36,22 @@ pub struct DiscoveredSource {
     /// Stable identity stored in `sources.locator`. It is not always the path: a Codex rollout
     /// keeps its locator when it is archived and compressed.
     pub locator: String,
+    /// Native session ID derived from the transcript's path or filename, so even an emptied file
+    /// with no parsed lines still identifies its session (§3.13).
+    pub native_session_id: String,
     /// Vendor root directory that owns `path`. Opening rejects any symbolic link from `root`
     /// down to `path` and any path outside `root`.
     pub root: PathBuf,
     pub path: PathBuf,
     /// The file belongs to an agent hosted by T3 Code, so its prompts may not come from a human.
     pub t3_managed: bool,
+}
+
+/// Parser and author-rule versions an adapter currently applies to a source (§3.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterVersions {
+    pub parser: i64,
+    pub author_rule: i64,
 }
 
 /// Outcome of scanning the vendor directories.
@@ -139,6 +149,9 @@ pub trait TranscriptAdapter: Send + Sync {
     fn provider_id(&self) -> &'static str;
 
     fn discover(&self, homes: &VendorHomes) -> Discovery;
+
+    /// Current parser and author-rule versions for `source` (§3.13).
+    fn versions(&self, source: &DiscoveredSource) -> AdapterVersions;
 
     fn open(
         &self,

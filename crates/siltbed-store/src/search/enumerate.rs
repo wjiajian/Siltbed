@@ -9,7 +9,7 @@ use siltbed_core::recall::{MAX_SNIPPET_CHARS, RecallCursorPosition, compare_enum
 
 use super::{
     EventsQuery, MessageKey, Page, RecallHit, RecallHitItem, Search, Summary, WHOLE_TEXT,
-    message_of,
+    hit_item_id, hit_item_is_memory, hit_item_time, memory_hit_summary, message_of,
 };
 use crate::StoreError;
 
@@ -88,7 +88,7 @@ fn latest_memories(
             .get(id)
             .is_none_or(|known| known.time < memory.recorded_at)
         {
-            latest.insert(id.to_string(), memory.summary());
+            latest.insert(id.to_string(), memory_hit_summary(&memory));
         }
     })?;
     let mut latest: Vec<Summary> = latest
@@ -160,5 +160,9 @@ fn key(memory: &Summary) -> (i64, &str, bool) {
 }
 
 fn item_key(item: &RecallHitItem) -> (i64, &str, bool) {
-    (item.time(), item.id(), item.is_memory())
+    (
+        hit_item_time(item),
+        hit_item_id(item),
+        hit_item_is_memory(item),
+    )
 }

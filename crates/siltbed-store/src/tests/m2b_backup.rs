@@ -90,6 +90,9 @@ fn m2b_backup_permissions_metadata_listing_and_no_deleted_bytes() {
         next_cursor: make_cursor(100),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev1, ev2],
         issues: Vec::new(),
@@ -190,6 +193,9 @@ fn m2b_backup_returns_source_corrupt_without_creating_or_deleting_backups() {
         next_cursor: make_cursor(1_000),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events,
         issues: Vec::new(),
@@ -287,6 +293,9 @@ fn m2b_backup_under_concurrent_wal_writer_yields_consistent_snapshots() {
             next_cursor: next.clone(),
             fingerprint: None,
             parser_version: 1,
+            author_rule_version: 1,
+            file: None,
+            reread: false,
             sessions: vec![sess],
             events: vec![e1, e2],
             issues: Vec::new(),
@@ -351,6 +360,9 @@ fn m2b_backup_under_concurrent_wal_writer_yields_consistent_snapshots() {
                 next_cursor: next.clone(),
                 fingerprint: None,
                 parser_version: 1,
+                author_rule_version: 1,
+                file: None,
+                reread: false,
                 sessions: vec![sess],
                 events: vec![e1, e2],
                 issues: Vec::new(),
@@ -653,6 +665,9 @@ fn seed_restore_e2e(tmp: &Path, paths: &SiltbedPaths) -> RestoreSeed {
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess.clone()],
         events: vec![ev1.clone(), ev2],
         issues: Vec::new(),
@@ -751,6 +766,9 @@ fn m2b_restore_bumps_epoch_rebuilds_index_and_preserves_tombstones() {
         next_cursor: make_cursor(20),
         fingerprint: None,
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![seed.sess],
         events: vec![seed.ev1],
         issues: Vec::new(),
@@ -1059,4 +1077,157 @@ fn m2b_restore_refuses_a_copy_whose_wal_still_holds_rows() {
     );
     assert_eq!(fs::read(paths.store_db()).unwrap(), live);
     assert!(!paths.quarantine_dir().exists());
+}
+
+#[test]
+fn m2b_rotate_backups_deletes_sidecars_before_main_and_cleans_strict_orphans() {
+    use crate::backup::{FsOp, start_fs_recording, take_fs_recording};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
+    let store = TruthStore::open_or_init(&paths).unwrap();
+
+    let BackupOutcome::Created(old_bak) = create_backup(&store, &paths, 1_700_000_040_001).unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let BackupOutcome::Created(new_bak) = create_backup(&store, &paths, 1_700_000_040_002).unwrap()
+    else {
+        panic!("expected Created");
+    };
+
+    let backups_dir = paths.backups_dir();
+    // Attach sidecars to both evicted and kept backups.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        fs::write(
+            backups_dir.join(format!("{}{suffix}", old_bak.file_name)),
+            b"old-sidecar",
+        )
+        .unwrap();
+    }
+    let kept_wal = backups_dir.join(format!("{}-wal", new_bak.file_name));
+    fs::write(&kept_wal, b"kept-sidecar").unwrap();
+
+    // Orphaned strict-named sidecars (no main file).
+    let orphan_wal = "store-1700000040000.db-wal";
+    let orphan_shm = "store-1700000040000.db-shm";
+    let orphan_journal = "store-1700000040000.db-journal";
+    for name in [orphan_wal, orphan_shm, orphan_journal] {
+        fs::write(backups_dir.join(name), b"orphan").unwrap();
+    }
+
+    // Non-conforming files and symlinks must NOT be touched.
+    let outside = tmp.path().join("outside.wal");
+    fs::write(&outside, b"keep-me").unwrap();
+    let sym_orphan = backups_dir.join("store-1700000039999.db-wal");
+    symlink(&outside, &sym_orphan).unwrap();
+    for stray in [
+        "manual.db-wal",
+        "store-123.db-wal",
+        "store-1700000040000.db-extra",
+    ] {
+        fs::write(backups_dir.join(stray), b"stray").unwrap();
+    }
+
+    start_fs_recording();
+    let report = rotate_backups(&paths, 1).unwrap();
+    let ops = take_fs_recording();
+
+    // Verify sidecars of `old_bak` were unlinked strictly BEFORE `old_bak`'s main `.db` file.
+    let removed_files: Vec<String> = ops
+        .into_iter()
+        .filter_map(|op| match op {
+            FsOp::RemoveFile(p) => p.file_name().and_then(|n| n.to_str()).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    let pos = |name: &str| {
+        removed_files
+            .iter()
+            .position(|f| f == name)
+            .unwrap_or_else(|| panic!("missing unlink for {name} in {removed_files:?}"))
+    };
+    let main_pos = pos(&old_bak.file_name);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = format!("{}{suffix}", old_bak.file_name);
+        assert!(
+            pos(&sidecar) < main_pos,
+            "sidecar {sidecar} must be deleted before main {}: {removed_files:?}",
+            old_bak.file_name
+        );
+    }
+
+    assert_eq!(report.kept.len(), 1);
+    assert_eq!(report.kept[0].file_name, new_bak.file_name);
+    assert!(report.deleted.contains(&old_bak.file_name));
+    assert!(report.deleted.contains(&orphan_wal.to_string()));
+    assert!(report.deleted.contains(&orphan_shm.to_string()));
+    assert!(report.deleted.contains(&orphan_journal.to_string()));
+
+    // Evicted backup & strict orphans are gone.
+    assert!(!old_bak.path.exists());
+    for name in [orphan_wal, orphan_shm, orphan_journal] {
+        assert!(!backups_dir.join(name).exists(), "{name} should be removed");
+    }
+
+    // Kept backup + sidecar, non-conforming sidecars, and symlink survive untouched.
+    assert!(new_bak.path.exists());
+    assert!(kept_wal.exists());
+    assert!(
+        fs::symlink_metadata(&sym_orphan)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+    for stray in [
+        "manual.db-wal",
+        "store-123.db-wal",
+        "store-1700000040000.db-extra",
+    ] {
+        assert!(backups_dir.join(stray).is_file(), "{stray} must survive");
+    }
+}
+
+#[test]
+fn m2b_startup_maintenance_cleans_orphaned_strict_backup_sidecars_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
+    let store = TruthStore::open_or_init(&paths).unwrap();
+
+    let BackupOutcome::Created(live_bak) =
+        create_backup(&store, &paths, 1_700_000_050_001).unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let backups_dir = paths.backups_dir();
+    let live_wal = backups_dir.join(format!("{}-wal", live_bak.file_name));
+    fs::write(&live_wal, b"live").unwrap();
+
+    let orphan_wal = "store-1700000050000.db-wal";
+    let orphan_journal = "store-1700000050000.db-journal";
+    fs::write(backups_dir.join(orphan_wal), b"orphan").unwrap();
+    fs::write(backups_dir.join(orphan_journal), b"orphan").unwrap();
+
+    let stray = "notes.db-wal";
+    fs::write(backups_dir.join(stray), b"stray").unwrap();
+    let outside = tmp.path().join("outside-start.wal");
+    fs::write(&outside, b"keep").unwrap();
+    let sym = backups_dir.join("store-1700000049999.db-shm");
+    symlink(&outside, &sym).unwrap();
+
+    let report = store
+        .startup_maintenance(&paths, 1_700_000_050_500)
+        .unwrap();
+    assert_eq!(
+        report.temp_files_removed,
+        vec![orphan_journal.to_string(), orphan_wal.to_string()]
+    );
+    assert!(!backups_dir.join(orphan_wal).exists());
+    assert!(!backups_dir.join(orphan_journal).exists());
+    assert!(live_bak.path.exists());
+    assert!(live_wal.exists());
+    assert!(backups_dir.join(stray).exists());
+    assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
 }

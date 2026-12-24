@@ -1,0 +1,175 @@
+//! Human administrative RPC surface (CLI and future Tauri desktop app only, §3.14).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use siltbed_core::api::human::{
+    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ScanReport,
+};
+use siltbed_core::api::memory::{
+    ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
+    PinOutcome, RestoreOutcome, RevokeOutcome, UnpinOutcome,
+};
+use siltbed_core::api::rpc::{
+    BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome, ShutdownResponse,
+};
+use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::paths::SiltbedPaths;
+use siltbed_rpc::{ApiError, Connector, routes};
+
+#[derive(Debug, Clone)]
+pub struct HumanClient {
+    connector: Arc<Connector>,
+}
+
+impl HumanClient {
+    pub fn new(paths: SiltbedPaths) -> Self {
+        Self {
+            connector: Arc::new(Connector::new(paths)),
+        }
+    }
+
+    /// Enable on-demand daemon spawning using `executable` (`silt daemon --detached`).
+    #[must_use]
+    pub fn with_daemon_executable(self, executable: impl Into<PathBuf>) -> Self {
+        Self {
+            connector: Arc::new(self.connector.with_daemon_executable(executable.into())),
+        }
+    }
+
+    /// Override the per-request timeout for bounded RPCs (default 10 s; `purge`, `backup`, `scan` stay unlimited).
+    #[must_use]
+    pub fn with_request_timeout(self, timeout: Duration) -> Self {
+        Self {
+            connector: Arc::new(self.connector.with_request_timeout(timeout)),
+        }
+    }
+
+    /// Override the deadline for on-demand daemon startup (default 5 s).
+    #[must_use]
+    pub fn with_spawn_timeout(self, timeout: Duration) -> Self {
+        Self {
+            connector: Arc::new(self.connector.with_spawn_timeout(timeout)),
+        }
+    }
+
+    pub fn paths(&self) -> &SiltbedPaths {
+        self.connector.paths()
+    }
+
+    pub async fn hello(&self) -> Result<HelloResponse, ApiError> {
+        self.connector.hello().await
+    }
+
+    pub async fn review(&self, req: &HumanReviewRequest) -> Result<HumanReviewResponse, ApiError> {
+        self.connector.post_json(routes::HUMAN_REVIEW, req).await
+    }
+
+    pub async fn approve(&self, req: &HumanApproveRequest) -> Result<ApproveOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_APPROVE, req).await
+    }
+
+    pub async fn dismiss(&self, req: &HumanDismissRequest) -> Result<DismissOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_DISMISS, req).await
+    }
+
+    pub async fn dismiss_session(
+        &self,
+        req: &HumanDismissSessionRequest,
+    ) -> Result<BatchDismissOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_DISMISS_SESSION, req)
+            .await
+    }
+
+    pub async fn revoke(&self, req: &HumanRevokeRequest) -> Result<RevokeOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_REVOKE, req).await
+    }
+
+    pub async fn archive(&self, req: &HumanArchiveRequest) -> Result<ArchiveOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_ARCHIVE, req).await
+    }
+
+    pub async fn restore(&self, req: &HumanRestoreRequest) -> Result<RestoreOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_RESTORE, req).await
+    }
+
+    pub async fn pin(&self, req: &HumanPinRequest) -> Result<PinOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_PIN, req).await
+    }
+
+    pub async fn unpin(&self, req: &HumanUnpinRequest) -> Result<UnpinOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_UNPIN, req).await
+    }
+
+    pub async fn dismiss_archive(
+        &self,
+        req: &HumanDismissArchiveRequest,
+    ) -> Result<DismissArchiveOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_DISMISS_ARCHIVE, req)
+            .await
+    }
+
+    pub async fn recall(&self, req: &RecallRequest) -> Result<RecallOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_RECALL, req).await
+    }
+
+    pub async fn open(&self, req: &HumanOpenRequest) -> Result<OpenOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_OPEN, req).await
+    }
+
+    pub async fn bootstrap(
+        &self,
+        req: &HumanBootstrapRequest,
+    ) -> Result<BootstrapResponse, ApiError> {
+        self.connector.post_json(routes::HUMAN_BOOTSTRAP, req).await
+    }
+
+    pub async fn purge_plan(
+        &self,
+        req: &HumanPurgePlanRequest,
+    ) -> Result<HumanPurgePlanResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_PURGE_PLAN, req)
+            .await
+    }
+
+    /// Execute a planned hard delete (`POST /v1/human/purge`); no request timeout (§3.14).
+    pub async fn purge(&self, req: &HumanPurgeRequest) -> Result<HumanPurgeResponse, ApiError> {
+        self.connector
+            .post_json_unlimited(routes::HUMAN_PURGE, req)
+            .await
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatus, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_STATUS, &EmptyRequest {})
+            .await
+    }
+
+    /// Create a verified backup (`POST /v1/human/backup`); no request timeout (§3.14).
+    pub async fn backup(&self, req: &HumanBackupRequest) -> Result<HumanBackupResponse, ApiError> {
+        self.connector
+            .post_json_unlimited(routes::HUMAN_BACKUP, req)
+            .await
+    }
+
+    /// Trigger an immediate collector scan (`POST /v1/human/scan`); no request timeout (§3.14).
+    pub async fn scan(&self) -> Result<ScanReport, ApiError> {
+        self.connector
+            .post_json_unlimited(routes::HUMAN_SCAN, &EmptyRequest {})
+            .await
+    }
+
+    pub async fn shutdown(&self) -> Result<ShutdownResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_SHUTDOWN, &EmptyRequest {})
+            .await
+    }
+}

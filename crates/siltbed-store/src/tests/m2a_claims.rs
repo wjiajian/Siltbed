@@ -69,6 +69,7 @@ pub(super) fn as_pasted(batch: &mut IngestBatch) {
 
 pub(super) fn set_versions(batch: &mut IngestBatch, parser: i64, author_rules: i64) {
     batch.parser_version = parser;
+    batch.author_rule_version = author_rules;
     for event in &mut batch.events {
         event.parser_version = parser;
         event.author_rule_version = author_rules;
@@ -2549,7 +2550,7 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
     ] {
         let before = (total_changes(&store), full_snapshot(&store));
         let rep = store
-            .finish_attribution(prov, sess, &HashSet::new(), None, 2_000)
+            .finish_attribution(prov, sess, &HashSet::new(), &[0u8; 32], None, 2_000)
             .unwrap();
         assert_eq!(rep.events_updated, 0);
         assert_eq!(rep.next, None);
@@ -2596,8 +2597,9 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
         "unexpected plan: {plan:?}"
     );
 
+    let stamp = [0x11u8; 32];
     let fin = store
-        .finish_attribution("claude_code", "s1", &HashSet::new(), None, 2_200)
+        .finish_attribution("claude_code", "s1", &HashSet::new(), &stamp, None, 2_200)
         .unwrap();
     assert_eq!(fin.events_updated, 1);
     assert_eq!(fin.next, None);
@@ -2613,10 +2615,10 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
         "p2"
     );
 
-    // Second call on `s1` is strictly zero-write.
+    // Second call on `s1` with identical stamp is strictly zero-write.
     let before = (total_changes(&store), full_snapshot(&store));
     let fin2 = store
-        .finish_attribution("claude_code", "s1", &HashSet::new(), None, 2_205)
+        .finish_attribution("claude_code", "s1", &HashSet::new(), &stamp, None, 2_205)
         .unwrap();
     assert_eq!(fin2.events_updated, 0);
     assert_eq!(fin2.commit_seq, None);
@@ -2634,7 +2636,7 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
     ));
     let before_tomb = (total_changes(&store), full_snapshot(&store));
     let fin_tomb = store
-        .finish_attribution("claude_code", "s2", &HashSet::new(), None, 2_301)
+        .finish_attribution("claude_code", "s2", &HashSet::new(), &stamp, None, 2_301)
         .unwrap();
     assert_eq!(fin_tomb.events_updated, 0);
     assert_eq!(fin_tomb.commit_seq, None);
@@ -2642,6 +2644,7 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
     use std::collections::HashSet;
 
@@ -2665,8 +2668,9 @@ fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
         }
         ingest(&mut store, &src, 1_900);
 
+        let stamp = [0x22u8; 32];
         let page1 = store
-            .finish_attribution("claude_code", "s-200", &HashSet::new(), None, 2_000)
+            .finish_attribution("claude_code", "s-200", &HashSet::new(), &stamp, None, 2_000)
             .unwrap();
         assert_eq!(page1.events_updated, 200);
         assert!(page1.commit_seq.is_some());
@@ -2674,12 +2678,13 @@ fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
             .next
             .expect("hitting exact 200-update cap must return continuation cursor");
 
-        let before_page2 = (total_changes(&store), full_snapshot(&store));
+        // Final page clears `attribution_due` and writes `stamp`; repeating after is zero-write.
         let page2 = store
             .finish_attribution(
                 "claude_code",
                 "s-200",
                 &HashSet::new(),
+                &stamp,
                 Some(&cursor1),
                 2_001,
             )
@@ -2687,11 +2692,30 @@ fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
         assert_eq!(page2.events_updated, 0);
         assert_eq!(page2.next, None);
         assert_eq!(page2.commit_seq, None);
-        assert_eq!((total_changes(&store), full_snapshot(&store)), before_page2);
+
+        let before_repeat = (total_changes(&store), full_snapshot(&store));
+        let page2_repeat = store
+            .finish_attribution(
+                "claude_code",
+                "s-200",
+                &HashSet::new(),
+                &stamp,
+                Some(&cursor1),
+                2_002,
+            )
+            .unwrap();
+        assert_eq!(page2_repeat.events_updated, 0);
+        assert_eq!(page2_repeat.next, None);
+        assert_eq!(page2_repeat.commit_seq, None);
+        assert_eq!(
+            (total_changes(&store), full_snapshot(&store)),
+            before_repeat
+        );
     }
 
     // 2. Exactly 1,000 non-revocable rows: page 1 hits the 1,000-row scan cap and returns a
-    //    continuation cursor with zero writes; page 2 is an empty zero-write page with `next = None`.
+    //    continuation cursor with zero writes; page 2 clears `attribution_due` + writes `stamp`,
+    //    and repeating is strictly zero-write.
     {
         let mut store = store_with_projects(&["p1"]);
         let mut prev = None;
@@ -2716,9 +2740,17 @@ fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
             prev = Some(src.next_cursor);
         }
 
+        let stamp = [0x33u8; 32];
         let before = (total_changes(&store), full_snapshot(&store));
         let page1 = store
-            .finish_attribution("claude_code", "s-1000", &HashSet::new(), None, 2_000)
+            .finish_attribution(
+                "claude_code",
+                "s-1000",
+                &HashSet::new(),
+                &stamp,
+                None,
+                2_000,
+            )
             .unwrap();
         assert_eq!(page1.events_updated, 0);
         assert_eq!(page1.commit_seq, None);
@@ -2732,6 +2764,7 @@ fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
                 "claude_code",
                 "s-1000",
                 &HashSet::new(),
+                &stamp,
                 Some(&cursor1),
                 2_001,
             )
@@ -2739,6 +2772,24 @@ fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
         assert_eq!(page2.events_updated, 0);
         assert_eq!(page2.next, None);
         assert_eq!(page2.commit_seq, None);
-        assert_eq!((total_changes(&store), full_snapshot(&store)), before);
+
+        let before_repeat = (total_changes(&store), full_snapshot(&store));
+        let page2_repeat = store
+            .finish_attribution(
+                "claude_code",
+                "s-1000",
+                &HashSet::new(),
+                &stamp,
+                Some(&cursor1),
+                2_002,
+            )
+            .unwrap();
+        assert_eq!(page2_repeat.events_updated, 0);
+        assert_eq!(page2_repeat.next, None);
+        assert_eq!(page2_repeat.commit_seq, None);
+        assert_eq!(
+            (total_changes(&store), full_snapshot(&store)),
+            before_repeat
+        );
     }
 }

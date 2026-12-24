@@ -9,6 +9,7 @@ mod index_render;
 mod ingest;
 mod maintenance;
 mod memory;
+mod open;
 mod projects;
 mod purge;
 mod queries;
@@ -30,7 +31,8 @@ pub use index::{
     RebuildReport,
 };
 pub use ingest::{
-    AttributionReport, IngestBatch, IngestOutcome, IngestReport, InvalidBatchReason, SessionInput,
+    AttributionCandidate, AttributionReport, IngestBatch, IngestOutcome, IngestReport,
+    InvalidBatchReason, SessionInput, SourceFile, SourceState,
 };
 pub use maintenance::{
     CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport, finish_purge,
@@ -40,8 +42,10 @@ pub use projects::{
     ProjectIdentity,
 };
 pub use purge::{
-    DeletedMemoryNotice, DeletedMemoryReason, PurgeOutcome, PurgePlan, PurgePlanOutcome,
-    PurgeReport, PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
+    DeletedMemoryNotice, DeletedMemoryReason, MAX_PURGE_PREVIEW_EXCERPT_CHARS,
+    MAX_PURGE_PREVIEW_ITEMS, PurgeEventPreview, PurgeMemoryPreview, PurgeOutcome, PurgePlan,
+    PurgePlanOutcome, PurgePlanPreview, PurgeProjectPreview, PurgeReport, PurgeSessionPreview,
+    PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
 };
 pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
@@ -106,6 +110,40 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+}
+
+impl StoreError {
+    /// Why nothing more may be written to the truth store, if this error says it is damaged.
+    pub fn corruption(&self) -> Option<&'static str> {
+        match self {
+            Self::StoreCorrupt { reason } => Some(reason),
+            Self::Sqlite(err) => match err.sqlite_error_code()? {
+                rusqlite::ErrorCode::DatabaseCorrupt => Some("sqlite_corrupt"),
+                rusqlite::ErrorCode::NotADatabase => Some("sqlite_notadb"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether the data being handled caused this error, so that other data may still go through.
+    /// A full disk, for example, fails everything.
+    pub fn concerns_only_the_data(&self) -> bool {
+        match self {
+            Self::CorruptData { .. } | Self::RedactionFailed(_) | Self::InvalidTimestamp { .. } => {
+                true
+            }
+            Self::Sqlite(err) => matches!(
+                err.sqlite_error_code(),
+                Some(
+                    rusqlite::ErrorCode::ConstraintViolation
+                        | rusqlite::ErrorCode::TypeMismatch
+                        | rusqlite::ErrorCode::TooBig
+                )
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// Read a stored name, such as one of the kinds of author.

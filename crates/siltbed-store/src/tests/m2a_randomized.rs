@@ -540,6 +540,9 @@ pub(super) fn step_ingest_new(
         next_cursor: make_cursor(10),
         fingerprint: Some(format!("{id:016x}")),
         parser_version: 1,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![sess],
         events: vec![ev],
         issues: vec![IngestIssue {
@@ -702,6 +705,9 @@ fn apply_late_author_update(
         next_cursor: next_cur,
         fingerprint: None,
         parser_version: ev_meta.parser_version,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session(&ev_meta.native_session_id)],
         events: vec![ev],
         issues: Vec::new(),
@@ -790,6 +796,9 @@ pub(super) fn step_version_upgrade_or_late_author(
         next_cursor: next_cur,
         fingerprint: None,
         parser_version: next_pv,
+        author_rule_version: 1,
+        file: None,
+        reread: false,
         sessions: vec![make_session(&ev_meta.native_session_id)],
         events: vec![ev],
         issues: Vec::new(),
@@ -863,10 +872,22 @@ pub(super) fn step_fork_event(
         0,
         &live_oracle.text,
     );
-    ev.inherited = true;
+    // Vary reading metadata half the time so parent & child sometimes hold distinct event rows
+    // for the same `(provider, dedupe_key)` while `inherited = 1` still holds (§3.13).
+    if rng.next_usize(2) == 0 {
+        ev.vendor_meta = serde_json::json!({"fork": fork_id});
+    }
     ev.parser_version = ev_meta.parser_version;
     ev.author_kind = ev_meta.author_kind;
     ev.occurred_at = Some(ev_meta.occurred_at);
+
+    // Exercise both parent-first and late-parent-link orders.
+    let link_later = rng.next_usize(3) == 0;
+    let parent_for_later = if link_later {
+        sess.parent_native_session_id.take()
+    } else {
+        None
+    };
 
     let batch = IngestBatch {
         provider: "claude_code".into(),
@@ -875,14 +896,35 @@ pub(super) fn step_fork_event(
         next_cursor: make_cursor(10),
         fingerprint: None,
         parser_version: ev_meta.parser_version,
-        sessions: vec![sess],
+        author_rule_version: 1,
+        file: None,
+        reread: false,
+        sessions: vec![sess.clone()],
         events: vec![ev],
         issues: Vec::new(),
     };
     if let IngestOutcome::Applied(rep) = store.ingest_batch(&batch, now_ms).unwrap() {
-        world.source_cursors.insert(locator, rep.cursor);
+        world
+            .source_cursors
+            .insert(locator.clone(), rep.cursor.clone());
         if rep.links_upserted > 0 {
             counters.fork_event += 1;
+        }
+        if let Some(parent_nsid) = parent_for_later {
+            let mut link_sess = sess;
+            link_sess.parent_native_session_id = Some(parent_nsid);
+            let link_batch = IngestBatch {
+                expected_cursor: Some(rep.cursor),
+                next_cursor: make_cursor(20),
+                sessions: vec![link_sess],
+                events: Vec::new(),
+                ..batch
+            };
+            if let IngestOutcome::Applied(link_rep) =
+                store.ingest_batch(&link_batch, now_ms + 1).unwrap()
+            {
+                world.source_cursors.insert(locator, link_rep.cursor);
+            }
         }
     }
 }
@@ -1661,12 +1703,43 @@ fn run_m2a_seed(seed: u64, steps: usize, counters: &mut M2aCounters) {
         // 3. No orphan events & complete change_log coverage!
         assert_change_log_and_no_orphans(&store, &before_entities, &after_entities, step);
 
+        // 4. `inherited = 1` iff parent session also links the same `(provider, dedupe_key)` (§3.13).
+        assert_inherited_invariant(&store, step);
+
         counters.total_steps += 1;
     }
 
     counters.pending_items_drained += drain_pending_reviews_via_public_api(&mut store, 80_000);
     let final_mems = load_all_memories(&store);
     verify_superseded_by_acyclic(&final_mems, steps);
+}
+
+fn assert_inherited_invariant(store: &TruthStore, step: usize) {
+    let violations: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*)
+             FROM session_events se
+             JOIN events e ON e.id = se.event_id
+             JOIN sessions s ON s.id = se.session_id
+             WHERE se.inherited <> (
+                 CASE WHEN s.parent_session_id IS NOT NULL AND EXISTS (
+                     SELECT 1
+                     FROM session_events pse
+                     JOIN events pe ON pe.id = pse.event_id
+                     WHERE pse.session_id = s.parent_session_id
+                       AND pe.provider = e.provider
+                       AND pe.dedupe_key = e.dedupe_key
+                 ) THEN 1 ELSE 0 END
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        violations, 0,
+        "step {step}: session_events.inherited invariant violated"
+    );
 }
 
 #[test]
