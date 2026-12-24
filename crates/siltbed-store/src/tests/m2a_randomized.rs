@@ -1456,6 +1456,7 @@ pub(super) fn step_purge_any(
     let PurgeOutcome::Purged(rep) = store.purge(&target, now_ms).unwrap() else {
         panic!("purge returned NotFound after plan_purge returned Planned");
     };
+    crate::purge::check_purged_content(store.connection()).unwrap();
     assert_eq!(rep.sessions_deleted, plan.sessions_to_delete);
     assert_eq!(rep.events_deleted, plan.events_to_delete);
     assert_eq!(rep.memories_deleted, plan.memories_to_delete);

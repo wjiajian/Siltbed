@@ -79,14 +79,6 @@ CROSS JOIN orchestration_v2_projection_messages
   ON thread_id = t.key AND role = 'user'
 ";
 
-/// Counts user messages in the session's threads (`?1` is a JSON array of thread IDs).
-pub(crate) const MESSAGE_COUNT_SQL: &str = "
-SELECT COUNT(*)
-FROM orchestration_v2_projection_messages
-WHERE role = 'user'
-  AND thread_id IN (SELECT value FROM json_each(?1))
-";
-
 /// Why T3 Code's records are out of reach. Everything else works without them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum T3Unavailable {
@@ -281,12 +273,7 @@ impl T3Reader {
         conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
 
         // SQLite looks up every table and column that a statement names when preparing it.
-        for sql in [
-            THREADS_SQL,
-            PROVIDER_THREADS_SQL,
-            MESSAGES_SQL,
-            MESSAGE_COUNT_SQL,
-        ] {
+        for sql in [THREADS_SQL, PROVIDER_THREADS_SQL, MESSAGES_SQL] {
             conn.prepare_cached(sql)?;
         }
         Ok(Self { conn })
@@ -325,11 +312,22 @@ impl T3Reader {
         // Precompute each thread's resolved session once so many subagent sessions pointing to a
         // parent thread with many runs never re-scan that parent's runs.
         let session_by_thread: HashMap<(&str, &str), &str> = by_thread
-            .into_iter()
-            .filter_map(|((provider, thread_id), thread_runs)| {
+            .iter()
+            .filter_map(|(&(provider, thread_id), thread_runs)| {
                 let thread = threads.get(thread_id)?;
-                let session_id = session_of(thread, &thread_runs)?;
+                let session_id = session_of(thread, thread_runs)?;
                 Some(((provider, thread_id), session_id))
+            })
+            .collect();
+
+        // Precompute each thread's parent session once per `(provider, thread_id)` so many
+        // sessions sharing one thread never repeatedly hash a long `parent_id`.
+        let parent_by_thread: HashMap<(&str, &str), &str> = by_thread
+            .keys()
+            .filter_map(|&(provider, thread_id)| {
+                let parent_thread_id = threads.get(thread_id)?.parent_id.as_deref()?;
+                let parent_session = *session_by_thread.get(&(provider, parent_thread_id))?;
+                Some(((provider, thread_id), parent_session))
             })
             .collect();
 
@@ -340,13 +338,13 @@ impl T3Reader {
                     .iter()
                     .filter_map(|thread_id| threads.get(*thread_id))
                     .collect();
-                own.sort_by(|a, b| (&b.created_at, &b.id).cmp(&(&a.created_at, &a.id)));
+                own.sort_by_key(|thread| thread.rank);
                 let newest = own.first();
                 let parent = own
                     .iter()
                     .filter_map(|thread| {
-                        session_by_thread
-                            .get(&(provider, thread.parent_id.as_deref()?))
+                        parent_by_thread
+                            .get(&(provider, thread.id.as_str()))
                             .copied()
                     })
                     .find(|parent| *parent != id);
@@ -424,18 +422,6 @@ impl T3Reader {
         Ok(messages)
     }
 
-    /// How many user prompts are recorded for `own` sessions plus unplaced threads.
-    pub fn message_count(
-        &self,
-        sessions: &T3Sessions,
-        own: &[&T3Session],
-    ) -> Result<u64, T3Unavailable> {
-        let all_threads = thread_list(own, &sessions.unplaced_thread_ids)?;
-        let mut statement = self.conn.prepare_cached(MESSAGE_COUNT_SQL)?;
-        let count: i64 = statement.query_row(params![all_threads], |row| row.get(0))?;
-        u64::try_from(count).map_err(|_| T3Unavailable::SchemaMismatch)
-    }
-
     #[cfg(test)]
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
@@ -493,7 +479,9 @@ struct Thread {
     id: String,
     title: Option<Arc<str>>,
     workspace_root: Option<Arc<str>>,
-    created_at: Option<String>,
+    /// Position when all threads are sorted descending by `(created_at, id)`, precomputed once so
+    /// many sessions sharing threads with long `created_at` values sort in O(1) per comparison.
+    rank: usize,
     active_run_id: Option<String>,
     /// The thread that started this one as its subagent.
     parent_id: Option<String>,
@@ -532,17 +520,6 @@ fn thread_flags(own: &[&T3Session], unplaced: &[String]) -> Result<String, T3Una
         }
     }
     serde_json::to_string(&flags).map_err(|_| T3Unavailable::Failed)
-}
-
-/// The unique threads whose prompts matter to `own` plus `unplaced`, sorted and serialized
-/// directly as a JSON array for [`MESSAGE_COUNT_SQL`].
-fn thread_list(own: &[&T3Session], unplaced: &[String]) -> Result<String, T3Unavailable> {
-    let mut ids: BTreeSet<&str> = BTreeSet::new();
-    for session in own {
-        ids.extend(session.thread_ids.iter().map(String::as_str));
-    }
-    ids.extend(unplaced.iter().map(String::as_str));
-    serde_json::to_string(&ids).map_err(|_| T3Unavailable::Failed)
 }
 
 fn read_raw_threads(
@@ -588,7 +565,7 @@ fn read_raw_runs(conn: &Connection, budget: &mut ByteBudget) -> Result<Vec<RawRu
 
 fn parse_threads(raw: Vec<RawThread>) -> HashMap<String, Thread> {
     let not_blank = |text: &String| !text.trim().is_empty();
-    let mut out = HashMap::with_capacity(raw.len());
+    let mut parsed: Vec<(Option<String>, Thread)> = Vec::with_capacity(raw.len());
     for row in raw {
         let Some(payload) = parse_object::<ThreadPayload>(row.payload_json.as_deref()) else {
             continue;
@@ -599,18 +576,23 @@ fn parse_threads(raw: Vec<RawThread>) -> HashMap<String, Thread> {
                 .flatten()
                 .filter(not_blank)
         });
-        let id = row.id;
-        out.insert(
-            id.clone(),
+        parsed.push((
+            row.created_at,
             Thread {
-                id,
+                id: row.id,
                 title: row.title.filter(not_blank).map(Arc::<str>::from),
                 workspace_root: row.workspace_root.filter(not_blank).map(Arc::<str>::from),
-                created_at: row.created_at,
+                rank: 0,
                 active_run_id: row.active_run_id,
                 parent_id,
             },
-        );
+        ));
+    }
+    parsed.sort_by(|(ca, a), (cb, b)| (cb, &b.id).cmp(&(ca, &a.id)));
+    let mut out = HashMap::with_capacity(parsed.len());
+    for (rank, (_, mut thread)) in parsed.into_iter().enumerate() {
+        thread.rank = rank;
+        out.insert(thread.id.clone(), thread);
     }
     out
 }

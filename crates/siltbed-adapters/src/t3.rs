@@ -496,7 +496,11 @@ mod tests {
     struct SimStore(BTreeMap<String, Claim>);
 
     impl SimStore {
-        fn merge_batch(&mut self, events: &[NormalizedEvent]) {
+        /// Merge one batch of events into the simulated session store using the exact §3.8 rules
+        /// and return `judged_keys` (keys carrying a T3 verdict in this batch that the store now
+        /// adopts as its current author).
+        fn merge_batch(&mut self, events: &[NormalizedEvent]) -> HashSet<String> {
+            let mut incoming_t3: HashMap<String, Vec<claims::Author>> = HashMap::new();
             for ev in events {
                 let claim = Claim {
                     content_hash: event_content_hash(ev.role, &ev.text, &ev.actions),
@@ -518,15 +522,39 @@ mod tests {
                         redactor: 1,
                     },
                 };
+                let incoming_author = is_t3_verdict(&ev.author_basis).then(|| claim.author.clone());
                 match self.0.entry(ev.dedupe_key.clone()) {
                     Entry::Vacant(new) => {
                         new.insert(claim);
+                        if let Some(author) = incoming_author {
+                            incoming_t3
+                                .entry(ev.dedupe_key.clone())
+                                .or_default()
+                                .push(author);
+                        }
                     }
-                    Entry::Occupied(mut old) => {
-                        old.get_mut().merge(claim);
-                    }
+                    Entry::Occupied(mut old) => match old.get_mut().merge(claim) {
+                        claims::Merged::Replaced | claims::Merged::Agreed => {
+                            if let Some(author) = incoming_author {
+                                incoming_t3
+                                    .entry(ev.dedupe_key.clone())
+                                    .or_default()
+                                    .push(author);
+                            }
+                        }
+                        claims::Merged::Outdated | claims::Merged::Contradicted => {}
+                    },
                 }
             }
+            let mut judged = HashSet::new();
+            for (key, authors) in incoming_t3 {
+                if let Some(stored) = self.0.get(&key)
+                    && authors.contains(&stored.author)
+                {
+                    judged.insert(key);
+                }
+            }
+            judged
         }
 
         fn author(&self, key: &str) -> &claims::Author {
@@ -2246,7 +2274,7 @@ mod tests {
                     meta.remove("client_id");
                 }
             }
-            3 => {
+            3 | 4 => {
                 dup.author_kind = AuthorKind::Human;
                 dup.origin_kind = OriginKind::Direct;
                 dup.author_basis = "origin_human".into();
@@ -2346,37 +2374,10 @@ mod tests {
         (msgs, events)
     }
 
-    /// Whether a newer parser in this case also has newer author rules, as it must if transcripts
-    /// come to name other authors. In the other cases it breaks that rule.
+    /// Whether a newer parser in this case also has newer author rules. Half the seeds keep
+    /// `author_rule_version` unchanged across parser upgrades to exercise §3.8 carryover.
     fn author_rules_follow_parser(seed: usize) -> bool {
         seed % 4 < 2
-    }
-
-    /// The stores are the same, except that a verdict of T3 Code outlasts a newer parser that takes
-    /// a message for the words of the user without having newer author rules.
-    fn count_outlasting_verdicts(seed: usize, gradual: &SimStore, one_shot: &SimStore) -> usize {
-        assert!(gradual.0.keys().eq(one_shot.0.keys()), "seed {seed}");
-        let mut outlasting = 0;
-        for (key, want) in &one_shot.0 {
-            let got = &gradual.0[key];
-            if got == want {
-                continue;
-            }
-            assert!(
-                !author_rules_follow_parser(seed)
-                    && want.author.basis == "origin_human"
-                    && is_t3_verdict(&got.author.basis),
-                "seed {seed}: gradual store diverged from one-shot at {key}: {got:?} {want:?}"
-            );
-            let but_for_the_author = Claim {
-                author: want.author.clone(),
-                t3_quoted_spans: want.t3_quoted_spans.clone(),
-                ..got.clone()
-            };
-            assert_eq!(&but_for_the_author, want, "seed {seed}: {key}");
-            outlasting += 1;
-        }
-        outlasting
     }
 
     fn only<T: Clone>(items: &[T], is_present: &[bool]) -> Vec<T> {
@@ -2387,6 +2388,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum ArrivalAction {
         EventArrive(usize),
+        EventVanish(usize),
+        EventReappear(usize),
         MsgArrive(usize),
         ThreadDetach(usize),
         ThreadReattach(usize),
@@ -2410,6 +2413,67 @@ mod tests {
             .count()
     }
 
+    fn count_parser_upgrade_same_author_rule(events: &[NormalizedEvent]) -> usize {
+        let mut by_key: HashMap<&str, Vec<(i64, i64)>> = HashMap::new();
+        for ev in events {
+            by_key
+                .entry(ev.dedupe_key.as_str())
+                .or_default()
+                .push((ev.parser_version, ev.author_rule_version));
+        }
+        by_key
+            .values()
+            .filter(|copies| {
+                copies.iter().enumerate().any(|(i, &(p1, a1))| {
+                    copies[i + 1..].iter().any(|&(p2, a2)| p1 != p2 && a1 == a2)
+                })
+            })
+            .count()
+    }
+
+    fn count_vanished_pair_patterns(
+        events: &[NormalizedEvent],
+        ever_arrived: &[bool],
+        present: &[bool],
+    ) -> (usize, usize) {
+        let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, ev) in events.iter().enumerate() {
+            if ever_arrived[i] {
+                by_key.entry(ev.dedupe_key.as_str()).or_default().push(i);
+            }
+        }
+        let (mut pending_vanished_human_left, mut human_vanished_pending_left) = (0, 0);
+        for idxs in by_key.values() {
+            let mut has_vanished_pending = false;
+            let mut has_live_pending = false;
+            let mut has_vanished_human = false;
+            let mut has_live_human = false;
+            for &i in idxs {
+                let ev = &events[i];
+                if is_open(ev) {
+                    if present[i] {
+                        has_live_pending = true;
+                    } else {
+                        has_vanished_pending = true;
+                    }
+                } else if ev.author_kind == AuthorKind::Human && !is_t3_verdict(&ev.author_basis) {
+                    if present[i] {
+                        has_live_human = true;
+                    } else {
+                        has_vanished_human = true;
+                    }
+                }
+            }
+            if has_vanished_pending && !has_live_pending && has_live_human {
+                pending_vanished_human_left += 1;
+            }
+            if has_vanished_human && !has_live_human && has_live_pending {
+                human_vanished_pending_left += 1;
+            }
+        }
+        (pending_vanished_human_left, human_vanished_pending_left)
+    }
+
     #[derive(Default)]
     struct RandomStats {
         human: usize,
@@ -2422,7 +2486,10 @@ mod tests {
         human_to_unmatched: usize,
         revoked_by_detach: usize,
         version_and_cid_changed: usize,
-        outlasting_verdicts: usize,
+        pending_vanished_human_left: usize,
+        human_vanished_pending_left: usize,
+        parser_upgraded_same_author_rule: usize,
+        event_reappeared: usize,
     }
 
     fn build_arrival_actions(
@@ -2437,6 +2504,26 @@ mod tests {
             .chain((0..msg_count).map(ArrivalAction::MsgArrive))
             .collect();
         rng.shuffle(&mut actions);
+
+        // Schedule readings vanishing from the live transcript (and sometimes reappearing later)
+        // strictly after their initial arrival.
+        for idx in 0..event_count {
+            if rng.range(3) == 0
+                && let Some(arrive_pos) = actions
+                    .iter()
+                    .position(|a| matches!(a, ArrivalAction::EventArrive(i) if *i == idx))
+            {
+                let span = actions.len().saturating_sub(arrive_pos);
+                let vanish_at = arrive_pos + 1 + rng.range(span.max(1));
+                let vanish_at = vanish_at.min(actions.len());
+                actions.insert(vanish_at, ArrivalAction::EventVanish(idx));
+                if rng.range(2) == 0 {
+                    let after = actions.len().saturating_sub(vanish_at);
+                    let reappear_at = (vanish_at + 1 + rng.range(after.max(1))).min(actions.len());
+                    actions.insert(reappear_at, ArrivalAction::EventReappear(idx));
+                }
+            }
+        }
 
         let detach_all = seed.is_multiple_of(24);
         for t in 0..thread_count {
@@ -2453,6 +2540,30 @@ mod tests {
         actions
     }
 
+    fn assert_raw_merge_preserves_t3_verdict(
+        before: Option<&Claim>,
+        after: &Claim,
+        ev: &NormalizedEvent,
+        seed: usize,
+    ) {
+        assert!(!is_t3_verdict(&ev.author_basis));
+        if is_t3_verdict(&after.author.basis) {
+            let prev = before.unwrap_or_else(|| {
+                panic!(
+                    "seed {seed}: raw event {} fabricated T3 verdict {:?}",
+                    ev.dedupe_key, after.author
+                )
+            });
+            assert_eq!(
+                (&after.author, &after.t3_quoted_spans),
+                (&prev.author, &prev.t3_quoted_spans),
+                "seed {seed}: raw event {} altered carried-over T3 verdict",
+                ev.dedupe_key
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn run_random_seed(rng: &mut Rng, seed: usize, stats: &mut RandomStats) {
         let (msgs, base_events) = gen_random_case(rng, seed);
         if msgs.iter().any(|m| {
@@ -2468,6 +2579,8 @@ mod tests {
             stats.dup_keys += 1;
         }
         stats.version_and_cid_changed += count_version_and_cid_changes(&base_events);
+        stats.parser_upgraded_same_author_rule +=
+            count_parser_upgrade_same_author_rule(&base_events);
 
         // Partition T3 records across 1..=3 logical threads so whole threads can move out
         // of the session (and optionally come back later).
@@ -2475,6 +2588,7 @@ mod tests {
         let msg_thread: Vec<usize> = (0..msgs.len()).map(|_| rng.range(thread_count)).collect();
         let actions = build_arrival_actions(rng, seed, base_events.len(), msgs.len(), thread_count);
 
+        let mut ev_ever_arrived = vec![false; base_events.len()];
         let mut ev_present = vec![false; base_events.len()];
         let mut msg_arrived = vec![false; msgs.len()];
         let mut thread_attached = vec![true; thread_count];
@@ -2486,8 +2600,33 @@ mod tests {
             for &action in &actions[step..step + take] {
                 match action {
                     ArrivalAction::EventArrive(idx) => {
+                        ev_ever_arrived[idx] = true;
                         ev_present[idx] = true;
-                        sim_store.merge_batch(&base_events[idx..=idx]);
+                        let ev = &base_events[idx];
+                        let prev = sim_store.0.get(&ev.dedupe_key).cloned();
+                        let _ = sim_store.merge_batch(&base_events[idx..=idx]);
+                        assert_raw_merge_preserves_t3_verdict(
+                            prev.as_ref(),
+                            &sim_store.0[&ev.dedupe_key],
+                            ev,
+                            seed,
+                        );
+                    }
+                    ArrivalAction::EventVanish(idx) => {
+                        ev_present[idx] = false;
+                    }
+                    ArrivalAction::EventReappear(idx) => {
+                        ev_present[idx] = true;
+                        let ev = &base_events[idx];
+                        let prev = sim_store.0.get(&ev.dedupe_key).cloned();
+                        let _ = sim_store.merge_batch(&base_events[idx..=idx]);
+                        assert_raw_merge_preserves_t3_verdict(
+                            prev.as_ref(),
+                            &sim_store.0[&ev.dedupe_key],
+                            ev,
+                            seed,
+                        );
+                        stats.event_reappeared += 1;
                     }
                     ArrivalAction::MsgArrive(idx) => msg_arrived[idx] = true,
                     ArrivalAction::ThreadDetach(t) => thread_attached[t] = false,
@@ -2504,12 +2643,18 @@ mod tests {
                 .zip(&cur_active)
                 .any(|(&was, &now)| was && !now);
 
+            let (p_gone, h_gone) =
+                count_vanished_pair_patterns(&base_events, &ev_ever_arrived, &ev_present);
+            stats.pending_vanished_human_left += p_gone;
+            stats.human_vanished_pending_left += h_gone;
+
             let cur_raw = only(&base_events, &ev_present);
             let cur_msgs = only(&msgs, &cur_active);
             let mut cur_ev = cur_raw.clone();
             attribute_and_verify_ref(&mut cur_ev, &cur_msgs);
             let before = sim_store.clone();
-            sim_store.merge_batch(&cur_ev);
+            let judged = sim_store.merge_batch(&cur_ev);
+            sim_store.finish_attribution(&judged);
             assert_store_one_to_one_human(&sim_store, &cur_raw, &cur_msgs);
 
             for (key, Claim { author: old, .. }) in &before.0 {
@@ -2531,20 +2676,25 @@ mod tests {
             prev_active = cur_active;
         }
 
-        // The same events arrive in the same order, and T3 Code is consulted once at the end
-        // with the final active record set.
+        // The same raw readings arrive in the same order, and T3 Code is consulted and finalized
+        // once at the end with the final live readings and active record set.
+        let final_raw = only(&base_events, &ev_present);
         let final_msgs = only(&msgs, &prev_active);
         let mut one_shot_store = SimStore::default();
         for &action in &actions {
-            if let ArrivalAction::EventArrive(idx) = action {
-                one_shot_store.merge_batch(&base_events[idx..=idx]);
+            if let ArrivalAction::EventArrive(idx) | ArrivalAction::EventReappear(idx) = action {
+                let _ = one_shot_store.merge_batch(&base_events[idx..=idx]);
             }
         }
-        let mut one_shot_ev = base_events.clone();
+        let mut one_shot_ev = final_raw.clone();
         attribute_and_verify_ref(&mut one_shot_ev, &final_msgs);
-        one_shot_store.merge_batch(&one_shot_ev);
-        assert_store_one_to_one_human(&one_shot_store, &base_events, &final_msgs);
-        stats.outlasting_verdicts += count_outlasting_verdicts(seed, &sim_store, &one_shot_store);
+        let one_shot_judged = one_shot_store.merge_batch(&one_shot_ev);
+        one_shot_store.finish_attribution(&one_shot_judged);
+        assert_store_one_to_one_human(&one_shot_store, &final_raw, &final_msgs);
+        assert_eq!(
+            sim_store, one_shot_store,
+            "seed {seed}: gradual store diverged from one-shot"
+        );
 
         for Claim { author: st, .. } in one_shot_store.0.values() {
             if st.kind == AuthorKind::Human {
@@ -2575,8 +2725,11 @@ mod tests {
                 && s.human_to_unmatched > 50
                 && s.revoked_by_detach > 50
                 && s.version_and_cid_changed > 200
-                && s.outlasting_verdicts > 0,
-            "insufficient coverage: human={} ambig={} down={} up={} dup={} mem={} in_conflict={} human_to_unmatched={} revoked_by_detach={} version_and_cid_changed={} outlasting_verdicts={}",
+                && s.pending_vanished_human_left > 50
+                && s.human_vanished_pending_left > 50
+                && s.parser_upgraded_same_author_rule > 200
+                && s.event_reappeared > 500,
+            "insufficient coverage: human={} ambig={} down={} up={} dup={} mem={} in_conflict={} human_to_unmatched={} revoked_by_detach={} version_and_cid_changed={} pending_vanished_human_left={} human_vanished_pending_left={} parser_upgraded_same_author_rule={} event_reappeared={}",
             s.human,
             s.ambig,
             s.down,
@@ -2587,7 +2740,10 @@ mod tests {
             s.human_to_unmatched,
             s.revoked_by_detach,
             s.version_and_cid_changed,
-            s.outlasting_verdicts,
+            s.pending_vanished_human_left,
+            s.human_vanished_pending_left,
+            s.parser_upgraded_same_author_rule,
+            s.event_reappeared,
         );
     }
 

@@ -141,7 +141,7 @@ fn setup_residue_fixture(
     r_verb.quote = Some(purged_text.into());
     let (_, _v_verb, _) = unwrap_written(truth.remember(&r_verb, 10_000).unwrap());
     assert_eq!(
-        truth.verify_changed_events(10_050).unwrap().report.promoted,
+        super::m2a_boundaries::drain_verify(truth, 10_050).promoted,
         1
     );
 
@@ -846,4 +846,65 @@ fn m2b_bench_purge_100k_events_project_lock_time() {
         .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
         .unwrap();
     assert_eq!(remaining, 10);
+}
+
+#[test]
+#[ignore = "manual release benchmark: 100k events + 100k tombstones check_purged_content <= 300ms"]
+fn m2b_bench_check_purged_content_100k_events_100k_tombstones() {
+    use siltbed_core::hash::tombstone_event_hmac;
+
+    const EVENTS: usize = 100_000;
+    const TOMBSTONES: usize = 100_000;
+    const SESSIONS: usize = 200;
+    const EVENTS_PER_SESSION: usize = EVENTS / SESSIONS;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("bench_purged_check"));
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    let p_live = create_proj(&mut store, "/repo/bench-live", 1_000);
+    let p_keep = create_proj(&mut store, "/repo/bench-keep", 1_000);
+
+    let seed_start = Instant::now();
+    seed_bench_100k_events(&mut store, &p_live, &p_keep, SESSIONS, EVENTS_PER_SESSION);
+
+    let hmac_key = crate::truth::load_tombstone_hmac_key(store.connection()).unwrap();
+    {
+        let tx = store.write_tx().unwrap();
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO tombstones(target, provider, key_hmac, key_kind, created_at)
+                 VALUES ('event', 'claude_code', ?1, 'native', 2000)",
+            )
+            .unwrap();
+        for i in 0..TOMBSTONES {
+            let mac = tombstone_event_hmac(&hmac_key, "claude_code", &format!("purged-dk-{i:06}"));
+            ins.execute(rusqlite::params![mac.as_slice()]).unwrap();
+        }
+        drop(ins);
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value)
+             VALUES ('tombstone_count', (SELECT count(*) FROM tombstones))",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(store.checkpoint_wal_truncate().unwrap());
+    let seed_ms = seed_start.elapsed().as_millis();
+
+    let mut samples_ms = Vec::new();
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        crate::purge::check_purged_content(store.connection()).unwrap();
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+    }
+    let min_ms = samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_ms = samples_ms.iter().copied().fold(0.0_f64, f64::max);
+    println!(
+        "M2b check_purged_content (100k events + 100k tombstones): seed={seed_ms} ms, runs_ms={samples_ms:.2?}, min={min_ms:.2} ms, max={max_ms:.2} ms"
+    );
+    assert!(
+        min_ms <= 300.0,
+        "check_purged_content took {min_ms:.2} ms (> 300 ms budget)"
+    );
 }

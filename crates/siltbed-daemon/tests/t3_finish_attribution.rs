@@ -3,26 +3,23 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use siltbed_adapters::t3::attribute;
 use siltbed_adapters::{
     AntigravityAdapter, ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter, VendorHomes,
 };
-use siltbed_core::claims::{Author, Claim, T3_UNMATCHED_BASIS, Versions};
+use siltbed_core::claims::T3_UNMATCHED_BASIS;
 use siltbed_core::ids::{EventId, ProjectId, VersionId};
-use siltbed_core::ingest::{
-    EventReading, NormalizedEvent, SourceCursor, derive_event_id, event_content_hash,
-    is_author_pending, is_t3_verdict,
-};
-use siltbed_core::model::{
-    AuthorKind, EffectiveBasis, OriginKind, QuotedSpan, TranscriptRole, merge_quoted_spans,
-};
+use siltbed_core::ingest::{NormalizedEvent, SourceCursor};
+use siltbed_core::model::{AuthorKind, EffectiveBasis, OriginKind, QuotedSpan, TranscriptRole};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::recall::{RecallLayer, RecallProjectFilter};
-use siltbed_core::redact::REDACTOR_VERSION;
 use siltbed_core::t3::T3Message;
 use siltbed_store::{
     BootstrapQuery, EnsureProjectOutcome, IndexStore, IngestBatch, IngestOutcome, ProjectIdentity,
@@ -805,10 +802,109 @@ impl Rng {
     }
 }
 
+/// Persistent read-only `sqlite3` CLI inspector for verifying truth-store columns
+/// (`author_basis`, both quoted-span columns, link versions, and bound evidence `event_id`s)
+/// without adding a `rusqlite` dependency to `siltbed-daemon` or test-only APIs to `siltbed-store`.
+struct SqliteInspector {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl SqliteInspector {
+    fn open(db_path: &Path) -> Self {
+        let mut child = Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(db_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn sqlite3 -readonly");
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        writeln!(stdin, ".timeout 1000\n.mode json").unwrap();
+        stdin.flush().unwrap();
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn query_json(&mut self, sql: &str) -> Vec<Value> {
+        const SENTINEL: &str = "__SILTBED_SQL_END__";
+        writeln!(self.stdin, "{sql};\n.print {SENTINEL}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut raw = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "sqlite3 exited unexpectedly while reading query");
+            if line.trim_end_matches(['\r', '\n']) == SENTINEL {
+                break;
+            }
+            raw.push_str(&line);
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(trimmed).unwrap_or_else(|e| {
+                panic!("failed to parse sqlite3 JSON ({e}): {trimmed:?}");
+            })
+        }
+    }
+}
+
+impl Drop for SqliteInspector {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, ".quit");
+        let _ = self.stdin.flush();
+        let _ = self.child.wait();
+    }
+}
+
+/// Complete per-message truth-store snapshot for a session, including `author_basis`, both
+/// `quoted_spans` and `t3_quoted_spans`, and the link versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FullEventRow {
+    event_id: String,
+    dedupe_key: String,
+    text: String,
+    author_kind: String,
+    origin_kind: String,
+    author_basis: String,
+    quoted_spans: String,
+    t3_quoted_spans: String,
+    vendor_meta: String,
+    occurred_at: Option<i64>,
+    ordinal: i64,
+    parser_version: i64,
+    author_rule_version: i64,
+    redactor_version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundMemoryRow {
+    memory_id: String,
+    event_id: Option<String>,
+    source_state: String,
+    author_kind: Option<String>,
+    role: Option<String>,
+    linked_in_session: bool,
+}
+
+fn sql_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 struct MultiSessionEnv {
     _dir: TempDir,
     truth: TruthStore,
     index: IndexStore,
+    inspector: SqliteInspector,
 }
 
 impl MultiSessionEnv {
@@ -818,10 +914,12 @@ impl MultiSessionEnv {
         let truth = TruthStore::open_or_init(&paths).unwrap();
         let identity = truth.identity().unwrap();
         let (index, _) = IndexStore::open(&paths, &identity).unwrap();
+        let inspector = SqliteInspector::open(&paths.store_db());
         Self {
             _dir: dir,
             truth,
             index,
+            inspector,
         }
     }
 
@@ -988,7 +1086,87 @@ impl MultiSessionEnv {
         out
     }
 
-    fn bootstrap_texts(&self, project_id: &ProjectId, now_ms: i64) -> HashSet<String> {
+    fn full_event_snapshot(&mut self, provider: &str, session_id: &str) -> Vec<FullEventRow> {
+        let sql = format!(
+            "SELECT e.id, e.dedupe_key, e.text, e.author_kind, e.origin_kind, e.author_basis, \
+                    e.quoted_spans, e.t3_quoted_spans, e.vendor_meta, e.occurred_at, \
+                    se.ordinal, se.parser_version, se.author_rule_version, se.redactor_version \
+             FROM session_events se \
+             JOIN sessions s ON s.id = se.session_id \
+             JOIN events e ON e.id = se.event_id \
+             WHERE s.provider = {} AND s.native_session_id = {} \
+             ORDER BY e.dedupe_key ASC, e.id ASC",
+            sql_quote(provider),
+            sql_quote(session_id),
+        );
+        self.inspector
+            .query_json(&sql)
+            .into_iter()
+            .map(|row| FullEventRow {
+                event_id: row["id"].as_str().unwrap().to_string(),
+                dedupe_key: row["dedupe_key"].as_str().unwrap().to_string(),
+                text: row["text"].as_str().unwrap().to_string(),
+                author_kind: row["author_kind"].as_str().unwrap().to_string(),
+                origin_kind: row["origin_kind"].as_str().unwrap().to_string(),
+                author_basis: row["author_basis"].as_str().unwrap().to_string(),
+                quoted_spans: row["quoted_spans"].as_str().unwrap().to_string(),
+                t3_quoted_spans: row["t3_quoted_spans"].as_str().unwrap().to_string(),
+                vendor_meta: row["vendor_meta"].as_str().unwrap().to_string(),
+                occurred_at: row["occurred_at"].as_i64(),
+                ordinal: row["ordinal"].as_i64().unwrap(),
+                parser_version: row["parser_version"].as_i64().unwrap(),
+                author_rule_version: row["author_rule_version"].as_i64().unwrap(),
+                redactor_version: row["redactor_version"].as_i64().unwrap(),
+            })
+            .collect()
+    }
+
+    fn bound_verbatim_memories(
+        &mut self,
+        project_id: &ProjectId,
+        provider: &str,
+        session_id: &str,
+    ) -> HashMap<String, Vec<BoundMemoryRow>> {
+        let sql = format!(
+            "SELECT m.id AS memory_id, me.event_id AS event_id, me.source_state AS source_state, \
+                    e.author_kind AS author_kind, e.role AS role, \
+                    EXISTS( \
+                        SELECT 1 FROM session_events se \
+                        JOIN sessions s ON s.id = se.session_id \
+                        WHERE se.event_id = me.event_id \
+                          AND s.provider = {} AND s.native_session_id = {} \
+                    ) AS linked_in_session \
+             FROM memories m \
+             JOIN memory_evidence me ON me.version_id = m.effective_version_id \
+             LEFT JOIN events e ON e.id = me.event_id \
+             WHERE m.project_id = {} AND m.effective_basis = 'human_verbatim'",
+            sql_quote(provider),
+            sql_quote(session_id),
+            sql_quote(project_id.as_str()),
+        );
+        let mut by_mem: HashMap<String, Vec<BoundMemoryRow>> = HashMap::new();
+        for row in self.inspector.query_json(&sql) {
+            let mem_id = row["memory_id"].as_str().unwrap().to_string();
+            by_mem
+                .entry(mem_id.clone())
+                .or_default()
+                .push(BoundMemoryRow {
+                    memory_id: mem_id,
+                    event_id: row["event_id"].as_str().map(str::to_string),
+                    source_state: row["source_state"].as_str().unwrap().to_string(),
+                    author_kind: row["author_kind"].as_str().map(str::to_string),
+                    role: row["role"].as_str().map(str::to_string),
+                    linked_in_session: row["linked_in_session"].as_i64().unwrap_or(0) != 0,
+                });
+        }
+        by_mem
+    }
+
+    fn bootstrap_verbatim_memory_ids(
+        &self,
+        project_id: &ProjectId,
+        now_ms: i64,
+    ) -> HashSet<String> {
         let query = BootstrapQuery {
             project_id: Some(project_id.clone()),
         };
@@ -997,7 +1175,7 @@ impl MultiSessionEnv {
             .unwrap()
             .into_iter()
             .filter(|entry| entry.effective_basis == Some(EffectiveBasis::HumanVerbatim))
-            .map(|entry| entry.body)
+            .map(|entry| entry.id)
             .collect()
     }
 }
@@ -1032,114 +1210,6 @@ enum OpKind {
     AddT3Record,
 }
 
-/// Shadow model of the raw claims ingested for each `dedupe_key` (ignoring T3) so we can verify
-/// that any difference between gradual and one-shot is strictly the single §3.8 documented
-/// `t3_unmatched` vs transcript-`human` exception for a key that saw both a pending and a
-/// transcript-`human` reading at the surviving version/content.
-struct RawKeyTracker {
-    claim: Claim,
-    ev_template: NormalizedEvent,
-    saw_pending_at_current: bool,
-    saw_direct_human_at_current: bool,
-}
-
-impl RawKeyTracker {
-    fn from_event(ev: &NormalizedEvent) -> Self {
-        let claim = claim_from_raw(ev);
-        let saw_pending = is_author_pending(&ev.author_basis);
-        let saw_human = ev.author_kind == AuthorKind::Human && !is_t3_verdict(&ev.author_basis);
-        Self {
-            claim,
-            ev_template: ev.clone(),
-            saw_pending_at_current: saw_pending,
-            saw_direct_human_at_current: saw_human,
-        }
-    }
-
-    fn merge_raw(&mut self, ev: &NormalizedEvent) {
-        let new_claim = claim_from_raw(ev);
-        let old_ver = self.claim.versions;
-        let old_hash = self.claim.content_hash;
-        let old_at = self.claim.occurred_at;
-        let is_pending = is_author_pending(&ev.author_basis);
-        let is_human = ev.author_kind == AuthorKind::Human && !is_t3_verdict(&ev.author_basis);
-        match self.claim.merge(new_claim) {
-            siltbed_core::claims::Merged::Replaced => {
-                let same_ver_and_text = self.claim.versions == old_ver
-                    && self.claim.content_hash == old_hash
-                    && self.claim.occurred_at == old_at;
-                self.ev_template = ev.clone();
-                if same_ver_and_text {
-                    self.saw_pending_at_current |= is_pending;
-                    self.saw_direct_human_at_current |= is_human;
-                } else {
-                    self.saw_pending_at_current = is_pending;
-                    self.saw_direct_human_at_current = is_human;
-                }
-            }
-            siltbed_core::claims::Merged::Agreed => {
-                self.saw_pending_at_current |= is_pending;
-                self.saw_direct_human_at_current |= is_human;
-            }
-            siltbed_core::claims::Merged::Outdated => {}
-            siltbed_core::claims::Merged::Contradicted => {
-                self.saw_pending_at_current = false;
-                self.saw_direct_human_at_current = false;
-            }
-        }
-    }
-
-    fn expected_id_with_author(&self, author: &Author) -> String {
-        let quoted_json = serde_json::to_string(&self.claim.quoted_spans).unwrap();
-        let meta_json = serde_json::to_string(&self.ev_template.vendor_meta).unwrap();
-        derive_event_id(&EventReading {
-            provider: &self.ev_template.provider,
-            dedupe_key: &self.ev_template.dedupe_key,
-            native_event_id: self.ev_template.native_event_id.as_deref(),
-            content_hash: &self.claim.content_hash,
-            author_kind: author.kind,
-            origin_kind: author.origin,
-            author_basis: &author.basis,
-            quoted_spans: &quoted_json,
-            t3_quoted_spans: "[]",
-            vendor_meta: &meta_json,
-            occurred_at: self.claim.occurred_at,
-        })
-        .as_str()
-        .to_string()
-    }
-}
-
-fn claim_from_raw(ev: &NormalizedEvent) -> Claim {
-    Claim {
-        content_hash: event_content_hash(ev.role, &ev.text, &ev.actions),
-        occurred_at: ev.occurred_at,
-        author: Author {
-            kind: ev.author_kind,
-            origin: ev.origin_kind,
-            basis: ev.author_basis.clone(),
-        },
-        quoted_spans: merge_quoted_spans(&ev.quoted_spans),
-        t3_quoted_spans: Vec::new(),
-        versions: Versions {
-            parser: ev.parser_version,
-            author_rule: ev.author_rule_version,
-            redactor: i64::from(REDACTOR_VERSION),
-        },
-    }
-}
-
-fn event_is_ingestable(ev: &NormalizedEvent) -> bool {
-    if ev.text.contains('\0') {
-        return false;
-    }
-    let char_len = ev.text.chars().count();
-    ev.quoted_spans
-        .iter()
-        .chain(&ev.t3_quoted_spans)
-        .all(|s| !s.is_empty() && s.char_end <= char_len)
-}
-
 #[derive(Default)]
 struct RandCoverage {
     seeds: usize,
@@ -1151,7 +1221,8 @@ struct RandCoverage {
     revoked_by_detach: usize,
     restored_by_reattach: usize,
     memory_revocations: usize,
-    documented_human_vs_unmatched_diffs: usize,
+    bipartite_matches_checked: usize,
+    bound_injections_checked: usize,
 }
 
 impl RandCoverage {
@@ -1165,8 +1236,109 @@ impl RandCoverage {
         self.revoked_by_detach += other.revoked_by_detach;
         self.restored_by_reattach += other.restored_by_reattach;
         self.memory_revocations += other.memory_revocations;
-        self.documented_human_vs_unmatched_diffs += other.documented_human_vs_unmatched_diffs;
+        self.bipartite_matches_checked += other.bipartite_matches_checked;
+        self.bound_injections_checked += other.bound_injections_checked;
     }
+}
+
+fn solid(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn bipartite_dfs(
+    u: usize,
+    adj: &[Vec<usize>],
+    visited: &mut [bool],
+    matched_rec: &mut [Option<usize>],
+) -> bool {
+    for &v in &adj[u] {
+        if visited[v] {
+            continue;
+        }
+        visited[v] = true;
+        if matched_rec[v].is_none()
+            || bipartite_dfs(matched_rec[v].unwrap(), adj, visited, matched_rec)
+        {
+            matched_rec[v] = Some(u);
+            return true;
+        }
+    }
+    false
+}
+
+/// Pairwise bipartite matching check: every stored event whose `author_basis` is `t3_user_web`
+/// must match a distinct active `user/(web|mobile)` T3 record under the §3.12 matching rules
+/// (matching `client_id` with equal/contained text, or equal/contained text within 120 s).
+fn assert_t3_user_web_bipartite_matching(
+    seed: usize,
+    rows: &[FullEventRow],
+    active_records: &[T3Message],
+) -> usize {
+    const MAX_TIME_DIFF_MS: u64 = 120_000;
+
+    let t3_human: Vec<&FullEventRow> = rows
+        .iter()
+        .filter(|r| r.author_basis == "t3_user_web")
+        .collect();
+    if t3_human.is_empty() {
+        return 0;
+    }
+    let rec_human: Vec<(&T3Message, String)> = active_records
+        .iter()
+        .filter_map(|m| {
+            if m.created_by == "user" && matches!(m.creation_source.as_str(), "web" | "mobile") {
+                let text = solid(m.text.as_deref()?);
+                (!text.is_empty()).then_some((m, text))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(t3_human.len());
+    for row in &t3_human {
+        assert_eq!(
+            row.author_kind, "human",
+            "seed {seed}: t3_user_web row {} is not human",
+            row.dedupe_key
+        );
+        let u_text = solid(&row.text);
+        let meta: Value = serde_json::from_str(&row.vendor_meta).unwrap_or(Value::Null);
+        let cid = meta["client_id"].as_str().filter(|s| !s.is_empty());
+
+        let mut edges = Vec::new();
+        for (vi, (rec, r_text)) in rec_human.iter().enumerate() {
+            let direct = cid == Some(rec.message_id.as_str())
+                && !u_text.is_empty()
+                && (u_text == *r_text || u_text.contains(r_text) || r_text.contains(&u_text));
+            let by_text = row
+                .occurred_at
+                .zip(rec.created_at)
+                .is_some_and(|(et, rt)| et.abs_diff(rt) <= MAX_TIME_DIFF_MS)
+                && !u_text.is_empty()
+                && (u_text == *r_text || u_text.contains(r_text));
+            if direct || by_text {
+                edges.push(vi);
+            }
+        }
+        assert!(
+            !edges.is_empty(),
+            "seed {seed}: stored t3_user_web key {} has no matching active user/web T3 record",
+            row.dedupe_key
+        );
+        adj.push(edges);
+    }
+
+    let mut matched_rec = vec![None; rec_human.len()];
+    for (u, row) in t3_human.iter().enumerate() {
+        let mut visited = vec![false; rec_human.len()];
+        assert!(
+            bipartite_dfs(u, &adj, &mut visited, &mut matched_rec),
+            "seed {seed}: no 1-to-1 matching from t3_user_web rows to active user/web records (failed at {})",
+            row.dedupe_key
+        );
+    }
+    t3_human.len()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1271,69 +1443,6 @@ fn run_attribution_pass(
     affected
 }
 
-fn verify_documented_diff(
-    seed: usize,
-    gradual_rows: &[EventSnapshotRow],
-    one_shot_rows: &[EventSnapshotRow],
-    raw_trackers: &HashMap<String, RawKeyTracker>,
-    cov: &mut RandCoverage,
-) {
-    assert_eq!(
-        gradual_rows.len(),
-        one_shot_rows.len(),
-        "seed {seed}: event count diverged (gradual={}, one_shot={})",
-        gradual_rows.len(),
-        one_shot_rows.len()
-    );
-    let g_set: HashSet<&EventSnapshotRow> = gradual_rows.iter().collect();
-    let o_set: HashSet<&EventSnapshotRow> = one_shot_rows.iter().collect();
-    let only_g: Vec<&EventSnapshotRow> =
-        gradual_rows.iter().filter(|r| !o_set.contains(r)).collect();
-    let only_o: Vec<&EventSnapshotRow> = one_shot_rows
-        .iter()
-        .filter(|r| !g_set.contains(r))
-        .collect();
-    if only_g.is_empty() && only_o.is_empty() {
-        return;
-    }
-    assert_eq!(
-        only_g.len(),
-        only_o.len(),
-        "seed {seed}: asymmetric diff: only_g={only_g:?}, only_o={only_o:?}"
-    );
-    // Every differing pair must be a key that had both a pending reading and a direct human
-    // reading at the surviving version/content, with gradual == t3_unmatched and one_shot == direct human.
-    let mut eligible_pairs: HashSet<(String, String)> = HashSet::new();
-    for tracker in raw_trackers.values() {
-        if tracker.saw_pending_at_current
-            && tracker.saw_direct_human_at_current
-            && tracker.claim.author.kind == AuthorKind::Human
-            && !is_t3_verdict(&tracker.claim.author.basis)
-        {
-            let g_id = tracker.expected_id_with_author(&Author::t3_unmatched());
-            let o_id = tracker.expected_id_with_author(&tracker.claim.author);
-            eligible_pairs.insert((g_id, o_id));
-        }
-    }
-    let mut unmatched_o: Vec<&EventSnapshotRow> = only_o;
-    for g in only_g {
-        let pos = unmatched_o.iter().position(|o| {
-            g.1 == AuthorKind::Unknown
-                && o.1 == AuthorKind::Human
-                && g.2 == o.2
-                && g.3 == o.3
-                && eligible_pairs.contains(&(g.0.clone(), o.0.clone()))
-        });
-        let Some(idx) = pos else {
-            panic!(
-                "seed {seed}: undocumented divergence between gradual and one-shot!\n  gradual-only: {g:?}\n  remaining one-shot-only: {unmatched_o:?}"
-            );
-        };
-        unmatched_o.remove(idx);
-        cov.documented_human_vs_unmatched_diffs += 1;
-    }
-}
-
 #[allow(clippy::too_many_lines)]
 fn run_random_real_store_seed(
     rng: &mut Rng,
@@ -1383,7 +1492,7 @@ fn run_random_real_store_seed(
 
     let mut sources: BTreeMap<String, LiveSource> = BTreeMap::new();
     let mut raw_log: Vec<RawIngestStep> = Vec::new();
-    let mut raw_trackers: HashMap<String, RawKeyTracker> = HashMap::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut remembered: HashMap<String, VersionId> = HashMap::new();
     let mut next_src_id = 0usize;
     let mut next_key_id = 0usize;
@@ -1434,12 +1543,7 @@ fn run_random_real_store_seed(
         now_ms,
     );
     for ev in &init_events {
-        if event_is_ingestable(ev) {
-            raw_trackers
-                .entry(ev.dedupe_key.clone())
-                .and_modify(|t| t.merge_raw(ev))
-                .or_insert_with(|| RawKeyTracker::from_event(ev));
-        }
+        seen_keys.insert(ev.dedupe_key.clone());
     }
     raw_log.push(RawIngestStep {
         locator: init_loc.clone(),
@@ -1492,11 +1596,11 @@ fn run_random_real_store_seed(
     }
 
     let mut prev_human_count = gradual
-        .snapshot(&g_proj, now_ms + 25)
+        .full_event_snapshot(provider, &session_id)
         .iter()
-        .filter(|r| r.1 == AuthorKind::Human)
+        .filter(|r| r.author_kind == "human")
         .count();
-    let mut prev_boot = gradual.bootstrap_texts(&g_proj, now_ms + 26);
+    let mut prev_boot = gradual.bootstrap_verbatim_memory_ids(&g_proj, now_ms + 26);
 
     let steps = 6 + rng.range(5);
     for _ in 0..steps {
@@ -1520,7 +1624,7 @@ fn run_random_real_store_seed(
                 let loc = format!("/s-{seed}-{next_src_id}");
                 next_src_id += 1;
                 let pv = if rng.range(2) == 0 { 1 } else { 2 };
-                let existing_keys: Vec<String> = raw_trackers.keys().cloned().collect();
+                let existing_keys: Vec<String> = seen_keys.iter().cloned().collect();
                 let count = 1 + rng.range(2);
                 let mut evs = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -1734,12 +1838,7 @@ fn run_random_real_store_seed(
                 step.now_ms,
             );
             for ev in &step.events {
-                if event_is_ingestable(ev) {
-                    raw_trackers
-                        .entry(ev.dedupe_key.clone())
-                        .and_modify(|t| t.merge_raw(ev))
-                        .or_insert_with(|| RawKeyTracker::from_event(ev));
-                }
+                seen_keys.insert(ev.dedupe_key.clone());
             }
             raw_log.push(step);
         }
@@ -1756,37 +1855,46 @@ fn run_random_real_store_seed(
         );
         let _ = verify_all_changes(&mut gradual.truth, now_ms + 10);
 
-        let rows = gradual.snapshot(&g_proj, now_ms + 15);
-        let human_count = rows.iter().filter(|r| r.1 == AuthorKind::Human).count();
-        let boot = gradual.bootstrap_texts(&g_proj, now_ms + 16);
-
-        // Safety invariant 1: one T3 human record proves at most one T3-attributed message.
-        let active_human_t3_records = active
+        let full_rows = gradual.full_event_snapshot(provider, &session_id);
+        let human_count = full_rows
             .iter()
-            .filter(|m| {
-                m.created_by == "user"
-                    && matches!(m.creation_source.as_str(), "web" | "mobile")
-                    && m.text.is_some()
-            })
+            .filter(|r| r.author_kind == "human")
             .count();
-        let direct_human_events = raw_trackers
-            .values()
-            .filter(|t| {
-                t.claim.author.kind == AuthorKind::Human && !is_t3_verdict(&t.claim.author.basis)
-            })
-            .count();
-        assert!(
-            human_count <= active_human_t3_records + direct_human_events,
-            "seed {seed}: more Human events ({human_count}) than active human T3 records ({active_human_t3_records}) + direct human ({direct_human_events})"
-        );
+        let boot = gradual.bootstrap_verbatim_memory_ids(&g_proj, now_ms + 16);
 
-        // Safety invariant 2: no memory is injected unless a live Human event contains its quote.
-        for injected_body in &boot {
-            assert!(
-                rows.iter()
-                    .any(|r| r.1 == AuthorKind::Human && r.3.contains(injected_body)),
-                "seed {seed}: memory {injected_body:?} still injected without any Human event"
-            );
+        // Safety invariant 1: every stored `t3_user_web` message pairs 1-to-1 with a distinct
+        // active `user/(web|mobile)` T3 record.
+        cov.bipartite_matches_checked +=
+            assert_t3_user_web_bipartite_matching(seed, &full_rows, &active);
+
+        // Safety invariant 2: every injected `human_verbatim` memory is backed by its specifically
+        // bound evidence event, which is still linked to this session and authored by a human.
+        if !boot.is_empty() {
+            let bound = gradual.bound_verbatim_memories(&g_proj, provider, &session_id);
+            let live_human_ids: HashSet<&str> = full_rows
+                .iter()
+                .filter(|r| r.author_kind == "human")
+                .map(|r| r.event_id.as_str())
+                .collect();
+            for mem_id in &boot {
+                let ev_rows = bound.get(mem_id).unwrap_or_else(|| {
+                    panic!("seed {seed}: injected memory {mem_id} has no evidence row")
+                });
+                assert!(
+                    !ev_rows.is_empty()
+                        && ev_rows.iter().all(|b| {
+                            b.source_state == "matched"
+                                && b.linked_in_session
+                                && b.role.as_deref() == Some("user")
+                                && b.author_kind.as_deref() == Some("human")
+                                && b.event_id
+                                    .as_deref()
+                                    .is_some_and(|id| live_human_ids.contains(id))
+                        }),
+                    "seed {seed}: injected memory {mem_id} bound event is not a live human message: {ev_rows:?}"
+                );
+                cov.bound_injections_checked += 1;
+            }
         }
 
         if boot.len() < prev_boot.len() {
@@ -1834,9 +1942,18 @@ fn run_random_real_store_seed(
         now_ms + 50,
     );
 
+    let gradual_full = gradual.full_event_snapshot(provider, &session_id);
+    let one_shot_full = one_shot.full_event_snapshot(provider, &session_id);
+    assert_eq!(
+        gradual_full, one_shot_full,
+        "seed {seed}: full stored event snapshot diverged between gradual and one-shot"
+    );
     let gradual_rows = gradual.snapshot(&g_proj, now_ms + 60);
     let one_shot_rows = one_shot.snapshot(&o_proj, now_ms + 60);
-    verify_documented_diff(seed, &gradual_rows, &one_shot_rows, &raw_trackers, cov);
+    assert_eq!(
+        gradual_rows, one_shot_rows,
+        "seed {seed}: recall snapshot diverged between gradual and one-shot"
+    );
 
     // Repeating attribution + finish when nothing changed must be zero-write.
     let repeat_affected = run_attribution_pass(
@@ -1905,8 +2022,10 @@ fn randomized_real_store_attribution_and_finish_matches_one_shot() {
             && cov.revoked_by_rekey >= 10
             && cov.revoked_by_detach >= 10
             && cov.restored_by_reattach >= 5
-            && cov.memory_revocations >= 20,
-        "insufficient revocation coverage: add={} remove={} fallback={} failed_upgrade={} rekey={} detach={} reattach={} mem_revoked={} doc_diffs={}",
+            && cov.memory_revocations >= 20
+            && cov.bipartite_matches_checked >= 500
+            && cov.bound_injections_checked >= 500,
+        "insufficient revocation coverage: add={} remove={} fallback={} failed_upgrade={} rekey={} detach={} reattach={} mem_revoked={} bipartite={} bound_inj={}",
         cov.revoked_by_add_source,
         cov.revoked_by_remove_source,
         cov.revoked_by_fallback_lower,
@@ -1915,6 +2034,7 @@ fn randomized_real_store_attribution_and_finish_matches_one_shot() {
         cov.revoked_by_detach,
         cov.restored_by_reattach,
         cov.memory_revocations,
-        cov.documented_human_vs_unmatched_diffs,
+        cov.bipartite_matches_checked,
+        cov.bound_injections_checked,
     );
 }

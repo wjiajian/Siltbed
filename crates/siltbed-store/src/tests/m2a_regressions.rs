@@ -12,7 +12,7 @@ use siltbed_core::model::{Lifecycle, RefKind, Scope};
 use siltbed_core::redact::REDACTOR_VERSION;
 use siltbed_core::trust::WriteActor;
 
-use super::m2a_boundaries::{drain_verify, verified};
+use super::m2a_boundaries::{drain_verify, finish_initial_round, verified};
 use super::m2a_ingest::{
     full_snapshot, make_cursor, make_event, make_session, scan_dir_for_needle, unwrap_resolved,
 };
@@ -810,6 +810,7 @@ fn m2a_12_long_acyclic_session_parent_chain_preserved_while_real_cycles_ignored(
 #[test]
 fn m2a_13_sweep_extreme_timestamp_overflow_does_not_prematurely_expire() {
     let mut store = TruthStore::open_in_memory().unwrap();
+    finish_initial_round(&mut store, 1_000);
     insert_project(&store, "p1");
     let mut req = base_project_req("p1", "Policy", SENTINEL_QU);
     req.quote = Some(SENTINEL_QU.into());

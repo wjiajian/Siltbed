@@ -25,10 +25,13 @@ use siltbed_core::trust::{PromotionDenialReason, WriteActor};
 use super::{
     EventSeed, base_project_req, insert_project_with_egress, insert_session_event, sha256_bytes,
 };
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
+    VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveRequest, BootstrapQuery,
-    DismissArchiveOutcome, EvidenceMatchInput, PendingReviewFilter, RecheckEvidenceOutcome,
-    RememberOutcome, SupersedeDecision, TruthStore, VerifyEvidenceOutcome,
+    ApproveOutcome, ArchiveRequest, BootstrapQuery, DismissArchiveOutcome, PendingReviewFilter,
+    RememberOutcome, SupersedeDecision, TruthStore,
 };
 
 /// Literal oracle time window constants (§3.9: 24h lookback, 2m lookahead) —

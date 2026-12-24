@@ -3,6 +3,7 @@
 
 mod common;
 
+use siltbed_adapters::TranscriptAdapter;
 use siltbed_adapters::t3::attribute;
 use siltbed_core::ingest::NormalizedEvent;
 use siltbed_core::model::{AuthorKind, EffectiveBasis, OriginKind, QuotedSpan};
@@ -379,4 +380,191 @@ fn moving_thread_away_with_unrelated_agent_thread_revokes_and_restores() {
 #[test]
 fn moving_only_thread_away_leaving_zero_t3_records_revokes_and_restores() {
     run_moved_thread_scenario(PHRASE, &[], &[]);
+}
+
+fn parse_claude_direct_human(
+    dir: &std::path::Path,
+    session_uuid: &str,
+    text: &str,
+) -> NormalizedEvent {
+    let claude_home = dir.join("claude_direct_home");
+    let proj_dir = claude_home.join("projects").join("work-siltbed-test");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let path = proj_dir.join(format!("{session_uuid}.jsonl"));
+    let line = serde_json::json!({
+        "type": "user",
+        "uuid": "u-claude-1",
+        "sessionId": session_uuid,
+        "timestamp": "2026-12-23T01:00:00.000Z",
+        "cwd": "/work/siltbed-test",
+        "origin": { "kind": "human" },
+        "message": { "role": "user", "content": text }
+    });
+    std::fs::write(&path, format!("{line}\n")).unwrap();
+    let src = siltbed_adapters::ClaudeAdapter
+        .discover(&siltbed_adapters::VendorHomes {
+            claude: Some(claude_home),
+            ..siltbed_adapters::VendorHomes::default()
+        })
+        .sources
+        .remove(0);
+    let ev = siltbed_adapters::ClaudeAdapter
+        .open(&src, &siltbed_adapters::SourceState::default())
+        .unwrap()
+        .next_batch(&siltbed_adapters::ParseLimits::default())
+        .unwrap()
+        .events
+        .remove(0);
+    assert_eq!(ev.author_kind, AuthorKind::Human);
+    assert_eq!(ev.author_basis, "origin_human");
+    ev
+}
+
+/// Same `uuid` ingested from one `promptSource=sdk` source and one `origin.kind=human` source:
+/// when the pending source later disappears, both a gradual store (attributed in between) and a
+/// one-shot store (attributed only at the end) must settle to `t3_unmatched`, never promote, and
+/// never inject into bootstrap (§3.8).
+#[test]
+fn only_pending_disappearing_keeps_both_stores_at_t3_unmatched() {
+    use std::collections::HashSet;
+
+    let sid = "11111111-1111-4111-8111-111111111111";
+    let dir = TempDir::new().unwrap();
+    let (_, pending) = parse_claude_transcript(dir.path(), sid, PHRASE);
+    let human = parse_claude_direct_human(dir.path(), sid, PHRASE);
+    let ts = human.occurred_at.unwrap();
+    let record = t3_msg("id", "agent", "server", PHRASE, ts);
+
+    let mut snapshots = Vec::new();
+    for gradual in [true, false] {
+        let mut env = StoreEnv::new("claude_code", sid, ts);
+        env.ingest("/a", None, cursor(10), pending.clone(), ts + 1);
+        env.ingest("/b", None, cursor(10), vec![human.clone()], ts + 2);
+        if gradual {
+            let mut es = vec![pending[0].clone(), human.clone()];
+            attribute(&mut es, std::slice::from_ref(&record));
+            let rep = env.ingest(
+                "/a",
+                Some(cursor(10)),
+                cursor(10),
+                vec![es[0].clone()],
+                ts + 3,
+            );
+            let judged: HashSet<String> = rep.judged_keys.into_iter().collect();
+            env.finish_all_attribution(&judged, ts + 4);
+        }
+        // Only source `/b` remains live now.
+        let mut last = vec![human.clone()];
+        attribute(&mut last, std::slice::from_ref(&record));
+        let rep = env.ingest("/b", Some(cursor(10)), cursor(10), last, ts + 5);
+        let judged: HashSet<String> = rep.judged_keys.into_iter().collect();
+        env.finish_all_attribution(&judged, ts + 6);
+
+        env.remember_phrase(ts + 7);
+        assert_eq!(env.verify(ts + 8), (0, 0), "gradual={gradual}");
+        assert_eq!(
+            env.bootstrap_bases(ts + 9),
+            Vec::<EffectiveBasis>::new(),
+            "gradual={gradual}"
+        );
+        assert!(
+            env.bootstrap_rendered(ts + 9).is_empty(),
+            "gradual={gradual}"
+        );
+
+        let snap = env.transcript_snapshot(ts + 10);
+        assert_eq!(
+            snap,
+            vec![expected_row(
+                &pending[0],
+                AuthorKind::Unknown,
+                OriginKind::Unknown,
+                "t3_unmatched",
+                &[],
+            )],
+            "gradual={gradual}"
+        );
+        snapshots.push(snap);
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+}
+
+/// Claude same `uuid` arriving from an `origin.kind=human` source and a `promptSource=sdk` source
+/// stays pending regardless of ingest order, and is corroborated once a matching T3 `user/web`
+/// record exists and only the pending source remains (§3.8).
+#[test]
+fn claude_same_uuid_human_and_sdk_stays_pending_until_t3_corroborates() {
+    use std::collections::HashSet;
+
+    let sid = "22222222-2222-4222-8222-222222222222";
+    let dir = TempDir::new().unwrap();
+    let (_, pending) = parse_claude_transcript(dir.path(), sid, PHRASE);
+    let human = parse_claude_direct_human(dir.path(), sid, PHRASE);
+    let ts = human.occurred_at.unwrap();
+    let user_record = t3_msg("m-user-web", "user", "web", PHRASE, ts);
+
+    for human_first in [true, false] {
+        let mut env = StoreEnv::new("claude_code", sid, ts);
+        let first_ev = if human_first {
+            env.ingest("/human", None, cursor(10), vec![human.clone()], ts + 1);
+            env.ingest("/sdk", None, cursor(10), pending.clone(), ts + 2);
+            &human
+        } else {
+            env.ingest("/sdk", None, cursor(10), pending.clone(), ts + 1);
+            env.ingest("/human", None, cursor(10), vec![human.clone()], ts + 2);
+            &pending[0]
+        };
+
+        // Before T3 corroboration: stored author is pending (`sdk_unattributed`), cannot promote.
+        env.remember_phrase(ts + 3);
+        assert_eq!(env.verify(ts + 4), (0, 0), "human_first={human_first}");
+        assert_eq!(
+            env.bootstrap_bases(ts + 5),
+            Vec::<EffectiveBasis>::new(),
+            "human_first={human_first}"
+        );
+        assert_eq!(
+            env.transcript_snapshot(ts + 6),
+            vec![expected_row(
+                first_ev,
+                AuthorKind::Unknown,
+                OriginKind::Unknown,
+                "sdk_unattributed",
+                &[],
+            )],
+            "human_first={human_first}"
+        );
+
+        // Once only the pending source remains and T3 has a `user/web` record, it corroborates.
+        let mut attributed = pending.clone();
+        attribute(&mut attributed, std::slice::from_ref(&user_record));
+        assert_eq!(attributed[0].author_kind, AuthorKind::Human);
+        assert_eq!(attributed[0].author_basis, "t3_user_web");
+        let rep = env.ingest("/sdk", Some(cursor(10)), cursor(10), attributed, ts + 7);
+        assert_eq!(rep.judged_keys, vec!["u-claude-1"]);
+        let judged: HashSet<String> = rep.judged_keys.into_iter().collect();
+        assert_eq!(env.finish_all_attribution(&judged, ts + 8).0, 0);
+
+        assert_eq!(env.verify(ts + 9), (1, 0), "human_first={human_first}");
+        assert_eq!(
+            env.bootstrap_bases(ts + 10),
+            vec![EffectiveBasis::HumanVerbatim],
+            "human_first={human_first}"
+        );
+        assert!(
+            env.bootstrap_rendered(ts + 10).contains(PHRASE),
+            "human_first={human_first}"
+        );
+        assert_eq!(
+            env.transcript_snapshot(ts + 11),
+            vec![expected_row(
+                first_ev,
+                AuthorKind::Human,
+                OriginKind::Direct,
+                "t3_user_web",
+                &[],
+            )],
+            "human_first={human_first}"
+        );
+    }
 }

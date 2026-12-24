@@ -129,12 +129,14 @@ pub enum RememberOutcome {
     ValidationFailed(ValidationFailure),
 }
 
-/// Candidate match supplied to `TruthStore::apply_evidence_verification`.
+/// Candidate match supplied to internal `TruthStore::apply_evidence_verification`.
 ///
-/// The store & core trust gate independently validate all §3.9 source constraints
-/// and locate the quote span themselves (never trusting caller-supplied spans).
+/// Store-internal only (`#[cfg(test)]`): external callers must not assert candidate uniqueness
+/// or supply individual candidates directly, and instead go through the three automatic
+/// verification entry points on [`TruthStore`](crate::TruthStore) (§3.9).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EvidenceMatchInput {
+pub(crate) enum EvidenceMatchInput {
     /// Unique candidate L1 event ID to verify against §3.9 and §3.1.
     Matched { event_id: EventId },
     /// Multiple candidate events matched the quote.
@@ -143,17 +145,24 @@ pub enum EvidenceMatchInput {
     Unmatched,
 }
 
-/// Input to `TruthStore::apply_evidence_verification`.
+/// Input to store-internal `TruthStore::apply_evidence_verification`.
+///
+/// Store-internal only (`#[cfg(test)]`) so external callers cannot bypass candidate uniqueness
+/// checking (§3.9).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplyEvidenceVerificationRequest {
+pub(crate) struct ApplyEvidenceVerificationRequest {
     pub version_id: VersionId,
     pub ord: i64,
     pub outcome: EvidenceMatchInput,
 }
 
-/// Reason a candidate L1 event was rejected by §3.9 source verification (zero writes, M1-07).
+/// Reason a candidate L1 event was rejected by §3.9 source verification (zero writes).
+///
+/// Store-internal only: only returned by internal evidence examination and test-only verification
+/// helpers, never exposed across the crate boundary (§3.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceMismatchReason {
+pub(crate) enum SourceMismatchReason {
     NotUserRole,
     NotHumanAuthor,
     OutsideTimeWindow,
@@ -163,9 +172,13 @@ pub enum SourceMismatchReason {
     QuoteNotFoundInEvent,
 }
 
-/// Business outcomes of `TruthStore::apply_evidence_verification`.
+/// Business outcomes of store-internal `TruthStore::apply_evidence_verification`.
+///
+/// Store-internal only (`#[cfg(test)]`); production verification goes through
+/// [`VerifyBatchReport`](crate::VerifyBatchReport) via the three automatic entry points (§3.9).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerifyEvidenceOutcome {
+pub(crate) enum VerifyEvidenceOutcome {
     /// Evidence matched and passed §3.1 trust gate; promoted to `human_verbatim`.
     Promoted {
         memory_id: MemoryId,
@@ -258,12 +271,13 @@ pub enum VerifyEvidenceOutcome {
     EvidencePurged,
 }
 
-/// Business outcomes of `TruthStore::recheck_evidence` (§3.9, M1-60, M1-64).
+/// Business outcomes of store-internal `TruthStore::recheck_evidence` (§3.9).
 ///
-/// The store inspects the current live binding inside an `IMMEDIATE` write transaction
-/// without accepting caller-supplied invalidation assertions.
+/// Store-internal only (`#[cfg(test)]`); production verification goes through
+/// [`VerifyBatchReport`](crate::VerifyBatchReport) via the three automatic entry points (§3.9).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecheckEvidenceOutcome {
+pub(crate) enum RecheckEvidenceOutcome {
     /// Current binding is still valid (fingerprint and source constraints match); zero writes.
     StillValid {
         memory_id: MemoryId,

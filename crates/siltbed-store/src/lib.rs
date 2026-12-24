@@ -54,13 +54,11 @@ pub use siltbed_core::recall::{
 pub use t3::{T3Reader, T3Unavailable};
 pub use truth::{StoreIdentity, TruthStore};
 pub use types::{
-    ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
-    BatchDismissOutcome, BootstrapQuery, DismissArchiveOutcome, DismissOutcome,
-    EffectiveVersionReviewInfo, EvidenceMatchInput, EvidenceSummary, MemoryRefInput,
-    PendingArchiveProposal, PendingReviewFilter, PendingReviewItem, PinOutcome,
-    RecheckEvidenceOutcome, RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome,
-    RevokeOutcome, SourceMismatchReason, SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome,
-    ValidationFailure, VerifyEvidenceOutcome,
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
+    DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
+    MemoryRefInput, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem, PinOutcome,
+    RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
+    SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
 };
 pub use verify::{VerifyBatchReport, VerifyPosition, VerifyProgress};
 

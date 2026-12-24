@@ -238,11 +238,17 @@ fn evidence_stays_valid_while_a_message_is_read_anew() {
 type ClaimSide = (&'static str, usize, usize);
 type ClaimCase = (ClaimSide, ClaimSide, (i64, i64), ClaimSide);
 
-const CLAIM_TRANSITION_CASES: [ClaimCase; 43] = [
+const CLAIM_TRANSITION_CASES: [ClaimCase; 45] = [
     // T3 Code is heard of late: transcript spans union, T3 spans come from the T3 verdict.
     (("pending", 2, 0), ("t3", 0, 5), (1, 1), ("t3", 2, 5)),
     (("pending", 2, 0), ("t3", 3, 4), (1, 1), ("t3", 3, 4)),
-    (("pending", 0, 0), ("human", 0, 0), (1, 1), ("human", 0, 0)),
+    // Pending outweighs transcript-claimed human so an uncorroborated copy cannot pass as human.
+    (
+        ("pending", 0, 0),
+        ("human", 0, 0),
+        (1, 1),
+        ("pending", 0, 0),
+    ),
     (
         ("pending", 0, 0),
         ("harness", 0, 0),
@@ -302,13 +308,27 @@ const CLAIM_TRANSITION_CASES: [ClaimCase; 43] = [
     ),
     (("t3 agent", 3, 4), ("t3", 1, 2), (2, 1), ("t3", 1, 2)),
     (("t3", 3, 4), ("pending", 0, 0), (1, 2), ("pending", 0, 0)),
-    (("human", 3, 0), ("pending", 0, 0), (1, 1), ("human", 3, 0)),
+    (
+        ("human", 3, 0),
+        ("pending", 0, 0),
+        (1, 1),
+        ("pending", 3, 0),
+    ),
     (
         ("human", 3, 0),
         ("pending", 0, 0),
         (2, 1),
         ("pending", 0, 0),
     ),
+    // Parser upgrade with unchanged author rules also keeps prior pending in play against human;
+    // bumping author_rule replaces it.
+    (
+        ("pending", 3, 0),
+        ("human", 1, 0),
+        (2, 1),
+        ("pending", 1, 0),
+    ),
+    (("pending", 3, 0), ("human", 1, 0), (1, 2), ("human", 1, 0)),
     // Under the same rules, a T3 verdict outweighs plain human without erasing pasted spans.
     (("human", 5, 0), ("t3", 0, 0), (1, 1), ("t3", 5, 0)),
     (("t3", 0, 0), ("human", 5, 0), (1, 1), ("t3", 5, 0)),
@@ -718,18 +738,38 @@ struct Claim {
 
 impl Claim {
     fn is_pending(&self) -> bool {
-        self.author.2 == "sdk_unattributed"
-    }
-
-    fn is_human(&self) -> bool {
-        self.author.0 == AuthorKind::Human
+        matches!(
+            self.author.2.as_str(),
+            "sdk_unattributed" | "t3_unattributed"
+        )
     }
 
     fn is_from_t3(&self) -> bool {
-        self.author.2.starts_with("t3_")
+        self.author.2.starts_with("t3_") && !self.is_pending()
     }
 
-    /// The rules of §3.8, written down once more. Returns whether the claims contradict.
+    fn is_transcript_human(&self) -> bool {
+        self.author.0 == AuthorKind::Human && !self.is_pending() && !self.is_from_t3()
+    }
+
+    fn is_settled(&self) -> bool {
+        !self.is_pending() && !self.is_from_t3() && !self.is_transcript_human()
+    }
+
+    fn prefer_new_author(&self, new: &Self) -> bool {
+        if self.is_settled() {
+            false
+        } else if new.is_settled() || new.is_from_t3() {
+            true
+        } else if self.is_from_t3() || self.is_pending() {
+            false
+        } else {
+            new.is_pending()
+        }
+    }
+
+    /// The rules of §3.8, written down independently from the specification text. Returns whether
+    /// the claims contradict.
     fn revise(&mut self, new: &Self) -> bool {
         let is_older = new.parser < self.parser || new.author_rules < self.author_rules;
         let is_newer = new.parser > self.parser || new.author_rules > self.author_rules;
@@ -740,15 +780,15 @@ impl Claim {
             return false;
         }
         if is_newer {
-            let is_same_question = says_the_same && self.author_rules == new.author_rules;
+            let keep_prior_author = says_the_same
+                && self.author_rules == new.author_rules
+                && (self.is_pending() || self.is_from_t3());
             let old = std::mem::replace(self, new.clone());
-            if is_same_question
-                && old.is_from_t3()
-                && (new.is_pending() || (new.is_human() && !new.is_from_t3()))
-            {
+            if keep_prior_author && !old.prefer_new_author(new) {
                 self.author = old.author;
                 self.t3_quoted = old.t3_quoted;
-            } else if !self.is_from_t3() {
+            }
+            if !self.is_from_t3() {
                 self.t3_quoted.clear();
             }
             return false;
@@ -760,15 +800,7 @@ impl Claim {
             return true;
         }
         self.quoted = quoted_by_both;
-        let is_denied = !self.is_pending() && !self.is_human() && !self.is_from_t3();
-        let is_second_verdict = self.is_from_t3() && new.is_from_t3();
-        let takes_new = match () {
-            () if is_denied || new.is_pending() => false,
-            () if self.is_pending() || is_second_verdict => true,
-            () if self.is_from_t3() => !new.is_human(),
-            () => new.is_from_t3() || !new.is_human(),
-        };
-        if takes_new {
+        if self.prefer_new_author(new) {
             self.author = new.author.clone();
             self.t3_quoted = if new.is_from_t3() {
                 new.t3_quoted.clone()
@@ -1877,23 +1909,6 @@ fn head_version_and_hash(store: &TruthStore, mid: &MemoryId) -> (VersionId, [u8;
     (VersionId::from_raw(vid), bytes.try_into().unwrap())
 }
 
-fn has_unverified_event_upserts(store: &TruthStore) -> bool {
-    let vseq: i64 = store
-        .connection()
-        .query_row(
-            "SELECT COALESCE((SELECT value FROM meta WHERE key = 'verified_seq'), 0)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    count(
-        store,
-        &format!(
-            "SELECT count(*) FROM change_log WHERE seq > {vseq} AND entity = 'event' AND op = 'upsert'"
-        ),
-    ) > 0
-}
-
 #[derive(Clone, Debug)]
 enum RandomOp {
     Remember {
@@ -1913,8 +1928,6 @@ enum RandomOp {
 #[derive(Default)]
 struct OpCounts {
     remembers: usize,
-    remembers_immediate: usize,
-    remembers_deferred: usize,
     approves: usize,
     revokes: usize,
     archives: usize,
@@ -2000,13 +2013,7 @@ fn pick_random_op(
     }
 }
 
-fn apply_op_to_store(
-    store: &mut TruthStore,
-    ids: &mut LogicalIdMap,
-    op: &RandomOp,
-    now_ms: i64,
-    expect_deferred: bool,
-) -> usize {
+fn apply_op_to_store(store: &mut TruthStore, ids: &mut LogicalIdMap, op: &RandomOp, now_ms: i64) {
     match op {
         RandomOp::Remember {
             logical,
@@ -2024,11 +2031,9 @@ fn apply_op_to_store(
             ids.register_version(&format!("{logical}:v1"), vid.as_str());
             let verify_out = store.verify_written_version(&vid, now_ms).unwrap();
             assert_eq!(
-                verify_out.is_none(),
-                expect_deferred,
-                "verify_written_version deferral mismatch for {logical}"
+                verify_out, None,
+                "mid-round verify_written_version must always defer for {logical}"
             );
-            verify_out.map_or(0, |r| r.promoted)
         }
         RandomOp::Approve(logical) => {
             let mid = ids.mem_id(logical);
@@ -2042,7 +2047,6 @@ fn apply_op_to_store(
                 ),
                 "approve failed on {logical}"
             );
-            0
         }
         RandomOp::Revoke(logical) => {
             let mid = ids.mem_id(logical);
@@ -2053,7 +2057,6 @@ fn apply_op_to_store(
                 ),
                 "revoke failed on {logical}"
             );
-            0
         }
         RandomOp::Archive(logical) => {
             let mid = ids.mem_id(logical);
@@ -2074,7 +2077,6 @@ fn apply_op_to_store(
                 ),
                 "archive failed on {logical}"
             );
-            0
         }
         RandomOp::Restore(logical) => {
             let mid = ids.mem_id(logical);
@@ -2085,17 +2087,13 @@ fn apply_op_to_store(
                 ),
                 "restore failed on {logical}"
             );
-            0
         }
     }
 }
 
 fn apply_op_to_model(
-    sessions: &[(&'static str, &'static str)],
-    said_at_op: &BTreeMap<(String, String), Claim>,
     model: &mut BTreeMap<String, ModelMemory>,
     op: &RandomOp,
-    immediate_verify: bool,
     counts: &mut OpCounts,
 ) {
     match op {
@@ -2108,12 +2106,7 @@ fn apply_op_to_model(
             ..
         } => {
             counts.remembers += 1;
-            if immediate_verify {
-                counts.remembers_immediate += 1;
-            } else {
-                counts.remembers_deferred += 1;
-            }
-            let mut mem = ModelMemory {
+            let mem = ModelMemory {
                 project,
                 session: *session,
                 body: body.clone(),
@@ -2125,9 +2118,6 @@ fn apply_op_to_model(
                 superseded: false,
                 ev_state: ModelEvState::Pending,
             };
-            if immediate_verify {
-                model_verify_memory(sessions, said_at_op, &mut mem);
-            }
             model.insert(logical.clone(), mem);
         }
         RandomOp::Approve(logical) => {
@@ -2207,27 +2197,14 @@ fn contradicting_claims_settle_at_once() {
 
             // Split store runs piece 1, then optional op between pieces, then remaining pieces.
             let _ = ingest(&mut split_store, &pieces[0], 2_100);
-            let piece1_had_event_change = has_unverified_event_upserts(&split_store);
             if let Some(op) = op.as_ref() {
-                apply_op_to_store(
-                    &mut split_store,
-                    &mut split_ids,
-                    op,
-                    op_now,
-                    piece1_had_event_change,
-                );
+                apply_op_to_store(&mut split_store, &mut split_ids, op, op_now);
             }
             for piece in &pieces[1..] {
                 let _ = ingest(&mut split_store, piece, 2_100);
             }
 
-            // Whole store runs op BEFORE whole batch when piece 1 changed no events (equivalent
-            // to running between rounds), and AFTER whole batch (before verify) otherwise.
-            if !piece1_had_event_change && let Some(op) = op.as_ref() {
-                promotions += apply_op_to_store(&mut store, &mut whole_ids, op, op_now, false);
-                apply_op_to_model(&sessions, &said, &mut model, op, true, &mut op_counts);
-            }
-
+            // Whole store always runs the optional op AFTER the whole batch (before end-of-round verify).
             let _report = ingest(&mut store, &source, 2_100);
             for (key, claim) in claims {
                 let owner = (session.to_string(), key.to_string());
@@ -2246,9 +2223,9 @@ fn contradicting_claims_settle_at_once() {
                     assert_eq!(count(&store, &is_recorded), 1, "{name}");
                 }
             }
-            if piece1_had_event_change && let Some(op) = op.as_ref() {
-                promotions += apply_op_to_store(&mut store, &mut whole_ids, op, op_now, true);
-                apply_op_to_model(&sessions, &said, &mut model, op, false, &mut op_counts);
+            if let Some(op) = op.as_ref() {
+                apply_op_to_store(&mut store, &mut whole_ids, op, op_now);
+                apply_op_to_model(&mut model, op, &mut op_counts);
             }
 
             assert_eq!(stored_claims(&store), said, "{name}");
@@ -2345,16 +2322,13 @@ fn contradicting_claims_settle_at_once() {
         "too few promotions/revocations: {promotions} {revocations}"
     );
     assert!(
-        op_counts.remembers_immediate > 0
-            && op_counts.remembers_deferred > 0
+        op_counts.remembers > 20
             && op_counts.approves > 20
             && op_counts.revokes > 20
             && op_counts.archives > 20
             && op_counts.restores > 20,
-        "under-exercised random ops: remembers={}/{}/{}, approves={}, revokes={}, archives={}, restores={}",
+        "under-exercised random ops: remembers={}, approves={}, revokes={}, archives={}, restores={}",
         op_counts.remembers,
-        op_counts.remembers_immediate,
-        op_counts.remembers_deferred,
         op_counts.approves,
         op_counts.revokes,
         op_counts.archives,
@@ -2612,7 +2586,7 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
             crate::ingest::FINISH_ATTRIBUTION_SCAN_SQL
         ))
         .unwrap()
-        .query_map(rusqlite::params!["s1", "", 1001_i64], |r| r.get(3))
+        .query_map(rusqlite::params!["s1", "", 1000_i64], |r| r.get(3))
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -2665,4 +2639,106 @@ fn finish_attribution_handles_missing_tombstoned_shared_and_uses_primary_key_pla
     assert_eq!(fin_tomb.events_updated, 0);
     assert_eq!(fin_tomb.commit_seq, None);
     assert_eq!((total_changes(&store), full_snapshot(&store)), before_tomb);
+}
+
+#[test]
+fn finish_attribution_exact_update_and_scan_limits_never_read_extra_row() {
+    use std::collections::HashSet;
+
+    // 1. Exactly 200 revocable rows: page 1 hits the 200-update cap and returns a continuation
+    //    cursor without reading row 201; page 2 is a zero-write empty page with `next = None`.
+    {
+        let mut store = store_with_projects(&["p1"]);
+        let pairs: Vec<(String, String)> = (0..200)
+            .map(|i| (format!("rev-{i:04}"), format!("Revocable text {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, t)| (k.as_str(), t.as_str()))
+            .collect();
+        let mut src = batch("/rev200", "s-200", "p1", &refs);
+        for ev in &mut src.events {
+            ev.author_kind = AuthorKind::Human;
+            ev.origin_kind = OriginKind::Direct;
+            ev.author_basis = "t3_user_web".into();
+            ev.t3_quoted_spans = vec![QuotedSpan::new(0, 4)];
+        }
+        ingest(&mut store, &src, 1_900);
+
+        let page1 = store
+            .finish_attribution("claude_code", "s-200", &HashSet::new(), None, 2_000)
+            .unwrap();
+        assert_eq!(page1.events_updated, 200);
+        assert!(page1.commit_seq.is_some());
+        let cursor1 = page1
+            .next
+            .expect("hitting exact 200-update cap must return continuation cursor");
+
+        let before_page2 = (total_changes(&store), full_snapshot(&store));
+        let page2 = store
+            .finish_attribution(
+                "claude_code",
+                "s-200",
+                &HashSet::new(),
+                Some(&cursor1),
+                2_001,
+            )
+            .unwrap();
+        assert_eq!(page2.events_updated, 0);
+        assert_eq!(page2.next, None);
+        assert_eq!(page2.commit_seq, None);
+        assert_eq!((total_changes(&store), full_snapshot(&store)), before_page2);
+    }
+
+    // 2. Exactly 1,000 non-revocable rows: page 1 hits the 1,000-row scan cap and returns a
+    //    continuation cursor with zero writes; page 2 is an empty zero-write page with `next = None`.
+    {
+        let mut store = store_with_projects(&["p1"]);
+        let mut prev = None;
+        for chunk_idx in 0..5usize {
+            let pairs: Vec<(String, String)> = (0..200)
+                .map(|j| {
+                    let i = chunk_idx * 200 + j;
+                    (format!("hum-{i:04}"), format!("Direct human text {i}"))
+                })
+                .collect();
+            let refs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(k, t)| (k.as_str(), t.as_str()))
+                .collect();
+            let mut src = batch("/hum1000", "s-1000", "p1", &refs);
+            src.expected_cursor = prev.clone();
+            src.next_cursor = make_cursor(u64::try_from((chunk_idx + 1) * 100).unwrap());
+            for (j, ev) in src.events.iter_mut().enumerate() {
+                ev.ordinal = i64::try_from(chunk_idx * 200 + j).unwrap();
+            }
+            ingest(&mut store, &src, 1_900 + i64::try_from(chunk_idx).unwrap());
+            prev = Some(src.next_cursor);
+        }
+
+        let before = (total_changes(&store), full_snapshot(&store));
+        let page1 = store
+            .finish_attribution("claude_code", "s-1000", &HashSet::new(), None, 2_000)
+            .unwrap();
+        assert_eq!(page1.events_updated, 0);
+        assert_eq!(page1.commit_seq, None);
+        let cursor1 = page1
+            .next
+            .expect("hitting exact 1,000-row scan cap must return continuation cursor");
+        assert_eq!((total_changes(&store), full_snapshot(&store)), before);
+
+        let page2 = store
+            .finish_attribution(
+                "claude_code",
+                "s-1000",
+                &HashSet::new(),
+                Some(&cursor1),
+                2_001,
+            )
+            .unwrap();
+        assert_eq!(page2.events_updated, 0);
+        assert_eq!(page2.next, None);
+        assert_eq!(page2.commit_seq, None);
+        assert_eq!((total_changes(&store), full_snapshot(&store)), before);
+    }
 }

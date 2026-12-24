@@ -194,6 +194,17 @@ impl StoreEnv {
             .collect()
     }
 
+    pub fn bootstrap_rendered(&self, now_ms: i64) -> String {
+        let query = BootstrapQuery {
+            project_id: Some(self.project_id.clone()),
+        };
+        let entries = self
+            .truth
+            .query_bootstrap_candidates(&query, now_ms)
+            .unwrap();
+        siltbed_core::bootstrap::render_bootstrap(&entries, 4_000, now_ms)
+    }
+
     /// Enumerate all transcript events through the public `recall` API across all pages,
     /// returning `(event_id, author_kind, occurred_at, snippet_text)` ordered by
     /// `(occurred_at, event_id)`.

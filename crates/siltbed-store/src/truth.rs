@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, ffi};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, ffi,
+};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::redact::{
     RedactError, RedactionResult, RedactorConfig, redact, redact_with_config,
@@ -14,11 +16,13 @@ use siltbed_core::redact::{
 use uuid::Uuid;
 
 use crate::backup::{
-    SqliteHeader, create_private_empty_file, ensure_private_dir, op_fsync_dir,
-    parse_backup_filename, quarantine_store_files, read_sqlite_header, reconcile_quarantine,
-    safe_remove_regular_file, same_file_identity, set_file_mode_0600, sqlite_immutable_uri,
-    validate_existing_dir, validate_regular_file_in_dir, verify_required_meta,
+    STORE_FILE_NAMES, STORE_SIDECAR_NAMES, SqliteHeader, create_private_empty_file,
+    ensure_private_dir, op_fsync_dir, parse_backup_filename, quarantine_store_files,
+    read_sqlite_header, reconcile_quarantine, safe_remove_regular_file, same_file_identity,
+    set_file_mode_0600, sqlite_immutable_uri, validate_existing_dir, validate_regular_file_in_dir,
+    verify_required_meta,
 };
+use crate::purge::{check_purged_content, check_wal_keeps_purges};
 use crate::wal_check::verify_wal;
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
@@ -26,6 +30,9 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 
 /// Length in bytes of the CSPRNG-generated `tombstone_hmac_key` stored in `meta`.
 pub(crate) const TOMBSTONE_HMAC_KEY_BYTES: usize = 32;
+
+/// Length in bytes of `change_log.nonce` (§3.7, §3.9).
+pub(crate) const CHANGE_LOG_NONCE_BYTES: usize = 16;
 
 /// Total wall-clock budget for retrying `PRAGMA journal_mode = WAL` on concurrent open (§3.4, M1-61, M1-120).
 const MAX_WAL_RETRY_DURATION: Duration = Duration::from_secs(5);
@@ -105,6 +112,11 @@ pub struct TruthStore {
     conn: Connection,
     redactor_override: Option<RedactorConfig>,
     pub(crate) pending_verify: Option<crate::verify::PendingVerification>,
+    /// True only after `verify_changed_events` has completed (`more == false`) with no
+    /// subsequent `ingest_batch` or `finish_attribution` starting a new round (§3.9).
+    pub(crate) is_round_verified: bool,
+    #[cfg(test)]
+    pub(crate) verify_limits: crate::verify::VerifyLimits,
 }
 
 impl TruthStore {
@@ -120,6 +132,9 @@ impl TruthStore {
         let store_path = paths.store_db();
 
         let existing_meta = if root_exists {
+            for name in STORE_SIDECAR_NAMES {
+                let _ = validate_regular_file_in_dir(root, &root.join(name), name, "store_file")?;
+            }
             validate_regular_file_in_dir(root, &store_path, "store.db", "store_db")?
         } else {
             None
@@ -163,7 +178,7 @@ impl TruthStore {
     }
 
     /// Explicitly initialize a brand-new `store.db`, refusing if `store.db` (or leftover
-    /// WAL/SHM sidecar files) already exist (§3.11).
+    /// WAL/SHM/journal sidecar files) already exist (§3.11).
     pub fn init_new(paths: &SiltbedPaths) -> Result<Self, StoreError> {
         assert_sqlite_version()?;
         let root = paths.root();
@@ -171,20 +186,13 @@ impl TruthStore {
 
         if root_exists {
             let _ = reconcile_quarantine(paths)?;
-            let store_path = paths.store_db();
-            match fs::symlink_metadata(&store_path) {
-                Ok(_) => return Err(StoreError::StoreAlreadyExists),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StoreError::Io(err)),
-            }
-            for (sidecar, ctx) in [
-                (paths.store_db_wal(), "store_db_wal"),
-                (paths.store_db_shm(), "store_db_shm"),
-            ] {
-                match fs::symlink_metadata(&sidecar) {
+            for name in STORE_FILE_NAMES {
+                match fs::symlink_metadata(root.join(name)) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                            return Err(StoreError::UnsafePath { context: ctx });
+                            return Err(StoreError::UnsafePath {
+                                context: "store_file",
+                            });
                         }
                         return Err(StoreError::StoreAlreadyExists);
                     }
@@ -197,7 +205,7 @@ impl TruthStore {
         Self::create_and_init_store(paths, false)
     }
 
-    /// Move `store.db`, `-wal`, and `-shm` into `<root>/quarantine/store-<now_ms>/` (§3.11).
+    /// Move `store.db`, `-wal`, `-shm`, and `-journal` into `<root>/quarantine/store-<now_ms>/` (§3.11).
     pub fn quarantine(paths: &SiltbedPaths, now_ms: i64) -> Result<PathBuf, StoreError> {
         quarantine_store_files(paths, now_ms)
     }
@@ -233,6 +241,9 @@ impl TruthStore {
             conn,
             redactor_override: None,
             pending_verify: None,
+            is_round_verified: false,
+            #[cfg(test)]
+            verify_limits: crate::verify::VerifyLimits::default(),
         })
     }
 
@@ -261,6 +272,12 @@ impl TruthStore {
                 });
             }
             let _ = verify_required_meta(&probe, probe_ver)?;
+            // Closing a writable connection writes the WAL back into the main file, so a WAL that
+            // brings deleted content back has to be found before there is one.
+            if wal_non_empty {
+                check_wal_keeps_purges(&probe, store_path)?;
+                check_purged_content(&probe)?;
+            }
         }
 
         let conn = open_connection(store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -286,6 +303,9 @@ impl TruthStore {
             conn,
             redactor_override: None,
             pending_verify: None,
+            is_round_verified: false,
+            #[cfg(test)]
+            verify_limits: crate::verify::VerifyLimits::default(),
         })
     }
 
@@ -327,19 +347,9 @@ impl TruthStore {
         })();
 
         if result.is_err() && created_fresh {
-            let _ = safe_remove_regular_file(root, &store_path, "store.db", "init_rollback");
-            let _ = safe_remove_regular_file(
-                root,
-                &paths.store_db_wal(),
-                "store.db-wal",
-                "init_rollback",
-            );
-            let _ = safe_remove_regular_file(
-                root,
-                &paths.store_db_shm(),
-                "store.db-shm",
-                "init_rollback",
-            );
+            for name in STORE_FILE_NAMES {
+                let _ = safe_remove_regular_file(root, &root.join(name), name, "init_rollback");
+            }
         }
 
         result
@@ -383,7 +393,8 @@ impl TruthStore {
                         ('store_id', ?1),
                         ('store_epoch', 1),
                         ('device_id', ?2),
-                        ('tombstone_hmac_key', ?3)",
+                        ('tombstone_hmac_key', ?3),
+                        ('tombstone_count', 0)",
                     rusqlite::params![store_id, device_id, hmac_key.as_slice()],
                 )
                 .map_err(map_sqlite_err)?;
@@ -397,6 +408,9 @@ impl TruthStore {
             conn,
             redactor_override: None,
             pending_verify: None,
+            is_round_verified: false,
+            #[cfg(test)]
+            verify_limits: crate::verify::VerifyLimits::default(),
         })
     }
 
@@ -463,6 +477,11 @@ impl TruthStore {
     #[cfg(test)]
     pub(crate) fn set_redactor_override(&mut self, config: Option<RedactorConfig>) {
         self.redactor_override = config;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_verify_page_sizes(&mut self, max_enum_events: usize, max_process: usize) {
+        self.verify_limits = crate::verify::VerifyLimits::new(max_enum_events, max_process);
     }
 
     pub(crate) fn connection(&self) -> &Connection {
@@ -678,6 +697,23 @@ fn has_other_usage_traces(paths: &SiltbedPaths) -> Result<bool, StoreError> {
     }
 
     Ok(false)
+}
+
+/// Read the 16-byte `nonce` of one `change_log` row, if it exists (§3.7, §3.9).
+pub(crate) fn read_change_log_nonce(
+    conn: &Connection,
+    seq: i64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let mut stmt = conn.prepare_cached("SELECT nonce FROM change_log WHERE seq = ?1")?;
+    let nonce: Option<Vec<u8>> = stmt.query_row([seq], |row| row.get(0)).optional()?;
+    if let Some(ref bytes) = nonce
+        && bytes.len() != CHANGE_LOG_NONCE_BYTES
+    {
+        return Err(StoreError::CorruptData {
+            context: "change_log.nonce",
+        });
+    }
+    Ok(nonce)
 }
 
 /// Load the 32-byte CSPRNG `tombstone_hmac_key` from `meta` inside an active connection/tx.

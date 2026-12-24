@@ -658,6 +658,7 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
     for name in ["store.db", "store.db-wal", "store.db-shm"] {
         fs::copy(home.paths.root().join(name), tmp.path().join(name)).unwrap();
     }
+    fs::write(paths.store_db_journal(), b"hot-journal-placeholder").unwrap();
     let root = paths.root().to_path_buf();
     let qroot = paths.quarantine_dir();
 
@@ -681,6 +682,7 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
             FsOp::FsyncFile(root.join("store.db")),
             FsOp::FsyncFile(root.join("store.db-wal")),
             FsOp::FsyncFile(root.join("store.db-shm")),
+            FsOp::FsyncFile(root.join("store.db-journal")),
             FsOp::FsyncDir(root_parent),
             FsOp::CreateDir(qroot.clone()),
             FsOp::FsyncDir(root.clone()),
@@ -697,6 +699,10 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
                 from: root.join("store.db-shm"),
                 to: temp_dir.join("store.db-shm"),
             },
+            FsOp::HardLink {
+                from: root.join("store.db-journal"),
+                to: temp_dir.join("store.db-journal"),
+            },
             FsOp::FsyncDir(temp_dir.clone()),
             FsOp::Rename {
                 from: temp_dir,
@@ -708,13 +714,15 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
             FsOp::FsyncDir(root.clone()),
             FsOp::RemoveFile(root.join("store.db-wal")),
             FsOp::RemoveFile(root.join("store.db-shm")),
+            FsOp::RemoveFile(root.join("store.db-journal")),
             FsOp::FsyncDir(root.clone()),
         ],
         "first-time quarantine fsync/op order must match §3.11"
     );
 
-    // 2. Rollback fsync/op order on failed restore rename.
+    // 2. Rollback fsync/op order on failed restore rename (including store.db-journal).
     let fx = store_with_a_purge_in_its_wal();
+    fs::write(fx.paths.store_db_journal(), b"rollback-journal").unwrap();
     let root_dir = fx.paths.root().to_path_buf();
     let quarantine_root = fx.paths.quarantine_dir();
     let qdir_4000 = quarantine_root.join("store-4000");
@@ -752,6 +760,10 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
             from: qdir_4000.join("store.db-shm"),
             to: root_dir.join("store.db-shm"),
         },
+        FsOp::HardLink {
+            from: qdir_4000.join("store.db-journal"),
+            to: root_dir.join("store.db-journal"),
+        },
         FsOp::FsyncDir(root_dir.clone()),
         FsOp::HardLink {
             from: qdir_4000.join("store.db"),
@@ -763,8 +775,9 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
             to: undone_dir.clone(),
         },
         FsOp::FsyncDir(quarantine_root.clone()),
-        FsOp::RemoveFile(undone_dir.join("store.db-shm")),
         FsOp::RemoveFile(undone_dir.join("store.db-wal")),
+        FsOp::RemoveFile(undone_dir.join("store.db-shm")),
+        FsOp::RemoveFile(undone_dir.join("store.db-journal")),
         FsOp::FsyncDir(undone_dir.clone()),
         FsOp::RemoveFile(undone_dir.join("store.db")),
         FsOp::RemoveDir(undone_dir),
@@ -823,9 +836,10 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
     );
 
     // 4. Reconcile finishing an interrupted step 3 (root/store.db already unlinked):
-    //    fsync(root) in case that unlink is not on the disk yet, unlink leftover -wal/-shm, then
-    //    fsync(root).
+    //    fsync(root) in case that unlink is not on the disk yet, unlink leftover
+    //    -wal/-shm/-journal, then fsync(root).
     let fx_rec = store_with_a_purge_in_its_wal();
+    fs::write(fx_rec.paths.store_db_journal(), b"reconcile-journal").unwrap();
     let rec_root = fx_rec.paths.root().to_path_buf();
     let full_q_ops = {
         let fx_measure = clone_fixture(&fx_rec);
@@ -856,6 +870,7 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
             FsOp::FsyncDir(rec_root.clone()),
             FsOp::RemoveFile(rec_root.join("store.db-wal")),
             FsOp::RemoveFile(rec_root.join("store.db-shm")),
+            FsOp::RemoveFile(rec_root.join("store.db-journal")),
             FsOp::FsyncDir(rec_root),
         ],
         "reconcile must fsync root before and after removing leftover sidecars"
@@ -864,6 +879,7 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
     // 5. Reconcile undoing a quarantine that never got its final name: fsync(root), then
     //    fsync(quarantine/) before the first link is removed.
     let fx_undo = store_with_a_purge_in_its_wal();
+    fs::write(fx_undo.paths.store_db_journal(), b"undo-journal").unwrap();
     let before_rename = full_q_ops
         .iter()
         .position(|op| matches!(op, FsOp::Rename { .. }))
@@ -874,7 +890,7 @@ fn m2b_03_fsync_order_matches_spec_for_quarantine_restore_and_rollback() {
     }));
     set_fs_crash_before(None);
     start_fs_recording();
-    TruthStore::open_or_init(&fx_undo.paths).unwrap();
+    reconcile_quarantine(&fx_undo.paths).unwrap();
     let undo_ops = take_fs_recording();
     assert_eq!(undo_ops[0], FsOp::FsyncDir(fx_undo.paths.root().into()));
     assert_eq!(undo_ops[1], FsOp::FsyncDir(fx_undo.paths.quarantine_dir()));
@@ -2846,11 +2862,13 @@ fn assert_index_recreate_sync_order(existing_stale_files: bool) {
         fs::write(home.paths.index_db(), b"corrupt-index-bytes").unwrap();
         fs::write(home.paths.index_db_wal(), b"stale-wal").unwrap();
         fs::write(home.paths.index_db_shm(), b"stale-shm").unwrap();
+        fs::write(home.paths.index_db_journal(), b"stale-journal").unwrap();
     } else {
         for p in [
             home.paths.index_db(),
             home.paths.index_db_wal(),
             home.paths.index_db_shm(),
+            home.paths.index_db_journal(),
         ] {
             let _ = fs::remove_file(p);
         }
@@ -2885,6 +2903,7 @@ fn assert_index_recreate_sync_order(existing_stale_files: bool) {
                         if *p == home.paths.index_db()
                             || *p == home.paths.index_db_wal()
                             || *p == home.paths.index_db_shm()
+                            || *p == home.paths.index_db_journal()
                 )
             })
             .unwrap_or_else(|| panic!("expected RemoveFile for old index files: {ops:?}"));
@@ -3010,14 +3029,20 @@ fn snapshot_tree_full(dir: &Path) -> BTreeMap<PathBuf, EntryMetaSnap> {
 fn quarantine_incomplete_permissions_make_zero_changes_across_all_modes_and_entries() {
     let modes = [0o000u32, 0o100, 0o300, 0o500, 0o600];
 
-    // Case 1: reconcile_quarantine_with_root_store (root has store.db linked into store-4000
-    //         alongside a user file).
+    // Case 1: reconcile_quarantine_with_root_store (root has store.db + -wal/-shm/-journal
+    //         linked into store-4000 alongside a user file).
     for mode in modes {
         for lock_subdir in [true, false] {
             let fx = store_with_a_purge_in_its_wal();
+            fs::write(fx.paths.store_db_journal(), b"perm-journal").unwrap();
             let qdir = fx.paths.quarantine_dir().join("store-4000");
             fs::create_dir(&qdir).unwrap();
-            for name in ["store.db", "store.db-wal", "store.db-shm"] {
+            for name in [
+                "store.db",
+                "store.db-wal",
+                "store.db-shm",
+                "store.db-journal",
+            ] {
                 fs::hard_link(fx.paths.root().join(name), qdir.join(name)).unwrap();
             }
             fs::write(qdir.join("user.txt"), b"keep-user-data").unwrap();
@@ -3066,10 +3091,86 @@ fn quarantine_incomplete_permissions_make_zero_changes_across_all_modes_and_entr
             );
 
             // Once permissions are restored, retry completes cleanly and keeps user.txt.
-            let opened = TruthStore::open_or_init(&fx.paths).unwrap();
-            assert_eq!(count_events(&opened), 0);
+            reconcile_quarantine(&fx.paths).unwrap();
             assert_eq!(fs::read(qdir.join("user.txt")).unwrap(), b"keep-user-data");
             assert!(!qdir.join("store.db").exists());
+            assert!(!qdir.join("store.db-wal").exists());
+            assert!(!qdir.join("store.db-shm").exists());
+            assert!(!qdir.join("store.db-journal").exists());
+            assert!(fx.paths.store_db().exists());
+            assert!(fx.paths.store_db_journal().exists());
+        }
+    }
+
+    // Case 1b: reconcile_quarantine_with_root_store with a real DELETE-mode store + hot journal
+    //          linked into store-4000 (verifies open_or_init succeeds cleanly after permissions
+    //          are restored, rolling back the hot journal).
+    for mode in modes {
+        for lock_subdir in [true, false] {
+            let mut seed = Home::new();
+            seed.say("perm-hot", "hot journal perm test");
+            let bak = seed.back_up(1_000);
+            let (hot_db, hot_journal) = make_real_hot_journal_pair(&bak.path);
+
+            let dir = tempfile::tempdir().unwrap();
+            let paths = SiltbedPaths::from_root(dir.path());
+            fs::write(paths.store_db(), &hot_db).unwrap();
+            fs::write(paths.store_db_journal(), &hot_journal).unwrap();
+            let qdir = paths.quarantine_dir().join("store-4000");
+            fs::create_dir_all(&qdir).unwrap();
+            fs::hard_link(paths.store_db(), qdir.join("store.db")).unwrap();
+            fs::hard_link(paths.store_db_journal(), qdir.join("store.db-journal")).unwrap();
+            fs::write(qdir.join("user.txt"), b"keep-hot-user").unwrap();
+            let locked = if lock_subdir {
+                qdir.clone()
+            } else {
+                paths.quarantine_dir()
+            };
+
+            let before = snapshot_tree_full(paths.root());
+            let orig_mode = fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+
+            assert!(
+                matches!(TruthStore::open_or_init(&paths), Err(StoreError::Io(_))),
+                "with_root_hot mode={mode:#o} lock_subdir={lock_subdir}: open_or_init"
+            );
+            assert!(
+                matches!(TruthStore::init_new(&paths), Err(StoreError::Io(_))),
+                "with_root_hot mode={mode:#o} lock_subdir={lock_subdir}: init_new"
+            );
+            assert!(
+                matches!(
+                    TruthStore::quarantine(&paths, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "with_root_hot mode={mode:#o} lock_subdir={lock_subdir}: quarantine"
+            );
+            assert!(
+                matches!(
+                    restore_backup(&paths, &bak.path, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "with_root_hot mode={mode:#o} lock_subdir={lock_subdir}: restore_backup"
+            );
+
+            assert_eq!(
+                fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert_eq!(
+                snapshot_tree_full(paths.root()),
+                before,
+                "with_root_hot mode={mode:#o} lock_subdir={lock_subdir}: tree modified on error"
+            );
+
+            let opened = TruthStore::open_or_init(&paths).unwrap();
+            assert!(opened.integrity_check().unwrap());
+            assert_eq!(count_events(&opened), 1);
+            assert_eq!(fs::read(qdir.join("user.txt")).unwrap(), b"keep-hot-user");
+            assert!(!qdir.join("store.db").exists());
+            assert!(!qdir.join("store.db-journal").exists());
         }
     }
 
@@ -3144,6 +3245,81 @@ fn quarantine_incomplete_permissions_make_zero_changes_across_all_modes_and_entr
                 .unwrap(),
                 b"keep-undo-user"
             );
+        }
+    }
+
+    // Case 2b: reconcile_quarantine_without_root_store with `final_matches` (no root store.db;
+    //          only -wal, -shm, -journal remain in root hard-linked to formal `quarantine/store-4000`).
+    for mode in modes {
+        for lock_subdir in [true, false] {
+            let fx = store_with_a_purge_in_its_wal();
+            fs::write(fx.paths.store_db_journal(), b"perm-final-journal").unwrap();
+            let qdir = fx.paths.quarantine_dir().join("store-4000");
+            fs::create_dir(&qdir).unwrap();
+            for name in [
+                "store.db",
+                "store.db-wal",
+                "store.db-shm",
+                "store.db-journal",
+            ] {
+                fs::hard_link(fx.paths.root().join(name), qdir.join(name)).unwrap();
+            }
+            fs::remove_file(fx.paths.store_db()).unwrap();
+            let locked = if lock_subdir {
+                qdir.clone()
+            } else {
+                fx.paths.quarantine_dir()
+            };
+
+            let before = snapshot_tree_full(fx.paths.root());
+            let orig_mode = fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+
+            assert!(
+                matches!(TruthStore::open_or_init(&fx.paths), Err(StoreError::Io(_))),
+                "without_root_final mode={mode:#o} lock_subdir={lock_subdir}: open_or_init"
+            );
+            assert!(
+                matches!(TruthStore::init_new(&fx.paths), Err(StoreError::Io(_))),
+                "without_root_final mode={mode:#o} lock_subdir={lock_subdir}: init_new"
+            );
+            assert!(
+                matches!(
+                    TruthStore::quarantine(&fx.paths, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "without_root_final mode={mode:#o} lock_subdir={lock_subdir}: quarantine"
+            );
+            assert!(
+                matches!(
+                    restore_backup(&fx.paths, &fx.backup, 4_001),
+                    Err(StoreError::Io(_))
+                ),
+                "without_root_final mode={mode:#o} lock_subdir={lock_subdir}: restore_backup"
+            );
+
+            assert_eq!(
+                fs::symlink_metadata(&locked).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert_eq!(
+                snapshot_tree_full(fx.paths.root()),
+                before,
+                "without_root_final mode={mode:#o} lock_subdir={lock_subdir}: tree modified on error"
+            );
+
+            // Restore permissions -> retry removes all leftover sidecars cleanly and leaves the
+            // formal quarantine directory intact.
+            let finished = TruthStore::quarantine(&fx.paths, 4_002).unwrap();
+            assert_eq!(finished, qdir);
+            assert!(!fx.paths.store_db_wal().exists());
+            assert!(!fx.paths.store_db_shm().exists());
+            assert!(!fx.paths.store_db_journal().exists());
+            assert!(qdir.join("store.db").is_file());
+            assert!(qdir.join("store.db-wal").is_file());
+            assert!(qdir.join("store.db-shm").is_file());
+            assert!(qdir.join("store.db-journal").is_file());
         }
     }
 
@@ -3370,4 +3546,1364 @@ fn finish_purge_rebuilds_index_on_meta_mismatch_sql_and_on_disk() {
         assert_matches_fresh_rebuild(&home);
         assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
     }
+}
+
+/// Produce a real SQLite `(store.db, store.db-journal)` hot-journal pair from a `DELETE`-mode
+/// backup without any unsafe VFS: open in `DELETE` mode with a tiny page cache so an uncommitted
+/// write transaction spills modified pages to `store.db` while syncing originals into
+/// `store.db-journal`, copy both files mid-transaction, then verify SQLite actually rolls back the
+/// spilled transaction when the pair is opened together.
+#[allow(clippy::too_many_lines)]
+pub(super) fn make_real_hot_journal_pair(backup: &Path) -> (Vec<u8>, Vec<u8>) {
+    const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+    let scratch = tempfile::tempdir().unwrap();
+    let db_path = scratch.path().join("store.db");
+    let journal_path = scratch.path().join("store.db-journal");
+    fs::copy(backup, &db_path).unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    let orig_size = fs::metadata(&db_path).unwrap().len();
+    let orig_device_id: String = conn
+        .query_row("SELECT value FROM meta WHERE key = 'device_id'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = DELETE;
+         PRAGMA cache_size = -16;
+         PRAGMA synchronous = FULL;
+         BEGIN IMMEDIATE;",
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE meta SET value = 'HOT_SPILL_UNCOMMITTED_DEVICE' WHERE key = 'device_id'",
+        [],
+    )
+    .unwrap();
+    for i in 0..80i64 {
+        let name = format!("HOT_SPILL_UNCOMMITTED_{i}_{}", "X".repeat(3_800));
+        conn.execute(
+            "INSERT INTO projects(id, name, kind, no_egress, allow_l1_sync, created_at)
+             VALUES (?1, ?2, 'dir', 0, 0, 9000)",
+            rusqlite::params![format!("hot-spill-{i}"), name],
+        )
+        .unwrap();
+    }
+
+    let db_bytes = fs::read(&db_path).unwrap();
+    let journal_bytes = fs::read(&journal_path).unwrap();
+    conn.execute_batch("ROLLBACK;").unwrap();
+    drop(conn);
+
+    assert!(
+        journal_bytes.len() > 512 && journal_bytes.starts_with(&JOURNAL_MAGIC),
+        "expected valid SQLite hot journal header, len={}",
+        journal_bytes.len()
+    );
+    assert!(
+        db_bytes.len() as u64 > orig_size,
+        "expected store.db to grow from spilled pages"
+    );
+    assert!(
+        db_bytes
+            .windows(b"HOT_SPILL_UNCOMMITTED_".len())
+            .any(|w| w == b"HOT_SPILL_UNCOMMITTED_"),
+        "expected spilled uncommitted bytes inside store.db"
+    );
+
+    // Prove the pair is genuinely hot: without `-journal` the spilled pages are visible or corrupt,
+    // while opening the pair together rolls back cleanly to the original state.
+    {
+        let alone = tempfile::tempdir().unwrap();
+        let alone_db = alone.path().join("store.db");
+        fs::write(&alone_db, &db_bytes).unwrap();
+        let alone_conn = Connection::open(&alone_db).unwrap();
+        let alone_corrupt_or_dirty = match alone_conn.query_row(
+            "PRAGMA integrity_check(1)",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(status) if status.eq_ignore_ascii_case("ok") => {
+                let spilled_projects: i64 = alone_conn
+                    .query_row(
+                        "SELECT count(*) FROM projects WHERE id LIKE 'hot-spill-%'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                let dev: String = alone_conn
+                    .query_row("SELECT value FROM meta WHERE key = 'device_id'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or_default();
+                spilled_projects > 0 || dev != orig_device_id
+            }
+            _ => true,
+        };
+        assert!(
+            alone_corrupt_or_dirty,
+            "store.db without hot journal must reflect spilled dirty pages"
+        );
+    }
+    {
+        let probe = tempfile::tempdir().unwrap();
+        let probe_paths = SiltbedPaths::from_root(probe.path());
+        fs::write(probe_paths.store_db(), &db_bytes).unwrap();
+        fs::write(probe_paths.store_db_journal(), &journal_bytes).unwrap();
+        let opened = TruthStore::open_or_init(&probe_paths).unwrap();
+        assert!(opened.integrity_check().unwrap());
+        assert_eq!(
+            opened.device_id().unwrap(),
+            orig_device_id,
+            "opening with hot journal must roll back meta.device_id"
+        );
+        let spilled: i64 = opened
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM projects WHERE id LIKE 'hot-spill-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(spilled, 0, "opening with hot journal must roll back spill");
+        assert!(
+            !probe_paths.store_db_journal().exists(),
+            "SQLite must remove hot journal after rollback"
+        );
+    }
+
+    (db_bytes, journal_bytes)
+}
+
+#[test]
+fn hot_journal_restore_small_and_large_in_both_orders() {
+    let mut small = Home::new();
+    small.say("small-only", "small backup sentence");
+    let small_id = small.truth.store_id().unwrap();
+    let small_bak = small.back_up(1_000);
+
+    let mut large = Home::new();
+    large.say(
+        "large-only",
+        &format!("large backup {}", "cedar ".repeat(4_000)),
+    );
+    let large_id = large.truth.store_id().unwrap();
+    let large_bak = large.back_up(2_000);
+    assert!(large_bak.size_bytes > small_bak.size_bytes);
+
+    let cases = [
+        (
+            "small_then_large",
+            (&small_bak, small_id.as_str(), "small-only"),
+            (&large_bak, large_id.as_str(), "large-only"),
+        ),
+        (
+            "large_then_small",
+            (&large_bak, large_id.as_str(), "large-only"),
+            (&small_bak, small_id.as_str(), "small-only"),
+        ),
+    ];
+
+    for (label, (first_bak, first_id, first_key), (second_bak, second_id, second_key)) in cases {
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = SiltbedPaths::from_root(target_dir.path());
+        restore_backup(&target, &first_bak.path, 3_000).unwrap();
+
+        let (hot_db, hot_journal) = make_real_hot_journal_pair(&target.store_db());
+        fs::write(target.store_db(), &hot_db).unwrap();
+        fs::write(target.store_db_journal(), &hot_journal).unwrap();
+
+        let report = restore_backup(&target, &second_bak.path, 4_000).unwrap();
+        assert!(
+            !target.store_db_journal().exists(),
+            "{label}: old hot journal remained in root next to newly restored store"
+        );
+        let qdir = report
+            .quarantined_dir
+            .expect("expected quarantined dir for replaced hot-journal store");
+        assert!(
+            qdir.join("store.db").is_file() && qdir.join("store.db-journal").is_file(),
+            "{label}: quarantine dir must contain both store.db and store.db-journal"
+        );
+
+        let opened = TruthStore::open_or_init(&target)
+            .unwrap_or_else(|e| panic!("{label}: opening restored store failed: {e:?}"));
+        assert!(
+            opened.integrity_check().unwrap(),
+            "{label}: restored store failed integrity_check"
+        );
+        assert_eq!(opened.store_id().unwrap(), second_id, "{label}");
+        assert_eq!(count_events(&opened), 1, "{label}");
+        let got_key: String = opened
+            .connection()
+            .query_row("SELECT dedupe_key FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(got_key, second_key, "{label}");
+
+        // Moving the quarantined (store.db, store.db-journal) pair out and opening it recovers
+        // the exact first store with the uncommitted spilled rows rolled back.
+        let recovered_dir = tempfile::tempdir().unwrap();
+        let recovered_paths = SiltbedPaths::from_root(recovered_dir.path());
+        fs::copy(qdir.join("store.db"), recovered_paths.store_db()).unwrap();
+        fs::copy(
+            qdir.join("store.db-journal"),
+            recovered_paths.store_db_journal(),
+        )
+        .unwrap();
+        let recovered = TruthStore::open_or_init(&recovered_paths).unwrap();
+        assert!(recovered.integrity_check().unwrap(), "{label}");
+        assert_eq!(recovered.store_id().unwrap(), first_id, "{label}");
+        let rec_key: String = recovered
+            .connection()
+            .query_row("SELECT dedupe_key FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rec_key, first_key, "{label}");
+        assert_eq!(
+            number(
+                recovered.connection(),
+                "SELECT count(*) FROM projects WHERE id LIKE 'hot-spill-%'"
+            ),
+            0,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn standalone_hot_journal_is_not_usage_trace_but_blocks_init_new() {
+    let mut seed = Home::new();
+    seed.say("seed", "seed payload");
+    let bak = seed.back_up(1_000);
+    let (_, hot_journal) = make_real_hot_journal_pair(&bak.path);
+
+    // 1. 0-byte store.db + real hot journal -> open_or_init initializes a healthy new store.
+    for with_empty_store in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        if with_empty_store {
+            fs::write(paths.store_db(), b"").unwrap();
+        }
+        fs::write(paths.store_db_journal(), &hot_journal).unwrap();
+
+        let store = TruthStore::open_or_init(&paths).unwrap_or_else(|e| {
+            panic!("with_empty_store={with_empty_store}: open_or_init failed: {e:?}")
+        });
+        assert!(store.integrity_check().unwrap());
+        assert_eq!(store.schema_version().unwrap(), crate::STORE_SCHEMA_VERSION);
+        assert_eq!(count_events(&store), 0);
+        assert!(!paths.store_db_journal().exists());
+    }
+
+    // 2. Standalone store.db-journal still blocks explicit init_new with zero writes.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(dir.path());
+        fs::write(paths.store_db_journal(), &hot_journal).unwrap();
+        let before = snapshot_dir_bytes(dir.path());
+        assert!(matches!(
+            TruthStore::init_new(&paths),
+            Err(StoreError::StoreAlreadyExists)
+        ));
+        assert_eq!(snapshot_dir_bytes(dir.path()), before);
+    }
+
+    // 3. Symlink store.db-journal is rejected everywhere without touching target.
+    {
+        let outer = tempfile::tempdir().unwrap();
+        let target = outer.path().join("outside.journal");
+        fs::write(&target, b"keep").unwrap();
+        let root = outer.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let paths = SiltbedPaths::from_root(&root);
+        std::os::unix::fs::symlink(&target, paths.store_db_journal()).unwrap();
+
+        assert!(matches!(
+            TruthStore::open_or_init(&paths),
+            Err(StoreError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            TruthStore::init_new(&paths),
+            Err(StoreError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            TruthStore::quarantine(&paths, 1_000),
+            Err(StoreError::UnsafePath { .. })
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn index_journal_and_temp_sidecars_are_cleaned_and_store_journal_is_protected() {
+    // 1. IndexStore::open deletes index.db-journal on recreate, and refuses hard links to
+    //    store.db-journal without deleting store.db-journal.
+    {
+        let home = Home::new();
+        let id = home.truth.identity().unwrap();
+        drop(home.index);
+        let _ = fs::remove_file(home.paths.index_db());
+        fs::write(home.paths.index_db_journal(), b"stale-index-journal").unwrap();
+
+        start_fs_recording();
+        let res = IndexStore::open(&home.paths, &id);
+        let ops = take_fs_recording();
+        let (idx, outcome) = res.unwrap();
+        assert!(matches!(
+            outcome,
+            IndexOpenOutcome::Recreated {
+                reason: IndexMismatchReason::Missing
+            }
+        ));
+        let rm_pos = ops
+            .iter()
+            .position(|op| *op == FsOp::RemoveFile(home.paths.index_db_journal()))
+            .unwrap_or_else(|| panic!("recreate must explicitly remove index.db-journal: {ops:?}"));
+        let create_pos = ops
+            .iter()
+            .position(|op| *op == FsOp::CreateFile(home.paths.index_db()))
+            .unwrap_or_else(|| panic!("recreate must create fresh index.db: {ops:?}"));
+        assert!(
+            rm_pos < create_pos,
+            "index.db-journal must be removed before creating fresh index.db: {ops:?}"
+        );
+        assert!(
+            !home.paths.index_db_journal().exists(),
+            "recreate must delete index.db-journal"
+        );
+        drop(idx);
+
+        // Hard-link index.db-journal to store.db-journal -> must reject and preserve both.
+        fs::write(home.paths.store_db_journal(), b"precious-store-journal").unwrap();
+        fs::hard_link(home.paths.store_db_journal(), home.paths.index_db_journal()).unwrap();
+        assert!(matches!(
+            IndexStore::open(&home.paths, &id),
+            Err(StoreError::InvalidIndexPath {
+                context: "index_same_as_store"
+            })
+        ));
+        assert_eq!(
+            fs::read(home.paths.store_db_journal()).unwrap(),
+            b"precious-store-journal"
+        );
+        fs::remove_file(home.paths.index_db_journal()).unwrap();
+
+        // restore_backup also removes index.db-journal.
+        let BackupOutcome::Created(bak) = create_backup(&home.truth, &home.paths, 1_000).unwrap()
+        else {
+            panic!("expected backup");
+        };
+        let paths = home.paths.clone();
+        drop(home.truth);
+        fs::write(paths.index_db_journal(), b"old-index-journal").unwrap();
+        let report = restore_backup(&paths, &bak.path, 2_000).unwrap();
+        assert!(
+            !paths.index_db_journal().exists(),
+            "restore_backup must delete index.db-journal"
+        );
+        assert!(
+            report
+                .index_files_removed
+                .contains(&"index.db-journal".to_string()),
+            "{:?}",
+            report.index_files_removed
+        );
+    }
+
+    // 2. Temp file sidecars (-journal, -wal, -shm) for both restore temps and backup temps are
+    //    cleaned by startup_maintenance and finish_purge, while unrelated temp sidecars survive.
+    {
+        let (mut home, event) = Home::with_secret();
+        let _old = home.back_up(1_000);
+        let restore_base = ".store-restore-0123456789abcdef0123456789abcdef.db.tmp";
+        let backup_base = ".store-0000000001000-0123456789abcdef0123456789abcdef.db.tmp";
+        let unrelated_root = home.paths.root().join("custom.db.tmp-journal");
+        let unrelated_bak = home.paths.backups_dir().join("custom.db.tmp-journal");
+        fs::write(&unrelated_root, b"keep-root").unwrap();
+        fs::write(&unrelated_bak, b"keep-bak").unwrap();
+
+        for suffix in ["-journal", "-wal", "-shm"] {
+            fs::write(
+                home.paths.root().join(format!("{restore_base}{suffix}")),
+                SECRET,
+            )
+            .unwrap();
+            fs::write(
+                home.paths
+                    .backups_dir()
+                    .join(format!("{backup_base}{suffix}")),
+                SECRET,
+            )
+            .unwrap();
+        }
+
+        let maint = home.truth.startup_maintenance(&home.paths, 2_000).unwrap();
+        assert_eq!(maint.temp_files_removed.len(), 6, "{maint:?}");
+        for suffix in ["-journal", "-wal", "-shm"] {
+            assert!(
+                !home
+                    .paths
+                    .root()
+                    .join(format!("{restore_base}{suffix}"))
+                    .exists()
+            );
+            assert!(
+                !home
+                    .paths
+                    .backups_dir()
+                    .join(format!("{backup_base}{suffix}"))
+                    .exists()
+            );
+        }
+        assert!(unrelated_root.exists());
+        assert!(unrelated_bak.exists());
+
+        // Same sidecars left during finish_purge are removed as well.
+        for suffix in ["-journal", "-wal", "-shm"] {
+            fs::write(
+                home.paths.root().join(format!("{restore_base}{suffix}")),
+                SECRET,
+            )
+            .unwrap();
+            fs::write(
+                home.paths
+                    .backups_dir()
+                    .join(format!("{backup_base}{suffix}")),
+                SECRET,
+            )
+            .unwrap();
+        }
+        home.purge(event);
+        let report = home.finish(5_000);
+        assert!(report.complete, "{report:?}");
+        assert_eq!(files_with(home.paths.root(), SECRET), Vec::<PathBuf>::new());
+        assert!(unrelated_root.exists());
+        assert!(unrelated_bak.exists());
+    }
+}
+
+fn snapshot_dir_bytes_except_shm(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut snap = snapshot_dir_bytes(dir);
+    snap.retain(|rel, _| {
+        !rel.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("-shm"))
+    });
+    snap
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mixed_wal_and_main_pages_after_passive_checkpoint_are_rejected_everywhere() {
+    for revert_pending_flag in [false, true] {
+        let (mut home, event) = Home::with_secret();
+        let old_backup = home.back_up(1_000);
+        assert!(home.truth.checkpoint_wal_truncate().unwrap());
+        home.truth
+            .connection()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+
+        let reader =
+            Connection::open_with_flags(home.paths.store_db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(number(&reader, "SELECT count(*) FROM events"), 1);
+
+        // Commit before purge inside the same WAL; when `revert_pending_flag` is true, also touch
+        // `meta` in this earlier WAL commit so the `meta` page reverts when the purge commit is
+        // damaged, making `meta.purge_cleanup_pending` disappear too.
+        home.say("second", "keep this other event");
+        if revert_pending_flag {
+            home.truth
+                .connection()
+                .execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('verified_seq', 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        let wal_len_before_purge = fs::metadata(home.paths.store_db_wal()).unwrap().len();
+        home.purge(event);
+        drop(reader);
+
+        // PASSIVE checkpoint writes all pages back to `store.db` without truncating the WAL.
+        let (busy, log_frames, ckpt_frames): (i64, i64, i64) = home
+            .truth
+            .connection()
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(log_frames, ckpt_frames);
+
+        let db_bytes = fs::read(home.paths.store_db()).unwrap();
+        let mut wal_bytes = fs::read(home.paths.store_db_wal()).unwrap();
+        // Flip one bit in the checksum of the first frame belonging to the purge commit.
+        let flip_at = usize::try_from(wal_len_before_purge).unwrap() + 16;
+        wal_bytes[flip_at] ^= 0x01;
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let p = SiltbedPaths::from_root(target_dir.path());
+        fs::write(p.store_db(), &db_bytes).unwrap();
+        fs::write(p.store_db_wal(), &wal_bytes).unwrap();
+        fs::create_dir(p.backups_dir()).unwrap();
+        let copied_backup = p.backups_dir().join(&old_backup.file_name);
+        fs::copy(&old_backup.path, &copied_backup).unwrap();
+
+        // The daemon does not even open it, and nothing changes.
+        let snap_unopened = snapshot_dir_bytes_except_shm(p.root());
+        let Err(open_err) = TruthStore::open_or_init(&p) else {
+            panic!("a store that lost a purge must not open");
+        };
+        assert!(matches!(open_err, StoreError::StoreCorrupt { .. }));
+        assert_eq!(snapshot_dir_bytes_except_shm(p.root()), snap_unopened);
+
+        // Open the mixed store and confirm the exact precondition: tombstones are present,
+        // erased text came back, integrity_check passes, and pending flag matches the variant.
+        let mut truth = TruthStore::open(&p.store_db()).unwrap();
+        assert!(
+            truth.integrity_check().unwrap(),
+            "revert_pending={revert_pending_flag}: precondition expects integrity_check ok"
+        );
+        assert!(
+            number(truth.connection(), "SELECT count(*) FROM tombstones") >= 1,
+            "revert_pending={revert_pending_flag}: precondition expects tombstones present"
+        );
+        assert_eq!(
+            number(
+                truth.connection(),
+                &format!("SELECT count(*) FROM events NOT INDEXED WHERE text LIKE '%{SECRET}%'"),
+            ),
+            1,
+            "revert_pending={revert_pending_flag}: precondition expects erased event back"
+        );
+        if revert_pending_flag {
+            assert_eq!(
+                truth.purge_cleanup_pending().unwrap(),
+                None,
+                "precondition expects purge_cleanup_pending reverted away"
+            );
+        } else {
+            assert_eq!(
+                truth.purge_cleanup_pending().unwrap(),
+                Some(3_000),
+                "precondition expects purge_cleanup_pending still set"
+            );
+        }
+
+        let (mut index, _) = IndexStore::open(&p, &truth.identity().unwrap()).unwrap();
+        let snap_before = snapshot_dir_bytes_except_shm(p.root());
+
+        // 1. startup_maintenance -> StoreCorrupt, zero file changes.
+        let maint_err = truth.startup_maintenance(&p, 4_100).unwrap_err();
+        assert!(
+            matches!(maint_err, StoreError::StoreCorrupt { .. }),
+            "revert_pending={revert_pending_flag}: startup_maintenance={maint_err:?}"
+        );
+        assert_eq!(
+            snapshot_dir_bytes_except_shm(p.root()),
+            snap_before,
+            "revert_pending={revert_pending_flag}: startup_maintenance modified root"
+        );
+
+        // 2. finish_purge -> StoreCorrupt, zero file changes, old backup kept.
+        let finish_err = finish_purge(&mut truth, &mut index, &p, 4_100).unwrap_err();
+        assert!(
+            matches!(finish_err, StoreError::StoreCorrupt { .. }),
+            "revert_pending={revert_pending_flag}: finish_purge={finish_err:?}"
+        );
+        assert_eq!(
+            snapshot_dir_bytes_except_shm(p.root()),
+            snap_before,
+            "revert_pending={revert_pending_flag}: finish_purge modified root"
+        );
+
+        // 3. create_backup -> SourceCorrupt, zero file changes, old backup kept.
+        let backup_out = create_backup(&truth, &p, 4_100).unwrap();
+        assert_eq!(
+            backup_out,
+            BackupOutcome::SourceCorrupt,
+            "revert_pending={revert_pending_flag}: create_backup must report SourceCorrupt"
+        );
+        assert_eq!(
+            snapshot_dir_bytes_except_shm(p.root()),
+            snap_before,
+            "revert_pending={revert_pending_flag}: create_backup modified root"
+        );
+        assert!(copied_backup.is_file());
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn check_purged_content_detects_count_mismatches_and_each_entity_kind() {
+    use crate::purge::{CHECK_PURGED_EVENT_KEYS_SQL, check_purged_content};
+    use crate::truth::load_tombstone_hmac_key;
+    use siltbed_core::hash::{
+        tombstone_event_hmac, tombstone_memory_id_hmac, tombstone_session_hmac,
+    };
+
+    // 1. Covering-index query plan check: event-key traversal must use ix_events_key_id with no
+    //    temporary B-tree.
+    {
+        let home = Home::new();
+        let plan: Vec<String> = home
+            .truth
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {CHECK_PURGED_EVENT_KEYS_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("COVERING INDEX ix_events_key"),
+            "expected covering index on (provider, dedupe_key), got: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "unexpected temp B-tree in event key scan: {joined}"
+        );
+    }
+
+    // 2. Count mismatch: tombstone page reverted (fewer tombstones than meta.tombstone_count).
+    {
+        let (mut home, event) = Home::with_secret();
+        home.purge(event);
+        assert!(check_purged_content(home.truth.connection()).is_ok());
+
+        home.truth
+            .connection()
+            .execute("DELETE FROM tombstones", [])
+            .unwrap();
+        assert!(matches!(
+            check_purged_content(home.truth.connection()),
+            Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count"
+            })
+        ));
+        assert!(matches!(
+            home.truth.startup_maintenance(&home.paths, 4_000),
+            Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count"
+            })
+        ));
+        assert!(matches!(
+            finish_purge(&mut home.truth, &mut home.index, &home.paths, 4_000),
+            Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count"
+            })
+        ));
+        assert_eq!(
+            create_backup(&home.truth, &home.paths, 4_000).unwrap(),
+            BackupOutcome::SourceCorrupt
+        );
+    }
+
+    // 3. Count mismatch: content deleted, but meta reverted (meta.tombstone_count < actual rows).
+    {
+        let (mut home, event) = Home::with_secret();
+        home.purge(event);
+        home.truth
+            .connection()
+            .execute(
+                "UPDATE meta SET value = 0 WHERE key = 'tombstone_count'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            check_purged_content(home.truth.connection()),
+            Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count"
+            })
+        ));
+        assert!(matches!(
+            home.truth.startup_maintenance(&home.paths, 4_000),
+            Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count"
+            })
+        ));
+        assert!(matches!(
+            finish_purge(&mut home.truth, &mut home.index, &home.paths, 4_000),
+            Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count"
+            })
+        ));
+        assert_eq!(
+            create_backup(&home.truth, &home.paths, 4_000).unwrap(),
+            BackupOutcome::SourceCorrupt
+        );
+    }
+
+    // 3b. Missing or negative meta.tombstone_count is also rejected on open_or_init and
+    //     check_purged_content.
+    for sql in [
+        "DELETE FROM meta WHERE key = 'tombstone_count'",
+        "UPDATE meta SET value = -1 WHERE key = 'tombstone_count'",
+    ] {
+        let home = Home::new();
+        home.truth.connection().execute(sql, []).unwrap();
+        assert!(
+            matches!(
+                check_purged_content(home.truth.connection()),
+                Err(StoreError::StoreCorrupt {
+                    reason: "tombstone_count"
+                })
+            ),
+            "{sql}"
+        );
+        let paths = home.paths.clone();
+        drop((home.truth, home.index));
+        assert!(
+            matches!(
+                TruthStore::open_or_init(&paths),
+                Err(StoreError::StoreCorrupt { .. })
+            ),
+            "{sql}: open_or_init must reject invalid tombstone_count"
+        );
+    }
+
+    // 4. Individual entity checks (session, event, memory) when meta.tombstone_count matches.
+    let insert_matching_tombstone =
+        |conn: &Connection, target: &str, provider: &str, mac: [u8; 32]| {
+            conn.execute(
+                "INSERT INTO tombstones(target, provider, key_hmac, key_kind, created_at)
+                 VALUES (?1, ?2, ?3, 'native', 3000)",
+                rusqlite::params![target, provider, mac.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET value = (SELECT count(*) FROM tombstones)
+                 WHERE key = 'tombstone_count'",
+                [],
+            )
+            .unwrap();
+        };
+
+    // 4a. Session matches tombstone.
+    {
+        let mut home = Home::new();
+        home.say("sess-clash", "some text");
+        let key = load_tombstone_hmac_key(home.truth.connection()).unwrap();
+        let mac = tombstone_session_hmac(&key, "claude_code", "sess-clash");
+        insert_matching_tombstone(home.truth.connection(), "session", "claude_code", mac);
+        assert!(matches!(
+            check_purged_content(home.truth.connection()),
+            Err(StoreError::StoreCorrupt {
+                reason: "purged_content"
+            })
+        ));
+    }
+
+    // 4b. Event key matches tombstone.
+    {
+        let mut home = Home::new();
+        home.say("ev-clash", "some event text");
+        let key = load_tombstone_hmac_key(home.truth.connection()).unwrap();
+        let mac = tombstone_event_hmac(&key, "claude_code", "ev-clash");
+        insert_matching_tombstone(home.truth.connection(), "event", "claude_code", mac);
+        assert!(matches!(
+            check_purged_content(home.truth.connection()),
+            Err(StoreError::StoreCorrupt {
+                reason: "purged_content"
+            })
+        ));
+    }
+
+    // 4c. Memory ID matches tombstone.
+    {
+        let mut home = Home::new();
+        let req = base_project_req(home.project.as_str(), "Title", "Memory body text");
+        let (mid, _, _) = unwrap_written(home.truth.remember(&req, 2_000).unwrap());
+        let key = load_tombstone_hmac_key(home.truth.connection()).unwrap();
+        let mac = tombstone_memory_id_hmac(&key, mid.as_str());
+        insert_matching_tombstone(home.truth.connection(), "memory", "", mac);
+        assert!(matches!(
+            check_purged_content(home.truth.connection()),
+            Err(StoreError::StoreCorrupt {
+                reason: "purged_content"
+            })
+        ));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn check_purged_content_has_no_false_positives_including_concurrent_purge() {
+    use crate::purge::check_purged_content;
+
+    // 1. Retained memory sharing the exact same `dedupe_hash` as a purged memory must pass.
+    {
+        let mut home = Home::new();
+        let req = base_project_req(home.project.as_str(), "Same Title", "Same Body Text");
+        let (m1_id, first_version, _) = unwrap_written(home.truth.remember(&req, 2_000).unwrap());
+        // Archive m1 so creating an identical request produces m2 with the exact same dedupe_hash.
+        home.truth
+            .archive(
+                &crate::ArchiveRequest {
+                    actor: siltbed_core::trust::WriteActor::Human,
+                    memory_id: m1_id.clone(),
+                    expected_version: None,
+                    reason: "archive".into(),
+                },
+                2_100,
+            )
+            .unwrap();
+        let (m2_id, second_version, _) = unwrap_written(home.truth.remember(&req, 2_200).unwrap());
+        assert_ne!(m1_id, m2_id);
+        let h1: Vec<u8> = home
+            .truth
+            .connection()
+            .query_row(
+                "SELECT dedupe_hash FROM memory_versions WHERE id = ?1",
+                [first_version.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let h2: Vec<u8> = home
+            .truth
+            .connection()
+            .query_row(
+                "SELECT dedupe_hash FROM memory_versions WHERE id = ?1",
+                [second_version.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h1, h2, "expected identical dedupe_hash across m1 and m2");
+
+        // Purge m1 (writes memory_id + dedupe_hash tombstones); m2 stays with same dedupe_hash.
+        assert!(matches!(
+            home.truth
+                .purge(&PurgeTarget::Memory(m1_id), 2_300)
+                .unwrap(),
+            PurgeOutcome::Purged(_)
+        ));
+        check_purged_content(home.truth.connection()).unwrap();
+    }
+
+    // 2. Purging the same target twice and overlapping event+session purge (INSERT OR IGNORE)
+    //    plus backup + restore round-trip must all pass.
+    {
+        let mut home = Home::new();
+        let ev = home.say("dup-sess", "event to purge first");
+        let sid = siltbed_core::ingest::derive_session_id("claude_code", "dup-sess");
+        assert!(matches!(
+            home.truth
+                .purge(&PurgeTarget::Event(ev.clone()), 3_000)
+                .unwrap(),
+            PurgeOutcome::Purged(_)
+        ));
+        assert_eq!(
+            home.truth.purge(&PurgeTarget::Event(ev), 3_001).unwrap(),
+            PurgeOutcome::NotFound
+        );
+        assert!(matches!(
+            home.truth.purge(&PurgeTarget::Session(sid), 3_002).unwrap(),
+            PurgeOutcome::Purged(_)
+        ));
+        check_purged_content(home.truth.connection()).unwrap();
+
+        let bak = home.back_up(3_100);
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored_paths = SiltbedPaths::from_root(restored_dir.path());
+        restore_backup(&restored_paths, &bak.path, 3_200).unwrap();
+        let restored = TruthStore::open_or_init(&restored_paths).unwrap();
+        check_purged_content(restored.connection()).unwrap();
+    }
+
+    // 3. Repeated calls from a concurrent reader connection while another connection purges
+    //    must never report StoreCorrupt (snapshot isolation).
+    {
+        let mut home = Home::new();
+        let mut events = Vec::new();
+        for i in 0..40usize {
+            events.push(home.say(
+                &format!("conc-p-{i}"),
+                &format!("concurrent purge payload {i}"),
+            ));
+        }
+        let db_path = home.paths.store_db();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_r = std::sync::Arc::clone(&stop);
+        let checks_r = std::sync::Arc::clone(&checks);
+
+        let reader = std::thread::spawn(move || {
+            let ro = TruthStore::open_read_only(&db_path).unwrap();
+            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+                match check_purged_content(ro.connection()) {
+                    Ok(()) => {
+                        checks_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(StoreError::Sqlite(ref e)) if crate::truth::is_busy_or_locked(e) => {}
+                    Err(other) => panic!("concurrent check_purged_content failed: {other:?}"),
+                }
+            }
+        });
+
+        for (i, ev) in events.into_iter().enumerate() {
+            assert!(matches!(
+                home.truth
+                    .purge(&PurgeTarget::Event(ev), 4_000 + i64::try_from(i).unwrap())
+                    .unwrap(),
+                PurgeOutcome::Purged(_)
+            ));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(
+            checks.load(std::sync::atomic::Ordering::Relaxed) >= 10,
+            "expected concurrent reader checks to run during purges"
+        );
+        check_purged_content(home.truth.connection()).unwrap();
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn recall_reverifies_human_verbatim_mid_round_across_query_enum_human_only_and_pagination() {
+    use super::m2a_boundaries::{
+        PHRASE, batch, drain_verify, ingest, store_with_projects, verified,
+    };
+    use super::m2a_claims::{as_harness, remember_quote, reread};
+    use crate::{BootstrapQuery, RecallLayer, RecallTrustTier};
+    use siltbed_core::model::{EffectiveBasis, Scope};
+    use siltbed_core::trust::WriteActor;
+
+    let mut store = store_with_projects(&["p1"]);
+    let src = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+    ingest(&mut store, &src, 1_900);
+
+    // 1. human_verbatim memory.
+    let verbatim_vid = remember_quote(&mut store, "p1", Some("s1"));
+    assert_eq!(verified(&mut store, &verbatim_vid, 2_100).promoted, 1);
+    let verbatim_memory_id: String = store
+        .connection()
+        .query_row(
+            "SELECT memory_id FROM memory_versions WHERE id = ?1",
+            [verbatim_vid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // 2. human_approved memory containing the same phrase.
+    let mut approved_req = base_project_req("p1", "Approved Policy", PHRASE);
+    approved_req.actor = WriteActor::Human;
+    let (approved_mid, _, _) = unwrap_written(store.remember(&approved_req, 2_110).unwrap());
+
+    // 3. policy_override memory containing the same phrase.
+    let mut policy_req = base_project_req("p1", "Override Policy", PHRASE);
+    policy_req.scope = Scope::Global;
+    policy_req.project_id = None;
+    policy_req.origin_project_id = Some(ProjectId::from_raw("p1"));
+    policy_req.allow_global_policy_override = true;
+    let (policy_mid, _, _) = unwrap_written(store.remember(&policy_req, 2_120).unwrap());
+
+    // 4. proposed memory containing the same phrase.
+    let proposed_req = base_project_req("p1", "Proposed Policy", PHRASE);
+    let (proposed_mid, _, _) = unwrap_written(store.remember(&proposed_req, 2_130).unwrap());
+
+    let mut index = IndexStore::open_in_memory(&store.identity().unwrap()).unwrap();
+    index.catch_up(&store).unwrap();
+
+    let collect_all_pages = |s: &TruthStore,
+                             i: &IndexStore,
+                             queries: Vec<String>,
+                             human_only: bool|
+     -> Vec<crate::RecallHit> {
+        let mut req = RecallRequest {
+            queries,
+            layer: RecallLayer::Refined,
+            include_human_only_states: human_only,
+            limit: 2,
+            ..RecallRequest::default()
+        };
+        let mut all = Vec::new();
+        loop {
+            let page = unwrap_ok(recall(s, i, &req, 2_250).unwrap());
+            all.extend(page.hits);
+            req.cursor = page.next_cursor;
+            if req.cursor.is_none() {
+                break;
+            }
+        }
+        all
+    };
+
+    // Snapshot baseline (ID, score_bits, coverage_bits) before the mid-round change.
+    let modes = [
+        ("query_normal", vec![PHRASE.to_string()], false),
+        ("query_human_only", vec![PHRASE.to_string()], true),
+        ("enum_normal", Vec::new(), false),
+        ("enum_human_only", Vec::new(), true),
+    ];
+    let baseline: Vec<_> = modes
+        .iter()
+        .map(|(_, q, h)| {
+            collect_all_pages(&store, &index, q.clone(), *h)
+                .into_iter()
+                .map(|hit| {
+                    let RecallHitItem::Memory(m) = hit.item else {
+                        panic!("expected memory hit");
+                    };
+                    (
+                        m.memory_id.as_str().to_string(),
+                        hit.score.to_bits(),
+                        hit.coverage.to_bits(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    // Mid-round re-read changes the author from human to harness, before verification runs.
+    let changed = reread(&src, as_harness);
+    ingest(&mut store, &changed, 2_200);
+
+    // Bootstrap immediately omits the unverified verbatim memory.
+    let boot = store
+        .query_bootstrap_candidates(
+            &BootstrapQuery {
+                project_id: Some(ProjectId::from_raw("p1")),
+            },
+            2_250,
+        )
+        .unwrap();
+    assert!(
+        !boot.iter().any(|e| e.id == verbatim_memory_id),
+        "bootstrap must omit verbatim memory once live author changed"
+    );
+
+    // Check both with index lag and after index.catch_up (still before drain_verify).
+    for phase in ["with_lag", "caught_up"] {
+        if phase == "caught_up" {
+            index.catch_up(&store).unwrap();
+        }
+        for ((label, queries, human_only), expected_ranking) in modes.iter().zip(&baseline) {
+            let hits = collect_all_pages(&store, &index, queries.clone(), *human_only);
+            let actual_ranking: Vec<_> = hits
+                .iter()
+                .map(|hit| {
+                    let RecallHitItem::Memory(m) = &hit.item else {
+                        panic!("expected memory hit");
+                    };
+                    (
+                        m.memory_id.as_str().to_string(),
+                        hit.score.to_bits(),
+                        hit.coverage.to_bits(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                &actual_ranking, expected_ranking,
+                "{phase}/{label}: pagination hits, order, scores, and coverage must stay unchanged"
+            );
+
+            for hit in &hits {
+                let RecallHitItem::Memory(m) = &hit.item else {
+                    continue;
+                };
+                if m.memory_id.as_str() == verbatim_memory_id {
+                    assert_eq!(
+                        m.effective_basis, None,
+                        "{phase}/{label}: verbatim memory must drop effective_basis"
+                    );
+                    assert_eq!(
+                        m.trust_tier,
+                        RecallTrustTier::Proposed,
+                        "{phase}/{label}: verbatim memory must downgrade trust_tier to Proposed"
+                    );
+                } else if m.memory_id == approved_mid {
+                    assert_eq!(
+                        m.effective_basis,
+                        Some(EffectiveBasis::HumanApproved),
+                        "{phase}/{label}: human_approved must stay unaffected"
+                    );
+                    assert_eq!(m.trust_tier, RecallTrustTier::HumanApproved);
+                } else if m.memory_id == policy_mid {
+                    assert_eq!(
+                        m.effective_basis,
+                        Some(EffectiveBasis::PolicyOverride),
+                        "{phase}/{label}: policy_override must stay unaffected"
+                    );
+                    assert_eq!(m.trust_tier, RecallTrustTier::PolicyOverride);
+                } else if m.memory_id == proposed_mid {
+                    assert_eq!(m.effective_basis, None);
+                    assert_eq!(m.trust_tier, RecallTrustTier::Proposed);
+                }
+            }
+        }
+    }
+
+    // After verification revokes the verbatim memory, bootstrap and recall agree.
+    assert_eq!(drain_verify(&mut store, 2_202).revoked, 1);
+    index.catch_up(&store).unwrap();
+    for (label, queries, human_only) in &modes {
+        let hits = collect_all_pages(&store, &index, queries.clone(), *human_only);
+        let verbatim_hit = hits
+            .iter()
+            .find_map(|h| match &h.item {
+                RecallHitItem::Memory(m) if m.memory_id.as_str() == verbatim_memory_id => Some(m),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("post_verify/{label}: missing verbatim memory"));
+        assert_eq!(verbatim_hit.effective_basis, None);
+        assert_eq!(verbatim_hit.trust_tier, RecallTrustTier::Proposed);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn recall_only_reverifies_human_verbatim_hits_on_final_page() {
+    use super::m2a_boundaries::{batch, drain_verify, ingest, store_with_projects};
+    use crate::RecallLayer;
+    use crate::queries::take_verbatim_reverify_calls;
+    use siltbed_core::model::EffectiveBasis;
+    use siltbed_core::trust::WriteActor;
+
+    let mut store = store_with_projects(&["p1"]);
+
+    // Seed 70 distinct human events and promote 70 corresponding `human_verbatim` memories, plus
+    // 10 `human_approved` memories, all matching the query word "blossom".
+    let mut phrases = Vec::new();
+    for i in 0..70usize {
+        phrases.push((
+            format!("k-{i:02}"),
+            format!("Always keep blossom marker number {i:02} in every report"),
+        ));
+    }
+    let borrowed: Vec<(&str, &str)> = phrases
+        .iter()
+        .map(|(k, p)| (k.as_str(), p.as_str()))
+        .collect();
+    let src = batch("/blossom", "s-blossom", "p1", &borrowed);
+    ingest(&mut store, &src, 1_900);
+
+    for (i, (_, phrase)) in phrases.iter().enumerate() {
+        let mut req = base_project_req("p1", &format!("Verbatim {i:02}"), phrase);
+        req.native_session_id = Some("s-blossom".into());
+        req.quote = Some(phrase.clone());
+        unwrap_written(
+            store
+                .remember(&req, 2_000 + i64::try_from(i).unwrap())
+                .unwrap(),
+        );
+    }
+    assert_eq!(drain_verify(&mut store, 2_100).promoted, 70);
+
+    for i in 0..10usize {
+        let mut req = base_project_req(
+            "p1",
+            &format!("Approved {i:02}"),
+            &format!("Approved blossom note {i:02}"),
+        );
+        req.actor = WriteActor::Human;
+        unwrap_written(
+            store
+                .remember(&req, 2_200 + i64::try_from(i).unwrap())
+                .unwrap(),
+        );
+    }
+
+    // Also add 60 newer events at timestamp 5_000 so a queryless `All` page of 50 holds 0 memories.
+    let mut newer_events = Vec::new();
+    for i in 0..60usize {
+        newer_events.push((
+            format!("new-{i:02}"),
+            format!("newer event without memory {i:02}"),
+        ));
+    }
+    let mut newer_batch = batch(
+        "/newer",
+        "s-newer",
+        "p1",
+        &newer_events
+            .iter()
+            .map(|(k, t)| (k.as_str(), t.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    for (i, ev) in newer_batch.events.iter_mut().enumerate() {
+        ev.occurred_at = Some(5_000 + i64::try_from(i).unwrap());
+    }
+    ingest(&mut store, &newer_batch, 5_100);
+
+    let mut index = IndexStore::open_in_memory(&store.identity().unwrap()).unwrap();
+    index.catch_up(&store).unwrap();
+
+    for (label, queries, human_only) in [
+        ("query_normal", vec!["blossom".to_string()], false),
+        ("query_human_only", vec!["blossom".to_string()], true),
+        ("enum_normal", Vec::new(), false),
+        ("enum_human_only", Vec::new(), true),
+    ] {
+        let mut req = RecallRequest {
+            queries,
+            layer: RecallLayer::Refined,
+            include_human_only_states: human_only,
+            limit: 50,
+            ..RecallRequest::default()
+        };
+
+        let _ = take_verbatim_reverify_calls();
+        let page1 = unwrap_ok(recall(&store, &index, &req, 6_000).unwrap());
+        let calls1 = take_verbatim_reverify_calls();
+        let verbatim_on_page1 = page1
+            .hits
+            .iter()
+            .filter(|h| {
+                matches!(
+                    &h.item,
+                    RecallHitItem::Memory(m) if m.effective_basis == Some(EffectiveBasis::HumanVerbatim)
+                )
+            })
+            .count();
+        assert_eq!(page1.hits.len(), 50, "{label} page1 size");
+        assert!(
+            calls1 <= 50 && calls1 == verbatim_on_page1,
+            "{label} page1: expected {verbatim_on_page1} reverifies (<= 50), got {calls1}"
+        );
+        assert!(
+            page1.next_cursor.is_some(),
+            "{label}: expected page 2 for 80 memories"
+        );
+
+        req.cursor = page1.next_cursor;
+        let _ = take_verbatim_reverify_calls();
+        let page2 = unwrap_ok(recall(&store, &index, &req, 6_000).unwrap());
+        let calls2 = take_verbatim_reverify_calls();
+        let verbatim_on_page2 = page2
+            .hits
+            .iter()
+            .filter(|h| {
+                matches!(
+                    &h.item,
+                    RecallHitItem::Memory(m) if m.effective_basis == Some(EffectiveBasis::HumanVerbatim)
+                )
+            })
+            .count();
+        assert_eq!(page2.hits.len(), 30, "{label} page2 size");
+        assert_eq!(
+            verbatim_on_page1 + verbatim_on_page2,
+            70,
+            "{label}: expected all 70 human_verbatim memories across both pages"
+        );
+        assert_eq!(
+            calls2, verbatim_on_page2,
+            "{label} page2: expected {verbatim_on_page2} reverifies, got {calls2}"
+        );
+    }
+
+    // When 50 newer events fill page 1 in `RecallLayer::All` enumeration, zero memories appear on
+    // the final page and zero reverifications may run.
+    let _ = take_verbatim_reverify_calls();
+    let all_page = unwrap_ok(
+        recall(
+            &store,
+            &index,
+            &RecallRequest {
+                queries: Vec::new(),
+                layer: RecallLayer::All,
+                limit: 50,
+                ..RecallRequest::default()
+            },
+            6_000,
+        )
+        .unwrap(),
+    );
+    let calls_all = take_verbatim_reverify_calls();
+    assert_eq!(all_page.hits.len(), 50);
+    assert!(
+        all_page
+            .hits
+            .iter()
+            .all(|h| matches!(h.item, RecallHitItem::Event(_)))
+    );
+    assert_eq!(
+        calls_all, 0,
+        "enumeration page holding only events must run 0 verbatim reverifies"
+    );
+}
+
+/// Two hard deletes are in the main file, but the damaged WAL ends after the first. Tombstones,
+/// their count and the deleted text all go back together, so only the main file shows it.
+#[test]
+fn a_wal_that_ends_before_the_last_purge_in_the_main_file_is_refused() {
+    let (mut home, event) = Home::with_secret();
+    let other = home.say("second", "other event");
+    assert!(home.truth.checkpoint_wal_truncate().unwrap());
+    home.truth
+        .connection()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let reader = TruthStore::open_read_only(&home.paths.store_db()).unwrap();
+    reader
+        .connection()
+        .execute_batch("BEGIN; SELECT count(*) FROM events;")
+        .unwrap();
+    home.purge(other);
+    let before_last = fs::metadata(home.paths.store_db_wal()).unwrap().len();
+    home.purge(event);
+    drop(reader);
+    let (log_frames, copied): (i64, i64) = home
+        .truth
+        .connection()
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(log_frames, copied);
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = SiltbedPaths::from_root(dir.path());
+    fs::copy(home.paths.store_db(), p.store_db()).unwrap();
+    let mut wal = fs::read(home.paths.store_db_wal()).unwrap();
+    // An undamaged WAL is accepted.
+    fs::write(p.store_db_wal(), &wal).unwrap();
+    drop(TruthStore::open_or_init(&p).unwrap());
+
+    fs::copy(home.paths.store_db(), p.store_db()).unwrap();
+    wal[usize::try_from(before_last).unwrap() + 16] ^= 1;
+    fs::write(p.store_db_wal(), &wal).unwrap();
+    let _ = fs::remove_file(p.store_db_shm());
+    let before = snapshot_dir_bytes_except_shm(p.root());
+    let Err(err) = TruthStore::open_or_init(&p) else {
+        panic!("a store that lost a purge must not open");
+    };
+    assert!(matches!(
+        err,
+        StoreError::StoreCorrupt {
+            reason: "tombstone_count"
+        }
+    ));
+    assert_eq!(snapshot_dir_bytes_except_shm(p.root()), before);
+}
+
+#[test]
+fn a_backup_with_a_wrong_tombstone_count_is_not_restored() {
+    let home = Home::new();
+    let backup = home.back_up(1_000);
+    let conn = Connection::open(&backup.path).unwrap();
+    conn.execute(
+        "UPDATE meta SET value = 1 WHERE key = 'tombstone_count'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = SiltbedPaths::from_root(dir.path());
+    drop(TruthStore::open_or_init(&p).unwrap());
+    let before = snapshot_dir_bytes_except_shm(p.root());
+    let err = restore_backup(&p, &backup.path, 2_000).unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::StoreCorrupt {
+            reason: "tombstone_count"
+        }
+    ));
+    assert_eq!(snapshot_dir_bytes_except_shm(p.root()), before);
 }

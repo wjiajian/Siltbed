@@ -45,13 +45,16 @@ use siltbed_core::model::{
 use siltbed_core::redact::RedactorConfig;
 use siltbed_core::trust::{PromotionDenialReason, WriteActor};
 
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
+    SourceMismatchReason, VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
-    BatchDismissOutcome, BootstrapQuery, DismissArchiveOutcome, DismissOutcome, EvidenceMatchInput,
-    IndexStore, MIN_SQLITE_VERSION_NUMBER, MemoryRefInput, PendingReviewFilter, PinOutcome,
-    RecheckEvidenceOutcome, RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome,
-    RevokeOutcome, STORE_SCHEMA_VERSION, SourceMismatchReason, StoreError, SupersedeDecision,
-    TruthStore, UnpinOutcome, ValidationFailure, VerifyEvidenceOutcome, assert_sqlite_version,
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
+    DismissArchiveOutcome, DismissOutcome, IndexStore, MIN_SQLITE_VERSION_NUMBER, MemoryRefInput,
+    PendingReviewFilter, PinOutcome, RememberOutcome, RememberRequest, RememberVersionState,
+    RestoreOutcome, RevokeOutcome, STORE_SCHEMA_VERSION, StoreError, SupersedeDecision, TruthStore,
+    UnpinOutcome, ValidationFailure, assert_sqlite_version,
 };
 
 /// Full deterministic row snapshot of all key L2 & audit tables (M1-22).

@@ -348,6 +348,7 @@ impl TruthStore {
         after: Option<&str>,
         now_ms: i64,
     ) -> Result<AttributionReport, StoreError> {
+        self.is_round_verified = false;
         if !is_valid_provider(provider) || !is_valid_native_session_id(native_session_id) {
             return Ok(AttributionReport::default());
         }
@@ -422,6 +423,7 @@ impl TruthStore {
         now_ms: i64,
         #[cfg(test)] crash_after: Option<CrashAfterStep>,
     ) -> Result<IngestOutcome, StoreError> {
+        self.is_round_verified = false;
         if let Some(reason) = self.validate_batch_contract(batch)? {
             return Ok(IngestOutcome::InvalidBatch(reason));
         }
@@ -1280,38 +1282,36 @@ fn project_exists(tx: &Transaction<'_>, project_id: &str) -> Result<bool, StoreE
     Ok(found.is_some())
 }
 
-fn is_session_tombstoned(
-    tx: &Transaction<'_>,
+pub(crate) fn is_session_tombstoned(
+    conn: &rusqlite::Connection,
     hmac_key: &[u8; TOMBSTONE_HMAC_KEY_BYTES],
     provider: &str,
     native_session_id: &str,
 ) -> Result<bool, StoreError> {
     let mac = tombstone_session_hmac(hmac_key, provider, native_session_id);
-    let found: Option<i64> = tx
-        .query_row(
+    let found: Option<i64> = conn
+        .prepare_cached(
             "SELECT 1 FROM tombstones
              WHERE target = 'session' AND provider = ?1 AND key_hmac = ?2",
-            params![provider, mac.as_slice()],
-            |r| r.get(0),
-        )
+        )?
+        .query_row(params![provider, mac.as_slice()], |r| r.get(0))
         .optional()?;
     Ok(found.is_some())
 }
 
-fn is_event_tombstoned(
-    tx: &Transaction<'_>,
+pub(crate) fn is_event_tombstoned(
+    conn: &rusqlite::Connection,
     hmac_key: &[u8; TOMBSTONE_HMAC_KEY_BYTES],
     provider: &str,
     dedupe_key: &str,
 ) -> Result<bool, StoreError> {
     let mac = tombstone_event_hmac(hmac_key, provider, dedupe_key);
-    let found: Option<i64> = tx
-        .query_row(
+    let found: Option<i64> = conn
+        .prepare_cached(
             "SELECT 1 FROM tombstones
              WHERE target = 'event' AND provider = ?1 AND key_hmac = ?2",
-            params![provider, mac.as_slice()],
-            |r| r.get(0),
-        )
+        )?
+        .query_row(params![provider, mac.as_slice()], |r| r.get(0))
         .optional()?;
     Ok(found.is_some())
 }
@@ -1689,9 +1689,11 @@ fn apply_event_readings(
 /// The messages to revoke, as `(dedupe_key, event_id, reading)`, and where the next page starts.
 type RevocationBatch = (Vec<(String, String, Reading<'static>)>, Option<String>);
 
-/// Scan one page of `session_events` for `session_id` after `after_event_id`, collecting up to
-/// [`FINISH_ATTRIBUTION_UPDATE_LIMIT`] user messages whose pending or T3 author must be revoked
-/// because their `dedupe_key` is absent from `judged`.
+/// Scan one page of at most [`FINISH_ATTRIBUTION_SCAN_LIMIT`] `session_events` rows for
+/// `session_id` after `after_event_id`, collecting up to [`FINISH_ATTRIBUTION_UPDATE_LIMIT`] user
+/// messages whose pending or T3 author must be revoked because their `dedupe_key` is absent from
+/// `judged`. Returns a continuation cursor immediately upon hitting either cap (without reading
+/// an extra lookahead row), so the following page may be empty.
 fn collect_unjudged_revocations(
     tx: &Transaction<'_>,
     session_id: &str,
@@ -1699,47 +1701,39 @@ fn collect_unjudged_revocations(
     judged: &HashSet<String>,
     after_event_id: &str,
 ) -> Result<RevocationBatch, StoreError> {
-    let scan_fetch_limit = i64::try_from(FINISH_ATTRIBUTION_SCAN_LIMIT + 1).unwrap_or(i64::MAX);
+    let scan_fetch_limit = i64::try_from(FINISH_ATTRIBUTION_SCAN_LIMIT).unwrap_or(i64::MAX);
     let mut stmt = tx.prepare_cached(FINISH_ATTRIBUTION_SCAN_SQL)?;
     let mut rows = stmt.query(params![session_id, after_event_id, scan_fetch_limit])?;
 
     let mut updates = Vec::new();
     let mut scanned = 0usize;
-    let mut last_event_id: Option<String> = None;
-    let mut has_more = false;
 
     while let Some(row) = rows.next()? {
-        if updates.len() >= FINISH_ATTRIBUTION_UPDATE_LIMIT
-            || scanned >= FINISH_ATTRIBUTION_SCAN_LIMIT
-        {
-            has_more = true;
-            break;
-        }
         scanned += 1;
         let event_id: String = row.get(0)?;
-        last_event_id = Some(event_id.clone());
 
         let role: String = row.get(17)?;
         let row_provider: String = row.get(18)?;
-        if role != "user" || row_provider != provider {
-            continue;
+        if role == "user" && row_provider == provider {
+            let dedupe_key: String = row.get(1)?;
+            if !judged.contains(&dedupe_key) {
+                let author_basis: String = row.get(6)?;
+                if is_author_pending(&author_basis) || is_t3_verdict(&author_basis) {
+                    let mut reading = parse_reading_row(row, 2)?;
+                    if reading.claim.revoke_t3_verdict() {
+                        updates.push((dedupe_key, event_id.clone(), reading));
+                    }
+                }
+            }
         }
-        let dedupe_key: String = row.get(1)?;
-        if judged.contains(&dedupe_key) {
-            continue;
-        }
-        let author_basis: String = row.get(6)?;
-        if !is_author_pending(&author_basis) && !is_t3_verdict(&author_basis) {
-            continue;
-        }
-        let mut reading = parse_reading_row(row, 2)?;
-        if reading.claim.revoke_t3_verdict() {
-            updates.push((dedupe_key, event_id, reading));
+        if updates.len() >= FINISH_ATTRIBUTION_UPDATE_LIMIT
+            || scanned >= FINISH_ATTRIBUTION_SCAN_LIMIT
+        {
+            return Ok((updates, Some(event_id)));
         }
     }
 
-    let next = if has_more { last_event_id } else { None };
-    Ok((updates, next))
+    Ok((updates, None))
 }
 
 /// How the session reads each message of the batch in the end, starting from what is stored.

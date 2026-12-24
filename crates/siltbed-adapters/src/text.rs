@@ -257,27 +257,25 @@ enum IdAttr<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum OpenBlock<'a> {
-    Closed,
-    Nested { start: usize, depth: usize },
-    Keyed { start: usize, id: &'a str },
-    Unclosable { start: usize },
+enum WaitingId<'a> {
+    None,
+    Valid(&'a str),
+    Invalid,
 }
 
-impl OpenBlock<'_> {
-    const fn start(&self) -> Option<usize> {
-        match *self {
-            Self::Closed => None,
-            Self::Nested { start, .. } | Self::Keyed { start, .. } | Self::Unclosable { start } => {
-                Some(start)
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+struct OpenBlock<'a> {
+    start: usize,
+    /// Enclosing unkeyed nesting depth (0 when the outermost open tag carried an `id`).
+    unkeyed_depth: usize,
+    /// Keyed opening tag currently being waited on (all other same-name tags are content until it
+    /// closes; `Invalid` never closes).
+    waiting: WaitingId<'a>,
 }
 
 #[derive(Clone, Copy)]
 struct TagState<'a> {
-    open: OpenBlock<'a>,
+    open: Option<OpenBlock<'a>>,
     /// Byte offset of the first opening tag of this name seen so far.
     first_open: Option<usize>,
     /// Retroactive start offset locked in on the first stray close of this name.
@@ -287,7 +285,7 @@ struct TagState<'a> {
 impl TagState<'_> {
     const fn new() -> Self {
         Self {
-            open: OpenBlock::Closed,
+            open: None,
             first_open: None,
             stray_start: None,
         }
@@ -357,7 +355,9 @@ impl RangeMerger {
 /// [`MAX_QUOTED_SPANS`] disjoint character spans (`VENDOR_FORMATS.md` §0, §3.12):
 /// - An opening tag with a valid `id` is closed only by a same-name closing tag with the exact
 ///   same `id`; same-name tags in between are content; an unreadable `id` never closes.
-/// - An opening tag without `id` uses same-name nesting depth.
+/// - An opening tag without `id` uses same-name nesting depth, ignoring keyed/unreadable closes;
+///   a nested opening tag with an `id` suspends depth counting until its own closing tag matches
+///   (or runs to EOF if its `id` is unreadable).
 /// - An unclosed block runs to the end of `text`.
 /// - A stray closing tag (no open block of that name) retroactively covers from the first prior
 ///   opening tag of that name (or byte 0 if none) through the last stray closing tag, even if
@@ -375,57 +375,77 @@ pub(crate) fn tag_blocks(text: &str, names: &[&str]) -> Vec<QuotedSpan> {
         };
         match kind {
             TagKind::Open(id) => match &mut st.open {
-                OpenBlock::Closed => {
+                None => {
                     st.first_open.get_or_insert(range.start);
-                    st.open = match id {
-                        IdAttr::None => OpenBlock::Nested {
+                    st.open = Some(match id {
+                        IdAttr::None => OpenBlock {
                             start: range.start,
-                            depth: 1,
+                            unkeyed_depth: 1,
+                            waiting: WaitingId::None,
                         },
-                        IdAttr::Valid(val) => OpenBlock::Keyed {
+                        IdAttr::Valid(val) => OpenBlock {
                             start: range.start,
-                            id: val,
+                            unkeyed_depth: 0,
+                            waiting: WaitingId::Valid(val),
                         },
-                        IdAttr::Invalid => OpenBlock::Unclosable { start: range.start },
-                    };
+                        IdAttr::Invalid => OpenBlock {
+                            start: range.start,
+                            unkeyed_depth: 0,
+                            waiting: WaitingId::Invalid,
+                        },
+                    });
                 }
-                OpenBlock::Nested { depth, .. } => *depth += 1,
-                OpenBlock::Keyed { .. } | OpenBlock::Unclosable { .. } => {}
+                Some(block) => {
+                    if matches!(block.waiting, WaitingId::None) {
+                        match id {
+                            IdAttr::None => block.unkeyed_depth += 1,
+                            IdAttr::Valid(val) => block.waiting = WaitingId::Valid(val),
+                            IdAttr::Invalid => block.waiting = WaitingId::Invalid,
+                        }
+                    }
+                }
             },
             TagKind::Empty => {
-                if matches!(st.open, OpenBlock::Closed) {
+                if st.open.is_none() {
                     merger.push(range);
                 }
             }
             TagKind::Close(close_id) => match &mut st.open {
-                OpenBlock::Closed => {
+                None => {
                     let start = *st
                         .stray_start
                         .get_or_insert_with(|| st.first_open.unwrap_or(0));
                     merger.push(start..range.end);
                 }
-                OpenBlock::Nested { start, depth } => {
-                    *depth -= 1;
-                    if *depth == 0 {
-                        let open_start = *start;
-                        st.open = OpenBlock::Closed;
-                        merger.push(open_start..range.end);
+                Some(block) => match block.waiting {
+                    WaitingId::None => {
+                        if close_id == IdAttr::None {
+                            block.unkeyed_depth -= 1;
+                            if block.unkeyed_depth == 0 {
+                                let open_start = block.start;
+                                st.open = None;
+                                merger.push(open_start..range.end);
+                            }
+                        }
                     }
-                }
-                OpenBlock::Keyed { start, id } => {
-                    if close_id == IdAttr::Valid(id) {
-                        let open_start = *start;
-                        st.open = OpenBlock::Closed;
-                        merger.push(open_start..range.end);
+                    WaitingId::Valid(id) => {
+                        if close_id == IdAttr::Valid(id) {
+                            block.waiting = WaitingId::None;
+                            if block.unkeyed_depth == 0 {
+                                let open_start = block.start;
+                                st.open = None;
+                                merger.push(open_start..range.end);
+                            }
+                        }
                     }
-                }
-                OpenBlock::Unclosable { .. } => {}
+                    WaitingId::Invalid => {}
+                },
             },
         }
     }
     for st in &states {
-        if let Some(start) = st.open.start() {
-            merger.push(start..text.len());
+        if let Some(block) = st.open {
+            merger.push(block.start..text.len());
         }
     }
     merger.finish(text)
@@ -1232,69 +1252,96 @@ mod tests {
     }
 
     /// Independent reference implementation written directly from `VENDOR_FORMATS.md` §0 and
-    /// §3.12: collects all tags up front, evaluates each tag name independently to produce raw
-    /// byte ranges (including retroactive stray-close coverage), unions all ranges, and applies
-    /// the 1024-span cap at the end.
+    /// §3.12 prose: collects all tags up front, walks each tag name's token stream with lookahead
+    /// helpers (`consume_keyed` and `consume_unkeyed`), unions all byte ranges (including
+    /// retroactive stray-close coverage), and applies the 1024-span cap at the end.
+    #[allow(clippy::too_many_lines)]
     fn reference_tag_blocks(text: &str, names: &[&str]) -> Vec<QuotedSpan> {
+        fn consume_keyed(tags: &[&Tag<'_>], open_idx: usize, id: IdAttr<'_>) -> Option<usize> {
+            let IdAttr::Valid(want) = id else {
+                return None;
+            };
+            for (j, tag) in tags.iter().enumerate().skip(open_idx + 1) {
+                if let TagKind::Close(IdAttr::Valid(got)) = tag.kind
+                    && got == want
+                {
+                    return Some(j);
+                }
+            }
+            None
+        }
+
+        fn consume_unkeyed(tags: &[&Tag<'_>], open_idx: usize) -> Option<usize> {
+            let mut depth = 1usize;
+            let mut j = open_idx + 1;
+            while j < tags.len() {
+                match tags[j].kind {
+                    TagKind::Open(IdAttr::None) => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    TagKind::Open(id) => {
+                        let close_j = consume_keyed(tags, j, id)?;
+                        j = close_j + 1;
+                    }
+                    TagKind::Close(IdAttr::None) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(j);
+                        }
+                        j += 1;
+                    }
+                    TagKind::Close(_) | TagKind::Empty => {
+                        j += 1;
+                    }
+                }
+            }
+            None
+        }
+
         let all_tags: Vec<Tag<'_>> = find_tags(text, names).collect();
         let mut ranges: Vec<Range<usize>> = Vec::new();
 
         for target in 0..names.len() {
+            let tags: Vec<&Tag<'_>> = all_tags.iter().filter(|t| t.name == target).collect();
             let mut first_open: Option<usize> = None;
             let mut stray_range: Option<Range<usize>> = None;
-            // `None` = closed; `Some((start, mode))` where mode is `None` (unkeyed depth),
-            // `Some(Some(id))` (keyed), or `Some(None)` (unreadable id -> unclosable).
-            let mut open: Option<(usize, Result<usize, Option<&str>>)> = None;
+            let mut idx = 0usize;
 
-            for tag in all_tags.iter().filter(|t| t.name == target) {
+            while idx < tags.len() {
+                let tag = tags[idx];
                 match tag.kind {
-                    TagKind::Open(id) => match &mut open {
-                        None => {
-                            if first_open.is_none() {
-                                first_open = Some(tag.range.start);
-                            }
-                            let mode = match id {
-                                IdAttr::None => Ok(1),
-                                IdAttr::Valid(v) => Err(Some(v)),
-                                IdAttr::Invalid => Err(None),
-                            };
-                            open = Some((tag.range.start, mode));
+                    TagKind::Open(id) => {
+                        if first_open.is_none() {
+                            first_open = Some(tag.range.start);
                         }
-                        Some((_, Ok(depth))) => *depth += 1,
-                        Some((_, Err(_))) => {}
-                    },
-                    TagKind::Empty => {
-                        if open.is_none() {
-                            ranges.push(tag.range.clone());
+                        let close_idx = match id {
+                            IdAttr::None => consume_unkeyed(&tags, idx),
+                            IdAttr::Valid(_) | IdAttr::Invalid => consume_keyed(&tags, idx, id),
+                        };
+                        if let Some(end_idx) = close_idx {
+                            ranges.push(tag.range.start..tags[end_idx].range.end);
+                            idx = end_idx + 1;
+                        } else {
+                            ranges.push(tag.range.start..text.len());
+                            break;
                         }
                     }
-                    TagKind::Close(cid) => match &mut open {
-                        None => match &mut stray_range {
+                    TagKind::Empty => {
+                        ranges.push(tag.range.clone());
+                        idx += 1;
+                    }
+                    TagKind::Close(_) => {
+                        match &mut stray_range {
                             None => {
                                 let start = first_open.unwrap_or(0);
                                 stray_range = Some(start..tag.range.end);
                             }
                             Some(r) => r.end = tag.range.end,
-                        },
-                        Some((start, Ok(depth))) => {
-                            *depth -= 1;
-                            if *depth == 0 {
-                                ranges.push(*start..tag.range.end);
-                                open = None;
-                            }
                         }
-                        Some((start, Err(Some(expected)))) => {
-                            if cid == IdAttr::Valid(expected) {
-                                ranges.push(*start..tag.range.end);
-                                open = None;
-                            }
-                        }
-                        Some((_, Err(None))) => {}
-                    },
+                        idx += 1;
+                    }
                 }
-            }
-            if let Some((start, _)) = open {
-                ranges.push(start..text.len());
             }
             if let Some(stray) = stray_range {
                 ranges.push(stray);
@@ -1451,6 +1498,114 @@ mod tests {
     }
 
     #[test]
+    fn tag_blocks_unkeyed_nesting_with_keyed_inner_blocks_and_closes() {
+        let blocks = |text: &str, names: &[&str]| -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            tag_blocks(text, names)
+                .iter()
+                .map(|span| chars[span.char_start..span.char_end].iter().collect())
+                .collect()
+        };
+
+        // Inner keyed block inside unkeyed outer ignores unkeyed closes until its own id closes,
+        // then returns to unkeyed depth counting.
+        let nested_ok = "<pasted_content><pasted_content id='a'>x</pasted_content></pasted_content>\n\nBODY\n\n<pasted_content><pasted_content></pasted_content id='a'></pasted_content>";
+        assert_eq!(blocks(nested_ok, &["pasted_content"]), vec![nested_ok]);
+
+        // Inner keyed block closed by wrong id never closes -> runs to EOF.
+        let nested_mismatch = "<pasted_content><pasted_content id='a'>x</pasted_content id='b'></pasted_content>\n\nBODY";
+        assert_eq!(
+            blocks(nested_mismatch, &["pasted_content"]),
+            vec![nested_mismatch]
+        );
+
+        // Inner keyed block with unreadable id never closes -> runs to EOF.
+        let nested_malformed =
+            "<pasted_content><pasted_content id=''>x</pasted_content></pasted_content>\n\nBODY";
+        assert_eq!(
+            blocks(nested_malformed, &["pasted_content"]),
+            vec![nested_malformed]
+        );
+
+        // Closing the inner keyed block must NOT close the outer unkeyed block.
+        let outer_still_open =
+            "pre <pasted_content><pasted_content id='a'>x</pasted_content id='a'> BODY";
+        assert_eq!(
+            blocks(outer_still_open, &["pasted_content"]),
+            vec![&outer_still_open[4..]]
+        );
+
+        // Once the outer unkeyed block also closes, text after it is free.
+        let outer_closed_later = "pre <pasted_content><pasted_content id='a'>x</pasted_content id='a'> mid </pasted_content> FREE";
+        assert_eq!(
+            blocks(outer_closed_later, &["pasted_content"]),
+            vec![
+                "<pasted_content><pasted_content id='a'>x</pasted_content id='a'> mid </pasted_content>"
+            ]
+        );
+
+        // Keyed or unreadable closing tags do not decrement unkeyed depth.
+        for ignored_close in [
+            "pre <pasted_content>x</pasted_content id='a'> BODY",
+            "pre <pasted_content>x</pasted_content id=''> BODY",
+        ] {
+            assert_eq!(
+                blocks(ignored_close, &["pasted_content"]),
+                vec![&ignored_close[4..]],
+                "{ignored_close}"
+            );
+        }
+
+        // Unkeyed depth 2 with inner keyed block resumes at depth 2 after inner id closes.
+        let depth2 =
+            "u0 <note><note><note id='a'>x</note></note></note id='a'></note> inside </note> u1";
+        assert_eq!(
+            blocks(depth2, &["note"]),
+            vec!["<note><note><note id='a'>x</note></note></note id='a'></note> inside </note>"]
+        );
+    }
+
+    #[test]
+    fn tag_blocks_exhaustive_up_to_length_6_matches_reference() {
+        const ALPHABET: &[&str] = &[
+            "<a>",
+            "<a id='a'>",
+            "<a id='b'>",
+            "<a id=''>",
+            "</a>",
+            "</a id='a'>",
+            "</a id='b'>",
+            "</a id=''>",
+            "<a/>",
+        ];
+        const BASE: usize = ALPHABET.len();
+        const NAMES: &[&str] = &["a"];
+
+        let mut buf = String::with_capacity(96);
+        let mut total = 0usize;
+        for len in 1..=6usize {
+            let count = BASE.pow(u32::try_from(len).unwrap());
+            for mut code in 0..count {
+                buf.clear();
+                buf.push('x');
+                for _ in 0..len {
+                    buf.push_str(ALPHABET[code % BASE]);
+                    buf.push('x');
+                    code /= BASE;
+                }
+                assert_eq!(
+                    tag_blocks(&buf, NAMES),
+                    reference_tag_blocks(&buf, NAMES),
+                    "len={len} text={buf:?}"
+                );
+                total += 1;
+            }
+        }
+        assert_eq!(total, 9 + 81 + 729 + 6_561 + 59_049 + 531_441);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn tag_blocks_streaming_matches_reference_per_tag_union_on_random_inputs() {
         const NAMES: &[&str] = &["a", "b-c", "SKILL"];
         const TOKENS: &[&str] = &[
@@ -1469,17 +1624,22 @@ mod tests {
             "<a id=\"1\" id=\"1\">",
             "<a ID=\"1\">",
             "<a id=\"1\"x>",
+            "</a id=\"\">",
+            "</a id>",
+            "</a ID=\"1\">",
             "<b-c>",
             "</b-c  >",
             "<b-c/>",
             "<b-c id=\"k\">",
             "</b-c id=\"k\">",
             "</b-c id=\"m\">",
+            "</b-c id=\"\">",
             "<SKILL>",
             "</SKILL>",
             "<SKILL/>",
             "<SKILL id=\"s\">",
             "</SKILL id=\"s\">",
+            "</SKILL id=\"t\">",
             "<SKILL",
             "<",
             ">",
@@ -1500,6 +1660,12 @@ mod tests {
             state
         };
 
+        let mut unkeyed_nested_keyed = 0usize;
+        let mut same_id_repeated = 0usize;
+        let mut id_mismatch = 0usize;
+        let mut unreadable_id = 0usize;
+        let mut interleaved_names = 0usize;
+
         for seed in 0..3_000 {
             let len = usize::try_from(next() % 48).unwrap() + 1;
             let mut text = String::new();
@@ -1507,6 +1673,71 @@ mod tests {
                 let idx = usize::try_from(next() % (TOKENS.len() as u64)).unwrap();
                 text.push_str(TOKENS[idx]);
             }
+
+            // Track coverage of the tricky structural interactions generated in `text`.
+            let tags: Vec<Tag<'_>> = find_tags(&text, NAMES).collect();
+            let mut open_unkeyed = [0usize; 3];
+            let mut waiting_valid: [Option<&str>; 3] = [None; 3];
+            let mut waiting_invalid = [false; 3];
+            for tag in &tags {
+                let n = tag.name;
+                let another_open = (0..NAMES.len()).any(|other| {
+                    other != n
+                        && (open_unkeyed[other] > 0
+                            || waiting_valid[other].is_some()
+                            || waiting_invalid[other])
+                });
+                if another_open {
+                    interleaved_names += 1;
+                }
+                match tag.kind {
+                    TagKind::Open(id) => {
+                        if matches!(id, IdAttr::Invalid) {
+                            unreadable_id += 1;
+                        }
+                        if let Some(w) = waiting_valid[n] {
+                            if id == IdAttr::Valid(w) {
+                                same_id_repeated += 1;
+                            }
+                        } else if !waiting_invalid[n] {
+                            match id {
+                                IdAttr::None => open_unkeyed[n] += 1,
+                                IdAttr::Valid(v) => {
+                                    if open_unkeyed[n] > 0 {
+                                        unkeyed_nested_keyed += 1;
+                                    }
+                                    waiting_valid[n] = Some(v);
+                                }
+                                IdAttr::Invalid => {
+                                    if open_unkeyed[n] > 0 {
+                                        unkeyed_nested_keyed += 1;
+                                    }
+                                    waiting_invalid[n] = true;
+                                }
+                            }
+                        }
+                    }
+                    TagKind::Close(cid) => {
+                        if matches!(cid, IdAttr::Invalid) {
+                            unreadable_id += 1;
+                        }
+                        if let Some(w) = waiting_valid[n] {
+                            if cid == IdAttr::Valid(w) {
+                                waiting_valid[n] = None;
+                            } else if matches!(cid, IdAttr::Valid(_)) {
+                                id_mismatch += 1;
+                            }
+                        } else if !waiting_invalid[n] && open_unkeyed[n] > 0 {
+                            match cid {
+                                IdAttr::None => open_unkeyed[n] -= 1,
+                                IdAttr::Valid(_) | IdAttr::Invalid => id_mismatch += 1,
+                            }
+                        }
+                    }
+                    TagKind::Empty => {}
+                }
+            }
+
             assert_eq!(
                 tag_blocks(&text, NAMES),
                 reference_tag_blocks(&text, NAMES),
@@ -1514,12 +1745,22 @@ mod tests {
             );
         }
 
+        assert!(
+            unkeyed_nested_keyed >= 100
+                && same_id_repeated >= 100
+                && id_mismatch >= 100
+                && unreadable_id >= 100
+                && interleaved_names >= 500,
+            "insufficient random tag coverage: unkeyed_nested_keyed={unkeyed_nested_keyed} same_id_repeated={same_id_repeated} id_mismatch={id_mismatch} unreadable_id={unreadable_id} interleaved_names={interleaved_names}"
+        );
+
         // Also compare above the 1024-span cap with random open/empty/close/id interleaving,
         // including stray closes appearing past the 1024th span.
         let cap_tokens: &[&str] = &[
             "<a/> ",
             "<b-c/> ",
             "<a>x</a> ",
+            "<a><a id=\"1\">x</a id=\"1\"></a> ",
             "<b-c id=\"1\">x</b-c id=\"1\"> ",
             "</a> ",
             "</b-c> ",

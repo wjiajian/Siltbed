@@ -11,10 +11,13 @@ use super::{
     approve_head, assert_zero_writes, base_project_req, capture_state, insert_event,
     insert_project, insert_project_with_egress, sha256_bytes, unwrap_written, version_content_hash,
 };
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
+    VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, ApproveOutcome, BootstrapQuery, EvidenceMatchInput,
-    PendingReviewFilter, PinOutcome, RecheckEvidenceOutcome, RememberOutcome, RestoreOutcome,
-    SupersedeDecision, TruthStore, ValidationFailure, VerifyEvidenceOutcome,
+    ApproveOutcome, BootstrapQuery, PendingReviewFilter, PinOutcome, RememberOutcome,
+    RestoreOutcome, SupersedeDecision, TruthStore, ValidationFailure,
 };
 
 const VERBATIM_Q: &str = "Always run all workspace tests before pushing.";

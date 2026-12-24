@@ -407,3 +407,7 @@ CREATE TABLE change_log (
     op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
     nonce BLOB NOT NULL DEFAULT (randomblob(16)) CHECK (length(nonce) = 16)
 ) STRICT;
+
+CREATE INDEX ix_change_log_event_upserts
+ON change_log(seq)
+WHERE entity = 'event' AND op = 'upsert';

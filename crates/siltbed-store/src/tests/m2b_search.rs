@@ -817,7 +817,7 @@ fn m2b_search_trust_tier_ordering() {
     r_verb.quote = Some(sentence.into());
     let (m_verb, _vv, _) = unwrap_written(truth.remember(&r_verb, 2_010).unwrap());
     assert_eq!(
-        truth.verify_changed_events(2_015).unwrap().report.promoted,
+        super::m2a_boundaries::drain_verify(&mut truth, 2_015).promoted,
         1
     );
 

@@ -16,12 +16,15 @@ use super::{
     insert_project, insert_project_with_egress, insert_session_event, sha256_bytes, unwrap_written,
     version_content_hash,
 };
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
+    SourceMismatchReason, VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
-    BatchDismissOutcome, BootstrapQuery, DismissArchiveOutcome, DismissOutcome, EvidenceMatchInput,
-    PendingReviewFilter, PinOutcome, RecheckEvidenceOutcome, RememberOutcome, RememberVersionState,
-    RestoreOutcome, RevokeOutcome, STORE_SCHEMA_VERSION, SourceMismatchReason, StoreError,
-    SupersedeDecision, TruthStore, UnpinOutcome, VerifyEvidenceOutcome,
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
+    DismissArchiveOutcome, DismissOutcome, PendingReviewFilter, PinOutcome, RememberOutcome,
+    RememberVersionState, RestoreOutcome, RevokeOutcome, STORE_SCHEMA_VERSION, StoreError,
+    SupersedeDecision, TruthStore, UnpinOutcome,
 };
 
 const VERBATIM_Q: &str = "Always run all workspace tests before pushing.";

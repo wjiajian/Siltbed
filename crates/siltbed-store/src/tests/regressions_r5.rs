@@ -17,10 +17,13 @@ use super::{
     insert_project, insert_session_event, sha256_bytes, unwrap_written,
 };
 use crate::truth::{DEFAULT_BUSY_TIMEOUT_MS, ensure_wal_mode};
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
+    SourceMismatchReason, VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, BootstrapQuery, DismissOutcome, EvidenceMatchInput,
-    PendingReviewFilter, PinOutcome, RecheckEvidenceOutcome, RememberOutcome, SourceMismatchReason,
-    SupersedeDecision, TruthStore, VerifyEvidenceOutcome,
+    BootstrapQuery, DismissOutcome, PendingReviewFilter, PinOutcome, RememberOutcome,
+    SupersedeDecision, TruthStore,
 };
 
 const VERBATIM_Q: &str = "Always run all workspace tests before pushing.";

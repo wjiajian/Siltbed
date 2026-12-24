@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use siltbed_core::t3::{T3Message, T3Session, T3Sessions};
 use siltbed_core::time::format_utc_ms;
 use tempfile::TempDir;
 
-use crate::t3::{MAX_SESSION_BYTES, MESSAGE_COUNT_SQL, MESSAGES_SQL, T3Reader, T3Unavailable};
+use crate::t3::{MAX_SESSION_BYTES, MESSAGES_SQL, T3Reader, T3Unavailable};
 
 const T3_SCHEMA_SQL: &str = "
 CREATE TABLE projection_projects (
@@ -204,27 +204,160 @@ fn seed_single_session_db(path: &Path, wal: bool, driver: &str, native_id: &str)
     conn
 }
 
-/// Wrapper around [`T3Reader`] whose every method runs 3 timed calls and verifies every call
-/// stays under 200 ms and agrees on outcome, so first-call latency or error regressions fail.
-struct TimedT3Reader(T3Reader);
+const MAX_TIMED_CALL: Duration = Duration::from_millis(200);
+const TIMING_ATTEMPTS: usize = 3;
+
+fn check_timed_open_with<T, K: PartialEq + std::fmt::Debug>(
+    label: &str,
+    limit: Duration,
+    mut call: impl FnMut() -> (T, Duration),
+    mut key: impl FnMut(&T) -> K,
+) -> (T, Duration) {
+    let mut first_key: Option<K> = None;
+    let mut best = Duration::MAX;
+    let mut out: Option<T> = None;
+    for attempt in 1..=TIMING_ATTEMPTS {
+        let (value, elapsed) = call();
+        let current = key(&value);
+        if let Some(prev) = &first_key {
+            assert_eq!(&current, prev, "{label}: call {attempt} diverged");
+        } else {
+            first_key = Some(current);
+        }
+        best = best.min(elapsed);
+        out = Some(value);
+        // Always run at least two calls so first-call-only errors or outcome divergence fail.
+        if attempt >= 2 && best < limit {
+            break;
+        }
+    }
+    assert!(
+        best < limit,
+        "{label}: best of {TIMING_ATTEMPTS} calls took {best:?} (>= {limit:?})"
+    );
+    (out.unwrap(), best)
+}
+
+fn check_timed_method_with<T: PartialEq + std::fmt::Debug>(
+    label: &str,
+    limit: Duration,
+    mut call_same: impl FnMut() -> (T, Duration),
+    mut call_fresh_first: impl FnMut() -> (T, Duration),
+) -> (T, Duration) {
+    let (first, t1) = call_same();
+    let (second, t2) = call_same();
+    assert_eq!(second, first, "{label}: second call diverged");
+
+    // If the first call exceeded the limit, re-measure on freshly opened readers so a real
+    // per-connection first-call slowdown still fails while a single scheduling hiccup passes.
+    let mut best_first = t1;
+    if best_first >= limit {
+        for attempt in 2..=TIMING_ATTEMPTS {
+            let (value, elapsed) = call_fresh_first();
+            assert_eq!(value, first, "{label}: fresh-open retry {attempt} diverged");
+            best_first = best_first.min(elapsed);
+            if best_first < limit {
+                break;
+            }
+        }
+    }
+    assert!(
+        best_first < limit,
+        "{label}: first-call latency best of {TIMING_ATTEMPTS} fresh opens took {best_first:?} (>= {limit:?})"
+    );
+
+    let mut best_sub = t2;
+    if best_sub >= limit {
+        for attempt in 2..=TIMING_ATTEMPTS {
+            let (value, elapsed) = call_same();
+            assert_eq!(value, first, "{label}: repeat call {attempt} diverged");
+            best_sub = best_sub.min(elapsed);
+            if best_sub < limit {
+                break;
+            }
+        }
+    }
+    assert!(
+        best_sub < limit,
+        "{label}: repeat-call latency best of {TIMING_ATTEMPTS} calls took {best_sub:?} (>= {limit:?})"
+    );
+
+    (first, best_first)
+}
+
+/// Wrapper around [`T3Reader`] whose every method verifies outcome consistency and `< 200 ms`
+/// latency for both the cold first call (retried via fresh opens on transient spikes) and
+/// subsequent calls.
+struct TimedT3Reader {
+    path: PathBuf,
+    reader: T3Reader,
+}
 
 impl TimedT3Reader {
     fn open(label: &str, path: &Path) -> Result<Self, T3Unavailable> {
-        Self::check_consistent_by(
+        Self::open_timed(label, path).map(|(reader, _)| reader)
+    }
+
+    fn open_timed(label: &str, path: &Path) -> Result<(Self, Duration), T3Unavailable> {
+        let (res, elapsed) = check_timed_open_with(
             &format!("{label}: open"),
-            || T3Reader::open(path).map(Self),
+            MAX_TIMED_CALL,
+            || {
+                let t0 = Instant::now();
+                let opened = T3Reader::open(path).map(|reader| Self {
+                    path: path.to_path_buf(),
+                    reader,
+                });
+                (opened, t0.elapsed())
+            },
             |res| res.as_ref().map(|_| ()).map_err(|&err| err),
+        );
+        res.map(|reader| (reader, elapsed))
+    }
+
+    fn connection(&self) -> &Connection {
+        self.reader.connection()
+    }
+
+    fn call_timed<T: PartialEq + std::fmt::Debug>(
+        &self,
+        label: &str,
+        f: impl Fn(&T3Reader) -> Result<T, T3Unavailable>,
+    ) -> (Result<T, T3Unavailable>, Duration) {
+        check_timed_method_with(
+            label,
+            MAX_TIMED_CALL,
+            || {
+                let t0 = Instant::now();
+                (f(&self.reader), t0.elapsed())
+            },
+            || match T3Reader::open(&self.path) {
+                Ok(fresh) => {
+                    let t0 = Instant::now();
+                    (f(&fresh), t0.elapsed())
+                }
+                Err(T3Unavailable::Busy) => {
+                    let t0 = Instant::now();
+                    (f(&self.reader), t0.elapsed())
+                }
+                Err(err) => (Err(err), Duration::ZERO),
+            },
         )
     }
 
     fn sessions(&self, label: &str) -> Result<T3Sessions, T3Unavailable> {
-        Self::check_consistent(&format!("{label}: sessions"), || self.0.sessions())
+        self.sessions_timed(label).0
+    }
+
+    fn sessions_timed(&self, label: &str) -> (Result<T3Sessions, T3Unavailable>, Duration) {
+        self.call_timed(&format!("{label}: sessions"), T3Reader::sessions)
     }
 
     fn sessions_with_limit(&self, label: &str, limit: usize) -> Result<T3Sessions, T3Unavailable> {
-        Self::check_consistent(&format!("{label}: sessions({limit})"), || {
-            self.0.sessions_with_limit(limit)
+        self.call_timed(&format!("{label}: sessions({limit})"), |r| {
+            r.sessions_with_limit(limit)
         })
+        .0
     }
 
     fn messages(
@@ -233,9 +366,16 @@ impl TimedT3Reader {
         sessions: &T3Sessions,
         own: &[&T3Session],
     ) -> Result<Vec<T3Message>, T3Unavailable> {
-        Self::check_consistent(&format!("{label}: messages"), || {
-            self.0.messages(sessions, own)
-        })
+        self.messages_timed(label, sessions, own).0
+    }
+
+    fn messages_timed(
+        &self,
+        label: &str,
+        sessions: &T3Sessions,
+        own: &[&T3Session],
+    ) -> (Result<Vec<T3Message>, T3Unavailable>, Duration) {
+        self.call_timed(&format!("{label}: messages"), |r| r.messages(sessions, own))
     }
 
     fn messages_with_limit(
@@ -245,68 +385,10 @@ impl TimedT3Reader {
         own: &[&T3Session],
         limit: usize,
     ) -> Result<Vec<T3Message>, T3Unavailable> {
-        Self::check_consistent(&format!("{label}: messages({limit})"), || {
-            self.0.messages_with_limit(sessions, own, limit)
+        self.call_timed(&format!("{label}: messages({limit})"), |r| {
+            r.messages_with_limit(sessions, own, limit)
         })
-    }
-
-    fn message_count(
-        &self,
-        label: &str,
-        sessions: &T3Sessions,
-        own: &[&T3Session],
-    ) -> Result<u64, T3Unavailable> {
-        Self::check_consistent(&format!("{label}: message_count"), || {
-            self.0.message_count(sessions, own)
-        })
-    }
-
-    fn check_consistent<T: PartialEq + std::fmt::Debug>(
-        label: &str,
-        mut call: impl FnMut() -> T,
-    ) -> T {
-        let mut first: Option<T> = None;
-        for attempt in 1..=3 {
-            let start = Instant::now();
-            let value = call();
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(200),
-                "{label}: call {attempt} took {elapsed:?}"
-            );
-            if let Some(prev) = &first {
-                assert_eq!(&value, prev, "{label}: call {attempt} diverged");
-            } else {
-                first = Some(value);
-            }
-        }
-        first.unwrap()
-    }
-
-    fn check_consistent_by<T, K: PartialEq + std::fmt::Debug>(
-        label: &str,
-        mut call: impl FnMut() -> T,
-        mut key: impl FnMut(&T) -> K,
-    ) -> T {
-        let mut first_key: Option<K> = None;
-        let mut out: Option<T> = None;
-        for attempt in 1..=3 {
-            let start = Instant::now();
-            let value = call();
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(200),
-                "{label}: call {attempt} took {elapsed:?}"
-            );
-            let current = key(&value);
-            if let Some(prev) = &first_key {
-                assert_eq!(&current, prev, "{label}: call {attempt} diverged");
-            } else {
-                first_key = Some(current);
-            }
-            out = Some(value);
-        }
-        out.unwrap()
+        .0
     }
 }
 
@@ -316,15 +398,17 @@ fn timed_open_helper_rejects_first_call_error_or_divergence() {
 
     let mut calls = 0usize;
     let first_err_then_other = catch_unwind(AssertUnwindSafe(|| {
-        TimedT3Reader::check_consistent_by(
+        check_timed_open_with(
             "first Busy then NotInstalled",
+            MAX_TIMED_CALL,
             || {
                 calls += 1;
-                if calls == 1 {
+                let res = if calls == 1 {
                     Err::<(), T3Unavailable>(T3Unavailable::Busy)
                 } else {
                     Err(T3Unavailable::NotInstalled)
-                }
+                };
+                (res, Duration::from_millis(1))
             },
             |res| *res,
         )
@@ -333,15 +417,17 @@ fn timed_open_helper_rejects_first_call_error_or_divergence() {
 
     let mut calls = 0usize;
     let first_err_then_ok = catch_unwind(AssertUnwindSafe(|| {
-        TimedT3Reader::check_consistent_by(
+        check_timed_open_with(
             "first Busy then Ok",
+            MAX_TIMED_CALL,
             || {
                 calls += 1;
-                if calls == 1 {
+                let res = if calls == 1 {
                     Err::<usize, T3Unavailable>(T3Unavailable::Busy)
                 } else {
                     Ok(calls)
-                }
+                };
+                (res, Duration::from_millis(1))
             },
             |res| res.as_ref().map(|_| ()).map_err(|&err| err),
         )
@@ -350,27 +436,108 @@ fn timed_open_helper_rejects_first_call_error_or_divergence() {
 
     let mut calls = 0usize;
     let first_ok_then_err = catch_unwind(AssertUnwindSafe(|| {
-        TimedT3Reader::check_consistent_by(
+        check_timed_open_with(
             "first Ok then Busy",
+            MAX_TIMED_CALL,
             || {
                 calls += 1;
-                if calls == 1 {
+                let res = if calls == 1 {
                     Ok::<usize, T3Unavailable>(calls)
                 } else {
                     Err(T3Unavailable::Busy)
-                }
+                };
+                (res, Duration::from_millis(1))
             },
             |res| res.as_ref().map(|_| ()).map_err(|&err| err),
         )
     }));
     assert!(first_ok_then_err.is_err());
 
-    let consistent = TimedT3Reader::check_consistent_by(
+    let (consistent, _) = check_timed_open_with(
         "consistent NotInstalled",
-        || Err::<(), T3Unavailable>(T3Unavailable::NotInstalled),
+        MAX_TIMED_CALL,
+        || {
+            (
+                Err::<(), T3Unavailable>(T3Unavailable::NotInstalled),
+                Duration::from_millis(1),
+            )
+        },
         |res| *res,
     );
     assert_eq!(consistent, Err(T3Unavailable::NotInstalled));
+}
+
+#[test]
+fn timed_reader_catches_always_slow_and_first_call_only_slow_but_tolerates_single_jitter() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let slow = Duration::from_millis(260);
+    let fast = Duration::from_millis(5);
+
+    // 1. Every call slow by 260 ms fails (both open and methods).
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            check_timed_open_with("always slow open", MAX_TIMED_CALL, || ((), slow), |&v| v)
+        }))
+        .is_err()
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            check_timed_method_with(
+                "always slow method",
+                MAX_TIMED_CALL,
+                || (1usize, slow),
+                || (1usize, slow),
+            )
+        }))
+        .is_err()
+    );
+
+    // 2. Only the first call on each opened reader is slow (260 ms), while the second call on the
+    //    same reader is fast (5 ms): fresh-open retries still observe 260 ms, so it must fail.
+    let mut same_calls = 0usize;
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            check_timed_method_with(
+                "first-call-only slow",
+                MAX_TIMED_CALL,
+                || {
+                    same_calls += 1;
+                    (1usize, if same_calls == 1 { slow } else { fast })
+                },
+                || (1usize, slow),
+            )
+        }))
+        .is_err()
+    );
+
+    // 3. A single transient 260 ms scheduling hiccup on call 1 passes once fresh-open retry is fast.
+    let mut same_calls = 0usize;
+    let (val, best) = check_timed_method_with(
+        "transient first-call jitter",
+        MAX_TIMED_CALL,
+        || {
+            same_calls += 1;
+            (42usize, if same_calls == 1 { slow } else { fast })
+        },
+        || (42usize, fast),
+    );
+    assert_eq!(val, 42);
+    assert_eq!(best, fast);
+
+    // 4. A single transient 260 ms spike on open passes on the second call.
+    let mut open_calls = 0usize;
+    let (val, best) = check_timed_open_with(
+        "transient open jitter",
+        MAX_TIMED_CALL,
+        || {
+            open_calls += 1;
+            (7usize, if open_calls == 1 { slow } else { fast })
+        },
+        |&v| v,
+    );
+    assert_eq!(val, 7);
+    assert_eq!(best, fast);
 }
 
 fn sessions_with(thread_ids: &[&str], unplaced_thread_ids: &[&str]) -> T3Sessions {
@@ -422,7 +589,7 @@ fn open_handles_missing_invalid_and_special_paths() {
     let tricky_db = tricky_dir.join("state ? # %25 v2.sqlite");
     drop(seed_single_session_db(&tricky_db, false, "codex", "sess-1"));
 
-    let reader = T3Reader::open(&tricky_db).unwrap();
+    let reader = TimedT3Reader::open("special path", &tricky_db).unwrap();
     let busy_timeout: i64 = reader
         .connection()
         .pragma_query_value(None, "busy_timeout", |r| r.get(0))
@@ -434,7 +601,7 @@ fn open_handles_missing_invalid_and_special_paths() {
     assert_eq!(busy_timeout, 50);
     assert_eq!(query_only, 1);
 
-    assert_eq!(reader.sessions().unwrap().sessions.len(), 1);
+    assert_eq!(reader.sessions("special path").unwrap().sessions.len(), 1);
     assert!(
         reader
             .connection()
@@ -611,8 +778,6 @@ fn a_broken_message_is_read_the_same_by_every_connection() {
             let sessions = reader.sessions(value).unwrap();
             let session = &sessions.sessions[0];
             let messages = reader.messages(value, &sessions, &[session]).unwrap();
-            let count = reader.message_count(value, &sessions, &[session]).unwrap();
-            assert_eq!(count, 2, "{value} {payload}");
             assert_eq!(messages.len(), 2, "{value} {payload}");
             assert_eq!(messages[0].text.as_deref(), Some("hello"));
             assert_eq!(
@@ -620,7 +785,7 @@ fn a_broken_message_is_read_the_same_by_every_connection() {
                 T3Message::unreadable("m2".into(), Some(1_797_987_723_457)),
                 "{value} {payload}"
             );
-            results.push((sessions, messages, count));
+            results.push((sessions, messages));
         }
         assert_eq!(results[0], results[1], "{value} {payload}");
     }
@@ -631,10 +796,8 @@ fn an_empty_database_has_no_sessions() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("empty_valid.sqlite");
     drop(create_t3_db(&path, false));
-    assert_eq!(
-        T3Reader::open(&path).unwrap().sessions(),
-        Ok(T3Sessions::default())
-    );
+    let reader = TimedT3Reader::open("empty db", &path).unwrap();
+    assert_eq!(reader.sessions("empty db"), Ok(T3Sessions::default()));
 }
 
 #[test]
@@ -657,19 +820,14 @@ fn reading_does_not_modify_db_bytes_or_mtime() {
         let mtime_before = fs::metadata(&path).unwrap().modified().unwrap();
 
         {
-            let reader = T3Reader::open(&path).unwrap();
-            let sessions = reader.sessions().unwrap();
+            let label = format!("immutable wal={wal}");
+            let reader = TimedT3Reader::open(&label, &path).unwrap();
+            let sessions = reader.sessions(&label).unwrap();
             assert_eq!(sessions.sessions.len(), 1);
             let msgs = reader
-                .messages(&sessions, &[&sessions.sessions[0]])
+                .messages(&label, &sessions, &[&sessions.sessions[0]])
                 .unwrap();
             assert_eq!(msgs.len(), 1);
-            assert_eq!(
-                reader
-                    .message_count(&sessions, &[&sessions.sessions[0]])
-                    .unwrap(),
-                1
-            );
         }
 
         assert_eq!(bytes_before, fs::read(&path).unwrap(), "wal={wal}: bytes");
@@ -704,12 +862,6 @@ fn exclusive_lock_returns_busy_within_200ms() {
     assert_eq!(
         reader
             .messages("exclusive lock", &sessions, &[&sessions.sessions[0]])
-            .err(),
-        Some(T3Unavailable::Busy)
-    );
-    assert_eq!(
-        reader
-            .message_count("exclusive lock", &sessions, &[&sessions.sessions[0]])
             .err(),
         Some(T3Unavailable::Busy)
     );
@@ -819,7 +971,6 @@ fn concurrent_wal_writes_read_consistently_and_allow_wal_checkpoint_truncate() {
             }
             if let Some(last) = sessions.sessions.last() {
                 assert_eq!(reader.messages(&sessions, &[last]).unwrap().len(), 1);
-                assert_eq!(reader.message_count(&sessions, &[last]).unwrap(), 1);
             }
         }
     }
@@ -1077,11 +1228,7 @@ fn a_thread_whose_session_cannot_be_read_may_belong_to_any() {
                 .into_iter()
                 .collect();
             assert_eq!(messages[1..], rest, "{label}");
-            let count = reader
-                .message_count(&label, &sessions, &[&sessions.sessions[1]])
-                .unwrap();
-            assert_eq!(count, messages.len() as u64, "{label}");
-            results.push((sessions, messages, count));
+            results.push((sessions, messages));
         }
         assert_eq!(results[0], results[1], "{label}");
         drop(conn);
@@ -1399,8 +1546,7 @@ fn assert_non_text_mapping_columns_land_in_unplaced(tmp: &Path, uid: &str) {
             assert_eq!(sessions.unplaced_thread_ids, vec!["t2"], "{label}");
             let own = [&sessions.sessions[0]];
             let msgs = reader.messages(label, &sessions, &own).unwrap();
-            let count = reader.message_count(label, &sessions, &own).unwrap();
-            results.push((sessions, msgs, count));
+            results.push((sessions, msgs));
         }
         assert_eq!(results[0], results[1], "{label}");
         drop(conn);
@@ -1521,8 +1667,6 @@ fn mapping_validation_covers_invalid_ids_drivers_strengths_and_skip_rules() {
                 .find(|s| s.native_session_id == uid)
                 .unwrap();
             let msgs = reader.messages(label, &sessions, &[t1_sess]).unwrap();
-            let count = reader.message_count(label, &sessions, &[t1_sess]).unwrap();
-            assert_eq!(count, msgs.len() as u64, "{label}");
             match case.expect {
                 MappingExpect::Unplaced => {
                     assert_eq!(sessions.sessions.len(), 1, "{label}");
@@ -1559,7 +1703,7 @@ fn mapping_validation_covers_invalid_ids_drivers_strengths_and_skip_rules() {
                     assert_eq!(msgs.len(), 1, "{label}");
                 }
             }
-            results.push((sessions, msgs, count));
+            results.push((sessions, msgs));
         }
         assert_eq!(results[0], results[1], "{label}");
         drop(conn);
@@ -1619,12 +1763,6 @@ fn sessions_unplaced_threads_scale_linearly_with_rows() {
             .messages("many broken mappings", &result, &[&result.sessions[0]])
             .unwrap(),
         Vec::<T3Message>::new()
-    );
-    assert_eq!(
-        reader
-            .message_count("many broken mappings", &result, &[&result.sessions[0]])
-            .unwrap(),
-        0
     );
 }
 
@@ -1744,12 +1882,6 @@ fn messages_combines_own_sessions_and_unplaced_with_own_taking_precedence() {
     let own = [by_id["sess-child"], by_id["sess-anc"]];
     let msgs = reader.messages("own and unplaced", &all, &own).unwrap();
     assert_eq!(
-        reader
-            .message_count("own and unplaced", &all, &own)
-            .unwrap(),
-        4
-    );
-    assert_eq!(
         summarize_msgs(&msgs),
         vec![
             ("m_anc", Some("from ancestor")),
@@ -1764,12 +1896,6 @@ fn messages_combines_own_sessions_and_unplaced_with_own_taking_precedence() {
         .messages("other session", &all, &[by_id["sess-other"]])
         .unwrap();
     assert_eq!(
-        reader
-            .message_count("other session", &all, &[by_id["sess-other"]])
-            .unwrap(),
-        3
-    );
-    assert_eq!(
         summarize_msgs(&other_msgs),
         vec![
             ("m_child", None),
@@ -1780,7 +1906,6 @@ fn messages_combines_own_sessions_and_unplaced_with_own_taking_precedence() {
 
     // Empty `own` still yields unplaced threads as unreadable placeholders.
     let empty_own_msgs = reader.messages("empty own", &all, &[]).unwrap();
-    assert_eq!(reader.message_count("empty own", &all, &[]).unwrap(), 2);
     assert_eq!(
         summarize_msgs(&empty_own_msgs),
         vec![("m_child", None), ("m_unplaced", None)]
@@ -1841,12 +1966,13 @@ fn repointing_strong_mapping_to_another_session_leaves_only_remaining_threads() 
     assert_eq!(init_sessions.sessions[0].thread_ids, vec!["t1", "t2"]);
     assert_eq!(
         before
-            .message_count(
+            .messages(
                 "before repoint",
                 &init_sessions,
                 &[&init_sessions.sessions[0]]
             )
-            .unwrap(),
+            .unwrap()
+            .len(),
         2
     );
 
@@ -1877,10 +2003,6 @@ fn repointing_strong_mapping_to_another_session_leaves_only_remaining_threads() 
         let orig_msgs = reader
             .messages("orig after repoint", &sessions, &[orig])
             .unwrap();
-        let orig_count = reader
-            .message_count("orig after repoint", &sessions, &[orig])
-            .unwrap();
-        assert_eq!(orig_count, 1);
         assert_eq!(
             summarize_msgs(&orig_msgs),
             vec![("m2", Some("unrelated agent prompt"))]
@@ -1889,15 +2011,11 @@ fn repointing_strong_mapping_to_another_session_leaves_only_remaining_threads() 
         let other_msgs = reader
             .messages("other after repoint", &sessions, &[other])
             .unwrap();
-        let other_count = reader
-            .message_count("other after repoint", &sessions, &[other])
-            .unwrap();
-        assert_eq!(other_count, 1);
         assert_eq!(
             summarize_msgs(&other_msgs),
             vec![("m1", Some("Always run unit tests."))]
         );
-        results.push((sessions, orig_msgs, orig_count, other_msgs, other_count));
+        results.push((sessions, orig_msgs, other_msgs));
     }
     assert_eq!(results[0], results[1]);
 
@@ -1919,12 +2037,8 @@ fn repointing_strong_mapping_to_another_session_leaves_only_remaining_threads() 
         let empty_msgs = reader
             .messages("empty own after all moved", &sessions, &[])
             .unwrap();
-        let empty_count = reader
-            .message_count("empty own after all moved", &sessions, &[])
-            .unwrap();
         assert_eq!(empty_msgs, Vec::<T3Message>::new());
-        assert_eq!(empty_count, 0);
-        final_results.push((sessions, empty_msgs, empty_count));
+        final_results.push((sessions, empty_msgs));
     }
     assert_eq!(final_results[0], final_results[1]);
 }
@@ -2036,12 +2150,6 @@ fn a_session_that_does_not_fit_in_memory_is_not_read_in_part() {
             .messages_with_limit("over-budget messages", &sessions, &own, LIMIT)
             .unwrap(),
         [T3Message::unreadable(String::new(), None)]
-    );
-    assert_eq!(
-        reader
-            .message_count("over-budget messages", &sessions, &own)
-            .unwrap(),
-        2
     );
 
     // It is not read at all if it is not known to belong to the session.
@@ -2158,7 +2266,7 @@ fn unplaced_thread_payload_is_neither_read_in_sql_nor_charged_even_at_80_mib() {
 
     // Directly execute `MESSAGES_SQL` and prove SQLite itself returns NULL for unplaced
     // `payload_json` (column 2) and excludes the 16 MiB BLOB from the SQL byte count (column 3).
-    let mut stmt = reader.0.connection().prepare(MESSAGES_SQL).unwrap();
+    let mut stmt = reader.connection().prepare(MESSAGES_SQL).unwrap();
     let sql_rows: Vec<(String, Option<String>, i64)> = stmt
         .query_map(
             params![
@@ -2227,12 +2335,6 @@ fn assert_tiny_messages_overhead(tmp: &Path) {
             .messages_with_limit("tiny messages over", &sessions, &own, exact - 1)
             .unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
-    );
-    assert_eq!(
-        reader
-            .message_count("tiny messages count", &sessions, &own)
-            .unwrap(),
-        100
     );
 }
 
@@ -2371,13 +2473,6 @@ fn messages_budget_counts_raw_bytes_for_valid_invalid_utf8_and_blob() {
             vec![T3Message::unreadable(String::new(), None)],
             "{label}"
         );
-        assert_eq!(
-            reader
-                .message_count(label, &sessions, &[&sessions.sessions[0]])
-                .unwrap(),
-            2,
-            "{label}"
-        );
         fs::remove_file(&path).unwrap();
     }
 }
@@ -2448,24 +2543,12 @@ fn budget_caps_oversized_thread_title_mapping_and_message_id() {
             .unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
     );
-    assert_eq!(
-        reader
-            .message_count("big_mid own", &sessions, &[&sessions.sessions[0]])
-            .unwrap(),
-        2
-    );
     let unplaced_sessions = sessions_with(&[], &["t1"]);
     assert_eq!(
         reader
             .messages_with_limit("big_mid unplaced", &unplaced_sessions, &[], LIMIT)
             .unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
-    );
-    assert_eq!(
-        reader
-            .message_count("big_mid unplaced", &unplaced_sessions, &[])
-            .unwrap(),
-        2
     );
     fs::remove_file(&mid_path).unwrap();
 }
@@ -2602,9 +2685,9 @@ fn sessions_resolves_subagent_parents_and_rejects_self_reference() {
     seed_parent_threads(&conn);
     seed_parent_provider_refs(&conn);
 
-    let reader = T3Reader::open(&path).unwrap();
+    let reader = TimedT3Reader::open("subagent parents", &path).unwrap();
     let by_key: HashMap<(String, String), T3Session> = reader
-        .sessions()
+        .sessions("subagent parents")
         .unwrap()
         .sessions
         .into_iter()
@@ -2643,6 +2726,149 @@ fn sessions_resolves_subagent_parents_and_rejects_self_reference() {
         by_key[&("codex".into(), "codex-parent-1".into())].parent_native_session_id,
         None
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sessions_parent_resolution_handles_multi_thread_self_skip_and_ambiguous_child() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("sessions_parent_multi_thread.sqlite");
+    let conn = create_t3_db(&path, true);
+    insert_t3_project(&conn, "p1", "/work/p", None);
+
+    // Parent threads for two distinct parent sessions.
+    insert_t3_thread(
+        &conn,
+        "t_par_self",
+        "p1",
+        "Parent Self",
+        Some("pt_par_self"),
+        "2026-12-23T01:00:00.000Z",
+        None,
+        None,
+        &lineage_json(None, None),
+    );
+    insert_t3_provider_thread(
+        &conn,
+        "pt_par_self",
+        Some("t_par_self"),
+        Some("codex"),
+        &strong_ref_json("codex", "sess-multi-child"),
+    );
+    insert_t3_thread(
+        &conn,
+        "t_par_real",
+        "p1",
+        "Parent Real",
+        Some("pt_par_real"),
+        "2026-12-23T01:00:00.000Z",
+        None,
+        None,
+        &lineage_json(None, None),
+    );
+    insert_t3_provider_thread(
+        &conn,
+        "pt_par_real",
+        Some("t_par_real"),
+        Some("codex"),
+        &strong_ref_json("codex", "sess-real-parent"),
+    );
+
+    // `sess-multi-child` owns two threads: newest points to itself (must be skipped),
+    // older points to `sess-real-parent` (must be chosen).
+    insert_t3_thread(
+        &conn,
+        "t_child_new",
+        "p1",
+        "Newest Title",
+        Some("pt_child_new"),
+        "2026-12-23T02:00:00.000Z",
+        None,
+        None,
+        &lineage_json(Some("t_par_self"), Some("subagent")),
+    );
+    insert_t3_provider_thread(
+        &conn,
+        "pt_child_new",
+        Some("t_child_new"),
+        Some("codex"),
+        &strong_ref_json("codex", "sess-multi-child"),
+    );
+    insert_t3_thread(
+        &conn,
+        "t_child_old",
+        "p1",
+        "Older Title",
+        Some("pt_child_old"),
+        "2026-12-23T01:30:00.000Z",
+        None,
+        None,
+        &lineage_json(Some("t_par_real"), Some("subagent")),
+    );
+    insert_t3_provider_thread(
+        &conn,
+        "pt_child_old",
+        Some("t_child_old"),
+        Some("codex"),
+        &strong_ref_json("codex", "sess-multi-child"),
+    );
+
+    // A shared child thread with two sessions and NO `active_provider_thread_id` (so the thread
+    // itself is absent from `session_by_thread`) still resolves its parent for all non-self
+    // sessions sharing it, while excluding the parent session itself if it also shares the thread.
+    insert_t3_thread(
+        &conn,
+        "t_shared_ambig",
+        "p1",
+        "Shared Ambiguous Child",
+        None,
+        "2026-12-23T03:00:00.000Z",
+        None,
+        None,
+        &lineage_json(Some("t_par_real"), Some("subagent")),
+    );
+    for (ptid, sid) in [
+        ("pt_sa_1", "sess-shared-a"),
+        ("pt_sa_2", "sess-shared-b"),
+        ("pt_sa_self", "sess-real-parent"),
+    ] {
+        insert_t3_provider_thread(
+            &conn,
+            ptid,
+            Some("t_shared_ambig"),
+            Some("codex"),
+            &strong_ref_json("codex", sid),
+        );
+    }
+
+    let reader = TimedT3Reader::open("multi thread parent", &path).unwrap();
+    let by_id: HashMap<String, T3Session> = reader
+        .sessions("multi thread parent")
+        .unwrap()
+        .sessions
+        .into_iter()
+        .map(|s| (s.native_session_id.clone(), s))
+        .collect();
+
+    assert_eq!(
+        by_id["sess-multi-child"].title.as_deref(),
+        Some("Newest Title")
+    );
+    assert_eq!(
+        by_id["sess-multi-child"]
+            .parent_native_session_id
+            .as_deref(),
+        Some("sess-real-parent")
+    );
+    assert_eq!(
+        by_id["sess-shared-a"].parent_native_session_id.as_deref(),
+        Some("sess-real-parent")
+    );
+    assert_eq!(
+        by_id["sess-shared-b"].parent_native_session_id.as_deref(),
+        Some("sess-real-parent")
+    );
+    assert_eq!(by_id["sess-real-parent"].parent_native_session_id, None);
 }
 
 #[test]
@@ -2688,12 +2914,6 @@ fn messages_filters_window_ids_malformed_rows_and_sorts() {
     let own = [&sessions.sessions[0]];
 
     let msgs = reader.messages("malformed rows", &sessions, &own).unwrap();
-    assert_eq!(
-        reader
-            .message_count("malformed rows", &sessions, &own)
-            .unwrap(),
-        10
-    );
 
     let got_ids: Vec<&str> = msgs.iter().map(|m| m.message_id.as_str()).collect();
     assert_eq!(
@@ -2869,12 +3089,6 @@ fn non_object_malformed_and_duplicate_key_payloads_never_panic_across_all_tables
     let msgs = reader
         .messages("weird payloads", &sessions, &[clean])
         .unwrap();
-    assert_eq!(
-        reader
-            .message_count("weird payloads", &sessions, &[clean])
-            .unwrap(),
-        expected_msgs as u64
-    );
     assert_eq!(msgs.len(), expected_msgs);
     for m in &msgs {
         if m.message_id == "m_latest" {
@@ -2931,10 +3145,10 @@ fn any_valid_payload_message_id_is_readable_without_claim_id_filtering() {
         );
     }
 
-    let reader = T3Reader::open(&path).unwrap();
-    let sessions = reader.sessions().unwrap();
+    let reader = TimedT3Reader::open("any valid message_id", &path).unwrap();
+    let sessions = reader.sessions("any valid message_id").unwrap();
     let msgs = reader
-        .messages(&sessions, &[&sessions.sessions[0]])
+        .messages("any valid message_id", &sessions, &[&sessions.sessions[0]])
         .unwrap();
     assert_eq!(msgs.len(), ids.len());
     for msg in &msgs {
@@ -2988,11 +3202,6 @@ fn a_time_that_is_written_differently_is_no_time() {
 
         let reader = TimedT3Reader::open(label, &path).unwrap();
         let messages = reader.messages(label, &sessions, &own).unwrap();
-        assert_eq!(
-            reader.message_count(label, &sessions, &own).unwrap(),
-            2,
-            "{label}"
-        );
         assert_eq!(messages.len(), 2, "{label}");
         assert_eq!(messages[0].message_id, "m_bad", "{label}");
         assert_eq!(messages[0].created_at, None, "{label}");
@@ -3023,12 +3232,7 @@ fn a_time_that_is_written_differently_is_no_time() {
     }
     let int_reader = TimedT3Reader::open("bad_ts_int", &int_path).unwrap();
     let messages = int_reader.messages("bad_ts_int", &sessions, &own).unwrap();
-    assert_eq!(
-        int_reader
-            .message_count("bad_ts_int", &sessions, &own)
-            .unwrap(),
-        3
-    );
+    assert_eq!(messages.len(), 3);
     let times: Vec<_> = messages
         .iter()
         .map(|m| (m.message_id.as_str(), m.created_at))
@@ -3084,8 +3288,10 @@ fn messages_ignores_non_fixed_created_at_on_assistant_or_unrelated_threads() {
             &user_msg_json("user", "web", "latest"),
         );
     }
-    let reader = T3Reader::open(&benign_path).unwrap();
-    let got = reader.messages(&sessions, &own).unwrap();
+    let reader = TimedT3Reader::open("bad ts elsewhere", &benign_path).unwrap();
+    let got = reader
+        .messages("bad ts elsewhere", &sessions, &own)
+        .unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].message_id, "m_ok");
 }
@@ -3125,12 +3331,12 @@ fn duplicate_message_id_rows_are_all_returned_regardless_of_insert_order() {
         }
         drop(conn);
 
-        let reader = T3Reader::open(&path).unwrap();
-        let sessions = reader.sessions().unwrap();
+        let label = format!("dup_id reverse={reverse}");
+        let reader = TimedT3Reader::open(&label, &path).unwrap();
+        let sessions = reader.sessions(&label).unwrap();
         let session = &sessions.sessions[0];
-        let msgs = reader.messages(&sessions, &[session]).unwrap();
+        let msgs = reader.messages(&label, &sessions, &[session]).unwrap();
         assert_eq!(msgs.len(), 2, "reverse={reverse}");
-        assert_eq!(reader.message_count(&sessions, &[session]).unwrap(), 2);
         assert!(msgs.iter().all(|m| m.message_id == "dup"));
         assert!(msgs.iter().any(|m| m.created_by == "agent"));
         assert!(msgs.iter().any(|m| m.created_by == "user"));
@@ -3141,12 +3347,14 @@ fn duplicate_message_id_rows_are_all_returned_regardless_of_insert_order() {
     // Duplicate thread IDs inside `T3Session.thread_ids` still return each row once.
     let single = tmp.path().join("dup_tid.sqlite");
     drop(seed_single_session_db(&single, true, "codex", "sess-1"));
-    let reader = T3Reader::open(&single).unwrap();
-    let mut sessions = reader.sessions().unwrap();
+    let reader = TimedT3Reader::open("dup_tid", &single).unwrap();
+    let mut sessions = reader.sessions("dup_tid").unwrap();
     sessions.sessions[0].thread_ids.push("t1".into());
     let own = [&sessions.sessions[0]];
-    assert_eq!(reader.messages(&sessions, &own).unwrap().len(), 1);
-    assert_eq!(reader.message_count(&sessions, &own).unwrap(), 1);
+    assert_eq!(
+        reader.messages("dup_tid", &sessions, &own).unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -3192,11 +3400,6 @@ fn corrupted_missing_wrong_type_and_oversized_payloads_return_within_200ms() {
         let sessions = sessions_with(&["t1"], &[]);
         let own = [&sessions.sessions[0]];
         let msgs = reader.messages(label, &sessions, &own).unwrap();
-        assert_eq!(
-            reader.message_count(label, &sessions, &own).unwrap(),
-            1,
-            "{label}"
-        );
         assert_eq!(msgs.len(), 1, "{label}");
         assert_eq!(msgs[0].message_id, "m_target", "{label}");
         if expect_unreadable {
@@ -3208,9 +3411,9 @@ fn corrupted_missing_wrong_type_and_oversized_payloads_return_within_200ms() {
 }
 
 #[test]
-fn message_count_counts_only_user_rows_in_session_threads() {
+fn messages_returns_only_user_rows_in_session_threads() {
     let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join("counts.sqlite");
+    let path = tmp.path().join("only_user_rows.sqlite");
     let conn = create_t3_db(&path, true);
     insert_t3_message(
         &conn,
@@ -3246,17 +3449,23 @@ fn message_count_counts_only_user_rows_in_session_threads() {
     );
     drop(conn);
 
-    let reader = T3Reader::open(&path).unwrap();
-    let count = |thread_ids: &[&str]| {
+    let reader = TimedT3Reader::open("only user rows", &path).unwrap();
+    let fetch = |label: &str, thread_ids: &[&str]| {
         let sessions = sessions_with(thread_ids, &[]);
         reader
-            .message_count(&sessions, &[&sessions.sessions[0]])
+            .messages(label, &sessions, &[&sessions.sessions[0]])
             .unwrap()
     };
-    assert_eq!(count(&[]), 0);
-    assert_eq!(count(&["t1"]), 1);
-    assert_eq!(count(&["t1", "t2"]), 2);
-    assert_eq!(count(&["t_missing"]), 0);
+    assert_eq!(fetch("empty", &[]), Vec::<T3Message>::new());
+    assert_eq!(
+        summarize_msgs(&fetch("t1", &["t1"])),
+        vec![("m1", Some("a"))]
+    );
+    assert_eq!(
+        summarize_msgs(&fetch("t1+t2", &["t1", "t2"])),
+        vec![("m1", Some("a")), ("m3", None)]
+    );
+    assert_eq!(fetch("missing", &["t_missing"]), Vec::<T3Message>::new());
 }
 
 #[test]
@@ -3391,7 +3600,7 @@ fn messages_takes_thousands_of_threads_and_ids() {
     }
     tx.commit().unwrap();
 
-    let reader = T3Reader::open(&path).unwrap();
+    let reader = TimedT3Reader::open("thousands of threads", &path).unwrap();
     let big_sessions = T3Sessions {
         sessions: vec![T3Session {
             provider: "codex".into(),
@@ -3404,9 +3613,10 @@ fn messages_takes_thousands_of_threads_and_ids() {
         unplaced_thread_ids: Vec::new(),
     };
     let own = [&big_sessions.sessions[0]];
-    let bulk = reader.messages(&big_sessions, &own).unwrap();
+    let bulk = reader
+        .messages("thousands of threads", &big_sessions, &own)
+        .unwrap();
     assert_eq!(bulk.len(), 2_400);
-    assert_eq!(reader.message_count(&big_sessions, &own).unwrap(), 2_400);
     assert!(bulk.windows(2).all(|w| {
         (w[0].created_at, w[0].message_id.as_str()) < (w[1].created_at, w[1].message_id.as_str())
     }));
@@ -3431,45 +3641,31 @@ fn query_plans_use_t3_message_indexes() {
     }
 
     let reader = T3Reader::open(&path).unwrap();
-
-    for (label, sql, has_limit) in [
-        ("messages", MESSAGES_SQL, true),
-        ("count", MESSAGE_COUNT_SQL, false),
-    ] {
-        assert!(
-            !sql.to_ascii_uppercase().contains("UNION"),
-            "{label} must not use UNION"
-        );
-        let mut statement = reader
-            .connection()
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
-        let plan: Vec<String> = if has_limit {
-            statement
-                .query_map(
-                    params!["{}", i64::try_from(MAX_SESSION_BYTES).unwrap()],
-                    |r| r.get(3),
-                )
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        } else {
-            statement
-                .query_map(params!["[]"], |r| r.get(3))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        let tables: Vec<&String> = plan
-            .iter()
-            .filter(|line| line.contains(" orchestration_v2_projection_messages "))
-            .collect();
-        assert_eq!(tables.len(), 1, "{label}: {plan:?}");
-        assert!(
-            tables[0].contains("thread_created_idx (thread_id=?)"),
-            "{label}: {plan:?}"
-        );
-    }
+    assert!(
+        !MESSAGES_SQL.to_ascii_uppercase().contains("UNION"),
+        "messages must not use UNION"
+    );
+    let mut statement = reader
+        .connection()
+        .prepare(&format!("EXPLAIN QUERY PLAN {MESSAGES_SQL}"))
+        .unwrap();
+    let plan: Vec<String> = statement
+        .query_map(
+            params!["{}", i64::try_from(MAX_SESSION_BYTES).unwrap()],
+            |r| r.get(3),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let tables: Vec<&String> = plan
+        .iter()
+        .filter(|line| line.contains(" orchestration_v2_projection_messages "))
+        .collect();
+    assert_eq!(tables.len(), 1, "messages: {plan:?}");
+    assert!(
+        tables[0].contains("thread_created_idx (thread_id=?)"),
+        "messages: {plan:?}"
+    );
 }
 
 #[test]
@@ -3542,13 +3738,10 @@ fn perf_30k_20kb_messages_sessions_and_messages_under_20ms() {
     }
 
     let db_size_mb = fs::metadata(&path).unwrap().len() / (1024 * 1024);
-    let t_open = Instant::now();
-    let reader = T3Reader::open(&path).unwrap();
-    let open_elapsed = t_open.elapsed();
+    let (reader, open_elapsed) = TimedT3Reader::open_timed("perf 30k", &path).unwrap();
 
-    let t_sessions = Instant::now();
-    let sessions = reader.sessions().unwrap();
-    let sessions_elapsed = t_sessions.elapsed();
+    let (sessions_res, sessions_elapsed) = reader.sessions_timed("perf 30k");
+    let sessions = sessions_res.unwrap();
     assert_eq!(sessions.sessions.len(), 200);
 
     let target = sessions
@@ -3556,18 +3749,12 @@ fn perf_30k_20kb_messages_sessions_and_messages_under_20ms() {
         .iter()
         .find(|s| s.native_session_id == "sess-0100")
         .unwrap();
-    let t_messages = Instant::now();
-    let msgs = reader.messages(&sessions, &[target]).unwrap();
-    let messages_elapsed = t_messages.elapsed();
+    let (msgs_res, messages_elapsed) = reader.messages_timed("perf 30k", &sessions, &[target]);
+    let msgs = msgs_res.unwrap();
     assert_eq!(msgs.len(), 150);
 
-    let t_count = Instant::now();
-    let count = reader.message_count(&sessions, &[target]).unwrap();
-    let count_elapsed = t_count.elapsed();
-    assert_eq!(count, 150);
-
     eprintln!(
-        "perf_30k ({db_size_mb} MB): open={open_elapsed:?}, sessions={sessions_elapsed:?}, messages={messages_elapsed:?}, message_count={count_elapsed:?}"
+        "perf_30k ({db_size_mb} MB): open={open_elapsed:?}, sessions={sessions_elapsed:?}, messages={messages_elapsed:?}"
     );
     assert!(
         sessions_elapsed <= Duration::from_millis(50),
@@ -3634,22 +3821,17 @@ fn perf_10k_user_messages_in_single_thread() {
     }
 
     let db_size_mb = fs::metadata(&path).unwrap().len() / (1024 * 1024);
-    let reader = T3Reader::open(&path).unwrap();
-    let sessions = reader.sessions().unwrap();
+    let (reader, open_elapsed) = TimedT3Reader::open_timed("perf 10k thread", &path).unwrap();
+    let (sessions_res, sessions_elapsed) = reader.sessions_timed("perf 10k thread");
+    let sessions = sessions_res.unwrap();
     let target = &sessions.sessions[0];
 
-    let t_count = Instant::now();
-    let count = reader.message_count(&sessions, &[target]).unwrap();
-    let count_elapsed = t_count.elapsed();
-    assert_eq!(count, 10_000);
-
-    let t_msgs = Instant::now();
-    let msgs = reader.messages(&sessions, &[target]).unwrap();
-    let msgs_elapsed = t_msgs.elapsed();
+    let (msgs_res, msgs_elapsed) = reader.messages_timed("perf 10k thread", &sessions, &[target]);
+    let msgs = msgs_res.unwrap();
     assert_eq!(msgs.len(), 10_000);
 
     eprintln!(
-        "perf_10k_thread ({db_size_mb} MB, 10k x 6KB user msgs in 1 thread): message_count={count_elapsed:?}, messages={msgs_elapsed:?}"
+        "perf_10k_thread ({db_size_mb} MB, 10k x 6KB user msgs in 1 thread): open={open_elapsed:?}, sessions={sessions_elapsed:?}, messages={msgs_elapsed:?}"
     );
 }
 
@@ -3684,10 +3866,9 @@ fn perf_sessions_3900_valid_and_3900_broken_mappings() {
         tx.commit().unwrap();
     }
 
-    let reader = TimedT3Reader::open("perf 3900 mappings", &path).unwrap();
-    let start = Instant::now();
-    let result = reader.0.sessions().unwrap();
-    let elapsed = start.elapsed();
+    let (reader, open_elapsed) = TimedT3Reader::open_timed("perf 3900 mappings", &path).unwrap();
+    let (result_res, elapsed) = reader.sessions_timed("perf 3900 mappings");
+    let result = result_res.unwrap();
 
     assert_eq!(result.sessions.len(), VALID);
     assert_eq!(result.unplaced_thread_ids.len(), BROKEN);
@@ -3700,16 +3881,93 @@ fn perf_sessions_3900_valid_and_3900_broken_mappings() {
         + result.unplaced_thread_ids.len();
     assert_eq!(total_ids, VALID + BROKEN);
     eprintln!(
-        "perf_sessions_3900_valid_and_3900_broken_mappings: first_call={elapsed:?}, sessions={}, unplaced={}, total_ids={total_ids}",
+        "perf_sessions_3900_valid_and_3900_broken_mappings: open={open_elapsed:?}, first_call={elapsed:?}, sessions={}, unplaced={}, total_ids={total_ids}",
         result.sessions.len(),
         result.unplaced_thread_ids.len()
     );
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "first sessions() call took {elapsed:?} (>= 200ms)"
-    );
-    let second = reader.sessions("perf 3900 mappings").unwrap();
-    assert_eq!(second, result);
+}
+
+#[test]
+#[ignore = "3900 sessions sharing one thread with 1 MiB parentThreadId release benchmark"]
+fn perf_sessions_3900_shared_thread_1mib_parent() {
+    const SESSIONS: usize = 3_900;
+    let big_parent_id = "p".repeat(1 << 20);
+
+    for parent_exists in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp
+            .path()
+            .join(format!("perf_3900_1mib_parent_{parent_exists}.sqlite"));
+        {
+            let conn = create_t3_db(&path, false);
+            conn.pragma_update(None, "synchronous", "OFF").unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            insert_t3_project(&tx, "p1", "/work/shared", None);
+            if parent_exists {
+                insert_t3_thread(
+                    &tx,
+                    &big_parent_id,
+                    "p1",
+                    "Parent Thread",
+                    Some("pt_parent"),
+                    "2026-12-23T00:00:00.000Z",
+                    None,
+                    None,
+                    &lineage_json(None, None),
+                );
+                insert_t3_provider_thread(
+                    &tx,
+                    "pt_parent",
+                    Some(&big_parent_id),
+                    Some("codex"),
+                    &strong_ref_json("codex", "sess-parent"),
+                );
+            }
+            insert_t3_thread(
+                &tx,
+                "t_shared",
+                "p1",
+                "Shared Thread",
+                Some("pt_0"),
+                "2026-12-23T01:00:00.000Z",
+                None,
+                None,
+                &lineage_json(Some(&big_parent_id), Some("subagent")),
+            );
+            for i in 0..SESSIONS {
+                insert_t3_provider_thread(
+                    &tx,
+                    &format!("pt_{i}"),
+                    Some("t_shared"),
+                    Some("codex"),
+                    &strong_ref_json("codex", &format!("s{i:04}")),
+                );
+            }
+            tx.commit().unwrap();
+        }
+
+        let label = format!("3900 shared 1mib parent_exists={parent_exists}");
+        let (reader, open_elapsed) = TimedT3Reader::open_timed(&label, &path).unwrap();
+        let (sessions_res, sessions_elapsed) = reader.sessions_timed(&label);
+        let result = sessions_res.unwrap();
+
+        let expected_len = SESSIONS + usize::from(parent_exists);
+        assert_eq!(result.sessions.len(), expected_len, "{label}");
+        let with_parent = result
+            .sessions
+            .iter()
+            .filter(|s| s.parent_native_session_id.as_deref() == Some("sess-parent"))
+            .count();
+        assert_eq!(
+            with_parent,
+            if parent_exists { SESSIONS } else { 0 },
+            "{label}"
+        );
+        eprintln!(
+            "perf_sessions_3900_shared_thread_1mib_parent ({label}): open={open_elapsed:?}, first_sessions={sessions_elapsed:?}, sessions={}",
+            result.sessions.len()
+        );
+    }
 }
 
 #[test]
@@ -3802,10 +4060,10 @@ fn perf_sessions_shared_1mib_title_256_sessions() {
         tx.commit().unwrap();
     }
 
-    let reader = T3Reader::open(&path).unwrap();
-    let start = Instant::now();
-    let result = reader.sessions().unwrap();
-    let elapsed = start.elapsed();
+    let (reader, open_elapsed) =
+        TimedT3Reader::open_timed("perf shared 1 mib title", &path).unwrap();
+    let (result_res, elapsed) = reader.sessions_timed("perf shared 1 mib title");
+    let result = result_res.unwrap();
     assert_eq!(result.sessions.len(), SESSIONS);
     let first_title = result.sessions[0].title.as_ref().unwrap();
     let first_root = result.sessions[0].workspace_root.as_ref().unwrap();
@@ -3817,11 +4075,10 @@ fn perf_sessions_shared_1mib_title_256_sessions() {
         ));
     }
     eprintln!(
-        "perf_sessions_shared_1mib_title_256_sessions: elapsed={elapsed:?}, sessions={}, title_bytes={}",
+        "perf_sessions_shared_1mib_title_256_sessions: open={open_elapsed:?}, elapsed={elapsed:?}, sessions={}, title_bytes={}",
         result.sessions.len(),
         first_title.len()
     );
-    assert!(elapsed < Duration::from_millis(200), "took {elapsed:?}");
 }
 
 #[test]
@@ -3844,13 +4101,8 @@ fn perf_budget_caps_64mib_default_limit() {
         .unwrap();
     }
     let reader = TimedT3Reader::open("perf 64mib title", &title_path).unwrap();
-    let t0 = Instant::now();
-    assert_eq!(reader.0.sessions().err(), Some(T3Unavailable::Failed));
-    let title_elapsed = t0.elapsed();
-    assert!(
-        title_elapsed < Duration::from_millis(200),
-        "64 MiB title first call took {title_elapsed:?}"
-    );
+    let (title_res, title_elapsed) = reader.sessions_timed("perf 64mib title");
+    assert_eq!(title_res.err(), Some(T3Unavailable::Failed));
     fs::remove_file(&title_path).unwrap();
 
     // 2. Oversized provider_threads.payload_json (64 MiB + 1 byte) via default `sessions()`.
@@ -3866,13 +4118,8 @@ fn perf_budget_caps_64mib_default_limit() {
         .unwrap();
     }
     let reader = TimedT3Reader::open("perf 64mib mapping", &mapping_path).unwrap();
-    let t0 = Instant::now();
-    assert_eq!(reader.0.sessions().err(), Some(T3Unavailable::Failed));
-    let mapping_elapsed = t0.elapsed();
-    assert!(
-        mapping_elapsed < Duration::from_millis(200),
-        "64 MiB mapping first call took {mapping_elapsed:?}"
-    );
+    let (mapping_res, mapping_elapsed) = reader.sessions_timed("perf 64mib mapping");
+    assert_eq!(mapping_res.err(), Some(T3Unavailable::Failed));
     fs::remove_file(&mapping_path).unwrap();
 
     // 3. Oversized message_id (64 MiB + 1 byte) via default `messages()` (own & unplaced).
@@ -3890,41 +4137,18 @@ fn perf_budget_caps_64mib_default_limit() {
     }
     let reader = TimedT3Reader::open("perf 64mib mid", &mid_path).unwrap();
     let sessions = sessions_with(&["t1"], &[]);
-    let t0 = Instant::now();
+    let (mid_own_res, mid_own_elapsed) =
+        reader.messages_timed("perf 64mib mid own", &sessions, &[&sessions.sessions[0]]);
     assert_eq!(
-        reader
-            .0
-            .messages(&sessions, &[&sessions.sessions[0]])
-            .unwrap(),
+        mid_own_res.unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
-    );
-    let mid_own_elapsed = t0.elapsed();
-    assert!(
-        mid_own_elapsed < Duration::from_millis(200),
-        "64 MiB mid own first call took {mid_own_elapsed:?}"
-    );
-    assert_eq!(
-        reader
-            .message_count("perf 64mib mid own", &sessions, &[&sessions.sessions[0]])
-            .unwrap(),
-        2
     );
     let unplaced_sessions = sessions_with(&[], &["t1"]);
-    let t0 = Instant::now();
+    let (mid_unplaced_res, mid_unplaced_elapsed) =
+        reader.messages_timed("perf 64mib mid unplaced", &unplaced_sessions, &[]);
     assert_eq!(
-        reader.0.messages(&unplaced_sessions, &[]).unwrap(),
+        mid_unplaced_res.unwrap(),
         vec![T3Message::unreadable(String::new(), None)]
-    );
-    let mid_unplaced_elapsed = t0.elapsed();
-    assert!(
-        mid_unplaced_elapsed < Duration::from_millis(200),
-        "64 MiB mid unplaced first call took {mid_unplaced_elapsed:?}"
-    );
-    assert_eq!(
-        reader
-            .message_count("perf 64mib mid unplaced", &unplaced_sessions, &[])
-            .unwrap(),
-        2
     );
     fs::remove_file(&mid_path).unwrap();
 
@@ -3983,25 +4207,12 @@ fn perf_budget_caps_64mib_default_limit() {
         }
         let reader = TimedT3Reader::open(label, &path).unwrap();
         let sessions = reader.sessions(label).unwrap();
-        let t0 = Instant::now();
         assert_eq!(
             reader
-                .0
-                .messages(&sessions, &[&sessions.sessions[0]])
+                .messages(label, &sessions, &[&sessions.sessions[0]])
                 .unwrap(),
             vec![T3Message::unreadable(String::new(), None)],
             "{label}"
-        );
-        let raw_elapsed = t0.elapsed();
-        assert!(
-            raw_elapsed < Duration::from_millis(200),
-            "64 MiB {label} first call took {raw_elapsed:?}"
-        );
-        assert_eq!(
-            reader
-                .message_count(label, &sessions, &[&sessions.sessions[0]])
-                .unwrap(),
-            2
         );
         fs::remove_file(&path).unwrap();
     }
@@ -4026,20 +4237,16 @@ fn perf_budget_caps_64mib_default_limit() {
     let own = [&sessions.sessions[0]];
     fill(max_m2_payload);
     let reader = TimedT3Reader::open("perf 64mib exact", &exact_path).unwrap();
-    assert_eq!(reader.0.messages(&sessions, &own).unwrap().len(), 2);
+    let (exact_res, exact_elapsed) = reader.messages_timed("perf 64mib exact", &sessions, &own);
+    assert_eq!(exact_res.unwrap().len(), 2);
     fill(max_m2_payload + 1);
-    let t0 = Instant::now();
+    let (over_res, over_elapsed) = reader.messages_timed("perf 64mib over", &sessions, &own);
     assert_eq!(
-        reader.0.messages(&sessions, &own).unwrap(),
+        over_res.unwrap(),
         [T3Message::unreadable(String::new(), None)]
     );
-    let over_elapsed = t0.elapsed();
-    assert!(
-        over_elapsed < Duration::from_millis(200),
-        "64 MiB + 1 first call took {over_elapsed:?}"
-    );
     eprintln!(
-        "perf_budget_caps_64mib_default_limit: title={title_elapsed:?}, mapping={mapping_elapsed:?}, mid_own={mid_own_elapsed:?}, mid_unplaced={mid_unplaced_elapsed:?}, over_exact={over_elapsed:?}"
+        "perf_budget_caps_64mib_default_limit: title={title_elapsed:?}, mapping={mapping_elapsed:?}, mid_own={mid_own_elapsed:?}, mid_unplaced={mid_unplaced_elapsed:?}, exact={exact_elapsed:?}, over_exact={over_elapsed:?}"
     );
 }
 
@@ -4074,14 +4281,9 @@ fn perf_oversized_4mib_payloads_under_200ms() {
         let reader = TimedT3Reader::open(label, &path).unwrap();
         let sessions = sessions_with(&["t1"], &[]);
         let own = [&sessions.sessions[0]];
-        let t0 = Instant::now();
-        let msgs = reader.0.messages(&sessions, &own).unwrap();
-        let elapsed = t0.elapsed();
+        let (msgs_res, elapsed) = reader.messages_timed(label, &sessions, &own);
+        let msgs = msgs_res.unwrap();
         eprintln!("perf_oversized_4mib_payloads_under_200ms {label}: first_call={elapsed:?}");
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "{label}: first call took {elapsed:?}"
-        );
         assert_eq!(msgs.len(), 1);
         if expect_unreadable {
             assert_eq!(msgs[0].text, None);

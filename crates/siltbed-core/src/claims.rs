@@ -22,12 +22,14 @@ pub struct Author {
     pub basis: String,
 }
 
-/// How much a claim about the author weighs against others under the same versions.
+/// How much a claim about the author weighs against others under the same versions (§3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Weight {
-    Pending,
     /// The transcript takes it for the words of the user.
     Human,
+    /// Pending T3 attribution outweighs plain transcript `human`: when one reading cannot tell
+    /// the author, only a T3 record can corroborate it.
+    Pending,
     T3Verdict,
     /// The transcript says that somebody else wrote it, or contradicts itself.
     Settled,
@@ -111,18 +113,20 @@ impl Claim {
             Ordering::Less => Merged::Outdated,
             Ordering::Greater => {
                 // When only the parser or redactor upgraded (content, time, and author_rule
-                // unchanged), keep a prior T3 verdict in play and settle it against the new
-                // author using the normal weight rules so declaration order cannot erase it (§3.8).
-                let keep_t3_in_play = is_same_text
+                // unchanged), keep a prior pending or T3 verdict in play and settle it against
+                // the new author using the normal weight rules so whether T3 judged before the
+                // upgrade cannot change the outcome (§3.8).
+                let keep_prior_in_play = is_same_text
                     && new.versions.author_rule == self.versions.author_rule
-                    && self.author.weight() == Weight::T3Verdict;
+                    && matches!(self.author.weight(), Weight::Pending | Weight::T3Verdict);
                 let old = std::mem::replace(self, new);
-                if keep_t3_in_play {
+                if keep_prior_in_play {
                     let new_author = std::mem::replace(&mut self.author, old.author);
                     let new_t3_spans =
                         std::mem::replace(&mut self.t3_quoted_spans, old.t3_quoted_spans);
                     self.settle_author(new_author, new_t3_spans);
-                } else if !is_t3_verdict(&self.author.basis) {
+                }
+                if !is_t3_verdict(&self.author.basis) {
                     self.t3_quoted_spans.clear();
                 }
                 Merged::Replaced
@@ -147,7 +151,8 @@ impl Claim {
         }
     }
 
-    /// Decide who wrote a text and update `t3_quoted_spans` under the normal weight hierarchy.
+    /// Decide who wrote a text and update `t3_quoted_spans` under the §3.8 weight hierarchy
+    /// (`Human < Pending < T3Verdict < Settled`, with a newer `T3Verdict` replacing an older one).
     ///
     /// `t3_quoted_spans` belongs strictly to a T3 verdict and is replaced whenever the author
     /// changes. Transcript-marked `quoted_spans` are handled by callers (unioned under equal
@@ -439,7 +444,8 @@ mod tests {
                                 }
                             }
                             // Specifically check parser/redactor upgrade with same author_rule:
-                            // prior T3 verdict beats pending and transcript-human.
+                            // prior T3 verdict beats pending and transcript-human; prior pending
+                            // beats transcript-human.
                             if is_t3_verdict(old_a.2) && ver.1 == 1 {
                                 let has_stronger = subset.iter().any(|&idx| {
                                     let (kind, _, basis) = new_pool[idx].0;
@@ -457,11 +463,285 @@ mod tests {
                                         "old={old_a:?} ver={ver:?}"
                                     );
                                 }
+                            } else if is_author_pending(old_a.2) && ver.1 == 1 {
+                                let has_stronger = subset.iter().any(|&idx| {
+                                    let (kind, _, basis) = new_pool[idx].0;
+                                    is_t3_verdict(basis)
+                                        || (!is_author_pending(basis) && kind != AuthorKind::Human)
+                                });
+                                let exp = expected.as_ref().unwrap();
+                                if !has_stronger {
+                                    assert_eq!(
+                                        exp.author, base.author,
+                                        "old={old_a:?} ver={ver:?}"
+                                    );
+                                    assert_eq!(exp.t3_quoted_spans, Vec::new());
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum JudgeOutcome {
+        User,
+        Agent,
+        Ambiguous,
+        NoVerdict,
+    }
+
+    const ALL_JUDGE_OUTCOMES: [JudgeOutcome; 4] = [
+        JudgeOutcome::User,
+        JudgeOutcome::Agent,
+        JudgeOutcome::Ambiguous,
+        JudgeOutcome::NoVerdict,
+    ];
+
+    fn apply_judge_and_finish(claim: &mut Claim, outcome: JudgeOutcome) {
+        if !is_author_pending(&claim.author.basis) && !is_t3_verdict(&claim.author.basis) {
+            // Transcript-claimed human or settled messages are untouched by `attribute` and
+            // `revoke_t3_verdict`.
+            assert!(!claim.revoke_t3_verdict());
+            return;
+        }
+        match outcome {
+            JudgeOutcome::NoVerdict => {
+                claim.revoke_t3_verdict();
+            }
+            JudgeOutcome::User | JudgeOutcome::Agent | JudgeOutcome::Ambiguous => {
+                let (author, t3_spans) = match outcome {
+                    JudgeOutcome::User => (
+                        Author {
+                            kind: AuthorKind::Human,
+                            origin: OriginKind::Direct,
+                            basis: "t3_user_web".into(),
+                        },
+                        vec![QuotedSpan::new(0, 3)],
+                    ),
+                    JudgeOutcome::Agent => (
+                        Author {
+                            kind: AuthorKind::Agent,
+                            origin: OriginKind::Delegated,
+                            basis: "t3_agent".into(),
+                        },
+                        vec![QuotedSpan::new(1, 4)],
+                    ),
+                    JudgeOutcome::Ambiguous => (
+                        Author {
+                            kind: AuthorKind::Unknown,
+                            origin: OriginKind::Unknown,
+                            basis: "t3_ambiguous".into(),
+                        },
+                        Vec::new(),
+                    ),
+                    JudgeOutcome::NoVerdict => unreachable!(),
+                };
+                let mut verdict = claim.clone();
+                verdict.author = author;
+                verdict.t3_quoted_spans = t3_spans;
+                let expected_author = verdict.author.clone();
+                let merged = claim.merge(verdict);
+                let adopted = matches!(merged, Merged::Replaced | Merged::Agreed)
+                    && claim.author == expected_author;
+                if !adopted {
+                    claim.revoke_t3_verdict();
+                }
+            }
+        }
+    }
+
+    fn assert_pair_invariant(unjudged: &Claim, judged: &Claim) {
+        if unjudged != judged {
+            assert_eq!(
+                unjudged.content_hash, judged.content_hash,
+                "content diverged: unjudged={unjudged:?} judged={judged:?}"
+            );
+            assert_eq!(
+                unjudged.occurred_at, judged.occurred_at,
+                "occurred_at diverged: unjudged={unjudged:?} judged={judged:?}"
+            );
+            assert_eq!(
+                unjudged.quoted_spans, judged.quoted_spans,
+                "quoted_spans diverged: unjudged={unjudged:?} judged={judged:?}"
+            );
+            assert_eq!(
+                unjudged.versions, judged.versions,
+                "versions diverged: unjudged={unjudged:?} judged={judged:?}"
+            );
+            assert!(
+                is_author_pending(&unjudged.author.basis),
+                "unjudged store must be pending when differing from judged store: unjudged={unjudged:?} judged={judged:?}"
+            );
+            assert!(
+                unjudged.t3_quoted_spans.is_empty(),
+                "unjudged pending store must not carry t3_quoted_spans: {unjudged:?}"
+            );
+            assert!(
+                is_author_pending(&judged.author.basis) || is_t3_verdict(&judged.author.basis),
+                "judged store must be pending or a T3 verdict when differing: unjudged={unjudged:?} judged={judged:?}"
+            );
+        }
+        for final_outcome in ALL_JUDGE_OUTCOMES {
+            let mut u_end = unjudged.clone();
+            let mut j_end = judged.clone();
+            apply_judge_and_finish(&mut u_end, final_outcome);
+            apply_judge_and_finish(&mut j_end, final_outcome);
+            assert_eq!(
+                u_end, j_end,
+                "final {final_outcome:?} diverged: before=({unjudged:?}, {judged:?})"
+            );
+        }
+    }
+
+    type ClaimKey = (
+        [u8; 32],
+        Option<i64>,
+        u8,
+        u8,
+        String,
+        Vec<(usize, usize)>,
+        Vec<(usize, usize)>,
+        i64,
+        i64,
+        i64,
+    );
+
+    fn claim_key(c: &Claim) -> ClaimKey {
+        let kind_tag = match c.author.kind {
+            AuthorKind::Human => 0,
+            AuthorKind::Agent => 1,
+            AuthorKind::Harness => 2,
+            AuthorKind::Compaction => 3,
+            AuthorKind::Unknown => 4,
+        };
+        let origin_tag = match c.author.origin {
+            OriginKind::Direct => 0,
+            OriginKind::Delegated => 1,
+            OriginKind::Unknown => 2,
+        };
+        (
+            c.content_hash,
+            c.occurred_at,
+            kind_tag,
+            origin_tag,
+            c.author.basis.clone(),
+            c.quoted_spans
+                .iter()
+                .map(|s| (s.char_start, s.char_end))
+                .collect(),
+            c.t3_quoted_spans
+                .iter()
+                .map(|s| (s.char_start, s.char_end))
+                .collect(),
+            c.versions.parser,
+            c.versions.author_rule,
+            c.versions.redactor,
+        )
+    }
+
+    /// Exhaustively verifies the §3.8 judge-count invariance theorem over all length <= 3
+    /// sequences of raw claims (5 authors x 2 contents x 2 parser versions x 2 author-rule
+    /// versions = 40 raw claims) with any choice of `{skip, User, Agent, Ambiguous, NoVerdict}`
+    /// after every step. Because `Claim::merge` and `apply_judge_and_finish` depend solely on the
+    /// current `Claim` values, deduplicating reachable `(unjudged, judged)` pairs between steps
+    /// covers 100% of all 40^1*5 + 40^2*5^2 + 40^3*5^3 = 8,040,200 schedules without sampling.
+    #[test]
+    fn exhaustive_judge_invariance_up_to_length_3() {
+        use std::collections::HashSet;
+
+        let authors = [
+            (AuthorKind::Human, OriginKind::Direct, "origin_human"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "sdk_unattributed"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "t3_unattributed"),
+            (AuthorKind::Harness, OriginKind::Unknown, "is_meta"),
+            (AuthorKind::Unknown, OriginKind::Unknown, "content_conflict"),
+        ];
+        let contents = [([1u8; 32], Some(1_000_i64)), ([2u8; 32], Some(2_000_i64))];
+        let mut raw_claims = Vec::with_capacity(40);
+        for (ci, &(hash, ts)) in contents.iter().enumerate() {
+            for parser in [1_i64, 2] {
+                for author_rule in [1_i64, 2] {
+                    let span_base = (ci * 2 + usize::try_from(parser - 1).unwrap()) * 2;
+                    for &(kind, origin, basis) in &authors {
+                        raw_claims.push(Claim {
+                            content_hash: hash,
+                            occurred_at: ts,
+                            author: Author {
+                                kind,
+                                origin,
+                                basis: basis.to_string(),
+                            },
+                            quoted_spans: vec![QuotedSpan::new(span_base, span_base + 1)],
+                            t3_quoted_spans: Vec::new(),
+                            versions: Versions {
+                                parser,
+                                author_rule,
+                                redactor: 1,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        assert_eq!(raw_claims.len(), 40);
+
+        let mut seen: HashSet<(ClaimKey, ClaimKey)> = HashSet::new();
+        let mut frontier: Vec<(Claim, Claim)> = Vec::new();
+        let mut transitions = 0usize;
+        let mut differed_pairs = 0usize;
+
+        let mut expand_judges =
+            |u: Claim, j: Claim, out: &mut Vec<(Claim, Claim)>, seen: &mut HashSet<_>| {
+                assert_pair_invariant(&u, &j);
+                if u != j {
+                    differed_pairs += 1;
+                }
+                let uk = claim_key(&u);
+                if seen.insert((uk.clone(), claim_key(&j))) {
+                    out.push((u.clone(), j.clone()));
+                }
+                for outcome in ALL_JUDGE_OUTCOMES {
+                    let mut j_after = j.clone();
+                    apply_judge_and_finish(&mut j_after, outcome);
+                    assert_pair_invariant(&u, &j_after);
+                    if u != j_after {
+                        differed_pairs += 1;
+                    }
+                    if seen.insert((uk.clone(), claim_key(&j_after))) {
+                        out.push((u.clone(), j_after));
+                    }
+                }
+            };
+
+        // Length 1.
+        for c in &raw_claims {
+            transitions += 1;
+            expand_judges(c.clone(), c.clone(), &mut frontier, &mut seen);
+        }
+
+        // Lengths 2 and 3.
+        for _step in 2..=3 {
+            let mut next_frontier = Vec::new();
+            let mut next_seen = HashSet::new();
+            for (u, j) in &frontier {
+                for c in &raw_claims {
+                    transitions += 1;
+                    let mut u_next = u.clone();
+                    let mut j_next = j.clone();
+                    u_next.merge(c.clone());
+                    j_next.merge(c.clone());
+                    expand_judges(u_next, j_next, &mut next_frontier, &mut next_seen);
+                }
+            }
+            frontier = next_frontier;
+        }
+        assert!(
+            transitions >= 4_000 && differed_pairs >= 1_000 && frontier.len() >= 100,
+            "unexpectedly small state space: transitions={transitions} differed={differed_pairs} frontier={}",
+            frontier.len()
+        );
     }
 }

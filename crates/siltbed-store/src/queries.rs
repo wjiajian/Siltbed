@@ -550,7 +550,15 @@ fn hydrate_bootstrap_entry(
     // M1-03 & M1-27 / §3.2 & §3.9: re-verify live event fingerprint, author, role, provider,
     // session, project, time window, and non-pasted span in the same read snapshot; skip on any mismatch.
     let verified_quote = if effective_basis == Some(EffectiveBasis::HumanVerbatim) {
-        match load_reverified_verbatim_excerpt(conn, scope, &raw)? {
+        let origin = QuoteOrigin {
+            scope,
+            project_id: raw.project_id.as_deref(),
+            origin_project_id: raw.origin_project_id.as_deref(),
+            provider: raw.provider.as_deref(),
+            native_session_id: raw.native_session_id.as_deref(),
+            recorded_at: raw.recorded_at,
+        };
+        match load_reverified_verbatim_excerpt(conn, &raw.version_id, &origin)? {
             Some(excerpt) => Some(excerpt),
             None => return Ok(None),
         }
@@ -705,16 +713,29 @@ struct LiveVerbatimEvidenceRow {
     span_end: i64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static VERBATIM_REVERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_verbatim_reverify_calls() -> usize {
+    VERBATIM_REVERIFY_CALLS.with(|c| c.replace(0))
+}
+
 /// Re-verify live L1 event fingerprint, author, role, provider, session, project, time window,
 /// and non-pasted span for a `human_verbatim` memory inside the current read snapshot
-/// (§3.2, §3.9, M1-03, M1-27, M1-33). Returns `None` on ANY discrepancy (no `quote` fallback).
-fn load_reverified_verbatim_excerpt(
+/// (§3.2, §3.6, §3.9). Returns `None` on ANY discrepancy (no `quote` fallback).
+pub(crate) fn load_reverified_verbatim_excerpt(
     conn: &Connection,
-    scope: Scope,
-    ver: &RawBootstrapRow,
+    version_id: &str,
+    origin: &QuoteOrigin<'_>,
 ) -> Result<Option<String>, StoreError> {
+    #[cfg(test)]
+    VERBATIM_REVERIFY_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT ev.provider, ev.dedupe_key,
                     e.quote, e.evidence_stamp, e.span_start, e.span_end
              FROM memory_evidence e
@@ -726,33 +747,24 @@ fn load_reverified_verbatim_excerpt(
                AND e.span_end IS NOT NULL
              ORDER BY e.ord ASC
              LIMIT 1",
-            params![ver.version_id],
-            |r| {
-                Ok(LiveVerbatimEvidenceRow {
-                    provider: r.get(0)?,
-                    dedupe_key: r.get(1)?,
-                    stored_quote: r.get(2)?,
-                    stored_stamp: r.get(3)?,
-                    span_start: r.get(4)?,
-                    span_end: r.get(5)?,
-                })
-            },
-        )
+        )?
+        .query_row(params![version_id], |r| {
+            Ok(LiveVerbatimEvidenceRow {
+                provider: r.get(0)?,
+                dedupe_key: r.get(1)?,
+                stored_quote: r.get(2)?,
+                stored_stamp: r.get(3)?,
+                span_start: r.get(4)?,
+                span_end: r.get(5)?,
+            })
+        })
         .optional()?;
 
     let Some(raw) = row else {
         return Ok(None);
     };
-    let origin = QuoteOrigin {
-        scope,
-        project_id: ver.project_id.as_deref(),
-        origin_project_id: ver.origin_project_id.as_deref(),
-        provider: ver.provider.as_deref(),
-        native_session_id: ver.native_session_id.as_deref(),
-        recorded_at: ver.recorded_at,
-    };
     let message = (raw.provider.as_str(), raw.dedupe_key.as_str());
-    let testimony = match examine_message(conn, &origin, message, raw.stored_quote.as_deref()) {
+    let testimony = match examine_message(conn, origin, message, raw.stored_quote.as_deref()) {
         Ok(Ok(testimony)) => testimony,
         // Only this memory is left out if what it relies on cannot be read.
         Ok(Err(_)) | Err(StoreError::CorruptData { .. }) => return Ok(None),

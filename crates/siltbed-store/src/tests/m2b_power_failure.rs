@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use siltbed_core::paths::SiltbedPaths;
 
-use super::m2b_safety::{Home, count_events, store_with_a_purge_in_its_wal};
+use super::m2b_safety::{
+    Home, count_events, make_real_hot_journal_pair, store_with_a_purge_in_its_wal,
+};
 use crate::backup::{
     FsOp, RestoreFault, reconcile_quarantine, restore_backup_with_fault, start_fs_recording,
     take_fs_recording, verify_backup_file,
@@ -413,6 +415,7 @@ impl Volume {
                     "store.db" if is_data_root => MAIN,
                     "store.db-wal" if is_data_root => WAL,
                     "store.db-shm" if is_data_root => "old shm",
+                    "store.db-journal" if is_data_root => JOURNAL,
                     _ => "other",
                 };
                 let inode = fs::metadata(&path).unwrap().ino();
@@ -485,6 +488,7 @@ fn without_ids(text: &str) -> String {
 /// File content labels.
 const MAIN: &str = "old main";
 const WAL: &str = "old wal";
+const JOURNAL: &str = "old journal";
 const RESTORED: &str = "restored";
 const FRESH_EMPTY: &str = "fresh empty";
 const FRESH_COMMITTED: &str = "fresh committed";
@@ -634,12 +638,21 @@ fn assert_valid_store(
     backup: &Backup,
     context: &str,
 ) {
+    assert!(
+        store.integrity_check().unwrap(),
+        "{context}: store failed integrity_check"
+    );
     let id = store.store_id().unwrap();
     if id == expected.store_id {
         assert_eq!(
+            store.device_id().unwrap(),
+            expected.device_id,
+            "{context}: old store device_id mismatch (unrolled spill?)"
+        );
+        assert_eq!(
             count_events(store),
-            0,
-            "{context}: old store resurrected events"
+            expected.events,
+            "{context}: old store event count mismatch"
         );
         let tombstones: i64 = store
             .connection()
@@ -666,41 +679,53 @@ fn assert_valid_store(
     }
 }
 
-/// Identity and post-purge invariants of the old store used to verify materialized file groups.
+/// Identity and expected invariants of the old store used to verify materialized file groups.
 struct OldStoreExpected {
     store_id: String,
+    device_id: String,
+    events: i64,
     tombstones: i64,
     pending: Option<i64>,
+    has_journal: bool,
 }
 
 impl OldStoreExpected {
     fn from_paths(paths: &SiltbedPaths) -> Self {
         let copy = tempfile::tempdir().unwrap();
-        for name in ["store.db", "store.db-wal", "store.db-shm"] {
+        for name in [
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db-journal",
+        ] {
             let src = paths.root().join(name);
             if src.exists() {
                 fs::copy(&src, copy.path().join(name)).unwrap();
             }
         }
+        let has_journal = paths.store_db_journal().is_file();
         let store = TruthStore::open_or_init(&SiltbedPaths::from_root(copy.path())).unwrap();
+        assert!(store.integrity_check().unwrap());
         let store_id = store.store_id().unwrap();
+        let device_id = store.device_id().unwrap();
+        let events = count_events(&store);
         let tombstones: i64 = store
             .connection()
             .query_row("SELECT count(*) FROM tombstones", [], |row| row.get(0))
             .unwrap();
-        assert!(tombstones >= 1, "expected purged tombstones in old store");
         let pending = store.purge_cleanup_pending().unwrap();
-        assert_eq!(pending, Some(3_000));
-        assert_eq!(count_events(&store), 0);
         Self {
             store_id,
+            device_id,
+            events,
             tombstones,
             pending,
+            has_journal,
         }
     }
 }
 
-type GroupKey = (usize, Option<usize>, Option<usize>);
+type GroupKey = (usize, Option<usize>, Option<usize>, Option<usize>);
 type RestoreCandidateKey = (usize, bool, bool, bool, bool);
 
 #[derive(Default)]
@@ -709,9 +734,9 @@ struct VerificationCache {
     restore_candidates: HashSet<RestoreCandidateKey>,
 }
 
-/// Materialize one directory's `(store.db, store.db-wal, store.db-shm)` group into a real temp
-/// directory and verify with SQLite that it is the intact old store with tombstones and pending
-/// cleanup flag intact. Results are cached by file-content identity.
+/// Materialize one directory's `(store.db, store.db-wal, store.db-shm, store.db-journal)` group
+/// into a real temp directory and verify with SQLite that it is the intact old store. Results are
+/// cached by file-content identity.
 fn verify_old_store_group(
     names: &Names,
     files: &Files,
@@ -729,7 +754,14 @@ fn verify_old_store_group(
         Some(Entry::File(id)) => Some(id),
         _ => None,
     };
-    let key = (main_id, wal_id, shm_id);
+    let journal_id = match names.get("store.db-journal").copied() {
+        Some(Entry::File(id)) => Some(id),
+        _ => None,
+    };
+    if expected.has_journal && journal_id.is_none() {
+        return false;
+    }
+    let key = (main_id, wal_id, shm_id, journal_id);
     if let Some(&result) = cache.old_groups.get(&key) {
         return result;
     }
@@ -743,16 +775,25 @@ fn verify_old_store_group(
         if let Some(id) = shm_id {
             fs::write(dir.path().join("store.db-shm"), files.bytes(id)).unwrap();
         }
+        if let Some(id) = journal_id {
+            fs::write(dir.path().join("store.db-journal"), files.bytes(id)).unwrap();
+        }
         let Ok(store) = TruthStore::open_or_init(&SiltbedPaths::from_root(dir.path())) else {
             return false;
         };
+        if !store.integrity_check().unwrap_or(false) {
+            return false;
+        }
         let Ok(store_id) = store.store_id() else {
             return false;
         };
         if store_id != expected.store_id {
             return false;
         }
-        if count_events(&store) != 0 {
+        if store.device_id().ok().as_deref() != Some(expected.device_id.as_str()) {
+            return false;
+        }
+        if count_events(&store) != expected.events {
             return false;
         }
         let tombstones: i64 = store
@@ -894,7 +935,23 @@ fn check(
         "{context}\nno reachable intact old store in {description:?}"
     );
 
-    // Every reachable formal quarantine directory holding our old `store.db` must hold its WAL too.
+    // No reachable state may place a new store in root alongside the old store's journal.
+    if let Some(data_id) = volume.dir(Path::new(DATA_DIR)) {
+        let root_names = volume.dirs[data_id].now();
+        let has_new_store = root_names
+            .get("store.db")
+            .is_some_and(|entry| files.label(*entry) != MAIN);
+        let has_old_journal = root_names
+            .get("store.db-journal")
+            .is_some_and(|entry| files.label(*entry) == JOURNAL);
+        assert!(
+            !(has_new_store && has_old_journal),
+            "{context}\nold journal sits next to a new store in root: {description:?}"
+        );
+    }
+
+    // Every reachable formal quarantine directory holding our old `store.db` must hold its WAL
+    // and journal (when present in the starting store) too.
     for (rel_path, dir_id) in volume.reachable_dirs() {
         if !is_formal_quarantine_rel_path(&rel_path) {
             continue;
@@ -904,6 +961,14 @@ fn check(
             .get("store.db")
             .is_some_and(|entry| files.label(*entry) == MAIN)
         {
+            if spec.expected.has_journal {
+                assert!(
+                    names
+                        .get("store.db-journal")
+                        .is_some_and(|entry| files.label(*entry) == JOURNAL),
+                    "{context}\nformal quarantine dir {rel_path:?} holds old store.db without its journal: {description:?}"
+                );
+            }
             assert!(
                 verify_old_store_group(&names, files, spec.expected, cache),
                 "{context}\nformal quarantine dir {rel_path:?} holds incomplete store.db: {description:?}"
@@ -1167,8 +1232,12 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 #[test]
 fn m2b_03_no_series_of_power_failures_brings_deleted_text_back() {
     let (outer, paths, expected) = fixture_under_parent();
+    assert!(expected.tombstones >= 1);
+    assert_eq!(expected.pending, Some(3_000));
+    assert_eq!(expected.events, 0);
     fs::write(paths.index_db(), b"an old index").unwrap();
     fs::write(paths.index_db_wal(), b"and its log").unwrap();
+    fs::write(paths.index_db_journal(), b"and its journal").unwrap();
     let mut files = Files::default();
     let start = Volume::read_from(outer.path(), &mut files);
     let mut untouched = start.describe(&files);
@@ -1177,6 +1246,70 @@ fn m2b_03_no_series_of_power_failures_brings_deleted_text_back() {
 
     let states = explore(&start, &mut files, &expected, &untouched, None, CUT_OFFS);
     assert!(states > 300, "only {states} states");
+}
+
+#[test]
+fn hot_journal_power_failures_keep_journal_and_store_inseparable() {
+    let mut old_home = Home::new();
+    old_home.say("old-hot", "old store with hot journal");
+    let old_bak = old_home.back_up(1_000);
+    let (hot_db, hot_journal) = make_real_hot_journal_pair(&old_bak.path);
+
+    let outer = tempfile::tempdir().unwrap();
+    let data = outer.path().join(DATA_DIR);
+    fs::create_dir(&data).unwrap();
+    let paths = SiltbedPaths::from_root(&data);
+    fs::write(paths.store_db(), &hot_db).unwrap();
+    fs::write(paths.store_db_journal(), &hot_journal).unwrap();
+    fs::write(paths.index_db(), b"an old index").unwrap();
+    fs::write(paths.index_db_journal(), b"old index journal").unwrap();
+    let existing_q = paths.quarantine_dir().join("store-1000");
+    fs::create_dir_all(&existing_q).unwrap();
+    fs::write(existing_q.join("store.db"), b"earlier-quarantined-main").unwrap();
+    fs::write(
+        existing_q.join("store.db-journal"),
+        b"earlier-quarantined-journal",
+    )
+    .unwrap();
+
+    let expected = OldStoreExpected::from_paths(&paths);
+    assert!(expected.has_journal);
+    assert_eq!(expected.events, 1);
+
+    let mut files = Files::default();
+    let start = Volume::read_from(outer.path(), &mut files);
+    let mut untouched = start.describe(&files);
+    untouched.retain(|line| line.starts_with("data/quarantine/store-1000/"));
+    assert_eq!(untouched.len(), 2);
+
+    let states = explore(&start, &mut files, &expected, &untouched, None, CUT_OFFS);
+    assert!(states > 100, "only {states} states");
+}
+
+#[test]
+fn four_file_group_power_failures_keep_all_four_members_together() {
+    let (outer, paths, _) = fixture_under_parent();
+    // 0-byte journal lets WAL-mode SQLite open the 4-file fixture cleanly while exercising every
+    // 4-file quarantine / reconcile / rollback / undo power-failure subset.
+    fs::write(paths.store_db_journal(), b"").unwrap();
+    fs::write(paths.index_db(), b"an old index").unwrap();
+    fs::write(paths.index_db_wal(), b"and its log").unwrap();
+    fs::write(paths.index_db_journal(), b"and its journal").unwrap();
+
+    let expected = OldStoreExpected::from_paths(&paths);
+    assert!(expected.has_journal);
+    assert!(expected.tombstones >= 1);
+    assert_eq!(expected.pending, Some(3_000));
+    assert_eq!(expected.events, 0);
+
+    let mut files = Files::default();
+    let start = Volume::read_from(outer.path(), &mut files);
+    let mut untouched = start.describe(&files);
+    untouched.retain(|line| line.starts_with("data/quarantine/store-1000/"));
+    assert_eq!(untouched.len(), 2);
+
+    let states = explore(&start, &mut files, &expected, &untouched, None, CUT_OFFS);
+    assert!(states > 500, "only {states} states");
 }
 
 #[test]

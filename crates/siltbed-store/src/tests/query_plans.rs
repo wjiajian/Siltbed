@@ -6,8 +6,9 @@ use siltbed_core::ids::ProjectId;
 use siltbed_core::model::AuthorKind;
 
 use super::{approve_head, base_project_req, insert_event, insert_project, unwrap_written};
+use crate::TruthStore;
 use crate::queries::BOOTSTRAP_SCOPE_SQL;
-use crate::{ApplyEvidenceVerificationRequest, EvidenceMatchInput, TruthStore};
+use crate::types::{ApplyEvidenceVerificationRequest, EvidenceMatchInput};
 use siltbed_core::ids::EventId;
 
 fn explain_plan(store: &TruthStore, sql: &str, bind_count: usize) -> Vec<String> {

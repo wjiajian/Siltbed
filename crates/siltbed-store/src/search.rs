@@ -32,8 +32,10 @@ use siltbed_core::recall::{
     extract_snippet, recall_query_hash,
 };
 
+use crate::evidence::QuoteOrigin;
 use crate::index::IndexStore;
 use crate::projects::{collect_project_merge_group, resolve_merged_project};
+use crate::queries::load_reverified_verbatim_excerpt;
 use crate::truth::{ReadSnapshotGuard, TruthStore};
 use crate::{StoreError, parse_json, parse_stored};
 
@@ -246,12 +248,13 @@ pub fn recall(
     let _index_snapshot = ReadSnapshotGuard::begin(index_conn)?;
 
     let search = Search::new(truth.connection(), index_conn, req, now_ms)?;
-    let (page, match_quality) = if req.queries.is_empty() {
+    let (mut page, match_quality) = if req.queries.is_empty() {
         (enumerate::latest(&search, cursor.as_ref())?, None)
     } else {
         let (page, quality) = ranked::best_matches(&search, cursor.as_ref())?;
         (page, Some(quality))
     };
+    search.reverify_page_verbatim_hits(&mut page.hits)?;
     Ok(RecallOutcome::Ok(RecallResult {
         hits: page.hits,
         match_quality,
@@ -656,6 +659,49 @@ impl<'a> Search<'a> {
             })
         })?;
         Ok(sessions.collect::<Result<_, _>>()?)
+    }
+
+    /// Re-verify live evidence for `human_verbatim` memories on the final returned page inside
+    /// the active truth-store read snapshot (§3.6, §3.9). Leaves ranking, scores, cursor, and hit
+    /// set untouched so off-page candidates are never verified and pagination stays stable.
+    fn reverify_page_verbatim_hits(&self, hits: &mut [RecallHit]) -> Result<(), StoreError> {
+        for hit in hits {
+            let RecallHitItem::Memory(memory) = &mut hit.item else {
+                continue;
+            };
+            if memory.effective_basis != Some(EffectiveBasis::HumanVerbatim) {
+                continue;
+            }
+            let (origin_project_id, provider, native_session_id): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = self
+                .truth
+                .prepare_cached(
+                    "SELECT origin_project_id, provider, native_session_id
+                     FROM memory_versions
+                     WHERE id = ?1",
+                )?
+                .query_row([memory.version_id.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            let origin = QuoteOrigin {
+                scope: memory.scope,
+                project_id: memory.project_id.as_ref().map(ProjectId::as_str),
+                origin_project_id: origin_project_id.as_deref(),
+                provider: provider.as_deref(),
+                native_session_id: native_session_id.as_deref(),
+                recorded_at: memory.recorded_at,
+            };
+            if load_reverified_verbatim_excerpt(self.truth, memory.version_id.as_str(), &origin)?
+                .is_none()
+            {
+                memory.effective_basis = None;
+                memory.trust_tier = RecallTrustTier::Proposed;
+            }
+        }
+        Ok(())
     }
 }
 

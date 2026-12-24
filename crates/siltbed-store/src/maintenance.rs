@@ -10,6 +10,7 @@ use crate::backup::{
     clear_pending_in_backup, create_backup, list_quarantine_entries, remove_all_backups_except,
 };
 use crate::index::IndexStore;
+use crate::purge::check_purged_content;
 use crate::truth::{TruthStore, has_open, is_busy_or_locked, map_sqlite_err};
 use crate::{StoreError, backup};
 
@@ -97,6 +98,8 @@ impl TruthStore {
             });
         }
 
+        check_purged_content(self.connection())?;
+
         let wal_truncated = match self.checkpoint_wal_truncate() {
             Ok(done) => done,
             Err(StoreError::Sqlite(ref err)) if is_busy_or_locked(err) => false,
@@ -162,6 +165,7 @@ pub(crate) fn finish_purge_failing_at(
 ) -> Result<PurgeCleanupReport, StoreError> {
     backup::format_backup_filename(now_ms)?;
     check_files_are_in(paths, truth, index)?;
+    check_purged_content(truth.connection())?;
     if truth.purge_cleanup_pending()?.is_none() {
         return Ok(nothing_pending(index, paths));
     }

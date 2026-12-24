@@ -16,13 +16,14 @@ use rusqlite::{
 use siltbed_core::paths::SiltbedPaths;
 
 use crate::backup::{
-    create_private_empty_file, op_fsync_dir, op_remove_file, same_file_identity,
-    set_file_mode_0600, validate_existing_dir,
+    INDEX_DB_NAME, INDEX_FILE_NAMES, STORE_FILE_NAMES, create_private_empty_file, op_fsync_dir,
+    op_remove_file, same_file_identity, set_file_mode_0600, validate_existing_dir,
 };
 use crate::index_render::{IndexEntity, RenderedDoc, render_entity};
 use crate::truth::{
-    ReadSnapshotGuard, StoreIdentity, TruthStore, configure_connection, ensure_wal_mode,
-    forget_clean_pages, has_open, is_busy_or_locked, open_connection, truncate_wal,
+    CHANGE_LOG_NONCE_BYTES, ReadSnapshotGuard, StoreIdentity, TruthStore, configure_connection,
+    ensure_wal_mode, forget_clean_pages, has_open, is_busy_or_locked, open_connection,
+    read_change_log_nonce, truncate_wal,
 };
 use crate::{INDEX_RENDER_VERSION, INDEX_TOKENIZER_VERSION, StoreError, assert_sqlite_version};
 
@@ -31,9 +32,6 @@ pub const CATCH_UP_BATCH_SIZE: usize = 500;
 
 /// Soft byte budget of rendered document text per `catch_up` batch (§3.7).
 pub(crate) const CATCH_UP_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
-
-/// Length in bytes of `change_log.nonce` (§3.7).
-const CHANGE_LOG_NONCE_BYTES: usize = 16;
 
 /// Number of documents streamed per write transaction during `rebuild`.
 const REBUILD_BATCH_SIZE: usize = 2_000;
@@ -645,19 +643,6 @@ fn entity_exists(truth: &Connection, entity: IndexEntity, id: &str) -> Result<bo
         .query_row([id], |row| row.get(0))?)
 }
 
-fn read_change_log_nonce(truth: &Connection, seq: i64) -> Result<Option<Vec<u8>>, StoreError> {
-    let mut stmt = truth.prepare_cached("SELECT nonce FROM change_log WHERE seq = ?1")?;
-    let nonce: Option<Vec<u8>> = stmt.query_row([seq], |row| row.get(0)).optional()?;
-    if let Some(ref bytes) = nonce
-        && bytes.len() != CHANGE_LOG_NONCE_BYTES
-    {
-        return Err(StoreError::CorruptData {
-            context: "change_log.nonce",
-        });
-    }
-    Ok(nonce)
-}
-
 fn read_latest_change_log_position(truth: &Connection) -> Result<ChangePosition, StoreError> {
     let row: Option<ChangePosition> = truth
         .query_row(
@@ -784,29 +769,31 @@ fn insert_rendered_docs(tx: &Transaction<'_>, docs: &[RenderedDoc]) -> Result<us
     Ok(docs.len())
 }
 
-/// Check `index.db`, `-wal`, and `-shm` with `symlink_metadata` (never following symlinks) and
-/// verify none of them is a hard link to `store.db` or its sidecars.
+/// Check `index.db`, `-wal`, `-shm`, and `-journal` with `symlink_metadata` (never following
+/// symlinks) and verify none of them is a hard link to `store.db` or its sidecars.
 fn verify_index_paths(paths: &SiltbedPaths) -> Result<bool, StoreError> {
-    if !validate_existing_dir(paths.root(), "root_dir")? {
+    let root = paths.root();
+    if !validate_existing_dir(root, "root_dir")? {
         return Ok(false);
     }
-    let idx = paths.index_db();
-    let wal = paths.index_db_wal();
-    let shm = paths.index_db_shm();
-    let base_exists = check_regular_if_exists(&idx, "index_db")?;
-    let wal_exists = check_regular_if_exists(&wal, "index_wal")?;
-    let shm_exists = check_regular_if_exists(&shm, "index_shm")?;
-    for (p, exists) in [(&idx, base_exists), (&wal, wal_exists), (&shm, shm_exists)] {
+    let mut base_exists = false;
+    for name in INDEX_FILE_NAMES {
+        let path = root.join(name);
+        let exists = check_regular_if_exists(&path, "index_file")?;
         if exists {
-            ensure_not_store_file(paths, p)?;
+            ensure_not_store_file(paths, &path)?;
+            if name == INDEX_DB_NAME {
+                base_exists = true;
+            }
         }
     }
     Ok(base_exists)
 }
 
 fn ensure_not_store_file(paths: &SiltbedPaths, candidate: &Path) -> Result<(), StoreError> {
-    for store_file in [paths.store_db(), paths.store_db_wal(), paths.store_db_shm()] {
-        if same_file_identity(candidate, &store_file)? {
+    let root = paths.root();
+    for name in STORE_FILE_NAMES {
+        if same_file_identity(candidate, &root.join(name))? {
             return Err(StoreError::InvalidIndexPath {
                 context: "index_same_as_store",
             });
@@ -830,22 +817,22 @@ fn check_regular_if_exists(path: &Path, context: &'static str) -> Result<bool, S
 }
 
 fn remove_index_files_checked(paths: &SiltbedPaths) -> Result<(), StoreError> {
-    let idx = paths.index_db();
-    let wal = paths.index_db_wal();
-    let shm = paths.index_db_shm();
-    for (p, ctx) in [(&idx, "index_db"), (&wal, "index_wal"), (&shm, "index_shm")] {
-        if check_regular_if_exists(p, ctx)? {
-            ensure_not_store_file(paths, p)?;
-            match op_remove_file(p) {
+    let root = paths.root();
+    for name in INDEX_FILE_NAMES {
+        let path = root.join(name);
+        if check_regular_if_exists(&path, "index_file")? {
+            ensure_not_store_file(paths, &path)?;
+            match op_remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(StoreError::Io(err)),
             }
         }
     }
-    if validate_existing_dir(paths.root(), "root_dir")? {
-        // Ensure prior or current deletions of stale index/WAL files are durable before recreating.
-        op_fsync_dir(paths.root())?;
+    if validate_existing_dir(root, "root_dir")? {
+        // Ensure prior or current deletions of stale index/WAL/journal files are durable before
+        // recreating.
+        op_fsync_dir(root)?;
     }
     Ok(())
 }

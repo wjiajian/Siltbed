@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 use aho_corasick::AhoCorasick;
@@ -21,13 +22,16 @@ use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId};
 use siltbed_core::quote::normalize_quote;
 
 use crate::StoreError;
+use crate::ingest::{is_event_tombstoned, is_session_tombstoned};
 use crate::maintenance::mark_purge_cleanup_pending;
 use crate::memory::{
-    ReviewInsert, append_change_log, blob_to_hash32, insert_review, is_evidence_binding_live_valid,
-    revoke_effective_for_purged_evidence,
+    ReviewInsert, append_change_log, blob_to_hash32, has_memory_tombstone, insert_review,
+    is_evidence_binding_live_valid, revoke_effective_for_purged_evidence,
 };
 use crate::projects::{collect_project_merge_group, resolve_merged_project};
-use crate::truth::{ReadSnapshotGuard, TruthStore, load_tombstone_hmac_key};
+use crate::truth::{
+    ReadSnapshotGuard, TruthStore, load_tombstone_hmac_key, map_sqlite_err, open_immutable,
+};
 
 /// Audit reason recorded when archiving a memory whose superseder was purged (§3.10).
 pub const SUPERSEDER_PURGED_REASON: &str = "superseder_purged";
@@ -240,8 +244,14 @@ impl TruthStore {
 
         let hmac_key = load_tombstone_hmac_key(&tx)?;
 
-        // 1. Write all tombstones BEFORE deleting any rows (§3.10).
+        // 1. Write all tombstones BEFORE deleting any rows (§3.10), and record the exact total
+        //    count in `meta.tombstone_count` in the same transaction (§3.11).
         let tombstones_written = write_purge_tombstones(&tx, &plan, &hmac_key, now_ms)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value)
+             VALUES ('tombstone_count', (SELECT count(*) FROM tombstones))",
+            [],
+        )?;
 
         let mut commit_seq = None;
 
@@ -1614,4 +1624,158 @@ fn archive_superseded_survivor(
     )?;
 
     Ok(())
+}
+
+/// Refuse a WAL that takes the store back to before a hard delete that the main file already has.
+///
+/// The number of tombstones never goes down, and a checkpoint copies only what the WAL holds. So
+/// the main file can have more of them only if the WAL has lost its last commits since (§3.11).
+/// The tombstones and their count go back together, which [`check_purged_content`] cannot see.
+pub(crate) fn check_wal_keeps_purges(
+    with_wal: &Connection,
+    store_path: &Path,
+) -> Result<(), StoreError> {
+    const COUNT_SQL: &str = "SELECT value FROM meta WHERE key = 'tombstone_count'";
+    // The main file alone may be halfway through a checkpoint; then it may not be readable.
+    let Some(in_main) = open_immutable(store_path).ok().and_then(|main| {
+        main.query_row(COUNT_SQL, [], |row| row.get::<_, i64>(0))
+            .ok()
+    }) else {
+        return Ok(());
+    };
+    let recovered: i64 = with_wal
+        .query_row(COUNT_SQL, [], |row| row.get(0))
+        .map_err(map_sqlite_err)?;
+    if in_main > recovered {
+        return Err(StoreError::StoreCorrupt {
+            reason: "tombstone_count",
+        });
+    }
+    Ok(())
+}
+
+/// Covering-index scan yielding each distinct `(provider, dedupe_key)` once (SQLite chooses
+/// `ix_events_key`, a covering index on `(provider, dedupe_key)`).
+pub(crate) const CHECK_PURGED_EVENT_KEYS_SQL: &str =
+    "SELECT provider, dedupe_key FROM events GROUP BY provider, dedupe_key";
+
+/// Verify in a single read snapshot that `meta.tombstone_count` matches `SELECT count(*) FROM
+/// tombstones`, and that no surviving session, event key, or memory ID has a corresponding
+/// tombstone (§3.11).
+///
+/// Catches mixed old/new pages left when a PASSIVE checkpoint wrote hard-delete pages back to
+/// `store.db` while an un-truncated WAL later lost its final commit frame, so SQLite overlaid
+/// earlier WAL pages on top of newer main-database pages without failing `integrity_check`.
+pub(crate) fn check_purged_content(conn: &Connection) -> Result<(), StoreError> {
+    let _snap = ReadSnapshotGuard::begin(conn).map_err(map_store_sqlite_err)?;
+
+    let recorded: Option<rusqlite::types::Value> = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = 'tombstone_count'")
+        .map_err(map_sqlite_err)?
+        .query_row([], |r| r.get(0))
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let recorded = match recorded {
+        Some(rusqlite::types::Value::Integer(n)) if n >= 0 => n,
+        _ => {
+            return Err(StoreError::StoreCorrupt {
+                reason: "tombstone_count",
+            });
+        }
+    };
+
+    let actual: i64 = conn
+        .prepare_cached("SELECT count(*) FROM tombstones")
+        .map_err(map_sqlite_err)?
+        .query_row([], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    if actual != recorded {
+        return Err(StoreError::StoreCorrupt {
+            reason: "tombstone_count",
+        });
+    }
+    if actual == 0 {
+        return Ok(());
+    }
+
+    let hmac_key = load_tombstone_hmac_key(conn).map_err(map_store_sqlite_err)?;
+
+    if has_tombstones_for_target(conn, "session")? {
+        let mut stmt = conn
+            .prepare_cached("SELECT provider, native_session_id FROM sessions")
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let provider = row_text(row, 0, "sessions.provider")?;
+            let native_session_id = row_text(row, 1, "sessions.native_session_id")?;
+            if is_session_tombstoned(conn, &hmac_key, provider, native_session_id)
+                .map_err(map_store_sqlite_err)?
+            {
+                return Err(StoreError::StoreCorrupt {
+                    reason: "purged_content",
+                });
+            }
+        }
+    }
+
+    if has_tombstones_for_target(conn, "event")? {
+        let mut stmt = conn
+            .prepare_cached(CHECK_PURGED_EVENT_KEYS_SQL)
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let provider = row_text(row, 0, "events.provider")?;
+            let dedupe_key = row_text(row, 1, "events.dedupe_key")?;
+            if is_event_tombstoned(conn, &hmac_key, provider, dedupe_key)
+                .map_err(map_store_sqlite_err)?
+            {
+                return Err(StoreError::StoreCorrupt {
+                    reason: "purged_content",
+                });
+            }
+        }
+    }
+
+    if has_tombstones_for_target(conn, "memory")? {
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM memories")
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let memory_id = row_text(row, 0, "memories.id")?;
+            let mac = tombstone_memory_id_hmac(&hmac_key, memory_id);
+            if has_memory_tombstone(conn, &mac).map_err(map_store_sqlite_err)? {
+                return Err(StoreError::StoreCorrupt {
+                    reason: "purged_content",
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn has_tombstones_for_target(conn: &Connection, target: &str) -> Result<bool, StoreError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM tombstones WHERE target = ?1)")
+        .map_err(map_sqlite_err)?
+        .query_row([target], |r| r.get(0))
+        .map_err(map_sqlite_err)
+}
+
+fn row_text<'a>(
+    row: &'a rusqlite::Row<'_>,
+    idx: usize,
+    context: &'static str,
+) -> Result<&'a str, StoreError> {
+    row.get_ref(idx)
+        .map_err(map_sqlite_err)?
+        .as_str()
+        .map_err(|_| StoreError::CorruptData { context })
+}
+
+fn map_store_sqlite_err(err: StoreError) -> StoreError {
+    match err {
+        StoreError::Sqlite(sqlite_err) => map_sqlite_err(sqlite_err),
+        other => other,
+    }
 }

@@ -14,11 +14,14 @@ use super::{
     insert_project, insert_project_with_egress, insert_session_event, sha256_bytes, unwrap_written,
     version_content_hash,
 };
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
+    SourceMismatchReason, VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, ApproveOutcome, ArchiveOutcome, ArchiveRequest,
-    BootstrapQuery, DismissOutcome, EvidenceMatchInput, PendingReviewFilter, PinOutcome,
-    RecheckEvidenceOutcome, RememberOutcome, RestoreOutcome, RevokeOutcome, SourceMismatchReason,
-    SupersedeDecision, TruthStore, ValidationFailure, VerifyEvidenceOutcome,
+    ApproveOutcome, ArchiveOutcome, ArchiveRequest, BootstrapQuery, DismissOutcome,
+    PendingReviewFilter, PinOutcome, RememberOutcome, RestoreOutcome, RevokeOutcome,
+    SupersedeDecision, TruthStore, ValidationFailure,
 };
 
 #[test]

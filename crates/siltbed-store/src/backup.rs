@@ -12,6 +12,7 @@ use siltbed_core::paths::SiltbedPaths;
 use uuid::Uuid;
 
 use crate::maintenance::{delete_purge_cleanup_pending, read_purge_cleanup_pending};
+use crate::purge::check_purged_content;
 use crate::truth::{
     TOMBSTONE_HMAC_KEY_BYTES, TruthStore, integrity_check_conn, map_sqlite_err, open_connection,
     open_immutable, open_probe,
@@ -30,10 +31,22 @@ const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Minimum length of a valid SQLite 3 header (page 1 header is 100 bytes).
 const SQLITE_HEADER_MIN_LEN: u64 = 100;
 
-const STORE_DB_NAME: &str = "store.db";
-const STORE_SIDECAR_NAMES: [&str; 2] = ["store.db-wal", "store.db-shm"];
-const STORE_FILE_NAMES: [&str; 3] = [STORE_DB_NAME, "store.db-wal", "store.db-shm"];
-const INDEX_FILE_NAMES: [&str; 3] = ["index.db", "index.db-wal", "index.db-shm"];
+pub(crate) const STORE_DB_NAME: &str = "store.db";
+pub(crate) const STORE_SIDECAR_NAMES: [&str; 3] =
+    ["store.db-wal", "store.db-shm", "store.db-journal"];
+pub(crate) const STORE_FILE_NAMES: [&str; 4] = [
+    STORE_DB_NAME,
+    "store.db-wal",
+    "store.db-shm",
+    "store.db-journal",
+];
+pub(crate) const INDEX_DB_NAME: &str = "index.db";
+pub(crate) const INDEX_FILE_NAMES: [&str; 4] = [
+    INDEX_DB_NAME,
+    "index.db-wal",
+    "index.db-shm",
+    "index.db-journal",
+];
 
 const RESTORE_TEMP_PREFIX: &str = ".store-restore-";
 const TEMP_SUFFIX: &str = ".db.tmp";
@@ -283,6 +296,15 @@ impl Drop for TempFileGuard {
                 &self.file_name,
                 "temp_file_cleanup",
             );
+            for suffix in SIDECAR_SUFFIXES {
+                let sidecar_name = format!("{}{suffix}", self.file_name);
+                let _ = safe_remove_regular_file(
+                    &self.dir,
+                    &self.dir.join(&sidecar_name),
+                    &sidecar_name,
+                    "temp_file_cleanup",
+                );
+            }
         }
     }
 }
@@ -343,6 +365,13 @@ fn create_backup_inner(
     match truth.integrity_check() {
         Ok(true) => {}
         Ok(false) | Err(StoreError::StoreCorrupt { .. }) => {
+            return Ok(BackupOutcome::SourceCorrupt);
+        }
+        Err(err) => return Err(err),
+    }
+    match check_purged_content(truth.connection()) {
+        Ok(()) => {}
+        Err(StoreError::StoreCorrupt { .. }) => {
             return Ok(BackupOutcome::SourceCorrupt);
         }
         Err(err) => return Err(err),
@@ -761,8 +790,8 @@ fn stage_backup_with_epoch(
     })
 }
 
-/// Move `store.db`, `store.db-wal`, and `store.db-shm` as an inseparable group into
-/// `<root>/quarantine/store-<now_ms>/` via hard links with 0700 directory permissions (§3.11).
+/// Move `store.db`, `store.db-wal`, `store.db-shm`, and `store.db-journal` as an inseparable group
+/// into `<root>/quarantine/store-<now_ms>/` via hard links with 0700 directory permissions (§3.11).
 pub(crate) fn quarantine_store_files(
     paths: &SiltbedPaths,
     now_ms: i64,
@@ -998,10 +1027,13 @@ fn reconcile_quarantine_without_root_store(
         }
     }
 
-    if !temp_matches.is_empty() {
+    if !temp_matches.is_empty() || !final_matches.is_empty() {
         check_dir_manageable(&quarantine_dir, "quarantine_dir")?;
         for temp_dir in &temp_matches {
             check_dir_manageable(temp_dir, "quarantine_subdir")?;
+        }
+        for (qdir, _) in &final_matches {
+            check_dir_manageable(qdir, "quarantine_subdir")?;
         }
     }
 
@@ -1218,7 +1250,7 @@ fn undo_quarantine_dir(
     let qdir = renamed.as_deref().unwrap_or(finished_or_not);
 
     let mut removed_sidecar = false;
-    for name in ["store.db-shm", "store.db-wal"] {
+    for &name in &STORE_SIDECAR_NAMES {
         if remove_if_same_file(&qdir.join(name), &root.join(name))? {
             removed_sidecar = true;
         }
@@ -1433,7 +1465,9 @@ fn file_names(dir: &Path, is_wanted: impl Fn(&str) -> bool) -> Result<Vec<String
 /// List what [`remove_all_backups_except`] would remove, or the directory if it cannot be read.
 pub(crate) fn backups_except(paths: &SiltbedPaths, keep_name: &str) -> Vec<String> {
     let dir = paths.backups_dir();
-    let is_old = |name: &str| name != keep_name && is_backup_or_sidecar_filename(name);
+    let is_old = |name: &str| {
+        name != keep_name && (is_backup_or_sidecar_filename(name) || is_backup_temp_filename(name))
+    };
     file_names(&dir, is_old).unwrap_or_else(|_| vec![dir.display().to_string()])
 }
 
@@ -1463,13 +1497,17 @@ pub(crate) fn format_backup_filename(now_ms: i64) -> Result<String, StoreError> 
     Ok(format!("store-{now_ms:013}.db"))
 }
 
-/// Match a strictly-named backup, or a file that SQLite may put next to it.
-fn is_backup_or_sidecar_filename(name: &str) -> bool {
-    let main = SIDECAR_SUFFIXES
+/// Strip a trailing SQLite sidecar suffix (`-wal`, `-shm`, or `-journal`), if any.
+fn strip_sidecar_suffix(name: &str) -> &str {
+    SIDECAR_SUFFIXES
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
-        .unwrap_or(name);
-    parse_backup_filename(main).is_some()
+        .unwrap_or(name)
+}
+
+/// Match a strictly-named backup, or a file that SQLite may put next to it.
+fn is_backup_or_sidecar_filename(name: &str) -> bool {
+    parse_backup_filename(strip_sidecar_suffix(name)).is_some()
 }
 
 /// Parse a strict `store-<13 ASCII digits>.db` backup filename.
@@ -1493,9 +1531,9 @@ pub(crate) fn format_backup_temp_filename(now_ms: i64) -> Result<String, StoreEr
     ))
 }
 
-/// Match strictly `.store-<13 digits>-<32 lowercase hex>.db.tmp`.
+/// Match strictly `.store-<13 digits>-<32 lowercase hex>.db.tmp` (or its SQLite sidecars).
 pub(crate) fn is_backup_temp_filename(name: &str) -> bool {
-    let Some(body) = name
+    let Some(body) = strip_sidecar_suffix(name)
         .strip_prefix(".store-")
         .and_then(|s| s.strip_suffix(".db.tmp"))
     else {
@@ -1505,9 +1543,10 @@ pub(crate) fn is_backup_temp_filename(name: &str) -> bool {
         .is_some_and(|(ts, id)| ts.len() == 13 && is_all_digits(ts) && is_simple_uuid(id))
 }
 
-/// Match strictly `.store-restore-<32 lowercase hex>.db.tmp`.
+/// Match strictly `.store-restore-<32 lowercase hex>.db.tmp` (or its SQLite sidecars).
 fn is_restore_temp_filename(name: &str) -> bool {
-    name.strip_prefix(RESTORE_TEMP_PREFIX)
+    strip_sidecar_suffix(name)
+        .strip_prefix(RESTORE_TEMP_PREFIX)
         .and_then(|rest| rest.strip_suffix(TEMP_SUFFIX))
         .is_some_and(is_simple_uuid)
 }
@@ -1591,6 +1630,7 @@ pub(crate) fn verify_backup_file(
             reason: "backup_store_id_mismatch",
         });
     }
+    check_purged_content(&conn)?;
 
     Ok(verified)
 }
@@ -1640,6 +1680,13 @@ pub(crate) fn verify_required_meta(
     if hmac_key.len() != TOMBSTONE_HMAC_KEY_BYTES {
         return Err(StoreError::StoreCorrupt {
             reason: "invalid_tombstone_hmac_key",
+        });
+    }
+
+    let tombstone_count: i64 = query_meta_required(conn, "tombstone_count")?;
+    if tombstone_count < 0 {
+        return Err(StoreError::StoreCorrupt {
+            reason: "invalid_tombstone_count",
         });
     }
 

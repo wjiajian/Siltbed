@@ -25,6 +25,21 @@ const DOMAIN_TOMBSTONE_MEMORY_DEDUPE: &str = "siltbed:tombstone:memory_dedupe:v1
 
 const SHA256_BLOCK_SIZE: usize = 64;
 
+#[cfg(test)]
+std::thread_local! {
+    static HASH_BYTE_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_hash_byte_updates() -> usize {
+    HASH_BYTE_UPDATES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn record_hash_byte_update() {
+    HASH_BYTE_UPDATES.with(|c| c.set(c.get().saturating_add(1)));
+}
+
 /// Streaming canonical length-prefixed SHA-256 hasher.
 #[derive(Debug, Clone)]
 pub struct CanonicalHasher {
@@ -37,14 +52,20 @@ impl CanonicalHasher {
         let mut h = Self {
             hasher: Sha256::new(),
         };
-        h.update_str(domain);
+        h.write_len_prefixed(domain.as_bytes());
         h
     }
 
-    pub fn update_bytes(&mut self, bytes: &[u8]) {
+    fn write_len_prefixed(&mut self, bytes: &[u8]) {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         self.hasher.update(len.to_le_bytes());
         self.hasher.update(bytes);
+    }
+
+    pub fn update_bytes(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        record_hash_byte_update();
+        self.write_len_prefixed(bytes);
     }
 
     pub fn update_str(&mut self, s: &str) {
@@ -567,6 +588,43 @@ mod tests {
         let triple = EvidenceStampSet::from_stamps(&BTreeSet::from([s1, s2, s3]));
         assert_ne!(triple.stamp_for(&s1), bound_s1);
         assert_ne!(triple.stamp_for(&s1), triple.stamp_for(&s2));
+    }
+
+    #[test]
+    fn evidence_stamp_set_consumes_exact_n_inputs_and_constant_stamp_for() {
+        for n in [0usize, 1, 2, 100, 200, 400, 800, 1_600] {
+            let stamps: BTreeSet<[u8; 32]> = (0..n).map(|i| sha256(&i.to_le_bytes())).collect();
+            assert_eq!(stamps.len(), n);
+
+            let _ = take_hash_byte_updates();
+            let set = EvidenceStampSet::from_stamps(&stamps);
+            let consumed = take_hash_byte_updates();
+            assert_eq!(
+                consumed, n,
+                "from_stamps({n}) must consume exactly {n} stamp inputs, got {consumed}"
+            );
+
+            if let Some(first) = stamps.first() {
+                let _ = take_hash_byte_updates();
+                let _ = set.stamp_for(first);
+                let per_lookup = take_hash_byte_updates();
+                let expected = if n == 1 { 0 } else { 2 };
+                assert_eq!(
+                    per_lookup, expected,
+                    "stamp_for on set of {n} must stay constant ({expected}), got {per_lookup}"
+                );
+            }
+            if let Some(last) = stamps.last() {
+                let _ = take_hash_byte_updates();
+                let _ = set.stamp_for(last);
+                let per_lookup = take_hash_byte_updates();
+                let expected = if n == 1 { 0 } else { 2 };
+                assert_eq!(
+                    per_lookup, expected,
+                    "stamp_for(last) on set of {n} must stay constant ({expected}), got {per_lookup}"
+                );
+            }
+        }
     }
 
     #[test]

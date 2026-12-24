@@ -5,6 +5,7 @@
 //! session relies on how that one reads it, any other on how all sessions that it may come from do.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -46,13 +47,14 @@ struct Source<'a> {
     until_ms: i64,
 }
 
-/// One distinct reading of a message (deduplicated by individual `evidence_stamp`), holding a
-/// single copy of the text and merged spans together with all matching event IDs.
+/// One distinct reading of a message (deduplicated by individual `evidence_stamp`), sharing a
+/// single `Arc<str>` buffer whenever readings have identical text (e.g. differing only in
+/// `quoted_spans`), together with merged spans and all matching event IDs (§3.9).
 #[derive(Debug, Clone)]
 pub(crate) struct Reading {
     pub stamp: [u8; 32],
     pub author_kind: AuthorKind,
-    pub text: String,
+    pub text: Arc<str>,
     /// Union of transcript `quoted_spans` and T3 `t3_quoted_spans`.
     pub quoted_spans: Vec<QuotedSpan>,
     /// `(event_id, in_time)` pairs in ascending `event_id` order.
@@ -70,6 +72,7 @@ impl Reading {
             .map_or("", |(id, _)| id.as_str())
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_event(&self, event_id: &str) -> bool {
         self.events
             .binary_search_by(|(id, _)| id.as_str().cmp(event_id))
@@ -78,18 +81,37 @@ impl Reading {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StampSetCallStats {
+    pub from_stamps_calls: usize,
+    pub from_stamps_total_inputs: usize,
+    pub stamp_for_calls: usize,
+}
+
+#[cfg(test)]
 std::thread_local! {
-    static STAMP_HASH_INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAMP_SET_STATS: std::cell::Cell<StampSetCallStats> =
+        const { std::cell::Cell::new(StampSetCallStats {
+            from_stamps_calls: 0,
+            from_stamps_total_inputs: 0,
+            stamp_for_calls: 0,
+        }) };
 }
 
 #[cfg(test)]
-pub(crate) fn take_stamp_hash_inputs() -> usize {
-    STAMP_HASH_INPUTS.with(|c| c.replace(0))
+pub(crate) fn take_stamp_set_call_stats() -> StampSetCallStats {
+    STAMP_SET_STATS.with(|c| c.replace(StampSetCallStats::default()))
 }
 
-#[cfg(test)]
-fn record_stamp_hash_inputs(n: usize) {
-    STAMP_HASH_INPUTS.with(|c| c.set(c.get().saturating_add(n)));
+fn build_stamp_set(stamps: &BTreeSet<[u8; 32]>) -> EvidenceStampSet {
+    #[cfg(test)]
+    STAMP_SET_STATS.with(|c| {
+        let mut s = c.get();
+        s.from_stamps_calls = s.from_stamps_calls.saturating_add(1);
+        s.from_stamps_total_inputs = s.from_stamps_total_inputs.saturating_add(stamps.len());
+        c.set(s);
+    });
+    EvidenceStampSet::from_stamps(stamps)
 }
 
 /// The readings of a message that a quote was found in, all of them as the words of the user.
@@ -102,6 +124,7 @@ pub(crate) struct Testimony {
 }
 
 impl Testimony {
+    #[cfg(test)]
     pub(crate) fn reading(&self, event_id: &str) -> Option<&Reading> {
         self.readings
             .iter()
@@ -120,7 +143,11 @@ impl Testimony {
     /// precomputed digest of all distinct readings (§3.9).
     pub(crate) fn stamp_for(&self, reading: &Reading) -> [u8; 32] {
         #[cfg(test)]
-        record_stamp_hash_inputs(1);
+        STAMP_SET_STATS.with(|c| {
+            let mut s = c.get();
+            s.stamp_for_calls = s.stamp_for_calls.saturating_add(1);
+            c.set(s);
+        });
         self.stamp_set.stamp_for(&reading.stamp)
     }
 }
@@ -234,8 +261,9 @@ SELECT EXISTS (
 )
 ";
 
-/// Incremental state for `examine_message`, keeping one text copy per distinct stamp and dropping
-/// irrelevant or rejected readings immediately (§3.9).
+/// Incremental state for `examine_message`, deduplicating readings by stamp, sharing one text
+/// buffer across identical-text readings (keyed by `content_hash` and verified by equality), and
+/// dropping irrelevant or rejected readings immediately (§3.9).
 #[derive(Default)]
 struct TestimonyBuilder {
     any_row: bool,
@@ -243,6 +271,7 @@ struct TestimonyBuilder {
     fallback_objection: Option<SourceMismatchReason>,
     readings: Vec<Reading>,
     by_stamp: HashMap<[u8; 32], usize>,
+    texts_by_hash: HashMap<[u8; 32], Vec<Arc<str>>>,
 }
 
 impl TestimonyBuilder {
@@ -255,7 +284,28 @@ impl TestimonyBuilder {
             });
             self.readings.clear();
             self.by_stamp.clear();
+            self.texts_by_hash.clear();
         }
+    }
+
+    fn find_shared_text(&self, content_hash: &[u8], text_ref: &str) -> Option<Arc<str>> {
+        let hash_key: [u8; 32] = content_hash.try_into().ok()?;
+        self.texts_by_hash
+            .get(&hash_key)?
+            .iter()
+            .find(|existing| existing.as_ref() == text_ref)
+            .map(Arc::clone)
+    }
+
+    fn intern_verified_text(&mut self, content_hash: &[u8], text_ref: &str) -> Arc<str> {
+        let shared: Arc<str> = Arc::from(text_ref);
+        if let Ok(hash_key) = <[u8; 32]>::try_from(content_hash) {
+            self.texts_by_hash
+                .entry(hash_key)
+                .or_default()
+                .push(Arc::clone(&shared));
+        }
+        shared
     }
 
     fn ingest_row(
@@ -303,25 +353,32 @@ impl TestimonyBuilder {
                 .by_stamp
                 .get(&stamp)
                 .and_then(|&idx| self.readings.get_mut(idx))
-                && existing.text == text_ref
+                && existing.text.as_ref() == text_ref
             {
                 existing.events.push((event_id, in_time));
                 existing.any_in_time |= in_time;
                 return Ok(());
             }
-            let has_quote = quote.is_some_and(|q| !locate_quote(text_ref, q).is_empty());
-            if !has_quote {
-                if self.fallback_objection.is_none() {
-                    self.fallback_objection =
-                        Source::objection_to(role, author_kind, in_time, false);
+            let shared_text = if let Some(existing) = self.find_shared_text(content_hash, text_ref)
+            {
+                // `texts_by_hash` only stores texts that already passed `locate_quote`.
+                existing
+            } else {
+                let has_quote = quote.is_some_and(|q| !locate_quote(text_ref, q).is_empty());
+                if !has_quote {
+                    if self.fallback_objection.is_none() {
+                        self.fallback_objection =
+                            Source::objection_to(role, author_kind, in_time, false);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
+                self.intern_verified_text(content_hash, text_ref)
+            };
             let idx = self.readings.len();
             self.readings.push(Reading {
                 stamp,
                 author_kind,
-                text: text_ref.to_string(),
+                text: shared_text,
                 quoted_spans,
                 events: vec![(event_id, in_time)],
                 any_in_time: in_time,
@@ -408,9 +465,7 @@ pub(crate) fn examine_message(
         .iter()
         .map(|reading| reading.stamp)
         .collect();
-    #[cfg(test)]
-    record_stamp_hash_inputs(stamps.len());
-    let stamp_set = EvidenceStampSet::from_stamps(&stamps);
+    let stamp_set = build_stamp_set(&stamps);
     Ok(Ok(Testimony {
         readings: builder.readings,
         stamp_set,
@@ -580,7 +635,7 @@ WHERE ev.provider = ?1
 /// `RETRY_EVIDENCE_SQL` via `ix_mv_provider_recorded` once instead of per reading (§3.9).
 pub(crate) const MESSAGE_HUMAN_TIME_RANGE_SQL: &str = "
 SELECT MIN(occurred_at), MAX(occurred_at)
-FROM events
+FROM events INDEXED BY ix_events_key_id
 WHERE provider = ?1
   AND dedupe_key = ?2
   AND role = 'user'
@@ -605,7 +660,7 @@ WHERE mv.provider = ?1
   AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
   AND EXISTS (
       SELECT 1
-      FROM events ev
+      FROM events ev INDEXED BY ix_events_key_id
       WHERE ev.provider = ?1
         AND ev.dedupe_key = ?2
         AND ev.role = 'user'

@@ -23,7 +23,8 @@ use crate::evidence::{
 use crate::projects::UNASSIGNED_SESSIONS_BY_CWD_SQL;
 use crate::purge::{DELETE_SESSION_ISSUES_SQL, SESSION_HAS_TEXT_SQL};
 use crate::verify::{
-    HAS_UNVERIFIED_EVENT_CHANGES_SQL, MEMORY_UPSERT_EVIDENCE_SQL, SWEEP_PENDING_SQL,
+    HAS_UNVERIFIED_EVENT_CHANGES_SQL, IS_VERSION_EFFECTIVE_SQL, MEMORY_UPSERT_EVIDENCE_SQL,
+    SWEEP_PENDING_SQL,
 };
 use crate::{
     ExcludeSession, IndexStore, IngestBatch, ProjectIdentity, PurgeOutcome, PurgeTarget,
@@ -175,6 +176,11 @@ fn verify_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
             "verify_memory_upsert_evidence",
             MEMORY_UPSERT_EVIDENCE_SQL,
             vec![Value::Text("m-0".into())],
+        ),
+        (
+            "verify_is_version_effective",
+            IS_VERSION_EFFECTIVE_SQL,
+            vec![Value::Text("v-0".into())],
         ),
         (
             "verify_has_unverified_event_changes",
@@ -1065,7 +1071,10 @@ fn paged_verify_scaling_stays_bounded_by_readings_times_evidence() {
 #[test]
 fn distinct_text_readings_stamp_inputs_grow_linearly() {
     let phrase = "Always keep every distinct reading linear.";
-    let mut counts = Vec::new();
+    let mut first_bind_stats = Vec::new();
+    let mut lookup_stats = Vec::new();
+    let mut refresh_stats = Vec::new();
+
     for n in [100usize, 200, 400, 800, 1_600] {
         let mut store = store_with_projects(&["p1"]);
         for i in 0..n {
@@ -1085,17 +1094,167 @@ fn distinct_text_readings_stamp_inputs_grow_linearly() {
         req.quote = Some(phrase.into());
         let (_, vid, _) = unwrap_written(store.remember(&req, 2_000).unwrap());
 
-        let _ = crate::evidence::take_stamp_hash_inputs();
+        // 1. First binding.
+        let _ = crate::evidence::take_stamp_set_call_stats();
         let report = store
             .verify_written_version(&vid, 2_100)
             .unwrap()
             .expect("no unverified events pending");
         assert_eq!(report.promoted, 1);
-        counts.push(crate::evidence::take_stamp_hash_inputs());
+        let first = crate::evidence::take_stamp_set_call_stats();
+        assert_eq!(first.from_stamps_calls, 1, "n={n}: first bind {first:?}");
+        assert_eq!(
+            first.from_stamps_total_inputs, n,
+            "n={n}: first bind {first:?}"
+        );
+        assert_eq!(first.stamp_for_calls, 1, "n={n}: first bind {first:?}");
+        first_bind_stats.push(first);
+
+        // 2. Lookup existing binding (`StillValid`).
+        let _ = crate::evidence::take_stamp_set_call_stats();
+        let report = store
+            .verify_written_version(&vid, 2_101)
+            .unwrap()
+            .expect("no unverified events pending");
+        assert_eq!(report.still_valid, 1);
+        let lookup = crate::evidence::take_stamp_set_call_stats();
+        assert_eq!(lookup.from_stamps_calls, 1, "n={n}: lookup {lookup:?}");
+        assert_eq!(
+            lookup.from_stamps_total_inputs, n,
+            "n={n}: lookup {lookup:?}"
+        );
+        assert!(
+            lookup.stamp_for_calls >= 1 && lookup.stamp_for_calls <= n,
+            "n={n}: lookup {lookup:?}"
+        );
+        lookup_stats.push(lookup);
+
+        // 3. Refresh after stamp changes (`StampChangedStillValid`):
+        // adding one more distinct reading forces `reading_matching_stamp` to scan all N + 1
+        // readings before `put_to_gate` computes the new stamp once.
+        let extra = batch(
+            "/a-extra",
+            "s-extra",
+            "p1",
+            &[("k", &format!("Note extra. {phrase}"))],
+        );
+        ingest(&mut store, &extra, 2_150);
+        let _ = crate::evidence::take_stamp_set_call_stats();
+        let refreshed = drain_verify(&mut store, 2_200);
+        assert_eq!((refreshed.refreshed, refreshed.revoked), (1, 0));
+        let refresh = crate::evidence::take_stamp_set_call_stats();
+        assert_eq!(refresh.from_stamps_calls, 1, "n={n}: refresh {refresh:?}");
+        assert_eq!(
+            refresh.from_stamps_total_inputs,
+            n + 1,
+            "n={n}: refresh {refresh:?}"
+        );
+        assert_eq!(refresh.stamp_for_calls, n + 2, "n={n}: refresh {refresh:?}");
+        refresh_stats.push(refresh);
     }
-    // Linear growth: 1600 vs 800 <= 2.3x, and bounded by a small linear multiple of N.
-    assert!(
-        counts[4] * 10 <= counts[3] * 23 && counts[4] <= 1_600 * 6,
-        "stamp hash input count grew super-linearly across 100..=1600: {counts:?}"
+
+    // Linear scaling across 800 -> 1600 (<= 2.3x) for all three scenarios.
+    for (label, series) in [
+        ("first_bind", &first_bind_stats),
+        ("lookup", &lookup_stats),
+        ("refresh", &refresh_stats),
+    ] {
+        assert!(
+            series[4].from_stamps_total_inputs * 10 <= series[3].from_stamps_total_inputs * 23,
+            "{label}: from_stamps_total_inputs grew super-linearly: {series:?}"
+        );
+        assert!(
+            series[4].stamp_for_calls * 10 <= series[3].stamp_for_calls * 23,
+            "{label}: stamp_for_calls grew super-linearly: {series:?}"
+        );
+    }
+}
+
+#[test]
+fn has_unverified_event_changes_uses_partial_index_and_stays_constant_on_memory_writes() {
+    let mut store = store_with_projects(&["p1"]);
+    let _ = drain_verify(&mut store, 1_900);
+
+    let plan = explain_plan(
+        &store,
+        HAS_UNVERIFIED_EVENT_CHANGES_SQL,
+        &[Value::Integer(0)],
     );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("ix_change_log_event_upserts")),
+        "HAS_UNVERIFIED_EVENT_CHANGES_SQL must use ix_change_log_event_upserts, got: {plan:?}"
+    );
+
+    let steps = count_steps(&mut store, StatementStatus::VmStep);
+    let mut checkpoints = Vec::new();
+    for i in 1..=1_600 {
+        let req = base_project_req("p1", &format!("Memory {i}"), "Body without event changes.");
+        let (_, vid, _) = unwrap_written(store.remember(&req, 2_000 + i).unwrap());
+        let report = store
+            .verify_written_version(&vid, 2_000 + i)
+            .unwrap()
+            .expect("round is verified and no event/upsert exists");
+        assert_eq!(report.processed, 0);
+        if [100, 200, 400, 800, 1_600].contains(&i) {
+            let totals = steps.lock().unwrap();
+            let runs = totals
+                .get(HAS_UNVERIFIED_EVENT_CHANGES_SQL)
+                .or_else(|| totals.get(HAS_UNVERIFIED_EVENT_CHANGES_SQL.trim()))
+                .expect("HAS_UNVERIFIED_EVENT_CHANGES_SQL must have executed");
+            checkpoints.push(*runs.last().unwrap());
+        }
+    }
+    assert_eq!(
+        checkpoints[0], checkpoints[4],
+        "HAS_UNVERIFIED_EVENT_CHANGES_SQL VM steps grew across 1600 memory writes: {checkpoints:?}"
+    );
+}
+
+#[test]
+fn first_verify_many_readings_across_segments_scales_linearly() {
+    let words = "Always use the official style guide";
+
+    for (evidence_count, sizes) in [
+        (1usize, &[100usize, 200, 400, 800, 1_600][..]),
+        (2usize, &[100usize, 200, 400, 800, 1_600][..]),
+        (100usize, &[100usize, 200, 400, 800][..]),
+    ] {
+        let mut steps_by_n = Vec::new();
+        for &n in sizes {
+            let mut store = store_with_projects(&["p1"]);
+            for i in 0..n {
+                let mut b = batch(&format!("/a{i}"), &format!("s{i}"), "p1", &[("k", words)]);
+                b.events[0].vendor_meta = serde_json::json!({"i": i});
+                ingest(&mut store, &b, 1_900);
+            }
+            for e in 0..evidence_count {
+                let mut req = base_project_req("p1", &format!("Rule {e}"), words);
+                req.native_session_id = None;
+                req.quote = Some(words.into());
+                unwrap_written(
+                    store
+                        .remember(&req, 2_000 + i64::try_from(e).unwrap())
+                        .unwrap(),
+                );
+            }
+
+            let steps = count_steps(&mut store, StatementStatus::VmStep);
+            let report = drain_verify(&mut store, 2_100);
+            assert_eq!(
+                report.processed, evidence_count,
+                "evidence_count={evidence_count} n={n}: each evidence row must be processed once, not once per 200-event segment"
+            );
+            assert_eq!(
+                report.promoted, evidence_count,
+                "evidence_count={evidence_count} n={n}"
+            );
+            steps_by_n.push(take_total(&steps));
+        }
+        let last = steps_by_n.len() - 1;
+        assert!(
+            steps_by_n[last] * 10 <= steps_by_n[last - 1] * 23,
+            "evidence_count={evidence_count}: first-verify VM steps grew faster than 2.3x on doubling: {steps_by_n:?}"
+        );
+    }
 }

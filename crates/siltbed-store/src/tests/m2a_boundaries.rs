@@ -476,6 +476,13 @@ pub(super) fn drain_verify(store: &mut TruthStore, now_ms: i64) -> VerifyBatchRe
     total
 }
 
+/// Complete the initial verification pass after opening a fresh store so subsequent
+/// `verify_written_version` / `sweep_evidence` calls run between rounds (§3.9).
+pub(super) fn finish_initial_round(store: &mut TruthStore, now_ms: i64) {
+    let report = drain_verify(store, now_ms);
+    assert_eq!(report.processed, 0, "expected idle initial round");
+}
+
 pub(super) fn verified(
     store: &mut TruthStore,
     version: &VersionId,
@@ -702,7 +709,7 @@ fn replaying_a_batch_that_contradicts_itself_changes_nothing() {
     twice.events[0].author_kind = AuthorKind::Unknown;
     twice.events[0].author_basis = "t3_unattributed".into();
     ingest(&mut store, &twice, 1_900);
-    assert_eq!(scalar(&store, "SELECT author_kind FROM events"), "human");
+    assert_eq!(scalar(&store, "SELECT author_kind FROM events"), "unknown");
     assert_replay_changes_nothing(&mut store, &twice, 1_901);
     twice.events.reverse();
     twice.expected_cursor = Some(twice.next_cursor.clone());

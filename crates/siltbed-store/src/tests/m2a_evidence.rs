@@ -15,10 +15,13 @@ use super::m2a_claims::{
 };
 use super::m2a_ingest::unwrap_resolved;
 use super::{base_project_req, dump_rows, event_id, total_changes, unwrap_written};
+use crate::types::{
+    ApplyEvidenceVerificationRequest, EvidenceMatchInput, SourceMismatchReason,
+    VerifyEvidenceOutcome,
+};
 use crate::{
-    ApplyEvidenceVerificationRequest, BootstrapQuery, EvidenceMatchInput, IngestBatch,
-    ProjectIdentity, PurgeOutcome, PurgeTarget, SourceMismatchReason, TruthStore,
-    VerifyBatchReport, VerifyEvidenceOutcome,
+    BootstrapQuery, IngestBatch, ProjectIdentity, PurgeOutcome, PurgeTarget, TruthStore,
+    VerifyBatchReport,
 };
 
 fn ingest_and_verify(
@@ -573,8 +576,8 @@ fn unknown_session_evidence_relocates_span_when_bound_reading_changes_to_another
     let changes_before_meta = total_changes(&store);
     let meta_report = drain_verify(&mut store, 2_401);
     assert_eq!((meta_report.still_valid, meta_report.refreshed), (1, 0));
-    // Only `meta.verified_seq` advances; zero memory/evidence writes occur.
-    assert_eq!(total_changes(&store), changes_before_meta + 1);
+    // Only `meta.verified_seq` and `meta.verified_nonce` advance; zero memory/evidence writes occur.
+    assert_eq!(total_changes(&store), changes_before_meta + 2);
     let changes_after = total_changes(&store);
     assert_eq!(drain_verify(&mut store, 2_402).processed, 0);
     assert_eq!(total_changes(&store), changes_after);
@@ -831,7 +834,8 @@ fn same_project_split_repoint_keeps_proposed_and_repairs_event_id_without_gate()
     let mut states = Vec::new();
     for split in [false, true] {
         let mut store = store_with_projects(&["p1"]);
-        let a = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+        let mut a = batch("/a", "s1", "p1", &[("k", PHRASE)]);
+        a.events[0].author_basis = "t3_user_web".into();
         let mut b = batch("/b", "s2", "p1", &[("k", PHRASE)]);
         as_unknown(&mut b);
         ingest(&mut store, &a, 1_900);
@@ -853,7 +857,7 @@ fn same_project_split_repoint_keeps_proposed_and_repairs_event_id_without_gate()
         let both = reread(&a, |r| {
             r.events.push(r.events[0].clone());
             as_unknown(r);
-            set_versions(r, 2, 1);
+            set_versions(r, 2, 2);
         });
         if split {
             let mut p = both.clone();
@@ -1107,4 +1111,127 @@ fn examine_message_deduplicates_identical_stamps_and_drops_irrelevant_readings()
     assert_eq!(testimony.readings.len(), 1);
     assert_eq!(testimony.readings[0].events.len(), 20);
     assert!(testimony.readings[0].any_in_time);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn same_text_with_different_quoted_spans_shares_one_buffer_and_corrupt_hash_keeps_distinct() {
+    use std::collections::HashSet;
+
+    use crate::evidence::{QuoteOrigin, examine_message};
+
+    let shared_text = format!("{}. {PHRASE}", "x".repeat(16 * 1024));
+    let mut store = store_with_projects(&["p1"]);
+    let origin = QuoteOrigin {
+        scope: Scope::Project,
+        project_id: Some("p1"),
+        origin_project_id: None,
+        provider: Some("claude_code"),
+        native_session_id: None,
+        recorded_at: 2_000,
+    };
+
+    for i in 0..80usize {
+        let mut source = batch(
+            &format!("/a{i}"),
+            &format!("s{i}"),
+            "p1",
+            &[("k", &shared_text)],
+        );
+        source.events[0].quoted_spans = vec![QuotedSpan::new(i, i + 1)];
+        ingest(&mut store, &source, 1_900);
+        if [19, 39, 79].contains(&i) {
+            let testimony = examine_message(
+                store.connection(),
+                &origin,
+                ("claude_code", "k"),
+                Some(PHRASE),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(testimony.readings.len(), i + 1);
+            let unique_buffers: HashSet<(usize, usize)> = testimony
+                .readings
+                .iter()
+                .map(|r| (r.text.as_ptr() as usize, r.text.len()))
+                .collect();
+            let unique_bytes: usize = unique_buffers.iter().map(|(_, len)| *len).sum();
+            assert_eq!(
+                unique_buffers.len(),
+                1,
+                "n={}: expected 1 shared text buffer across differing quoted_spans",
+                i + 1
+            );
+            assert_eq!(unique_bytes, shared_text.len());
+        }
+    }
+
+    // Distinct texts still keep their own distinct buffers.
+    let other_text = format!("{}. {PHRASE}", "y".repeat(16 * 1024));
+    ingest(
+        &mut store,
+        &batch("/diff", "s-diff", "p1", &[("k", &other_text)]),
+        1_900,
+    );
+    let testimony = examine_message(
+        store.connection(),
+        &origin,
+        ("claude_code", "k"),
+        Some(PHRASE),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(testimony.readings.len(), 81);
+    let unique_buffers: HashSet<(usize, usize)> = testimony
+        .readings
+        .iter()
+        .map(|r| (r.text.as_ptr() as usize, r.text.len()))
+        .collect();
+    assert_eq!(unique_buffers.len(), 2);
+
+    // Corrupt database where two readings share `content_hash` but hold different texts:
+    // each must keep its own text rather than conflating by hash alone.
+    let mut corrupt = store_with_projects(&["p1"]);
+    let text_a = format!("Alpha text. {PHRASE}");
+    let text_b = format!("Beta text. {PHRASE}");
+    ingest(
+        &mut corrupt,
+        &batch("/ca", "sa", "p1", &[("k", &text_a)]),
+        1_900,
+    );
+    ingest(
+        &mut corrupt,
+        &batch("/cb", "sb", "p1", &[("k", &text_b)]),
+        1_900,
+    );
+    corrupt
+        .connection()
+        .execute(
+            "UPDATE events
+             SET content_hash = (SELECT content_hash FROM events WHERE text = ?1 LIMIT 1)
+             WHERE text = ?2",
+            rusqlite::params![text_a, text_b],
+        )
+        .unwrap();
+    let corrupt_testimony = examine_message(
+        corrupt.connection(),
+        &origin,
+        ("claude_code", "k"),
+        Some(PHRASE),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(corrupt_testimony.readings.len(), 2);
+    let corrupt_buffers: HashSet<(usize, usize)> = corrupt_testimony
+        .readings
+        .iter()
+        .map(|r| (r.text.as_ptr() as usize, r.text.len()))
+        .collect();
+    assert_eq!(corrupt_buffers.len(), 2);
+    let texts: HashSet<&str> = corrupt_testimony
+        .readings
+        .iter()
+        .map(|r| r.text.as_ref())
+        .collect();
+    assert_eq!(texts, HashSet::from([text_a.as_str(), text_b.as_str()]));
 }

@@ -1337,3 +1337,177 @@ fn m2b_wal_check_concurrent_writer_does_not_false_positive() {
     );
     assert!(store.integrity_check().unwrap());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_wal_check_first_bad_frame_is_commit_frame_in_two_commit_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path());
+    let mut store = TruthStore::open_or_init(&paths).unwrap();
+    let pid = unwrap_resolved(
+        store
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some("/repo/wal-two-commits".into()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap(),
+    )
+    .project_id;
+    assert!(store.checkpoint_wal_truncate().unwrap());
+
+    // Keep both commits strictly inside the WAL.
+    store
+        .connection()
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    let reader = Connection::open_with_flags(
+        paths.store_db(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN DEFERRED").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+
+    let commit_event =
+        |store: &mut TruthStore, idx: i64, cursor: Option<siltbed_core::ingest::SourceCursor>| {
+            let mut sess = make_session("s-wal-two");
+            sess.project_id = Some(pid.clone());
+            let ev = make_event(
+                "claude_code",
+                "s-wal-two",
+                &format!("dk-two-{idx}"),
+                idx,
+                &format!("commit-{idx}-payload"),
+            );
+            let next = make_cursor(u64::try_from(idx + 1).unwrap());
+            let batch = IngestBatch {
+                provider: "claude_code".into(),
+                locator: "/logs/wal-two.jsonl".into(),
+                expected_cursor: cursor,
+                next_cursor: next.clone(),
+                fingerprint: None,
+                parser_version: 1,
+                sessions: vec![sess],
+                events: vec![ev],
+                issues: Vec::new(),
+            };
+            assert!(matches!(
+                store.ingest_batch(&batch, 2_000 + idx).unwrap(),
+                IngestOutcome::Applied(_)
+            ));
+            next
+        };
+
+    let c1 = commit_event(&mut store, 0, None);
+    let state_after_first = read_event_state(&store);
+    let _c2 = commit_event(&mut store, 1, Some(c1));
+    let state_after_second = read_event_state(&store);
+    assert_eq!(state_after_first.len(), 1);
+    assert_eq!(state_after_second.len(), 2);
+
+    let page_size = usize::try_from(
+        store
+            .connection()
+            .pragma_query_value::<i64, _>(None, "page_size", |r| r.get(0))
+            .unwrap(),
+    )
+    .unwrap();
+    let db_bytes = fs::read(paths.store_db()).unwrap();
+    let wal_bytes = fs::read(paths.store_db_wal()).unwrap();
+    drop(reader);
+    drop(store);
+
+    let frame_size = 24 + page_size;
+    assert!(wal_bytes.len() > 32);
+    assert_eq!((wal_bytes.len() - 32) % frame_size, 0);
+    let total_frames = (wal_bytes.len() - 32) / frame_size;
+    let hdr_salt1 =
+        u32::from_be_bytes([wal_bytes[16], wal_bytes[17], wal_bytes[18], wal_bytes[19]]);
+    let hdr_salt2 =
+        u32::from_be_bytes([wal_bytes[20], wal_bytes[21], wal_bytes[22], wal_bytes[23]]);
+
+    let mut commit_frames = Vec::new();
+    for f in 0..total_frames {
+        let hdr = &wal_bytes[32 + f * frame_size..32 + f * frame_size + 24];
+        let db_size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let s1 = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let s2 = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+        if db_size != 0 && s1 == hdr_salt1 && s2 == hdr_salt2 {
+            commit_frames.push(f);
+        }
+    }
+    assert_eq!(
+        commit_frames.len(),
+        2,
+        "expected exactly 2 commits in WAL, got {commit_frames:?}"
+    );
+    let [first_commit_frame, second_commit_frame] = [commit_frames[0], commit_frames[1]];
+
+    // Sanity check: intact WAL opens with both commits.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let p = SiltbedPaths::from_root(dir.path());
+        fs::write(p.store_db(), &db_bytes).unwrap();
+        fs::write(p.store_db_wal(), &wal_bytes).unwrap();
+        let reopened = TruthStore::open_or_init(&p).unwrap();
+        assert_eq!(read_event_state(&reopened), state_after_second);
+    }
+
+    // Corrupt page data (offset 24) and frame checksum (offset 16), leaving commit marker (4..8)
+    // and salts (8..16) untouched.
+    for (label, rel_offset) in [("page_data", 24usize), ("frame_checksum", 16usize)] {
+        // 1. Corrupt the first commit's commit frame: it is the first invalid frame and only one
+        //    commit frame follows it, so counting inclusively sees 2 same-salt commits -> reject.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let p = SiltbedPaths::from_root(dir.path());
+            fs::write(p.store_db(), &db_bytes).unwrap();
+            let mut bad = wal_bytes.clone();
+            bad[32 + first_commit_frame * frame_size + rel_offset] ^= 0x01;
+            fs::write(p.store_db_wal(), &bad).unwrap();
+
+            let before = dir_byte_snapshot(dir.path());
+            let err = TruthStore::open_or_init(&p)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: corrupting first commit frame must reject"));
+            assert!(
+                matches!(
+                    err,
+                    StoreError::StoreCorrupt {
+                        reason: "wal_frames"
+                    }
+                ),
+                "{label}: {err:?}"
+            );
+            assert_eq!(
+                dir_byte_snapshot(dir.path()),
+                before,
+                "{label}: rejected open must not modify root"
+            );
+        }
+
+        // 2. Control: corrupt the second (final) commit's commit frame -> opens cleanly with the
+        //    exact state after the first commit.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let p = SiltbedPaths::from_root(dir.path());
+            fs::write(p.store_db(), &db_bytes).unwrap();
+            let mut bad = wal_bytes.clone();
+            bad[32 + second_commit_frame * frame_size + rel_offset] ^= 0x01;
+            fs::write(p.store_db_wal(), &bad).unwrap();
+
+            let reopened = TruthStore::open_or_init(&p)
+                .unwrap_or_else(|e| panic!("{label}: corrupting final commit frame failed: {e:?}"));
+            assert_eq!(
+                read_event_state(&reopened),
+                state_after_first,
+                "{label}: control open should see state after commit 1"
+            );
+        }
+    }
+}

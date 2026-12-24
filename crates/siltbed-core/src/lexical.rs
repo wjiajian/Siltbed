@@ -130,13 +130,24 @@ pub fn tokenize(text: &str) -> Vec<Token> {
     tokenize_part(text, 0..text.len())
 }
 
+/// Maximum `HashSet` capacity retained across identifier runs in [`tokenize_part`].
+/// Larger runs drop their table so subsequent short runs do not pay `O(large_capacity)` clears.
+const MAX_REUSED_RUN_SET_CAPACITY: usize = 32;
+
 /// The tokens of the whole `text` that lie within the bytes `part` of it. If `part` ends in the
 /// middle of a word, that does not make another word of what is in front of the cut.
 pub fn tokenize_part(text: &str, part: Range<usize>) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut terms_of_run = HashSet::new();
     for (script, run) in runs(text, widen(text, &part, 2 * MAX_TOKEN_CHARS)) {
-        terms_of_run.clear();
+        if !terms_of_run.is_empty() {
+            record_scan_steps(terms_of_run.capacity());
+            if terms_of_run.capacity() > MAX_REUSED_RUN_SET_CAPACITY {
+                terms_of_run = HashSet::new();
+            } else {
+                terms_of_run.clear();
+            }
+        }
         for_each_token(text, script, run, &part, |column, bytes| {
             if bytes.start < part.start || bytes.end > part.end {
                 return;
@@ -153,6 +164,7 @@ pub fn tokenize_part(text: &str, part: Range<usize>) -> Vec<Token> {
             }
         });
     }
+    record_scan_steps(terms_of_run.capacity());
     tokens
 }
 
@@ -1523,6 +1535,96 @@ mod tests {
                 diff * 10 <= denom,
                 "{label}: per-byte scan rate drifted >10% (128KiB={steps_small}/{len_small}, 1MiB={steps_large}/{len_large})"
             );
+        }
+    }
+
+    #[test]
+    fn long_word_followed_by_small_words_tokenizes_linearly() {
+        const MAX_STEPS_PER_BYTE: usize = 40;
+        let _perf_guard = crate::PERF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let build = |segments: usize| -> String {
+            let mut s = String::with_capacity(segments * 16);
+            for i in 0..segments {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "w{i:06}_");
+            }
+            for _ in 0..(4 * segments) {
+                s.push_str(" z");
+            }
+            s
+        };
+
+        let measure = |segments: usize| -> (u128, u128) {
+            let text = build(segments);
+            reset_scan_steps();
+            let tokens = super::tokenize(&text);
+            let steps = scan_steps();
+            let len = text.len();
+            assert_eq!(tokens.len(), 5 * segments);
+            assert!(
+                steps <= MAX_STEPS_PER_BYTE * len,
+                "segments={segments} (len={len}): {steps} steps exceeded {MAX_STEPS_PER_BYTE} * {len}"
+            );
+            (steps as u128, len as u128)
+        };
+
+        // 8_192 segments = 128 KiB; 65_536 segments = 1 MiB.
+        let (steps_small, len_small) = measure(8_192);
+        let (steps_large, len_large) = measure(65_536);
+        let lhs = steps_large * len_small;
+        let rhs = steps_small * len_large;
+        let diff = lhs.abs_diff(rhs);
+        let denom = lhs.max(rhs);
+        assert!(
+            diff * 10 <= denom,
+            "per-byte scan rate drifted >10% (128KiB={steps_small}/{len_small}, 1MiB={steps_large}/{len_large})"
+        );
+    }
+
+    #[test]
+    fn tokenize_matches_naive_reference_on_random_texts() {
+        assert_eq!(INDEX_TOKENIZER_VERSION, 7);
+
+        // Straightforward reference implementation: fresh HashSet per run.
+        let naive_tokenize_part = |text: &str, part: Range<usize>| -> Vec<Token> {
+            let mut tokens = Vec::new();
+            for (script, run) in runs(text, widen(text, &part, 2 * MAX_TOKEN_CHARS)) {
+                let mut seen = HashSet::new();
+                for_each_token(text, script, run, &part, |column, bytes| {
+                    if bytes.start < part.start || bytes.end > part.end {
+                        return;
+                    }
+                    let Some(term) = term_of(text.get(bytes.clone()).unwrap_or("")) else {
+                        return;
+                    };
+                    if script == Script::Cjk || seen.insert(term.clone()) {
+                        tokens.push(Token {
+                            column,
+                            term,
+                            bytes,
+                        });
+                    }
+                });
+            }
+            tokens
+        };
+
+        let mut rng = xorshift(0x5117_3838);
+        for _ in 0..200 {
+            let text = random_text(&mut rng);
+            assert_eq!(
+                super::tokenize(&text),
+                naive_tokenize_part(&text, 0..text.len())
+            );
+            for chunk in crate::chunk::chunk_text(&text) {
+                assert_eq!(
+                    tokenize_part(&text, chunk.bytes.clone()),
+                    naive_tokenize_part(&text, chunk.bytes)
+                );
+            }
         }
     }
 }
