@@ -13,9 +13,9 @@ use siltbed_core::hash::{
 use siltbed_core::ids::{MemoryId, ProjectId, ReviewId, VersionId};
 use siltbed_core::model::{
     DomainError, EffectiveBasis, HANDOFF_DEFAULT_TTL_MS, HeadState, IDEMPOTENCY_TTL_MS, Lifecycle,
-    QuotedSpan, RefKind, Scope, SourceState, Stance, ValidInterval, is_valid_git_branch,
-    is_valid_native_session_id, is_valid_provider, validate_memory_envelope, validate_no_nul,
-    validate_reason_limit, validate_remember_limits,
+    MAX_QUOTE_BYTES, QuotedSpan, RefKind, Scope, SourceState, Stance, ValidInterval,
+    is_valid_git_branch, is_valid_native_session_id, is_valid_provider, validate_memory_envelope,
+    validate_no_nul, validate_reason_limit, validate_remember_limits,
 };
 use siltbed_core::quote::locate_quote;
 use siltbed_core::redact::{REDACTOR_VERSION, RedactorConfig};
@@ -277,10 +277,19 @@ pub(crate) struct RedactedRemember {
     body: String,
     reason: String,
     quote: Option<String>,
+    unverified_quote: Option<String>,
     refs: Vec<(RefKind, String)>,
     sanitized_git_branch: Option<String>,
     effective_expires_at: Option<i64>,
     effective_origin_project_id: Option<ProjectId>,
+}
+
+impl RedactedRemember {
+    /// Quote used for deduplication and idempotency fingerprinting (`quote` takes precedence over
+    /// `unverified_quote` so existing memories' hashes never change, §3.5).
+    fn quote_for_hashing(&self) -> Option<&str> {
+        self.quote.as_deref().or(self.unverified_quote.as_deref())
+    }
 }
 
 enum TargetPlan {
@@ -1306,6 +1315,17 @@ pub(crate) fn validate_and_redact_remember(
     ) {
         return Ok(Err(ValidationFailure::Domain(err)));
     }
+    if let Some(uq) = req.unverified_quote.as_deref() {
+        if let Err(err) = validate_no_nul("quote", uq) {
+            return Ok(Err(ValidationFailure::Domain(err)));
+        }
+        if uq.len() > MAX_QUOTE_BYTES {
+            return Ok(Err(ValidationFailure::Domain(DomainError::QuoteTooLong {
+                actual: uq.len(),
+                limit: MAX_QUOTE_BYTES,
+            })));
+        }
+    }
 
     // Check project origin constraint (§3.3): project-scoped memories must originate in their project.
     let effective_origin_project_id = match req.scope {
@@ -1345,10 +1365,9 @@ pub(crate) fn validate_and_redact_remember(
     let title = redact_text_with(redactor_override, &req.title)?.text;
     let body = redact_text_with(redactor_override, &req.body)?.text;
     let reason = redact_text_with(redactor_override, &req.reason)?.text;
-    let quote = match req.quote.as_deref().filter(|q| !q.trim().is_empty()) {
-        Some(q) => Some(redact_text_with(redactor_override, q)?.text),
-        None => None,
-    };
+    let quote = redact_optional_quote(redactor_override, req.quote.as_deref())?;
+    let unverified_quote =
+        redact_optional_quote(redactor_override, req.unverified_quote.as_deref())?;
     let mut refs = Vec::with_capacity(req.refs.len());
     for r in &req.refs {
         if let Err(err) = validate_no_nul("refs", &r.value) {
@@ -1363,11 +1382,22 @@ pub(crate) fn validate_and_redact_remember(
         body,
         reason,
         quote,
+        unverified_quote,
         refs,
         sanitized_git_branch,
         effective_expires_at,
         effective_origin_project_id,
     }))
+}
+
+fn redact_optional_quote(
+    redactor_override: Option<RedactorConfig>,
+    raw: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    match raw.filter(|q| !q.trim().is_empty()) {
+        Some(q) => Ok(Some(redact_text_with(redactor_override, q)?.text)),
+        None => Ok(None),
+    }
 }
 
 fn validate_remember_metadata(
@@ -1452,7 +1482,7 @@ fn compute_idempotency_hashes(
             title: &redacted.title,
             body: &redacted.body,
             reason: &redacted.reason,
-            quote: redacted.quote.as_deref(),
+            quote: redacted.quote_for_hashing(),
             git_branch: redacted.sanitized_git_branch.as_deref(),
             confidence: req.confidence,
             valid_from: req.valid_from,
@@ -1716,7 +1746,7 @@ fn compute_dedupe(
         lifecycle: req.lifecycle,
         title: &redacted.title,
         body: &redacted.body,
-        quote: redacted.quote.as_deref(),
+        quote: redacted.quote_for_hashing(),
         refs: &redacted.refs,
         valid_from: req.valid_from,
         valid_to: req.valid_to,

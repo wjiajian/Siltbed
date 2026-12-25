@@ -30,6 +30,16 @@ pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
         "memoryd:  running (pid {}, version {}, rpc v{})",
         status.pid, status.version, status.rpc_version
     ));
+    match status.access_policy {
+        Some(policy) => terminal::println(&format!(
+            "access:   agent_mode={} require_terminal={}",
+            policy.agent_mode.cli_str(),
+            if policy.require_terminal { "on" } else { "off" }
+        )),
+        None => terminal::println(
+            "access:   unsupported (running memoryd is an older version without access modes; restart it with `silt stop` or update via `silt setup`)",
+        ),
+    }
     if let Some(reason) = status.writes_halted_reason.as_deref() {
         terminal::println(&format!("writes:   HALTED ({reason})"));
     }
@@ -94,31 +104,36 @@ pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
         }
     }
 
-    if !status.projects.is_empty() {
-        terminal::println(&format!("projects ({}):", status.projects.len()));
-        for proj in &status.projects {
-            let merged = proj
-                .merged_into
-                .as_ref()
-                .map_or_else(String::new, |m| format!(" merged_into={m}"));
-            terminal::println(&format!(
-                "  {} [{}] {}{}",
-                proj.project_id,
-                proj.kind.as_str(),
-                terminal::sanitize_inline(&proj.name),
-                merged
-            ));
-            for alias in &proj.path_aliases {
-                terminal::println(&format!(
-                    "    alias ({}): {}",
-                    alias.kind.as_str(),
-                    terminal::sanitize_inline(&alias.path)
-                ));
-            }
-        }
-    }
+    print_status_projects(&status.projects);
 
     ExitCode::SUCCESS
+}
+
+fn print_status_projects(projects: &[siltbed_core::api::read::ProjectSummary]) {
+    if projects.is_empty() {
+        return;
+    }
+    terminal::println(&format!("projects ({}):", projects.len()));
+    for proj in projects {
+        let merged = proj
+            .merged_into
+            .as_ref()
+            .map_or_else(String::new, |m| format!(" merged_into={m}"));
+        terminal::println(&format!(
+            "  {} [{}] {}{}",
+            proj.project_id,
+            proj.kind.as_str(),
+            terminal::sanitize_inline(&proj.name),
+            merged
+        ));
+        for alias in &proj.path_aliases {
+            terminal::println(&format!(
+                "    alias ({}): {}",
+                alias.kind.as_str(),
+                terminal::sanitize_inline(&alias.path)
+            ));
+        }
+    }
 }
 
 pub async fn run_scan(paths: &SiltbedPaths) -> ExitCode {

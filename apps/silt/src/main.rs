@@ -253,11 +253,32 @@ async fn run_doctor(paths: &SiltbedPaths) -> ExitCode {
 
     let store_path = paths.store_db();
     if store_path.exists() {
-        match TruthStore::open_read_only(&store_path).and_then(|s| s.integrity_check()) {
-            Ok(true) => println!("  store.db:     ok (integrity_check passed)"),
-            Ok(false) => {
-                println!("  store.db:     CORRUPT (integrity_check failed)");
-                ok = false;
+        match TruthStore::open_read_only(&store_path) {
+            Ok(store) => {
+                match store.integrity_check() {
+                    Ok(true) => println!("  store.db:     ok (integrity_check passed)"),
+                    Ok(false) => {
+                        println!("  store.db:     CORRUPT (integrity_check failed)");
+                        ok = false;
+                    }
+                    Err(err) => {
+                        println!("  store.db:     ERROR ({err})");
+                        ok = false;
+                    }
+                }
+                match store.access_policy() {
+                    Ok(policy) => println!(
+                        "  access:       agent_mode={} require_terminal={}",
+                        policy.agent_mode.cli_str(),
+                        if policy.require_terminal { "on" } else { "off" }
+                    ),
+                    Err(err) => {
+                        println!(
+                            "  access:       ERROR ({err}; daemon fails closed to human-only)"
+                        );
+                        ok = false;
+                    }
+                }
             }
             Err(err) => {
                 println!("  store.db:     ERROR ({err})");

@@ -326,6 +326,7 @@ fn build_remember_request(
         body: req.body.clone(),
         reason: req.reason.clone(),
         quote: None,
+        unverified_quote: None,
         refs: Vec::new(),
         provider: Some(req.provider.clone()),
         native_session_id: req.native_session_id.clone(),

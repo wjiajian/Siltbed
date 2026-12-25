@@ -34,15 +34,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 
+use siltbed_core::api::human::AccessPolicy;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_store::{StoreIdentity, TruthStore, assert_sqlite_version};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use crate::collect::CollectorConfig;
+use crate::error::store_error_code;
 use crate::maintenance::Maintenance;
 use crate::readers::ReaderPool;
-use crate::state::AppState;
+use crate::state::{AccessPolicyCell, AppState};
 use crate::writer::Priority;
 
 /// Guard holding the OS exclusive lock and removing the socket file before releasing the lock.
@@ -67,6 +69,7 @@ pub struct BoundDaemon {
     config: DaemonConfig,
     truth: TruthStore,
     identity: StoreIdentity,
+    initial_access_policy: AccessPolicy,
     sqlite_version: Arc<String>,
     store_schema_version: u32,
     listener: PeerCredUnixListener,
@@ -118,6 +121,17 @@ impl BoundDaemon {
         let truth = TruthStore::open_or_init_at(&config.paths, config.now_ms())?;
         let store_schema_version = truth.schema_version()?;
         let identity = truth.identity()?;
+        // Read access policy before binding the socket; fail closed to `human_only` if unreadable (§3.5).
+        let initial_access_policy = match truth.access_policy() {
+            Ok(policy) => policy,
+            Err(err) => {
+                warn!(
+                    code = store_error_code(&err),
+                    "failed to read access_policy before socket bind; failing closed to human_only"
+                );
+                AccessPolicy::fail_closed()
+            }
+        };
 
         set_file_mode_0600_if_exists(&config.paths.store_db())?;
 
@@ -139,6 +153,7 @@ impl BoundDaemon {
             config,
             truth,
             identity,
+            initial_access_policy,
             sqlite_version: Arc::new(sqlite_version),
             store_schema_version,
             listener,
@@ -222,6 +237,7 @@ impl BoundDaemon {
             sqlite_version: self.sqlite_version,
             store_schema_version: self.store_schema_version,
             pid: std::process::id(),
+            access_policy: Arc::new(AccessPolicyCell::new(self.initial_access_policy)),
             writer,
             index,
             readers,
@@ -230,6 +246,8 @@ impl BoundDaemon {
             shutdown_notify: Arc::clone(&shutdown_notify),
             shutting_down,
             last_api_write_seq: Arc::new(AtomicI64::new(0)),
+            #[cfg(test)]
+            test_gate: Arc::new(crate::state::InFlightTestGate::default()),
         };
 
         let router = routes::build_router(state.clone());
@@ -683,6 +701,7 @@ mod tests {
             sqlite_version,
             store_schema_version,
             pid: std::process::id(),
+            access_policy: Arc::new(AccessPolicyCell::new(AccessPolicy::default_full())),
             writer,
             index,
             readers,
@@ -691,6 +710,7 @@ mod tests {
             shutdown_notify: Arc::clone(&shutdown_notify),
             shutting_down: Arc::new(AtomicBool::new(false)),
             last_api_write_seq: Arc::new(AtomicI64::new(0)),
+            test_gate: Arc::new(crate::state::InFlightTestGate::default()),
         };
 
         let router = crate::routes::build_router(state);
@@ -1115,6 +1135,7 @@ mod tests {
                         body: "Unique B5 purge body marker".to_string(),
                         reason: "seed".to_string(),
                         quote: None,
+                        unverified_quote: None,
                         refs: Vec::new(),
                         provider: None,
                         native_session_id: None,
@@ -1419,5 +1440,362 @@ mod tests {
         ));
 
         writer_thread.shut_down();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mid_flight_policy_switch_blocks_recall_open_remember_and_async_project_reg() {
+        use std::sync::mpsc;
+
+        use siltbed_core::api::agent::{
+            AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentRecallRequest,
+            AgentRememberRequest,
+        };
+        use siltbed_core::api::human::HumanAccessSetRequest;
+        use siltbed_core::api::memory::RememberOutcome;
+        use siltbed_core::api::rpc::{BootstrapProjectSelector, OpenTarget, ReadProjectSelector};
+        use siltbed_core::model::{AgentAccessMode, Category, Lifecycle, Scope, Stance};
+        use siltbed_core::recall::RecallLayer;
+        use siltbed_human_api::HumanClient;
+        use siltbed_rpc::ApiError;
+
+        let (_tmp, paths) = short_temp_paths();
+        let mut truth = TruthStore::open_or_init(&paths).unwrap();
+        let identity = truth.identity().unwrap();
+        let store_schema_version = truth.schema_version().unwrap();
+        let sqlite_version = Arc::new(assert_sqlite_version().unwrap());
+
+        // Seed one approved global memory so recall/open have real content to return.
+        let seeded_id = match truth
+            .remember(
+                &siltbed_core::api::memory::RememberRequest {
+                    actor: siltbed_core::trust::WriteActor::Human,
+                    scope: Scope::Global,
+                    project_id: None,
+                    origin_project_id: None,
+                    lifecycle: Lifecycle::Durable,
+                    topic_key: Some("concurrency/seed".into()),
+                    memory_id: None,
+                    expected_version: None,
+                    supersedes_memory_id: None,
+                    supersede_decision: None,
+                    category: Category::Fact,
+                    stance: Stance::Affirmed,
+                    title: "Seeded secret phrase".into(),
+                    body: "UniqueTokenAlpha9988 must not leak after policy tightens.".into(),
+                    reason: "seed".into(),
+                    quote: None,
+                    unverified_quote: None,
+                    refs: Vec::new(),
+                    provider: None,
+                    native_session_id: None,
+                    git_branch: None,
+                    confidence: 1.0,
+                    valid_from: None,
+                    valid_to: None,
+                    expires_at: None,
+                    idempotency_key: None,
+                    allow_global_policy_override: false,
+                },
+                1_000,
+            )
+            .unwrap()
+        {
+            RememberOutcome::Written { state, .. } => state.memory_id,
+            other => panic!("unexpected seed outcome: {other:?}"),
+        };
+
+        fs::create_dir_all(paths.run_dir()).unwrap();
+        let sock = paths.validated_daemon_socket().unwrap();
+        let raw_listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+        let config = DaemonConfig::new(paths.clone()).with_clock(Arc::new(|| 5_000));
+        let (writer, writer_thread) = writer::spawn(truth).unwrap();
+        let readers = ReaderPool::new(paths.clone(), identity.clone());
+        let (index, index_thread) = index_thread::spawn(
+            paths.clone(),
+            identity,
+            readers.clone(),
+            &writer,
+            config.index_retry_initial,
+            config.index_retry_max,
+        )
+        .unwrap();
+        let (collector, collector_thread) = collect::spawn(
+            CollectorConfig {
+                paths: paths.clone(),
+                home: None,
+                homes: siltbed_adapters::VendorHomes::default(),
+                clock: Arc::clone(&config.clock),
+            },
+            writer.clone(),
+        )
+        .unwrap();
+        let maintenance = Maintenance::new(&config, writer.clone(), index.clone(), readers.clone());
+        let shutdown_notify = Arc::new(Notify::new());
+        let test_gate = Arc::new(crate::state::InFlightTestGate::default());
+        let state = AppState {
+            paths: paths.clone(),
+            home: None,
+            homes: siltbed_adapters::VendorHomes::default(),
+            clock: Arc::clone(&config.clock),
+            sqlite_version,
+            store_schema_version,
+            pid: std::process::id(),
+            access_policy: Arc::new(AccessPolicyCell::new(AccessPolicy::default_full())),
+            writer: writer.clone(),
+            index: index.clone(),
+            readers,
+            collector,
+            maintenance,
+            shutdown_notify: Arc::clone(&shutdown_notify),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            last_api_write_seq: Arc::new(AtomicI64::new(0)),
+            test_gate: Arc::clone(&test_gate),
+        };
+
+        let router = crate::routes::build_router(state);
+        let notify = Arc::clone(&shutdown_notify);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(raw_listener, router)
+                .with_graceful_shutdown(async move {
+                    notify.notified().await;
+                })
+                .await;
+        });
+
+        // Wait until index thread opens `index.db` and catches up to the seeded memory.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let p = index.progress();
+            if p.ready && p.applied_seq.is_some_and(|s| s >= 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(index.progress().ready);
+
+        let agent = AgentClient::new(paths.clone());
+        let human = HumanClient::new(paths.clone());
+        let base_ctx = AgentContext {
+            provider: "claude_code".into(),
+            native_session_id: Some("sess-conc".into()),
+            t3_thread_id: None,
+            cwd: None,
+            git_remote: None,
+            git_common_dir: None,
+            git_branch: None,
+        };
+
+        // 1. In-flight `recall`: enters in `full`, pauses after reading hits, human switches to
+        // `human_only`, then `recall` resumes -> middleware replaces body with 403 `agent_access_disabled`.
+        let (entered, release) = test_gate.arm("agent_recall");
+        let agent_for_recall = agent.clone();
+        let ctx_for_recall = base_ctx.clone();
+        let recall_task = tokio::spawn(async move {
+            agent_for_recall
+                .recall(&AgentRecallRequest {
+                    context: ctx_for_recall,
+                    queries: vec!["UniqueTokenAlpha9988".into()],
+                    layer: RecallLayer::Refined,
+                    project: ReadProjectSelector::Global,
+                    after: None,
+                    before: None,
+                    as_of: None,
+                    include_current_session: false,
+                    limit: 10,
+                    cursor: None,
+                })
+                .await
+        });
+        entered.await.unwrap();
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::HumanOnly),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+        let _ = release.send(());
+        let recall_err = recall_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(recall_err, ApiError::Remote { ref code, .. } if code == routes::error_codes::AGENT_ACCESS_DISABLED),
+            "expected agent_access_disabled for in-flight recall, got {recall_err:?}"
+        );
+
+        // Reset to `full` for the next case.
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::Full),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+
+        // 2. In-flight `open`: enters in `full`, pauses after reading memory detail, human switches
+        // to `write_only`, then `open` resumes -> 403 `agent_access_disabled`.
+        let (entered, release) = test_gate.arm("agent_open");
+        let agent_for_open = agent.clone();
+        let ctx_for_open = base_ctx.clone();
+        let mid_for_open = seeded_id.clone();
+        let open_task = tokio::spawn(async move {
+            agent_for_open
+                .open(&AgentOpenRequest {
+                    context: ctx_for_open,
+                    target: OpenTarget::Memory {
+                        memory_id: mid_for_open,
+                        version_id: None,
+                    },
+                })
+                .await
+        });
+        entered.await.unwrap();
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::WriteOnly),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+        let _ = release.send(());
+        let open_err = open_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(open_err, ApiError::Remote { ref code, .. } if code == routes::error_codes::AGENT_ACCESS_DISABLED),
+            "expected agent_access_disabled for in-flight open, got {open_err:?}"
+        );
+
+        // Reset to `full`.
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::Full),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+
+        // 3. In-flight `remember` paused after passing entry middleware in `full`, human switches
+        // to `human_only`, `remember` enters writer queue -> writer re-check refuses with zero writes.
+        let (entered, release) = test_gate.arm("agent_remember_before_enqueue");
+        let agent_for_rem = agent.clone();
+        let ctx_for_rem = base_ctx.clone();
+        let rem_task = tokio::spawn(async move {
+            agent_for_rem
+                .remember(&AgentRememberRequest {
+                    context: ctx_for_rem,
+                    scope: Scope::Global,
+                    project: BootstrapProjectSelector::Global,
+                    lifecycle: Lifecycle::Durable,
+                    topic_key: Some("concurrency/blocked".into()),
+                    memory_id: None,
+                    expected_version: None,
+                    supersedes_memory_id: None,
+                    category: Category::Fact,
+                    stance: Stance::Affirmed,
+                    title: "Must not land".into(),
+                    body: "Should be dropped by writer re-check".into(),
+                    reason: "test".into(),
+                    quote: None,
+                    refs: Vec::new(),
+                    confidence: 1.0,
+                    valid_from: None,
+                    valid_to: None,
+                    expires_at: None,
+                    idempotency_key: None,
+                })
+                .await
+        });
+        entered.await.unwrap();
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::HumanOnly),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+        let _ = release.send(());
+        let rem_err = rem_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(rem_err, ApiError::Remote { ref code, .. } if code == routes::error_codes::AGENT_ACCESS_DISABLED),
+            "expected agent_access_disabled for queued remember, got {rem_err:?}"
+        );
+        let status_after = human.status().await.unwrap();
+        assert_eq!(status_after.store.pending_reviews, 0);
+
+        // Reset to `full`.
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::Full),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+
+        // 4. Async Git project registration queued by `bootstrap` (`Priority::Low`) while the
+        // writer thread is parked, followed by `access_set(HumanOnly)` (`Priority::High`):
+        // `access_set` runs before the `Low` job, so the project is NOT registered (§3.5).
+        let (park_started_tx, park_started_rx) = mpsc::channel();
+        let (park_release_tx, park_release_rx) = mpsc::channel::<()>();
+        let _park_rx = writer.enqueue(Priority::High, move |_| {
+            let _ = park_started_tx.send(());
+            let _ = park_release_rx.recv();
+            Ok(())
+        });
+        tokio::task::spawn_blocking(move || park_started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let _boot = agent
+            .bootstrap(&AgentBootstrapRequest {
+                context: AgentContext {
+                    provider: "claude_code".into(),
+                    native_session_id: Some("sess-boot".into()),
+                    t3_thread_id: None,
+                    cwd: Some("/work/queued-git-repo".into()),
+                    git_remote: Some("https://example.invalid/org/queued-git-repo.git".into()),
+                    git_common_dir: Some("/work/queued-git-repo/.git".into()),
+                    git_branch: Some("main".into()),
+                },
+                project: BootstrapProjectSelector::Current,
+                token_budget: None,
+            })
+            .await
+            .unwrap();
+
+        // Yield once so the spawned `Low` task has enqueued on `writer`, then enqueue `High`
+        // `access_set(HumanOnly)` and unpark the writer thread.
+        tokio::task::yield_now().await;
+        let human_for_switch = human.clone();
+        let switch_task = tokio::spawn(async move {
+            human_for_switch
+                .access_set(&HumanAccessSetRequest {
+                    agent_mode: Some(AgentAccessMode::HumanOnly),
+                    require_terminal: None,
+                })
+                .await
+                .unwrap()
+        });
+        // Give the HTTP handler a moment to reach the writer queue, then release the park job.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = park_release_tx.send(());
+        switch_task.await.unwrap();
+
+        // Drain the low-priority queue by running one more low-priority no-op job.
+        writer.run(Priority::Low, |_| Ok(())).await.unwrap();
+        let final_status = human.status().await.unwrap();
+        assert!(
+            final_status.projects.is_empty(),
+            "bootstrap async project registration must be skipped after switching to human_only: {:?}",
+            final_status.projects
+        );
+
+        shutdown_notify.notify_waiters();
+        server.await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            collector_thread.shut_down();
+            writer_thread.shut_down();
+            index_thread.shut_down();
+        })
+        .await
+        .unwrap();
     }
 }

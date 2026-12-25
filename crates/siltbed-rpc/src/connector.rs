@@ -177,6 +177,30 @@ impl Connector {
         self.post_json_with_timeout(uri_path, body, None).await
     }
 
+    /// Send a single `POST <uri_path>` directly to an already-running daemon socket without
+    /// spawning or performing the `/v1/hello` handshake, bounded strictly by `timeout` (§3.5).
+    /// Returns `None` if the daemon is not running, unreachable, hung past `timeout`, or replies
+    /// with an error.
+    pub async fn probe_running_post_json<Req, Resp>(
+        &self,
+        uri_path: &str,
+        body: &Req,
+        timeout: Duration,
+    ) -> Option<Resp>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        let sock = self.paths.validated_daemon_socket().ok()?;
+        let payload = serde_json::to_vec(body).ok()?;
+        if payload.len() > MAX_REQUEST_BODY_BYTES {
+            return None;
+        }
+        self.raw_post_bytes(&sock, uri_path, Bytes::from(payload), Some(timeout))
+            .await
+            .ok()
+    }
+
     async fn post_json_with_timeout<Req, Resp>(
         &self,
         uri_path: &str,

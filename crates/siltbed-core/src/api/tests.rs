@@ -7,17 +7,17 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::api::agent::{
-    AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentRecallRequest,
-    AgentRememberRequest,
+    AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentContext,
+    AgentOpenRequest, AgentRecallRequest, AgentRememberRequest,
 };
 use crate::api::backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 use crate::api::human::{
-    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
-    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
-    MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
+    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
+    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
 };
 use crate::api::maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 use crate::api::memory::{
@@ -298,6 +298,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         body: "Body".to_string(),
         reason: "Reason".to_string(),
         quote: Some("Quote".to_string()),
+        unverified_quote: None,
         refs: vec![MemoryRefInput {
             kind: RefKind::Tag,
             value: "m4".to_string(),
@@ -731,6 +732,19 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         source_errors: vec![err_brief.clone()],
         projects: vec![project_summary],
         memory_imports: MemoryImportSummary::default(),
+        access_policy: Some(AccessPolicy::default_full()),
+    });
+    assert_roundtrip(&AgentAccessResponse {
+        agent_mode: crate::model::AgentAccessMode::WriteOnly,
+    });
+    assert_roundtrip(&AccessPolicy {
+        agent_mode: crate::model::AgentAccessMode::HumanOnly,
+        require_terminal: true,
+        updated_at: 12_345,
+    });
+    assert_roundtrip(&HumanAccessSetRequest {
+        agent_mode: Some(crate::model::AgentAccessMode::WriteOnly),
+        require_terminal: Some(true),
     });
     assert_roundtrip(&HumanBackupRequest {
         rotate_keep: Some(7),
@@ -758,6 +772,33 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
     }))
     .unwrap();
     assert_eq!(old_scan.memory_imports, MemoryImportSummary::default());
+
+    // Older daemons omitting `access_policy` in `DaemonStatus` deserialize it as `None`
+    // rather than misreporting `human-only`.
+    let old_status: DaemonStatus = serde_json::from_value(json!({
+        "version": "0.1.0",
+        "rpc_version": RPC_VERSION,
+        "pid": 100,
+        "store": {
+            "sources": 0,
+            "sessions": 0,
+            "events": 0,
+            "active_memories": 0,
+            "pending_reviews": 0,
+            "issues": [],
+            "latest_seq": 0,
+            "verified_seq": 0,
+            "purge_cleanup_pending": false
+        },
+        "index_ready": true,
+        "index_applied_seq": 0,
+        "index_lag": 0,
+        "writes_halted_reason": null,
+        "source_errors": [],
+        "projects": []
+    }))
+    .unwrap();
+    assert_eq!(old_status.access_policy, None);
 }
 
 #[test]
@@ -789,6 +830,10 @@ fn pinned_json_samples_for_every_wire_enum() {
     assert_wire_json(
         &RememberOutcome::IdempotencyMismatch,
         &json!({ "outcome": "idempotency_mismatch" }),
+    );
+    assert_wire_json(
+        &RememberOutcome::Submitted,
+        &json!({ "outcome": "submitted" }),
     );
     assert_wire_json(
         &SupersedeDecision::Apply {

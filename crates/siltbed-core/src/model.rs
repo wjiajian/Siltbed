@@ -157,6 +157,73 @@ pub fn quoted_spans_cover(outer: &[QuotedSpan], inner: &[QuotedSpan]) -> bool {
     merge_quoted_spans(&[outer, inner].concat()) == merge_quoted_spans(outer)
 }
 
+/// Global agent access tier persisted in `store.db` (§3.1, §3.5).
+///
+/// Ordered strictly from most restrictive to most permissive:
+/// `HumanOnly < WriteOnly < Full`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAccessMode {
+    HumanOnly,
+    WriteOnly,
+    Full,
+}
+
+impl AgentAccessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HumanOnly => "human_only",
+            Self::WriteOnly => "write_only",
+            Self::Full => "full",
+        }
+    }
+
+    pub const fn cli_str(self) -> &'static str {
+        match self {
+            Self::HumanOnly => "human-only",
+            Self::WriteOnly => "write-only",
+            Self::Full => "full",
+        }
+    }
+
+    /// Return the stricter of two access tiers (`HumanOnly < WriteOnly < Full`).
+    #[must_use]
+    pub const fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::HumanOnly, _) | (_, Self::HumanOnly) => Self::HumanOnly,
+            (Self::WriteOnly, _) | (_, Self::WriteOnly) => Self::WriteOnly,
+            (Self::Full, Self::Full) => Self::Full,
+        }
+    }
+
+    pub const fn allows_read(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub const fn allows_remember(self) -> bool {
+        matches!(self, Self::WriteOnly | Self::Full)
+    }
+
+    pub const fn allows_archive(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+impl FromStr for AgentAccessMode {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "human_only" => Ok(Self::HumanOnly),
+            "write_only" => Ok(Self::WriteOnly),
+            "full" => Ok(Self::Full),
+            _ => Err(ParseEnumError {
+                kind: "agent_access_mode",
+            }),
+        }
+    }
+}
+
 /// Coarse role recorded in a vendor transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -979,5 +1046,63 @@ mod tests {
         assert!(a.overlaps(QuotedSpan::new(9, 12)));
         assert!(a.overlaps(QuotedSpan::new(6, 9)));
         assert!(!a.overlaps(QuotedSpan::new(7, 7)));
+    }
+
+    #[test]
+    fn agent_access_mode_ordering_and_strictest_merge() {
+        use crate::api::human::AccessPolicy;
+
+        assert!(AgentAccessMode::HumanOnly < AgentAccessMode::WriteOnly);
+        assert!(AgentAccessMode::WriteOnly < AgentAccessMode::Full);
+        assert!(AgentAccessMode::HumanOnly < AgentAccessMode::Full);
+
+        assert_eq!(
+            AgentAccessMode::Full.strictest(AgentAccessMode::WriteOnly),
+            AgentAccessMode::WriteOnly
+        );
+        assert_eq!(
+            AgentAccessMode::WriteOnly.strictest(AgentAccessMode::HumanOnly),
+            AgentAccessMode::HumanOnly
+        );
+        assert_eq!(
+            AgentAccessMode::Full.strictest(AgentAccessMode::Full),
+            AgentAccessMode::Full
+        );
+
+        assert!(!AgentAccessMode::HumanOnly.allows_read());
+        assert!(!AgentAccessMode::HumanOnly.allows_remember());
+        assert!(!AgentAccessMode::HumanOnly.allows_archive());
+
+        assert!(!AgentAccessMode::WriteOnly.allows_read());
+        assert!(AgentAccessMode::WriteOnly.allows_remember());
+        assert!(!AgentAccessMode::WriteOnly.allows_archive());
+
+        assert!(AgentAccessMode::Full.allows_read());
+        assert!(AgentAccessMode::Full.allows_remember());
+        assert!(AgentAccessMode::Full.allows_archive());
+
+        for mode in [
+            AgentAccessMode::HumanOnly,
+            AgentAccessMode::WriteOnly,
+            AgentAccessMode::Full,
+        ] {
+            assert_eq!(mode.as_str().parse::<AgentAccessMode>(), Ok(mode));
+        }
+        assert!("unknown".parse::<AgentAccessMode>().is_err());
+
+        let a = AccessPolicy {
+            agent_mode: AgentAccessMode::Full,
+            require_terminal: true,
+            updated_at: 10,
+        };
+        let b = AccessPolicy {
+            agent_mode: AgentAccessMode::WriteOnly,
+            require_terminal: false,
+            updated_at: 20,
+        };
+        let merged = a.strictest_merge(b, 99);
+        assert_eq!(merged.agent_mode, AgentAccessMode::WriteOnly);
+        assert!(merged.require_terminal);
+        assert_eq!(merged.updated_at, 99);
     }
 }

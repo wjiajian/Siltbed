@@ -1,16 +1,18 @@
 //! Human administrative RPC handlers (`/v1/human/*`, §3.14).
 
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
+use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
 use siltbed_core::api::human::{
-    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
-    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ReviewCursor,
-    ScanReport,
+    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
+    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, ReviewCursor, ScanReport,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
@@ -36,7 +38,7 @@ use tracing::warn;
 use crate::collect::CollectError;
 use crate::error::{HttpError, StrictJson, store_error_code};
 use crate::maintenance::halt_if_cleanup_saw_corruption;
-use crate::routes::{execute_open_target, resolve_bootstrap_budget};
+use crate::routes::{agent, execute_open_target, resolve_bootstrap_budget};
 use crate::state::{AppState, RECALL_INDEX_WAIT_TIMEOUT};
 use crate::writer::Priority;
 
@@ -422,6 +424,53 @@ pub(crate) async fn handle_bootstrap(
     }))
 }
 
+pub(crate) async fn handle_agent_bootstrap(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<AgentBootstrapRequest>,
+) -> Result<Json<BootstrapResponse>, HttpError> {
+    let resp = agent::run_agent_bootstrap(&state, req, false).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn handle_agent_recall(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<AgentRecallRequest>,
+) -> Result<Json<RecallOutcome>, HttpError> {
+    let outcome = agent::run_agent_recall(&state, req).await?;
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_access(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Json<AccessPolicy> {
+    Json(state.access_policy())
+}
+
+pub(crate) async fn handle_access_set(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanAccessSetRequest>,
+) -> Result<Json<AccessPolicy>, HttpError> {
+    if req.agent_mode.is_none() && req.require_terminal.is_none() {
+        return Err(HttpError::bad_request(
+            "at least one access policy field must be specified",
+        ));
+    }
+    let now_ms = state.now_ms();
+    let policy_cell = Arc::clone(&state.access_policy);
+    let updated = state
+        .writer
+        .run(Priority::High, move |truth| {
+            let next = truth.set_access_policy(req.agent_mode, req.require_terminal, now_ms)?;
+            policy_cell.set(next);
+            Ok(next)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    Ok(Json(updated))
+}
+
 pub(crate) async fn handle_purge_plan(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<HumanPurgePlanRequest>,
@@ -527,6 +576,7 @@ pub(crate) async fn handle_status(
         source_errors: state.collector.source_errors(),
         projects,
         memory_imports: state.collector.memory_imports(),
+        access_policy: Some(state.access_policy()),
     }))
 }
 

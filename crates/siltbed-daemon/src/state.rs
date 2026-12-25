@@ -1,13 +1,15 @@
 //! Shared daemon application state passed to Axum route handlers (§3.13, §3.14).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use siltbed_adapters::VendorHomes;
 use siltbed_core::api::agent::AgentContext;
+use siltbed_core::api::human::AccessPolicy;
 use siltbed_core::api::limits::MAX_CONTEXT_FIELD_BYTES;
+use siltbed_core::model::AgentAccessMode;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_store::{ProjectIdentity, T3Reader};
 use tokio::sync::Notify;
@@ -32,6 +34,83 @@ pub(crate) struct ResolvedAgentContext {
     pub(crate) has_git_info: bool,
 }
 
+/// In-memory mirror of `access_policy` updated only on the writer thread right after
+/// committing to `store.db` (§3.5). Never held across `.await` or nested with any other lock.
+#[derive(Debug)]
+pub(crate) struct AccessPolicyCell {
+    inner: RwLock<AccessPolicy>,
+}
+
+impl AccessPolicyCell {
+    pub(crate) fn new(policy: AccessPolicy) -> Self {
+        Self {
+            inner: RwLock::new(policy),
+        }
+    }
+
+    pub(crate) fn get(&self) -> AccessPolicy {
+        *self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn agent_mode(&self) -> AgentAccessMode {
+        self.get().agent_mode
+    }
+
+    pub(crate) fn set(&self, policy: AccessPolicy) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+}
+
+/// Deterministic test synchronization gates allowing daemon unit tests to prove policy switches
+/// occurred mid-flight during `recall`, `open`, or `remember` without relying on sleeps.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct InFlightTestGate {
+    inner: std::sync::Mutex<Option<InFlightBarrier>>,
+}
+
+#[cfg(test)]
+struct InFlightBarrier {
+    route: &'static str,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl InFlightTestGate {
+    pub(crate) fn arm(
+        &self,
+        route: &'static str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = Some(InFlightBarrier {
+            route,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) async fn pause_if_armed(&self, route: &'static str) {
+        let barrier = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|b| b.route == route) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(b) = barrier {
+            let _ = b.entered.send(());
+            let _ = b.release.await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) paths: SiltbedPaths,
@@ -41,6 +120,7 @@ pub(crate) struct AppState {
     pub(crate) sqlite_version: Arc<String>,
     pub(crate) store_schema_version: u32,
     pub(crate) pid: u32,
+    pub(crate) access_policy: Arc<AccessPolicyCell>,
     pub(crate) writer: WriterHandle,
     pub(crate) index: IndexHandle,
     pub(crate) readers: ReaderPool,
@@ -49,11 +129,21 @@ pub(crate) struct AppState {
     pub(crate) shutdown_notify: Arc<Notify>,
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) last_api_write_seq: Arc<AtomicI64>,
+    #[cfg(test)]
+    pub(crate) test_gate: Arc<InFlightTestGate>,
 }
 
 impl AppState {
     pub(crate) fn now_ms(&self) -> i64 {
         (self.clock)()
+    }
+
+    pub(crate) fn access_policy(&self) -> AccessPolicy {
+        self.access_policy.get()
+    }
+
+    pub(crate) fn agent_access_mode(&self) -> AgentAccessMode {
+        self.access_policy.agent_mode()
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {

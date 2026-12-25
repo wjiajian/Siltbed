@@ -3,6 +3,7 @@
 
 mod b1_migrations_and_imports;
 mod b1_undo;
+mod b3_access_policy;
 mod m2a_boundaries;
 mod m2a_claims;
 mod m2a_evidence;
@@ -330,6 +331,7 @@ pub(crate) fn base_project_req(project_id: &str, title: &str, body: &str) -> Rem
         body: body.to_string(),
         reason: "recorded during session".to_string(),
         quote: None,
+        unverified_quote: None,
         refs: Vec::new(),
         provider: Some("claude_code".to_string()),
         native_session_id: Some("sess-1".to_string()),

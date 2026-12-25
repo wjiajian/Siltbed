@@ -10,6 +10,7 @@ use crate::api::read::{ProjectSummary, StoreStatus};
 use crate::api::rpc::OpenTarget;
 use crate::api::serde_ext;
 use crate::ids::{MemoryId, ProjectId, VersionId};
+use crate::model::AgentAccessMode;
 
 /// Request payload for `POST /v1/human/review`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +209,66 @@ pub struct MemoryImportSummary {
     pub rejected: usize,
 }
 
+/// Persisted global access policy (`store.db` table `access_policy`, §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessPolicy {
+    pub agent_mode: AgentAccessMode,
+    pub require_terminal: bool,
+    pub updated_at: i64,
+}
+
+impl AccessPolicy {
+    /// Default policy for freshly initialized or upgraded pre-v3 stores (§3.5).
+    pub const fn default_full() -> Self {
+        Self {
+            agent_mode: AgentAccessMode::Full,
+            require_terminal: false,
+            updated_at: 0,
+        }
+    }
+
+    /// Fail-closed policy used when stored policy cannot be read (§3.2, §3.5).
+    pub const fn fail_closed() -> Self {
+        Self {
+            agent_mode: AgentAccessMode::HumanOnly,
+            require_terminal: false,
+            updated_at: 0,
+        }
+    }
+
+    /// Strictest policy used during backup restore whenever the existing store's policy cannot be
+    /// read (`human_only` and `require_terminal = true`), so restoring an older backup never
+    /// relaxes either safeguard (§3.5).
+    pub const fn strictest_unknown() -> Self {
+        Self {
+            agent_mode: AgentAccessMode::HumanOnly,
+            require_terminal: true,
+            updated_at: 0,
+        }
+    }
+
+    /// Combine two policies during backup restore: take the stricter `agent_mode` and enable
+    /// `require_terminal` if either side had it enabled (§3.5).
+    #[must_use]
+    pub const fn strictest_merge(self, other: Self, updated_at: i64) -> Self {
+        Self {
+            agent_mode: self.agent_mode.strictest(other.agent_mode),
+            require_terminal: self.require_terminal || other.require_terminal,
+            updated_at,
+        }
+    }
+}
+
+/// Request payload for `POST /v1/human/access_set` (§3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanAccessSetRequest {
+    #[serde(default)]
+    pub agent_mode: Option<AgentAccessMode>,
+    #[serde(default)]
+    pub require_terminal: Option<bool>,
+}
+
 /// Response payload for `POST /v1/human/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -223,6 +284,8 @@ pub struct DaemonStatus {
     pub projects: Vec<ProjectSummary>,
     #[serde(default)]
     pub memory_imports: MemoryImportSummary,
+    #[serde(default)]
+    pub access_policy: Option<AccessPolicy>,
 }
 
 /// Request payload for `POST /v1/human/backup`.

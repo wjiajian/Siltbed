@@ -1182,6 +1182,21 @@ async fn setup_lock_prevents_concurrent_writes_detects_plan_drift_and_is_not_inh
         }
     });
 
+    let mode_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();
+        if text.contains("Select mode [1/2/3]") {
+            break;
+        }
+        assert!(
+            Instant::now() < mode_deadline,
+            "timed out waiting for first-install access mode prompt; got:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    master_writer.write_all(b"1\n").unwrap();
+    master_writer.flush().unwrap();
+
     let wait_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let text = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();

@@ -2162,6 +2162,7 @@ mod plan_token_tests {
             body: format!("body for {title}"),
             reason: "test".to_string(),
             quote: None,
+            unverified_quote: None,
             refs: vec![],
             provider: Some("claude_code".to_string()),
             native_session_id: Some("sess-1".to_string()),

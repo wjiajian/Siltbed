@@ -18,7 +18,8 @@ use siltbed_core::recall::{
 };
 
 use crate::cli::format::{
-    format_opt_ts, format_ts, human_client, parse_time_arg, print_evidence_briefs, report_api_error,
+    enforce_read_terminal_policy, format_opt_ts, format_ts, human_client, parse_time_arg,
+    print_evidence_briefs, report_api_error,
 };
 use crate::cli::terminal;
 
@@ -180,11 +181,18 @@ pub async fn run_recall(paths: &SiltbedPaths, args: RecallArgs) -> ExitCode {
     };
 
     let client = human_client(paths);
+    if enforce_read_terminal_policy(&client).await.is_err() {
+        return ExitCode::FAILURE;
+    }
     let outcome = match client.recall(&req).await {
         Ok(o) => o,
         Err(err) => return report_api_error(&err),
     };
 
+    print_recall_outcome(outcome)
+}
+
+fn print_recall_outcome(outcome: RecallOutcome) -> ExitCode {
     match outcome {
         RecallOutcome::InvalidRequest(reason) => {
             let msg = match reason {
@@ -364,6 +372,9 @@ pub async fn run_open(paths: &SiltbedPaths, args: OpenArgs) -> ExitCode {
     }
 
     let client = human_client(paths);
+    if enforce_read_terminal_policy(&client).await.is_err() {
+        return ExitCode::FAILURE;
+    }
     let outcome = match client
         .open(&HumanOpenRequest {
             target,

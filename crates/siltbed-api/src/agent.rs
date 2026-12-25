@@ -43,12 +43,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siltbed_core::api::agent::{
-    AgentArchiveRequest, AgentBootstrapRequest, AgentOpenRequest, AgentRecallRequest,
-    AgentRememberRequest,
+    AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentOpenRequest,
+    AgentRecallRequest, AgentRememberRequest,
 };
 use siltbed_core::api::memory::{ArchiveOutcome, RememberOutcome};
-use siltbed_core::api::rpc::{BootstrapResponse, HelloResponse, OpenOutcome};
+use siltbed_core::api::rpc::{BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome};
 use siltbed_core::api::search::RecallOutcome;
+use siltbed_core::model::AgentAccessMode;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_rpc::{ApiError, Connector, routes};
 
@@ -95,6 +96,23 @@ impl AgentClient {
     /// Probe daemon readiness and protocol compatibility via `GET /v1/hello`.
     pub async fn hello(&self) -> Result<HelloResponse, ApiError> {
         self.connector.hello().await
+    }
+
+    /// Query the current agent access tier via `POST /v1/agent/access` (allowed in all modes).
+    pub async fn access(&self) -> Result<AgentAccessResponse, ApiError> {
+        self.connector
+            .post_json(routes::AGENT_ACCESS, &EmptyRequest {})
+            .await
+    }
+
+    /// Probe the current agent access tier from an already-running daemon without spawning it,
+    /// capped at `timeout` (§3.5). Returns `None` if no daemon responds within `timeout`.
+    pub async fn probe_access(&self, timeout: Duration) -> Option<AgentAccessMode> {
+        let resp: AgentAccessResponse = self
+            .connector
+            .probe_running_post_json(routes::AGENT_ACCESS, &EmptyRequest {}, timeout)
+            .await?;
+        Some(resp.agent_mode)
     }
 
     /// Request rendered `<siltbed_memory>` bootstrap context via `POST /v1/agent/bootstrap`.

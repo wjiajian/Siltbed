@@ -3,7 +3,8 @@
 pub const HELLO: &str = "/v1/hello";
 pub const SHUTDOWN: &str = "/v1/shutdown";
 
-// Agent routes (5 orthogonal tools)
+// Agent routes (5 orthogonal tools + access policy query)
+pub const AGENT_ACCESS: &str = "/v1/agent/access";
 pub const AGENT_BOOTSTRAP: &str = "/v1/agent/bootstrap";
 pub const AGENT_RECALL: &str = "/v1/agent/recall";
 pub const AGENT_OPEN: &str = "/v1/agent/open";
@@ -28,6 +29,12 @@ pub const HUMAN_DISMISS_ARCHIVE: &str = "/v1/human/dismiss_archive";
 pub const HUMAN_RECALL: &str = "/v1/human/recall";
 pub const HUMAN_OPEN: &str = "/v1/human/open";
 pub const HUMAN_BOOTSTRAP: &str = "/v1/human/bootstrap";
+pub const HUMAN_AGENT_BOOTSTRAP: &str = "/v1/human/agent_bootstrap";
+pub const HUMAN_AGENT_RECALL: &str = "/v1/human/agent_recall";
+
+// Human access policy routes
+pub const HUMAN_ACCESS: &str = "/v1/human/access";
+pub const HUMAN_ACCESS_SET: &str = "/v1/human/access_set";
 
 // Human hard-delete routes
 pub const HUMAN_PURGE_PLAN: &str = "/v1/human/purge_plan";
@@ -50,6 +57,8 @@ pub mod error_codes {
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
     pub const PROJECT_REQUIRED: &str = "project_required";
     pub const AMBIGUOUS_PROJECT: &str = "ambiguous_project";
+    pub const AGENT_ACCESS_DISABLED: &str = "agent_access_disabled";
+    pub const READ_ACCESS_REQUIRED: &str = "read_access_required";
     pub const UPGRADE_REJECTED: &str = "upgrade_rejected";
     pub const INDEX_NOT_READY: &str = "index_not_ready";
     pub const STORE_CORRUPT: &str = "store_corrupt";

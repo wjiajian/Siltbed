@@ -14,6 +14,7 @@ use siltbed_core::api::limits::{
 };
 use siltbed_core::api::read::OpenEventsRequest;
 use siltbed_core::api::rpc::{OpenOutcome, OpenTarget, ShutdownRequest, ShutdownResponse};
+use siltbed_core::model::AgentAccessMode;
 use siltbed_rpc::{HelloResponse, RPC_VERSION, routes};
 use siltbed_store::{StoreError, TruthStore};
 
@@ -25,12 +26,8 @@ pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route(routes::HELLO, get(handle_hello))
         .route(routes::SHUTDOWN, post(handle_upgrade_shutdown))
-        // Agent routes
-        .route(routes::AGENT_BOOTSTRAP, post(agent::handle_bootstrap))
-        .route(routes::AGENT_RECALL, post(agent::handle_recall))
-        .route(routes::AGENT_OPEN, post(agent::handle_open))
-        .route(routes::AGENT_REMEMBER, post(agent::handle_remember))
-        .route(routes::AGENT_ARCHIVE, post(agent::handle_archive))
+        // Agent sub-router gated by centralized access-tier middleware (§3.5)
+        .nest("/v1/agent", build_agent_router(state.clone()))
         // Human approval & review routes
         .route(routes::HUMAN_REVIEW, post(human::handle_review))
         .route(routes::HUMAN_APPROVE, post(human::handle_approve))
@@ -57,6 +54,14 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(routes::HUMAN_RECALL, post(human::handle_recall))
         .route(routes::HUMAN_OPEN, post(human::handle_open))
         .route(routes::HUMAN_BOOTSTRAP, post(human::handle_bootstrap))
+        .route(
+            routes::HUMAN_AGENT_BOOTSTRAP,
+            post(human::handle_agent_bootstrap),
+        )
+        .route(routes::HUMAN_AGENT_RECALL, post(human::handle_agent_recall))
+        // Human access policy routes
+        .route(routes::HUMAN_ACCESS, post(human::handle_access))
+        .route(routes::HUMAN_ACCESS_SET, post(human::handle_access_set))
         // Human hard-delete routes
         .route(routes::HUMAN_PURGE_PLAN, post(human::handle_purge_plan))
         .route(routes::HUMAN_PURGE, post(human::handle_purge))
@@ -75,6 +80,51 @@ pub(crate) fn build_router(state: AppState) -> Router {
             enforce_request_guards,
         ))
         .with_state(state)
+}
+
+/// Nested `/v1/agent/*` sub-router guarded by [`enforce_agent_access`] (§3.5).
+fn build_agent_router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/access", post(agent::handle_access))
+        .route("/bootstrap", post(agent::handle_bootstrap))
+        .route("/recall", post(agent::handle_recall))
+        .route("/open", post(agent::handle_open))
+        .route("/remember", post(agent::handle_remember))
+        .route("/archive", post(agent::handle_archive))
+        .fallback(handle_not_found)
+        .method_not_allowed_fallback(handle_method_not_allowed)
+        .layer(middleware::from_fn_with_state(state, enforce_agent_access))
+}
+
+/// Centralized minimum [`AgentAccessMode`] for each nested `/v1/agent/*` path (§3.5).
+/// Any route not explicitly listed defaults to [`AgentAccessMode::Full`].
+pub(crate) fn required_agent_mode(nested_path: &str) -> AgentAccessMode {
+    match nested_path {
+        "/access" => AgentAccessMode::HumanOnly,
+        "/remember" => AgentAccessMode::WriteOnly,
+        _ => AgentAccessMode::Full,
+    }
+}
+
+async fn enforce_agent_access(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let required = required_agent_mode(req.uri().path());
+    let entry_mode = state.agent_access_mode();
+    if entry_mode < required {
+        return HttpError::agent_access_disabled().into_response();
+    }
+
+    let response = next.run(req).await;
+
+    // Re-check before sending the response so tightening the access tier while a request is in
+    // flight prevents any response body from being returned (§3.5).
+    if required > AgentAccessMode::HumanOnly {
+        let exit_mode = state.agent_access_mode();
+        if exit_mode < entry_mode || exit_mode < required {
+            return HttpError::agent_access_disabled().into_response();
+        }
+    }
+
+    response
 }
 
 async fn enforce_request_guards(

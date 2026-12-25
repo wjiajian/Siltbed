@@ -125,6 +125,7 @@ impl StoreEnv {
             body: quote.into(),
             reason: "User stated workflow rule".into(),
             quote: Some(quote.into()),
+            unverified_quote: None,
             refs: Vec::new(),
             provider: Some(self.provider.clone()),
             native_session_id: Some(self.session_id.clone()),

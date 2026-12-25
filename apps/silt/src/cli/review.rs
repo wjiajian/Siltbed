@@ -15,9 +15,9 @@ use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
 
 use crate::cli::format::{
-    ReviewDisplayFocus, format_opt_ts, format_ts, human_client, print_approve_outcome,
-    print_archive_outcome, print_dismiss_archive_outcome, print_dismiss_outcome,
-    print_review_item_full, print_revoke_outcome, report_api_error,
+    ReviewDisplayFocus, enforce_read_terminal_policy, format_opt_ts, format_ts, human_client,
+    print_approve_outcome, print_archive_outcome, print_dismiss_archive_outcome,
+    print_dismiss_outcome, print_review_item_full, print_revoke_outcome, report_api_error,
 };
 use crate::cli::terminal::{self, SupersedeChoice};
 
@@ -68,6 +68,11 @@ pub async fn run_review(paths: &SiltbedPaths, args: ReviewArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let client = human_client(paths);
+    if !args.interactive && enforce_read_terminal_policy(&client).await.is_err() {
+        return ExitCode::FAILURE;
+    }
+
     if args.limit == Some(0) {
         terminal::println("No pending reviews.");
         return ExitCode::SUCCESS;
@@ -80,7 +85,6 @@ pub async fn run_review(paths: &SiltbedPaths, args: ReviewArgs) -> ExitCode {
         native_session_id: args.session,
     };
 
-    let client = human_client(paths);
     if args.interactive {
         run_interactive_review(&client, &filter, args.limit).await
     } else {

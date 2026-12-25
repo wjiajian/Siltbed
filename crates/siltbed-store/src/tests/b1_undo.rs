@@ -177,6 +177,7 @@ fn undo_archives_single_and_multi_version_session_memories_and_blocks_repromotio
         body: "Global override body".to_string(),
         reason: "policy".to_string(),
         quote: None,
+        unverified_quote: None,
         refs: Vec::new(),
         provider: Some("claude_code".to_string()),
         native_session_id: Some("s-bad".to_string()),

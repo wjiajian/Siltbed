@@ -231,12 +231,16 @@ fn b1_schema_migration_v1_to_v2_preserves_rows_creates_backup_and_restores_v1() 
         assert_eq!(dump_all_v1_tables(ro.connection()), v1_snapshot);
     }
 
-    // 3. Successful upgrade creates a verified v1 backup first, upgrades atomically to v2, and
-    // preserves every single v1 table row-for-row.
+    // 3. Successful upgrade creates a verified v1 backup first, upgrades atomically to the
+    // current schema version, and preserves every single v1 table row-for-row.
     let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_123).unwrap();
     assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
-    assert_eq!(STORE_SCHEMA_VERSION, 2);
+    assert_eq!(STORE_SCHEMA_VERSION, 3);
     assert_eq!(dump_all_v1_tables(upgraded.connection()), v1_snapshot);
+    assert_eq!(
+        upgraded.access_policy().unwrap(),
+        crate::AccessPolicy::default_full()
+    );
 
     // `memory_imports` table and partial index exist after upgrade.
     let import_table_exists: i64 = upgraded
@@ -250,8 +254,8 @@ fn b1_schema_migration_v1_to_v2_preserves_rows_creates_backup_and_restores_v1() 
     assert_eq!(import_table_exists, 1);
     drop(upgraded);
 
-    // 4. The pre-upgrade backup is a valid schema v1 backup and can be restored; next open
-    // upgrades it cleanly to v2 again.
+    // 4. The pre-upgrade backup is a valid schema v1 backup and can be restored; restore upgrades
+    // the backup copy to the current schema version (§3.5) and keeps `full` since both were `full`.
     let backups = list_backups(&paths).unwrap();
     assert_eq!(backups.len(), 1);
     let verified = verify_backup_file(&backups[0].path, None, Some(1)).unwrap();
@@ -259,16 +263,16 @@ fn b1_schema_migration_v1_to_v2_preserves_rows_creates_backup_and_restores_v1() 
 
     let restored = restore_backup(&paths, &backups[0].path, 1_700_000_000_200).unwrap();
     assert_eq!(restored.purge_cleanup_pending, Some(1_700_000_000_000));
+    let ro_restored = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    assert_eq!(ro_restored.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     assert_eq!(
-        TruthStore::open_read_only(&paths.store_db())
-            .unwrap()
-            .schema_version()
-            .unwrap(),
-        1
+        ro_restored.access_policy().unwrap().agent_mode,
+        crate::AgentAccessMode::Full
     );
+    drop(ro_restored);
 
     let reupgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_300).unwrap();
-    assert_eq!(reupgraded.schema_version().unwrap(), 2);
+    assert_eq!(reupgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
 }
 
 #[test]
@@ -298,10 +302,14 @@ fn b1_schema_migration_rollback_leaves_v1_upgradable() {
         1
     );
 
-    // Reopening upgrades cleanly and preserves every v1 row.
+    // Reopening upgrades cleanly to the current schema version and preserves every v1 row.
     let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_500).unwrap();
-    assert_eq!(upgraded.schema_version().unwrap(), 2);
+    assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     assert_eq!(dump_all_v1_tables(upgraded.connection()), v1_snapshot);
+    assert_eq!(
+        upgraded.access_policy().unwrap(),
+        crate::AccessPolicy::default_full()
+    );
 }
 
 #[test]
@@ -700,6 +708,7 @@ fn b1_import_memory_covers_every_table_case_with_zero_write_checks() {
                 body: "New fact replaces old.".into(),
                 reason: "replace".into(),
                 quote: None,
+                unverified_quote: None,
                 refs: Vec::new(),
                 provider: Some("claude_code".into()),
                 native_session_id: None,

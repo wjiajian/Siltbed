@@ -10,7 +10,7 @@ use crate::api::limits::DEFAULT_RECALL_LIMIT;
 use crate::api::memory::MemoryRefInput;
 use crate::api::rpc::{BootstrapProjectSelector, OpenTarget, ReadProjectSelector};
 use crate::ids::{MemoryId, VersionId};
-use crate::model::{Category, Lifecycle, Scope, Stance};
+use crate::model::{AgentAccessMode, Category, Lifecycle, Scope, Stance};
 use crate::recall::RecallLayer;
 
 const fn default_recall_layer() -> RecallLayer {
@@ -147,4 +147,10 @@ pub struct AgentArchiveRequest {
     #[serde(default)]
     pub expected_version: Option<VersionId>,
     pub reason: String,
+}
+
+/// Response payload for `POST /v1/agent/access` (§3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAccessResponse {
+    pub agent_mode: AgentAccessMode,
 }

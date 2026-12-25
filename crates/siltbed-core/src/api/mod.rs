@@ -17,17 +17,17 @@ pub mod undo;
 mod tests;
 
 pub use agent::{
-    AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentRecallRequest,
-    AgentRememberRequest,
+    AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentContext,
+    AgentOpenRequest, AgentRecallRequest, AgentRememberRequest,
 };
 pub use backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 pub use human::{
-    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
-    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
-    MemoryImportSummary, ScanReport, SourceErrorBrief,
+    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
+    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, MemoryImportSummary, ScanReport, SourceErrorBrief,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{

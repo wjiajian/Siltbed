@@ -1213,6 +1213,7 @@ fn m2a_purge_plan_populates_bounded_sanitized_previews_without_changing_plan_tok
             body: format!("Distinct memory body {i:02}"),
             reason: "preview test".to_string(),
             quote: None,
+            unverified_quote: None,
             refs: Vec::new(),
             provider: Some("claude_code".to_string()),
             native_session_id: None,

@@ -752,6 +752,10 @@ pub(crate) fn render_remember_success(outcome: &RememberOutcome) -> Option<Strin
             None,
             None,
         )),
+        RememberOutcome::Submitted => Some(
+            "Memory submitted for human review (no memory ID or existing state is returned in write-only mode)."
+                .to_string(),
+        ),
         _ => None,
     }
 }

@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
 use siltbed_core::api::human::{
-    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
-    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ScanReport,
+    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
+    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, ScanReport,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
@@ -151,6 +153,39 @@ impl HumanClient {
         req: &HumanBootstrapRequest,
     ) -> Result<BootstrapResponse, ApiError> {
         self.connector.post_json(routes::HUMAN_BOOTSTRAP, req).await
+    }
+
+    /// Preview agent bootstrap via `POST /v1/human/agent_bootstrap` (unaffected by agent access
+    /// mode and never registers projects, §3.5).
+    pub async fn agent_bootstrap(
+        &self,
+        req: &AgentBootstrapRequest,
+    ) -> Result<BootstrapResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_AGENT_BOOTSTRAP, req)
+            .await
+    }
+
+    /// Execute agent-equivalent recall via `POST /v1/human/agent_recall` (unaffected by agent
+    /// access mode and never registers projects, §3.5).
+    pub async fn agent_recall(&self, req: &AgentRecallRequest) -> Result<RecallOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_AGENT_RECALL, req)
+            .await
+    }
+
+    /// Read the current global access policy via `POST /v1/human/access` (§3.5).
+    pub async fn access(&self) -> Result<AccessPolicy, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_ACCESS, &EmptyRequest {})
+            .await
+    }
+
+    /// Update the global access policy via `POST /v1/human/access_set` (§3.5).
+    pub async fn access_set(&self, req: &HumanAccessSetRequest) -> Result<AccessPolicy, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_ACCESS_SET, req)
+            .await
     }
 
     pub async fn purge_plan(

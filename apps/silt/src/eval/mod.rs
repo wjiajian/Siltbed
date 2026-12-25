@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use clap::{Args, Subcommand};
 use siltbed_api::ApiError;
-use siltbed_api::agent::AgentClient;
 use siltbed_api::scene;
 use siltbed_core::api::agent::AgentRecallRequest;
 use siltbed_core::api::rpc::ReadProjectSelector;
@@ -19,9 +18,10 @@ use siltbed_core::api::search::{RecallOutcome, RecallResult};
 use siltbed_core::ids::ProjectId;
 use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_human_api::HumanClient;
 use siltbed_store::{INDEX_RENDER_VERSION, TruthStore};
 
-use crate::cli::format::report_api_error;
+use crate::cli::format::{is_route_not_found, report_api_error, report_new_route_api_error};
 use crate::eval::cases::{
     EvalCase, EvalCategory, EvalSplit, EvalSplitFilter, LoadCasesError, LoadedCases,
     is_in_git_repo_outside_public_example, load_cases,
@@ -50,7 +50,7 @@ pub struct EvalArgs {
 pub enum EvalSubcommand {
     /// Validate an evaluation cases JSONL file without connecting to memoryd.
     Check(EvalCheckArgs),
-    /// Run retrieval evaluation through `AgentClient::recall` (read-only, zero writes).
+    /// Run retrieval evaluation through `/v1/human/agent_recall` (read-only, zero writes).
     Run(EvalRunArgs),
 }
 
@@ -162,9 +162,9 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
         );
     }
 
-    // Use `AgentClient` without a daemon executable so evaluation never starts or restarts
-    // memoryd (which would create the store or ingest transcripts, §3.16).
-    let client = AgentClient::new(paths.clone());
+    // Use `HumanClient` without a daemon executable so evaluation uses `/v1/human/agent_recall`
+    // (works under all agent access modes) while never starting or restarting memoryd (§3.5, §3.16).
+    let client = HumanClient::new(paths.clone());
     let hello = match client.hello().await {
         Ok(h) => h,
         Err(ApiError::DaemonUnavailable { log }) => {
@@ -212,7 +212,10 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
                 });
                 scored_cases.push(metrics);
             }
-            Err(error_code) => {
+            Err(EvalCaseError::OutdatedDaemon(err)) => {
+                return report_new_route_api_error(&err);
+            }
+            Err(EvalCaseError::Case(error_code)) => {
                 errors.push(CaseErrorEntry {
                     id: case.id.clone(),
                     split: case.split,
@@ -396,12 +399,17 @@ fn build_project_merge_groups(
     by_member
 }
 
+enum EvalCaseError {
+    Case(&'static str),
+    OutdatedDaemon(ApiError),
+}
+
 async fn run_single_case(
-    client: &AgentClient,
+    client: &HumanClient,
     snapshot: &ReadOnlyStoreSnapshot,
     case: &EvalCase,
     process_cwd: Option<&Path>,
-) -> Result<EvaluatedCaseInput, &'static str> {
+) -> Result<EvaluatedCaseInput, EvalCaseError> {
     let resolved_cwd = case.cwd.as_deref().map(|raw| {
         let p = Path::new(raw);
         if p.is_absolute() {
@@ -439,7 +447,7 @@ async fn run_single_case(
     for _ in 0..EVAL_WARMUP_RUNS {
         let warmup = execute_recall(client, &req).await?;
         if case.cwd.is_some() && warmup.project_id.is_none() {
-            return Err("project_not_found");
+            return Err(EvalCaseError::Case("project_not_found"));
         }
     }
 
@@ -452,10 +460,10 @@ async fn run_single_case(
         last_result = Some(res);
     }
 
-    let result = last_result.ok_or("no_measured_runs")?;
+    let result = last_result.ok_or(EvalCaseError::Case("no_measured_runs"))?;
     let project_scope = if case.cwd.is_some() {
         let Some(pid) = result.project_id.as_ref() else {
-            return Err("project_not_found");
+            return Err(EvalCaseError::Case("project_not_found"));
         };
         CaseProjectScope::ProjectGroup(snapshot.project_group(pid))
     } else {
@@ -476,13 +484,14 @@ async fn run_single_case(
 }
 
 async fn execute_recall(
-    client: &AgentClient,
+    client: &HumanClient,
     req: &AgentRecallRequest,
-) -> Result<RecallResult, &'static str> {
-    match client.recall(req).await {
+) -> Result<RecallResult, EvalCaseError> {
+    match client.agent_recall(req).await {
         Ok(RecallOutcome::Ok(result)) => Ok(result),
-        Ok(RecallOutcome::InvalidRequest(_)) => Err("invalid_request"),
-        Err(err) => Err(classify_api_error(&err)),
+        Ok(RecallOutcome::InvalidRequest(_)) => Err(EvalCaseError::Case("invalid_request")),
+        Err(err) if is_route_not_found(&err) => Err(EvalCaseError::OutdatedDaemon(err)),
+        Err(err) => Err(EvalCaseError::Case(classify_api_error(&err))),
     }
 }
 
@@ -598,6 +607,7 @@ mod tests {
             body: "Synthetic memory advancing latest_seq.".to_string(),
             reason: "unit test".to_string(),
             quote: None,
+            unverified_quote: None,
             refs: Vec::new(),
             provider: None,
             native_session_id: None,

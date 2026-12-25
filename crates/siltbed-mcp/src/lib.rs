@@ -14,8 +14,9 @@
 //! use siltbed_rpc::Connector;
 //! ```
 //!
-//! - Completes `initialize` and `tools/list` without connecting to `memoryd`; spawns/connects
-//!   lazily on the first tool call.
+//! - Probes an already-running `memoryd` for up to 300 ms during `initialize` and `tools/list`
+//!   without spawning it, filtering tools/instructions per the active access tier (§3.5);
+//!   spawns/connects lazily on the first tool call.
 //! - Exposes the exact 5 orthogonal tools (`bootstrap`, `recall`, `open`, `remember`, `archive`).
 
 mod params;
@@ -23,11 +24,13 @@ mod render;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult,
+    CacheScope, CallToolResult, ContentBlock, Implementation, InitializeRequestParams,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ResultType,
     ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
@@ -51,7 +54,7 @@ use siltbed_core::api::rpc::{
 use siltbed_core::api::search::RecallOutcome;
 use siltbed_core::budget::DEFAULT_TOOL_RESPONSE_TOKEN_BUDGET;
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
-use siltbed_core::model::{Lifecycle, Scope, Stance};
+use siltbed_core::model::{AgentAccessMode, Lifecycle, Scope, Stance};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::recall::{RecallInvalidReason, RecallLayer};
 use thiserror::Error;
@@ -61,7 +64,22 @@ use crate::params::{
     ArchiveParams, BootstrapParams, OpenParams, RecallParams, RememberParams, parse_timestamp_ms,
 };
 
-const SERVER_INSTRUCTIONS: &str = "Siltbed stores durable user preferences, project decisions, and past coding conversations locally. Use `recall` when you need prior decisions, preferences, or past sessions not already in view, and `open` to read full details. Use `remember` when the user asks you to save a durable preference, decision, or handoff (include the user's exact sentence in `quote`), and never store passwords or secrets.";
+/// Hard cap on probing a running daemon during `initialize` and `tools/list` (§3.5).
+const ACCESS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+const SERVER_INSTRUCTIONS_FULL: &str = "Siltbed stores durable user preferences, project decisions, and past coding conversations locally. Use `recall` when you need prior decisions, preferences, or past sessions not already in view, and `open` to read full details. Use `remember` when the user asks you to save a durable preference, decision, or handoff (include the user's exact sentence in `quote`), and never store passwords or secrets.";
+
+const SERVER_INSTRUCTIONS_WRITE_ONLY: &str = "Siltbed agent read access is disabled by the user (write-only mode). You may use `remember` when the user asks you to save a durable preference, decision, or handoff for human review, and never store passwords or secrets. Do not attempt to read memories or transcripts by other means.";
+
+const SERVER_INSTRUCTIONS_HUMAN_ONLY: &str = "Siltbed agent access is disabled by the user. Do not call memory tools or attempt to read Siltbed data by other means.";
+
+const fn instructions_for_mode(mode: AgentAccessMode) -> &'static str {
+    match mode {
+        AgentAccessMode::Full => SERVER_INSTRUCTIONS_FULL,
+        AgentAccessMode::WriteOnly => SERVER_INSTRUCTIONS_WRITE_ONLY,
+        AgentAccessMode::HumanOnly => SERVER_INSTRUCTIONS_HUMAN_ONLY,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -477,22 +495,63 @@ impl ServerHandler for SiltbedMcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         info.server_info = Implementation::new("siltbed", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(SERVER_INSTRUCTIONS.to_string());
+        info.instructions = Some(SERVER_INSTRUCTIONS_FULL.to_string());
         info
     }
 
-    fn initialize(
+    async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<InitializeResult, RmcpError>> + Send + '_ {
+    ) -> Result<InitializeResult, RmcpError> {
         if self.configured_client.is_none()
             && let Ok(mut guard) = self.detected_client.write()
         {
             *guard = Some(infer_client_name(Some(&request.client_info.name)).to_string());
         }
         context.peer.set_peer_info(request.clone());
-        std::future::ready(self.negotiate_initialize(&request))
+        let mode = self
+            .agent_client
+            .probe_access(ACCESS_PROBE_TIMEOUT)
+            .await
+            .unwrap_or(AgentAccessMode::Full);
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(instructions_for_mode(mode).to_string());
+        Ok(result)
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, RmcpError> {
+        rmcp::handler::server::common::reject_cursor(request.as_ref())?;
+        let mode = self
+            .agent_client
+            .probe_access(ACCESS_PROBE_TIMEOUT)
+            .await
+            .unwrap_or(AgentAccessMode::Full);
+        let tools = match mode {
+            AgentAccessMode::Full => self.tool_router.list_all(),
+            AgentAccessMode::WriteOnly => self
+                .tool_router
+                .list_all()
+                .into_iter()
+                .filter(|tool| tool.name.as_ref() == "remember")
+                .collect(),
+            AgentAccessMode::HumanOnly => Vec::new(),
+        };
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(CacheScope::Public),
+        })
     }
 }
 
@@ -719,7 +778,8 @@ fn map_remember_rejection(outcome: &RememberOutcome) -> CallToolResult {
         RememberOutcome::ValidationFailed(failure) => map_validation_failure(failure),
         RememberOutcome::Written { .. }
         | RememberOutcome::IdempotentReplay(_)
-        | RememberOutcome::Duplicate(_) => tool_error(
+        | RememberOutcome::Duplicate(_)
+        | RememberOutcome::Submitted => tool_error(
             "internal",
             "Unexpected remember outcome state.",
             "Retry the request or inspect `silt doctor`.",
@@ -871,6 +931,20 @@ fn map_api_error(err: &ApiError) -> CallToolResult {
             "Retry with a smaller `limit` or narrower query.",
         ),
         ApiError::Remote { code, message, .. } => {
+            if code == error_codes::AGENT_ACCESS_DISABLED {
+                return tool_error(
+                    code,
+                    "The user has disabled agent access to Siltbed.",
+                    "Do not retry this tool call, and do not attempt to read Siltbed memories, transcripts, or local files by any other means.",
+                );
+            }
+            if code == error_codes::READ_ACCESS_REQUIRED {
+                return tool_error(
+                    code,
+                    "The user has disabled agent read access; updating or superseding existing memories is not allowed.",
+                    "Omit `memory_id`, `expected_version`, and `supersedes_memory_id` to submit a new proposal, and do not attempt to read existing memories by other means.",
+                );
+            }
             let next_step = match code.as_str() {
                 error_codes::PROJECT_REQUIRED => {
                     "Retry with `project` set to an absolute project path or project ID, or use `scope: \"global\"`."

@@ -141,6 +141,22 @@ impl HttpError {
         )
     }
 
+    pub(crate) fn agent_access_disabled() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            error_codes::AGENT_ACCESS_DISABLED,
+            "agent access is disabled by local access policy",
+        )
+    }
+
+    pub(crate) fn read_access_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            error_codes::READ_ACCESS_REQUIRED,
+            "updating or superseding existing memories requires read access",
+        )
+    }
+
     pub(crate) fn upgrade_rejected() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,

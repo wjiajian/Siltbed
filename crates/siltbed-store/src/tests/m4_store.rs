@@ -1605,6 +1605,7 @@ fn m4_sync_t3_parent_session_inherited_cycles_tombstones_and_zero_writes() {
         body: "Should be rejected for Agent".into(),
         reason: "test".into(),
         quote: None,
+        unverified_quote: None,
         refs: Vec::new(),
         provider: Some("claude_code".into()),
         native_session_id: Some("p1".into()),

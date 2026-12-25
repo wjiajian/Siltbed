@@ -40,6 +40,11 @@ pub struct RememberRequest {
     pub body: String,
     pub reason: String,
     pub quote: Option<String>,
+    /// Optional unverified quote used solely for deduplication and idempotency fingerprinting when
+    /// no `memory_evidence` row may be written (e.g. `write_only` mode, §3.5). Never persisted to
+    /// `memory_evidence`, never verified, and never returned in responses.
+    #[serde(default)]
+    pub unverified_quote: Option<String>,
     pub refs: Vec<MemoryRefInput>,
     pub provider: Option<String>,
     pub native_session_id: Option<String>,
@@ -132,6 +137,9 @@ pub enum RememberOutcome {
     SupersedeConflict(SupersedeTargetSnapshot),
     NotFound,
     ValidationFailed(ValidationFailure),
+    /// Accepted in `write_only` agent access mode without revealing any memory ID, duplicate,
+    /// conflict, or tombstone state (§3.5).
+    Submitted,
 }
 
 /// Explicit human decision required when approving a version with a pending supersede (§3.3).

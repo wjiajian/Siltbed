@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use siltbed_api::ApiError;
-use siltbed_api::agent::AgentClient;
+use siltbed_core::api::human::AccessPolicy;
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
     EffectiveVersionReviewInfo, EvidenceSummary, PendingReviewItem, PinOutcome, RestoreOutcome,
@@ -26,13 +26,43 @@ pub fn human_client(paths: &SiltbedPaths) -> HumanClient {
     }
 }
 
-/// Construct an `AgentClient` with on-demand daemon spawning via the current executable.
-pub fn agent_client(paths: &SiltbedPaths) -> AgentClient {
-    let client = AgentClient::new(paths.clone());
-    match std::env::current_exe() {
-        Ok(exe) => client.with_daemon_executable(exe),
-        Err(_) => client,
+/// Fetch the current access policy and enforce `require_terminal` for human read commands that
+/// print memory or transcript bodies (`recall`, `open`, `review`, `preview`, §3.5).
+pub async fn enforce_read_terminal_policy(client: &HumanClient) -> Result<AccessPolicy, ExitCode> {
+    let policy = match client.access().await {
+        Ok(p) => p,
+        Err(err) => return Err(report_new_route_api_error(&err)),
+    };
+    if policy.require_terminal && terminal::require_interactive().is_err() {
+        return Err(ExitCode::FAILURE);
     }
+    Ok(policy)
+}
+
+/// Explanation shown when one of the newer human RPC routes (`access`, `access_set`,
+/// `agent_bootstrap`, `agent_recall`) returns 404 `not_found`, indicating an older `memoryd`.
+pub const OUTDATED_DAEMON_MESSAGE: &str = "running memoryd is older than this `silt` binary and does not support access-mode routes; restart it (`silt stop`) or update it via `silt setup`";
+
+/// Return `true` iff `err` is the daemon's 404 `not_found` route response.
+pub fn is_route_not_found(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Remote { status, code, .. }
+            if status.as_u16() == 404 && code == siltbed_api::routes::error_codes::NOT_FOUND
+    )
+}
+
+/// Report an `ApiError` from one of the four newer human RPC routes (`access`, `access_set`,
+/// `agent_bootstrap`, `agent_recall`), turning 404 `not_found` into an explicit outdated-daemon
+/// message without altering `not_found` handling on any other route.
+pub fn report_new_route_api_error(err: &ApiError) -> ExitCode {
+    if is_route_not_found(err) {
+        terminal::eprintln(&format!(
+            "error: daemon_outdated: {OUTDATED_DAEMON_MESSAGE}"
+        ));
+        return ExitCode::FAILURE;
+    }
+    report_api_error(err)
 }
 
 /// Format Unix milliseconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).

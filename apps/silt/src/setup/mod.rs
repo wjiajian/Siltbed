@@ -20,8 +20,13 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
+use siltbed_core::api::human::HumanAccessSetRequest;
+use siltbed_core::model::AgentAccessMode;
 use siltbed_core::paths::{SILTBED_HOME_ENV, SiltbedPaths};
+use siltbed_human_api::HumanClient;
+use siltbed_store::{TruthStore, probe_access_policy};
 
+use crate::cli::access::AgentAccessArg;
 pub use doctor::print_doctor_section;
 
 use autostart::{AutostartAction, AutostartArg, apply_autostart_plan, build_autostart_plan};
@@ -32,9 +37,9 @@ use ledger::{
     set_file_mode, stable_silt_path,
 };
 use plan::{
-    ClaudeMcpAction, ClaudeMcpProbe, ClientTarget, FilePlanAction, FileSnapshot, PlannedFile,
-    SetupMode, SetupPlan, SymlinkAction, format_plan_report, plan_claude_mcp, plan_file_change,
-    plan_symlink,
+    AccessPolicyPlanAction, ClaudeMcpAction, ClaudeMcpProbe, ClientTarget, FilePlanAction,
+    FileSnapshot, PlannedFile, SetupMode, SetupPlan, SymlinkAction, format_plan_report,
+    plan_claude_mcp, plan_file_change, plan_symlink,
 };
 use program::{
     DAEMON_RESTART_TIMEOUT, apply_program_install, cleanup_old_programs, inspect_path_silt,
@@ -61,12 +66,19 @@ pub struct SetupArgs {
     /// Configure macOS launchd autostart (`on` or `off`; omit to keep current state and refresh outdated plist).
     #[arg(long, value_enum)]
     pub autostart: Option<AutostartArg>,
+    /// Set global agent access tier (`full`, `write-only`, or `human-only`).
+    #[arg(long = "agent-access", value_enum)]
+    pub agent_access: Option<AgentAccessArg>,
 }
 
 /// Entry point for `silt setup`.
 pub async fn run_setup(args: &SetupArgs, paths: &SiltbedPaths) -> ExitCode {
     if args.uninstall && args.autostart.is_some() {
         eprintln!("error: --uninstall cannot be combined with --autostart");
+        return ExitCode::FAILURE;
+    }
+    if args.uninstall && args.agent_access.is_some() {
+        eprintln!("error: --uninstall cannot be combined with --agent-access");
         return ExitCode::FAILURE;
     }
 
@@ -101,6 +113,16 @@ pub async fn run_setup(args: &SetupArgs, paths: &SiltbedPaths) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let requested_agent_access = match resolve_initial_agent_access(args, paths, mode) {
+        Ok(mode_opt) => mode_opt,
+        Err(msg) => {
+            if !msg.is_empty() {
+                eprintln!("error: {msg}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
     let targets = selected_targets(&args.clients);
     let path_var = std::env::var_os("PATH");
     let claude_bin = find_in_path("claude", path_var.as_deref());
@@ -109,6 +131,8 @@ pub async fn run_setup(args: &SetupArgs, paths: &SiltbedPaths) -> ExitCode {
         user_home: &user_home,
         mode,
         autostart_arg: args.autostart,
+        requested_agent_access,
+        allow_relax: !args.yes,
         targets: &targets,
         link_path: &link_path,
         silt_bin_str,
@@ -159,6 +183,8 @@ struct SetupPlanCtx<'a> {
     user_home: &'a Path,
     mode: SetupMode,
     autostart_arg: Option<AutostartArg>,
+    requested_agent_access: Option<AgentAccessMode>,
+    allow_relax: bool,
     targets: &'a [ClientTarget],
     link_path: &'a Path,
     silt_bin_str: &'a str,
@@ -174,6 +200,8 @@ impl SetupPlanCtx<'_> {
             self.user_home,
             self.mode,
             self.autostart_arg,
+            self.requested_agent_access,
+            self.allow_relax,
             self.targets,
             self.link_path,
             self.silt_bin_str,
@@ -398,12 +426,131 @@ fn selected_targets(requested: &[ClientTarget]) -> Vec<ClientTarget> {
     out
 }
 
+fn inspect_existing_access_mode(paths: &SiltbedPaths) -> Result<Option<AgentAccessMode>, String> {
+    match probe_access_policy(paths) {
+        Ok(Some(policy)) => Ok(Some(policy.agent_mode)),
+        Ok(None) => Ok(None),
+        Err(err) => Err(format!(
+            "cannot read existing access policy from {}: {err}; run `silt doctor` before rerunning `silt setup`",
+            paths.store_db().display()
+        )),
+    }
+}
+
+/// Resolve the requested `AgentAccessMode` before building and displaying the setup plan (§3.5).
+///
+/// Interactive first-time installations (when `store.db` does not exist yet and neither
+/// `--agent-access`, `--yes`, nor `--dry-run` is passed) prompt the user up front. Existing
+/// stores are never prompted and never modified unless `--agent-access` is explicitly given.
+/// Unreadable existing stores abort immediately without generating a removal plan.
+fn resolve_initial_agent_access(
+    args: &SetupArgs,
+    paths: &SiltbedPaths,
+    mode: SetupMode,
+) -> Result<Option<AgentAccessMode>, String> {
+    if mode != SetupMode::Install {
+        return Ok(None);
+    }
+    let existing = inspect_existing_access_mode(paths)?;
+    if let Some(explicit) = args.agent_access {
+        return Ok(Some(explicit.into()));
+    }
+    if existing.is_none()
+        && !args.yes
+        && !args.dry_run
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        return prompt_first_install_access_mode().map(Some);
+    }
+    Ok(None)
+}
+
+fn prompt_first_install_access_mode() -> Result<AgentAccessMode, String> {
+    println!("Choose agent access mode for Siltbed:");
+    println!(
+        "  [1] full       - agents can read active memories, search transcripts, receive session-start injections, and remember (default)"
+    );
+    println!(
+        "  [2] write-only - agents can only submit memory proposals for human review; no reads or injections"
+    );
+    println!("  [3] human-only - agents have no access; only CLI and autostart are configured");
+    loop {
+        print!("Select mode [1/2/3] (default 1): ");
+        io::stdout()
+            .flush()
+            .map_err(|err| format!("failed flushing prompt: {}", err.kind()))?;
+        let mut input = String::new();
+        let read = io::stdin()
+            .read_line(&mut input)
+            .map_err(|err| format!("failed reading access mode selection: {}", err.kind()))?;
+        if read == 0 {
+            println!("aborted: no changes were written.");
+            return Err(String::new());
+        }
+        match input.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "full" => return Ok(AgentAccessMode::Full),
+            "2" | "write-only" | "write_only" => return Ok(AgentAccessMode::WriteOnly),
+            "3" | "human-only" | "human_only" => return Ok(AgentAccessMode::HumanOnly),
+            _ => println!("Please enter 1 (full), 2 (write-only), or 3 (human-only)."),
+        }
+    }
+}
+
+fn plan_access_policy(
+    paths: &SiltbedPaths,
+    mode: SetupMode,
+    requested: Option<AgentAccessMode>,
+    allow_relax: bool,
+) -> Result<AccessPolicyPlanAction, String> {
+    if mode != SetupMode::Install {
+        return Ok(AccessPolicyPlanAction::NoChange {
+            current: AgentAccessMode::Full,
+        });
+    }
+    let existing = inspect_existing_access_mode(paths)?;
+    let (from, baseline) = match existing {
+        None => (None, AgentAccessMode::Full),
+        Some(m) => (Some(m), m),
+    };
+
+    let Some(target) = requested else {
+        return Ok(AccessPolicyPlanAction::NoChange { current: baseline });
+    };
+
+    let is_relaxing = target > baseline;
+    if is_relaxing && !allow_relax {
+        return Err(format!(
+            "--yes cannot relax agent_mode from {} to {} (rerun interactively without --yes)",
+            baseline.cli_str(),
+            target.cli_str()
+        ));
+    }
+
+    if existing.is_none() && target == AgentAccessMode::Full {
+        return Ok(AccessPolicyPlanAction::NoChange {
+            current: AgentAccessMode::Full,
+        });
+    }
+    if existing == Some(target) {
+        return Ok(AccessPolicyPlanAction::NoChange { current: target });
+    }
+
+    Ok(AccessPolicyPlanAction::Set {
+        from,
+        to: target,
+        is_relaxing,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_setup_plan(
     paths: &SiltbedPaths,
     user_home: &Path,
     mode: SetupMode,
     autostart_arg: Option<AutostartArg>,
+    requested_agent_access: Option<AgentAccessMode>,
+    allow_relax: bool,
     targets: &[ClientTarget],
     link_path: &Path,
     silt_bin_str: &str,
@@ -411,6 +558,15 @@ fn build_setup_plan(
     claude_bin: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Result<SetupPlan, String> {
+    let access_policy = plan_access_policy(paths, mode, requested_agent_access, allow_relax)?;
+    let client_mode = if mode == SetupMode::Install
+        && access_policy.effective_mode() == AgentAccessMode::HumanOnly
+    {
+        SetupMode::Uninstall
+    } else {
+        mode
+    };
+
     let mut skipped_clients = Vec::new();
     let mut detected_clients = Vec::new();
     for &client in targets {
@@ -437,6 +593,7 @@ fn build_setup_plan(
     if mode == SetupMode::Install && (program.is_problem() || symlink.is_problem()) {
         return Ok(build_blocked_setup_plan(
             mode,
+            access_policy,
             program,
             debug_build_warning,
             symlink,
@@ -455,7 +612,7 @@ fn build_setup_plan(
     for client in detected_clients {
         let logical_path = client.config_path(user_home);
         let snapshot = read_file_snapshot(&logical_path);
-        let last_install = if mode == SetupMode::Uninstall {
+        let last_install = if client_mode == SetupMode::Uninstall {
             let effective = match &snapshot {
                 FileSnapshot::Present { effective_path, .. } => effective_path.as_path(),
                 _ => logical_path.as_path(),
@@ -468,7 +625,7 @@ fn build_setup_plan(
 
         let planned = plan_file_change(
             client,
-            mode,
+            client_mode,
             logical_path,
             silt_bin_str,
             &snapshot,
@@ -476,7 +633,7 @@ fn build_setup_plan(
         );
 
         if client == ClientTarget::Codex
-            && mode == SetupMode::Install
+            && client_mode == SetupMode::Install
             && !planned.action.is_problem()
         {
             remind_codex_hooks = true;
@@ -485,7 +642,7 @@ fn build_setup_plan(
 
         if client == ClientTarget::ClaudeCode {
             let probe = probe_claude_mcp(claude_bin, silt_bin_str);
-            claude_mcp = Some(plan_claude_mcp(mode, silt_bin_str, &probe));
+            claude_mcp = Some(plan_claude_mcp(client_mode, silt_bin_str, &probe));
         }
     }
 
@@ -500,6 +657,7 @@ fn build_setup_plan(
 
     Ok(SetupPlan {
         mode,
+        access_policy,
         program,
         debug_build_warning,
         symlink,
@@ -515,6 +673,7 @@ fn build_setup_plan(
 #[allow(clippy::too_many_arguments)]
 fn build_blocked_setup_plan(
     mode: SetupMode,
+    access_policy: AccessPolicyPlanAction,
     program: program::ProgramAction,
     debug_build_warning: bool,
     symlink: SymlinkAction,
@@ -549,6 +708,7 @@ fn build_blocked_setup_plan(
     }
     SetupPlan {
         mode,
+        access_policy,
         program,
         debug_build_warning,
         symlink,
@@ -587,6 +747,21 @@ async fn execute_setup_plan(
         ProgramStepOutcome::AbortAll => return true,
     }
 
+    // Apply the requested access tier BEFORE modifying any client configuration so a failed
+    // tightening never leaves client configs wired up under a more permissive mode (§3.5).
+    if let AccessPolicyPlanAction::Set { to, .. } = plan.access_policy {
+        match apply_access_policy_change(paths, to, now_ms).await {
+            Ok(()) => println!("set agent_mode to {}", to.cli_str()),
+            Err(err) => {
+                eprintln!(
+                    "error: failed setting agent_mode to {}: {err}; stopping before modifying client configs",
+                    to.cli_str()
+                );
+                return true;
+            }
+        }
+    }
+
     for file in &plan.files {
         if execute_planned_file(paths, file, now_ms) {
             had_error = true;
@@ -618,6 +793,78 @@ async fn execute_setup_plan(
     }
 
     had_error
+}
+
+/// Persist `target` into `access_policy` via the running daemon when available, or directly into
+/// `store.db` under `daemon.lock` when no daemon is running (§3.5).
+async fn apply_access_policy_change(
+    paths: &SiltbedPaths,
+    target: AgentAccessMode,
+    now_ms: i64,
+) -> Result<(), String> {
+    if probe_running_daemon(paths).await.is_some() {
+        let client = HumanClient::new(paths.clone());
+        client
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(target),
+                require_terminal: None,
+            })
+            .await
+            .map_err(|err| {
+                if crate::cli::format::is_route_not_found(&err) {
+                    crate::cli::format::OUTDATED_DAEMON_MESSAGE.to_string()
+                } else {
+                    err.to_string()
+                }
+            })?;
+        return Ok(());
+    }
+
+    ensure_private_dir(paths.root())
+        .map_err(|err| format!("failed preparing Siltbed root: {err}"))?;
+    let run_dir = paths.run_dir();
+    ensure_private_dir(&run_dir)
+        .map_err(|err| format!("failed preparing Siltbed run directory: {err}"))?;
+
+    let lock_path = paths.daemon_lock();
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let lock_file = opts
+        .open(&lock_path)
+        .map_err(|err| format!("failed opening daemon lock: {}", err.kind()))?;
+    set_file_mode(&lock_path, 0o600)
+        .map_err(|err| format!("failed setting daemon lock permissions: {err}"))?;
+
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(String::from(
+                "memoryd holds daemon.lock but did not respond to /v1/hello",
+            ));
+        }
+        Err(fs::TryLockError::Error(err)) => {
+            return Err(format!("failed locking daemon.lock: {}", err.kind()));
+        }
+    }
+
+    let mut truth =
+        TruthStore::open_or_init_at(paths, now_ms).map_err(|err| format!("store error: {err}"))?;
+    truth
+        .set_access_policy(Some(target), None, now_ms)
+        .map_err(|err| format!("failed writing access_policy: {err}"))?;
+    drop(truth);
+    if paths.store_db().exists() {
+        set_file_mode(&paths.store_db(), 0o600)
+            .map_err(|err| format!("failed setting store.db permissions: {err}"))?;
+    }
+    drop(lock_file);
+    Ok(())
 }
 
 enum ProgramStepOutcome {

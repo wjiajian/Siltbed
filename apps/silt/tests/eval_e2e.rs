@@ -367,6 +367,7 @@ fn write_human_memory(
         body: body.to_string(),
         reason: "synthetic eval seed".to_string(),
         quote: None,
+        unverified_quote: None,
         refs: Vec::new(),
         provider: None,
         native_session_id: None,

@@ -1047,6 +1047,7 @@ impl MultiSessionEnv {
             body: quote.into(),
             reason: "User rule".into(),
             quote: Some(quote.into()),
+            unverified_quote: None,
             refs: Vec::new(),
             provider: Some(provider.into()),
             native_session_id: Some(session_id.into()),

@@ -512,6 +512,7 @@ async fn different_batch_sizes_produce_identical_evidence_promotion_and_purge_pr
                 body: QUOTE.into(),
                 reason: "User rule".into(),
                 quote: Some(QUOTE.into()),
+                unverified_quote: None,
                 refs: Vec::new(),
                 provider: Some("claude_code".into()),
                 native_session_id: Some(SESSION_UUID.into()),

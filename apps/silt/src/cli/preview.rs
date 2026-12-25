@@ -1,4 +1,4 @@
-//! Preview the exact `<siltbed_memory>` bootstrap block injected for a client (`silt preview`, §3.15).
+//! Preview the exact `<siltbed_memory>` bootstrap block injected for a client (`silt preview`, §3.15, §3.5).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,10 +8,10 @@ use siltbed_api::scene::collect;
 use siltbed_core::api::agent::AgentBootstrapRequest;
 use siltbed_core::api::rpc::BootstrapProjectSelector;
 use siltbed_core::ids::ProjectId;
-use siltbed_core::model::is_valid_provider;
+use siltbed_core::model::{AgentAccessMode, is_valid_provider};
 use siltbed_core::paths::SiltbedPaths;
 
-use crate::cli::format::{agent_client, report_api_error};
+use crate::cli::format::{enforce_read_terminal_policy, human_client, report_new_route_api_error};
 use crate::cli::terminal;
 
 #[derive(Debug, Args)]
@@ -51,9 +51,21 @@ pub async fn run_preview(paths: &SiltbedPaths, args: PreviewArgs) -> ExitCode {
     // Ask as a new session would, even when `silt` itself runs inside one.
     let context = collect(cwd.as_deref(), &args.client, &|_| None);
 
-    let client = agent_client(paths);
+    let client = human_client(paths);
+    let policy = match enforce_read_terminal_policy(&client).await {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+
+    if policy.agent_mode != AgentAccessMode::Full {
+        terminal::eprintln(&format!(
+            "note: agent_mode is {}; session-start memory injection is currently disabled (showing what would be injected under full access):",
+            policy.agent_mode.cli_str()
+        ));
+    }
+
     let resp = match client
-        .bootstrap(&AgentBootstrapRequest {
+        .agent_bootstrap(&AgentBootstrapRequest {
             context,
             project,
             token_budget: args.budget,
@@ -61,7 +73,7 @@ pub async fn run_preview(paths: &SiltbedPaths, args: PreviewArgs) -> ExitCode {
         .await
     {
         Ok(r) => r,
-        Err(err) => return report_api_error(&err),
+        Err(err) => return report_new_route_api_error(&err),
     };
 
     // Emit the exact bootstrap bytes without adding extra framing or trailing newlines.

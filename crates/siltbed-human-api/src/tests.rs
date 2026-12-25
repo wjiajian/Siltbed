@@ -16,7 +16,7 @@ use siltbed_core::api::agent::{
 };
 use siltbed_core::api::backup::BackupOutcome;
 use siltbed_core::api::human::{
-    DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    AccessPolicy, DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
@@ -307,6 +307,7 @@ fn start_fake_server(
                     source_errors: vec![],
                     projects: vec![],
                     memory_imports: MemoryImportSummary::default(),
+                    access_policy: Some(AccessPolicy::default_full()),
                 })
             }),
         )

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use siltbed_core::hash::sha256_hex;
+use siltbed_core::model::AgentAccessMode;
 
 use super::autostart::AutostartAction;
 use super::codex::{CodexEditResult, edit_codex_config_install, edit_codex_config_uninstall};
@@ -246,10 +247,37 @@ impl SymlinkAction {
     }
 }
 
-/// Complete setup plan across program installation, `<root>/bin/silt`, clients, and autostart.
+/// Planned agent access policy update during `silt setup` (§3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessPolicyPlanAction {
+    NoChange {
+        current: AgentAccessMode,
+    },
+    Set {
+        from: Option<AgentAccessMode>,
+        to: AgentAccessMode,
+        is_relaxing: bool,
+    },
+}
+
+impl AccessPolicyPlanAction {
+    pub const fn requires_write(&self) -> bool {
+        matches!(self, Self::Set { .. })
+    }
+
+    pub const fn effective_mode(&self) -> AgentAccessMode {
+        match self {
+            Self::NoChange { current } => *current,
+            Self::Set { to, .. } => *to,
+        }
+    }
+}
+
+/// Complete setup plan across program installation, `<root>/bin/silt`, access policy, clients, and autostart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupPlan {
     pub mode: SetupMode,
+    pub access_policy: AccessPolicyPlanAction,
     pub program: ProgramAction,
     pub debug_build_warning: bool,
     pub symlink: SymlinkAction,
@@ -263,7 +291,8 @@ pub struct SetupPlan {
 
 impl SetupPlan {
     pub fn has_writes(&self) -> bool {
-        self.program.requires_write()
+        self.access_policy.requires_write()
+            || self.program.requires_write()
             || self.symlink.requires_write()
             || self.files.iter().any(|f| f.action.requires_write())
             || self
@@ -682,6 +711,7 @@ pub fn format_plan_report(plan: &SetupPlan) -> String {
     };
     let _ = writeln!(out, "silt setup plan ({mode_label}):");
 
+    write_access_policy_plan(&mut out, plan.mode, &plan.access_policy);
     write_program_plan(&mut out, plan.mode, &plan.program, plan.debug_build_warning);
     write_symlink_plan(&mut out, &plan.symlink);
     write_path_silt_hint(&mut out, plan.mode, &plan.path_silt);
@@ -702,6 +732,47 @@ pub fn format_plan_report(plan: &SetupPlan) -> String {
     write_autostart_plan(&mut out, &plan.autostart);
 
     out
+}
+
+fn write_access_policy_plan(out: &mut String, mode: SetupMode, action: &AccessPolicyPlanAction) {
+    if mode != SetupMode::Install {
+        return;
+    }
+    match action {
+        AccessPolicyPlanAction::NoChange { current } => {
+            let _ = writeln!(
+                out,
+                "  [access] agent_mode={} (unchanged)",
+                current.cli_str()
+            );
+        }
+        AccessPolicyPlanAction::Set {
+            from,
+            to,
+            is_relaxing,
+        } => {
+            let from_label = from.map_or("new store (default full)", AgentAccessMode::cli_str);
+            let _ = writeln!(
+                out,
+                "  [access] set agent_mode: {from_label} -> {} (applied before client configs)",
+                to.cli_str()
+            );
+            if *is_relaxing {
+                let consequence = match to {
+                    AgentAccessMode::WriteOnly => {
+                        "agents will be allowed to submit memory proposals via `remember`"
+                    }
+                    AgentAccessMode::Full => {
+                        "agents will be allowed to read active memories, search transcripts, receive session-start injections, and remember/archive"
+                    }
+                    AgentAccessMode::HumanOnly => "",
+                };
+                if !consequence.is_empty() {
+                    let _ = writeln!(out, "  [access] WARNING (relaxing): {consequence}");
+                }
+            }
+        }
+    }
 }
 
 fn write_program_plan(

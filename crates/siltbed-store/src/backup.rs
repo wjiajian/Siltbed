@@ -11,6 +11,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 pub use siltbed_core::api::backup::{
     BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport,
 };
+use siltbed_core::api::human::AccessPolicy;
 use siltbed_core::paths::SiltbedPaths;
 use uuid::Uuid;
 
@@ -203,6 +204,7 @@ pub(crate) struct VerifiedStoreMeta {
     pub schema_version: u32,
     pub store_id: String,
     pub store_epoch: i64,
+    pub access_policy: AccessPolicy,
 }
 
 /// Internal fault-injection hooks for backup failure-path tests.
@@ -574,19 +576,22 @@ fn restore_backup_inner(
     } else {
         None
     };
-    let (verified, previous_epoch, new_epoch) = validate_restore_inputs_and_epoch(paths, backup)?;
+    let (verified, previous_epoch, new_epoch, merged_policy) =
+        validate_restore_inputs_and_epoch(paths, backup, now_ms)?;
 
     let _ = ensure_private_dir(root, "root_dir")?;
 
-    // Stage the backup into a 0600 temp file in root and bump store_epoch before
-    // moving the existing store aside, so staging errors leave the old store untouched.
+    // Stage the backup into a 0600 temp file in root, upgrade to current schema version,
+    // bump store_epoch, and enforce the stricter access policy before moving the existing
+    // store aside, so staging errors leave the old store untouched (§3.5, §3.11).
     let tmp_name = format!(
         "{RESTORE_TEMP_PREFIX}{}{TEMP_SUFFIX}",
         Uuid::now_v7().simple()
     );
     let tmp_path = root.join(&tmp_name);
     let mut guard = TempFileGuard::new(root.to_path_buf(), tmp_path.clone(), tmp_name);
-    let purge_cleanup_pending = stage_backup_with_epoch(backup, &tmp_path, new_epoch)?;
+    let purge_cleanup_pending =
+        stage_backup_with_epoch(backup, &tmp_path, new_epoch, merged_policy)?;
 
     #[cfg(test)]
     if fault == Some(RestoreFault::BeforeQuarantine) {
@@ -665,7 +670,8 @@ fn remove_index_files(root: &Path) -> Result<Vec<String>, StoreError> {
 fn validate_restore_inputs_and_epoch(
     paths: &SiltbedPaths,
     backup: &Path,
-) -> Result<(VerifiedStoreMeta, Option<i64>, i64), StoreError> {
+    now_ms: i64,
+) -> Result<(VerifiedStoreMeta, Option<i64>, i64, AccessPolicy), StoreError> {
     let backup_meta = fs::symlink_metadata(backup)?;
     if backup_meta.file_type().is_symlink() || !backup_meta.file_type().is_file() {
         return Err(StoreError::UnsafePath {
@@ -722,10 +728,10 @@ fn validate_restore_inputs_and_epoch(
     // Validate the backup completely before touching any existing store files.
     let verified = verify_backup_file(backup, None, None)?;
 
-    let previous_epoch = if root_exists {
-        try_read_existing_epoch(paths)?
+    let (previous_epoch, current_policy) = if root_exists {
+        try_read_existing_epoch_and_policy(paths)?
     } else {
-        None
+        (None, AccessPolicy::strictest_unknown())
     };
 
     let base_epoch =
@@ -733,17 +739,38 @@ fn validate_restore_inputs_and_epoch(
     let new_epoch = base_epoch.checked_add(1).ok_or(StoreError::CorruptData {
         context: "meta.store_epoch",
     })?;
+    let merged_policy = verified
+        .access_policy
+        .strictest_merge(current_policy, now_ms);
 
-    Ok((verified, previous_epoch, new_epoch))
+    Ok((verified, previous_epoch, new_epoch, merged_policy))
 }
 
-/// Returns when the hard delete happened that the backup still has to clean up after, if any.
+/// Upgrade the staged backup copy to [`STORE_SCHEMA_VERSION`], bump `store_epoch`, persist the
+/// stricter merged `access_policy`, and return any `purge_cleanup_pending` timestamp (§3.5, §3.11).
 fn stage_backup_with_epoch(
     backup: &Path,
     tmp_path: &Path,
     new_epoch: i64,
+    merged_policy: AccessPolicy,
 ) -> Result<Option<i64>, StoreError> {
     copy_and_edit(backup, tmp_path, |tx| {
+        let tx_version: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(map_sqlite_err)?;
+        if tx_version > STORE_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion { found: tx_version });
+        }
+        if tx_version == 0 {
+            return Err(StoreError::StoreCorrupt {
+                reason: "schema_version_zero",
+            });
+        }
+        if tx_version < STORE_SCHEMA_VERSION {
+            crate::truth::apply_migrations_from(tx, tx_version)?;
+            tx.pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+                .map_err(map_sqlite_err)?;
+        }
         let updated = tx
             .execute(
                 "UPDATE meta SET value = ?1 WHERE key = 'store_epoch'",
@@ -755,6 +782,7 @@ fn stage_backup_with_epoch(
                 reason: "missing_or_corrupt_meta",
             });
         }
+        crate::truth::write_access_policy_in_tx(tx, merged_policy)?;
         read_purge_cleanup_pending(tx)
     })
 }
@@ -1666,7 +1694,24 @@ pub(crate) fn verify_backup_file(
         });
     }
 
-    let verified = verify_required_meta(&conn, user_version)?;
+    let mut verified = verify_required_meta(&conn, user_version)?;
+    if user_version >= 3 {
+        verified.access_policy =
+            crate::truth::read_access_policy_in_conn(&conn).map_err(|err| match err {
+                StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. } => {
+                    StoreError::StoreCorrupt {
+                        reason: "missing_or_corrupt_access_policy",
+                    }
+                }
+                StoreError::Sqlite(sql_err) => match map_meta_query_err(sql_err) {
+                    StoreError::StoreCorrupt { .. } => StoreError::StoreCorrupt {
+                        reason: "missing_or_corrupt_access_policy",
+                    },
+                    other => other,
+                },
+                other => other,
+            })?;
+    }
     if let Some(exp_id) = expected_store_id
         && verified.store_id != exp_id
     {
@@ -1738,6 +1783,7 @@ pub(crate) fn verify_required_meta(
         schema_version,
         store_id,
         store_epoch,
+        access_policy: AccessPolicy::default_full(),
     })
 }
 
@@ -1753,11 +1799,12 @@ fn query_meta_required<T: rusqlite::types::FromSql>(
 
 fn map_meta_query_err(err: rusqlite::Error) -> StoreError {
     match &err {
-        rusqlite::Error::QueryReturnedNoRows | rusqlite::Error::InvalidColumnType(_, _, _) => {
-            StoreError::StoreCorrupt {
-                reason: "missing_or_corrupt_meta",
-            }
-        }
+        rusqlite::Error::QueryReturnedNoRows
+        | rusqlite::Error::InvalidColumnType(_, _, _)
+        | rusqlite::Error::FromSqlConversionFailure(_, _, _)
+        | rusqlite::Error::IntegralValueOutOfRange(_, _) => StoreError::StoreCorrupt {
+            reason: "missing_or_corrupt_meta",
+        },
         rusqlite::Error::SqliteFailure(ffi, _) => match ffi.code {
             ErrorCode::DatabaseCorrupt => StoreError::StoreCorrupt {
                 reason: "sqlite_corrupt",
@@ -1765,7 +1812,14 @@ fn map_meta_query_err(err: rusqlite::Error) -> StoreError {
             ErrorCode::NotADatabase => StoreError::StoreCorrupt {
                 reason: "sqlite_notadb",
             },
-            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => StoreError::Sqlite(err),
+            ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::PermissionDenied
+            | ErrorCode::CannotOpen
+            | ErrorCode::DiskFull
+            | ErrorCode::OutOfMemory
+            | ErrorCode::OperationInterrupted => StoreError::Sqlite(err),
             _ => StoreError::StoreCorrupt {
                 reason: "missing_or_corrupt_meta",
             },
@@ -2089,15 +2143,21 @@ fn collect_existing_store_files(paths: &SiltbedPaths) -> Result<Vec<&'static str
     Ok(existing)
 }
 
-fn try_read_existing_epoch(paths: &SiltbedPaths) -> Result<Option<i64>, StoreError> {
+/// Read the current store's `store_epoch` and `access_policy` in a single read-only probe before
+/// restore; falls back to [`AccessPolicy::strictest_unknown`] (`human_only` +
+/// `require_terminal = true`) whenever the current store is absent, unreadable, unrecognized, or
+/// contains corrupt schema/values, while propagating genuine I/O or lock errors (§3.5).
+fn try_read_existing_epoch_and_policy(
+    paths: &SiltbedPaths,
+) -> Result<(Option<i64>, AccessPolicy), StoreError> {
     let root = paths.root();
     let store_path = paths.store_db();
     let Some(meta) = validate_regular_file_in_dir(root, &store_path, STORE_DB_NAME, "store_db")?
     else {
-        return Ok(None);
+        return Ok((None, AccessPolicy::strictest_unknown()));
     };
     if meta.len() == 0 || !has_sqlite_magic_header(&store_path)? {
-        return Ok(None);
+        return Ok((None, AccessPolicy::strictest_unknown()));
     }
 
     let wal_non_empty =
@@ -2107,21 +2167,62 @@ fn try_read_existing_epoch(paths: &SiltbedPaths) -> Result<Option<i64>, StoreErr
     let conn = match open_probe(&store_path, wal_non_empty) {
         Ok(conn) => conn,
         Err(StoreError::StoreCorrupt { .. } | StoreError::UnsupportedSchemaVersion { .. }) => {
-            return Ok(None);
+            return Ok((None, AccessPolicy::strictest_unknown()));
         }
         Err(err) => return Err(err),
     };
-    match conn.query_row(
+
+    let epoch = match conn.query_row(
         "SELECT value FROM meta WHERE key = 'store_epoch'",
         [],
         |row| row.get::<_, i64>(0),
     ) {
-        Ok(epoch) => Ok(Some(epoch)),
+        Ok(epoch) => Some(epoch),
         Err(err) => match map_meta_query_err(err) {
-            StoreError::StoreCorrupt { .. } => Ok(None),
-            other => Err(other),
+            StoreError::StoreCorrupt { .. } => None,
+            other => return Err(other),
         },
+    };
+
+    // Read as `i64` first so negative values do not fail `u32` conversion and block restore.
+    let ver_raw: i64 = match conn.pragma_query_value(None, "user_version", |row| row.get(0)) {
+        Ok(v) => v,
+        Err(err) => match map_meta_query_err(err) {
+            StoreError::StoreCorrupt { .. } => {
+                return Ok((epoch, AccessPolicy::strictest_unknown()));
+            }
+            other => return Err(other),
+        },
+    };
+    let Ok(ver) = u32::try_from(ver_raw) else {
+        return Ok((epoch, AccessPolicy::strictest_unknown()));
+    };
+    if !(1..=STORE_SCHEMA_VERSION).contains(&ver) {
+        return Ok((epoch, AccessPolicy::strictest_unknown()));
     }
+    if ver < 3 {
+        // Confirm an older-schema store is actually readable before treating it as `full`.
+        let policy = match verify_required_meta(&conn, ver) {
+            Ok(_) => AccessPolicy::default_full(),
+            Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => {
+                AccessPolicy::strictest_unknown()
+            }
+            Err(err) => return Err(err),
+        };
+        return Ok((epoch, policy));
+    }
+    let policy = match crate::truth::read_access_policy_in_conn(&conn) {
+        Ok(policy) => policy,
+        Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => {
+            AccessPolicy::strictest_unknown()
+        }
+        Err(StoreError::Sqlite(err)) => match map_meta_query_err(err) {
+            StoreError::StoreCorrupt { .. } => AccessPolicy::strictest_unknown(),
+            other => return Err(other),
+        },
+        Err(err) => return Err(err),
+    };
+    Ok((epoch, policy))
 }
 
 /// Copy a backup to `tmp_path`, edit it, and verify full integrity before anything else opens it.
