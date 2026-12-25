@@ -18,6 +18,16 @@
 
 **永久删除（`purge`）、人工审批（`review` / `approve`）、锁定（`pin`）绝不暴露给 MCP**，仅存在于人类 CLI（`HumanApi`）与未来 Tauri 客户端。
 
+**访问档位**（`silt access`，规则见 [MODULES_AND_ACCESS.md](MODULES_AND_ACCESS.md) §3）：
+
+| 档位 | 能用的工具 | Hook 注入 |
+| :--- | :--- | :---: |
+| `full`（默认） | 全部 5 个 | 有 |
+| `write_only` | 只有 `remember`，回答固定为「已提交」，不透露库里有什么 | 无 |
+| `human_only` | 无 | 无 |
+
+守护进程对每个 `/v1/agent/*` 请求检查档位，不允许时返回 `agent_access_disabled`。`tools/list` 按档位过滤只是为了省去无用的工具说明，拦截不靠它。
+
 ---
 
 ## 2. 上下文预算与 CJK 分级递减打包

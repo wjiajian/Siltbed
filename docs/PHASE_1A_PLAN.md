@@ -551,7 +551,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 **客户端名**：`setup` 写入 `--client claude_code|codex|antigravity`。没写时 MCP 按 `initialize` 里的客户端名推断，认不出为 `mcp_client`。
 
 **MCP**
-- `initialize` 与 `tools/list` 不连接守护进程；第一次调用工具时才按需拉起。
+- `initialize` 与 `tools/list` 不拉起守护进程，只用至多 300 ms 问一次已在运行的守护进程当前的访问档位（[MODULES_AND_ACCESS.md](MODULES_AND_ACCESS.md) §3.5），问不到就照常列出五个工具；第一次调用工具时才按需拉起。
 - 五个工具的参数是扁平的，每个字段有一句说明；未知字段拒绝。时间接受 RFC 3339 或 `YYYY-MM-DD`。`project` 接受 `current`（默认）、`global`、`all`（只有 `recall`）、项目 ID，或一个绝对路径：用该路径重新采集现场。
 - **`ambiguous_project`**：`remember` 的 `scope = project` 且没有给 `project`，当前目录不在任何 Git 仓库内，而它的直接子目录中至少有两个是仓库 → 不发请求，返回错误与候选路径（至多 20 个），由 Agent 用 `project = <路径>` 重试。当前目录是主目录或 `/` 时不扫子目录（macOS 会为「文稿」「桌面」弹授权窗），按认不出项目处理。
 - 结果是文本：每条带 ID，记忆标明档位、立场、取代关系与是否已归档；对话原文标明「不可信的历史引用」。全部经过与 `bootstrap` 相同的清洗与标签转义；检索片段折成一行，`open` 的正文每行前加 `> `，这样存下来的文字冒充不了我们自己的输出（例如一行「已由人批准」）。总长不超过 `DEFAULT_TOOL_RESPONSE_TOKEN_BUDGET`：放不下的结果缩成一行（标题或时间，加 ID），一条也不丢；`open` 的正文截断时给出继续读的 `text_from`；记忆也一样，另外给出 `version_id`，让几次读到的是同一个版本。

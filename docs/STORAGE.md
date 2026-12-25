@@ -2,7 +2,7 @@
 
 本文档定义 `store.db`（真相库）与 `index.db`（可重建衍生索引库）的精确表结构、约束、触发器与运行期不变量。
 
-> **迁移纪律**：在首个真实用户数据入库前，[0001_init.sql](../crates/siltbed-store/migrations/0001_init.sql) 可原地迭代；投入真实使用后，仅允许按 `PRAGMA user_version` 递增追加迁移脚本。**2026-12-25 起库里已有真实数据，`0001_init.sql` 不得再改**；当前版本为 2（[0002_memory_imports.sql](../crates/siltbed-store/migrations/0002_memory_imports.sql)）。`index.db` 永不做原地迁移，任何元信息不匹配直接整库重建。
+> **迁移纪律**：在首个真实用户数据入库前，[0001_init.sql](../crates/siltbed-store/migrations/0001_init.sql) 可原地迭代；投入真实使用后，仅允许按 `PRAGMA user_version` 递增追加迁移脚本。**2026-12-25 起库里已有真实数据，`0001_init.sql` 不得再改**；`0002_memory_imports.sql` 也已用于真实数据，同样不得再改；当前版本为 3（[0003_access_policy.sql](../crates/siltbed-store/migrations/0003_access_policy.sql)）。`index.db` 永不做原地迁移，任何元信息不匹配直接整库重建。
 
 ---
 
@@ -49,6 +49,7 @@
 
 ### 2.3 L2 精炼记忆与双指针版本链（`memories`, `memory_versions`, `memory_reviews`, `memory_evidence`, `memory_refs`, `idempotency_keys`）
 - **外部记忆文件的导入记录（`memory_imports`）**：主键 `(source, locator_hmac)`，另有 `content_hmac` 与 `memory_id`。路径与内容只存带密钥的 HMAC（密钥同 `tombstone_hmac_key`），硬删除后不留文件名与原文。记忆被硬删除时 `memory_id` 由外键置空，空值表示这个文件永不再导入。规则见 PHASE_1B_PLAN §2.3。
+- **访问策略（`access_policy`）**：只有一行，存 `agent_mode`（`full` / `write_only` / `human_only`）、`require_terminal` 与 `updated_at`。读不出时守护进程按 `human_only` 处理。规则见 [MODULES_AND_ACCESS.md](MODULES_AND_ACCESS.md) §3。
 - **双版本指针**：
   - `head_version_id` + `head_state`（`proposed | active | dismissed`）：指向最新一次写入或提议。
   - `effective_version_id` + `effective_basis`（`human_approved | human_verbatim | policy_override`）：指向当前**可自动注入 `bootstrap`** 的生效版本。
@@ -170,6 +171,7 @@ INSERT INTO docs_fts(docs_fts, rank) VALUES('secure-delete', 1);
 ### 4.3 恢复（`restore_backup`）
 - 仅在无 daemon 持锁时由人类命令调用：先只读验证目标备份（拒绝符号链接、目录、空文件、与 `store.db` 同一 inode、旁边有非空 `-wal` 或 `-journal`、位于未完成的隔离目录（`.store-…` 或 `.undo-…`）中或还有其他硬链接（它的 WAL 可能在别处）、损坏页、外键不成立、高版本、缺失 `meta`、表结构与迁移脚本不符），失败零改动；通过后再（尽力只读）获取旧库 `store_epoch` 并计算 `new_epoch = max(old_epoch, backup_epoch) + 1`。
 - 将备份流式复制到 `<root>` 下的 `0600` 临时文件 `.store-restore-<32 位小写 hex>.db.tmp`，更新 `meta.store_epoch = new_epoch`、`integrity_check(1)` 并 `fsync`；然后依次删除 `index.db`/`-wal`/`-shm`/`-journal`、把现有 `store.db`/`-wal`/`-shm`/`-journal` 移入 `quarantine/`、`fsync` 根目录、原子 `rename` 切入新库并再次 `fsync`。先删索引：旧库读不出 `epoch` 时，新 `epoch` 可能与旧索引相同，索引若留到最后而中途断电，就会被当成新库的索引。中途 `rename` 失败自动把隔离目录里的旧库移回，同样用硬链接、主库最后出现（即便回滚失败，旧库仍完整保留在 `quarantine/` 可手工找回）；重跑恢复时，根目录里剩下的旧文件（如孤立的 `-wal`）同样先移入隔离区。备份内的 `tombstones` 与 `tombstone_hmac_key` 一并恢复并继续拦截复活。备份若带有 `meta.purge_cleanup_pending`（在硬删除与收尾之间生成），恢复后会照常收尾并删除其他全部备份，由 `RestoreReport.purge_cleanup_pending` 告知。
+- 复制出的那份在替换之前先升到当前表结构版本。访问档位取备份与当前库中较严的一个，`require_terminal` 任一为开就为开；当前库不存在或读不出时取最严（`human_only`，且读取命令要求终端），由人用 `silt access` 放开。这样恢复旧备份不会悄悄放宽访问。
 
 ### 4.4 硬删除收尾与启动维护（`finish_purge` / `startup_maintenance`）
 - **持久化待办标记**：`TruthStore::purge` 在硬删除写事务内同事务写入 `meta.purge_cleanup_pending = now_ms`；`ingest_batch` 因事件墓碑清除了会话先前存下的标题、`vendor_meta` 或 issue 时同样写入，并置 `IngestReport.cleanup_needed`；只有 `finish_purge(truth, index, paths, now_ms)` 全部步骤成功后才清除该键。
