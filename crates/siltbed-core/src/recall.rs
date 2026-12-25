@@ -55,6 +55,16 @@ pub const MATCH_QUALITY_WEAK_THRESHOLD: f64 = 0.3;
 /// Lower than the threshold for `Weak`: right answers often score just below it.
 pub const MIN_HIT_COVERAGE: f64 = 0.25;
 
+/// Reciprocal Rank Fusion denominator constant `k` (`1 / (60 + rank)`, §4.6).
+pub const RRF_K: f64 = 60.0;
+
+/// Version of the keyword + semantic merge formula bound into semantic cursors (§4.6).
+pub const SEMANTIC_MERGE_VERSION: u32 = 1;
+
+/// How far down each list the merge looks, and so the most distinct surviving semantic candidates
+/// to collect (§4.6).
+pub const SEMANTIC_MAX_CANDIDATES: usize = 50;
+
 /// Trust-tier score multipliers (§3.6).
 pub const TRUST_WEIGHT_HUMAN_APPROVED: f64 = 1.0;
 pub const TRUST_WEIGHT_HUMAN_VERBATIM: f64 = 0.95;
@@ -283,6 +293,25 @@ pub fn compute_hybrid_score(
     canonical_score(raw)
 }
 
+/// Reciprocal Rank Fusion score combining optional 1-based keyword and semantic ranks (§4.6).
+///
+/// Each list counts only down to [`SEMANTIC_MAX_CANDIDATES`]: a weaker keyword match adds nothing to
+/// a semantic one. Keyword-only results further down keep their order after all of those.
+///
+/// Trust weight is not applied here: keyword ranks already come from the trust-weighted keyword
+/// ordering, and weighting the semantic side as well pushed relevant conversations down when
+/// calibrated on real questions.
+#[allow(clippy::cast_precision_loss)]
+pub fn compute_rrf_score(keyword_rank: Option<usize>, semantic_rank: Option<usize>) -> f64 {
+    let term = |rank: Option<usize>| {
+        rank.filter(|&rank| rank > 0)
+            .map_or(0.0, |rank| 1.0 / (RRF_K + rank as f64))
+    };
+    let keyword_rank =
+        keyword_rank.filter(|&rank| semantic_rank.is_none() || rank <= SEMANTIC_MAX_CANDIDATES);
+    canonical_score(term(keyword_rank) + term(semantic_rank))
+}
+
 /// Classify qualitative match confidence from the highest surviving candidate coverage (§3.6).
 pub fn classify_match_quality(max_coverage: f64) -> MatchQuality {
     if !max_coverage.is_finite() {
@@ -322,6 +351,14 @@ pub fn compare_enum_key(a: (i64, &str, bool), b: (i64, &str, bool)) -> Ordering 
         .then_with(|| a.2.cmp(&b.2))
 }
 
+/// Semantic model, threshold, and merge version mixed into merged recall cursor hashes (§4.6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SemanticMergeKey<'a> {
+    pub spec_id: &'a str,
+    pub threshold: f64,
+    pub merge_version: u32,
+}
+
 /// Inputs bound into the opaque recall cursor hash so changing any filter/query rejects reuse (§3.6).
 #[derive(Debug, Clone, Copy)]
 pub struct RecallQueryHashInput<'a> {
@@ -333,6 +370,8 @@ pub struct RecallQueryHashInput<'a> {
     pub as_of: Option<i64>,
     pub include_human_only_states: bool,
     pub exclude_session: Option<&'a ExcludeSession>,
+    /// `None` for keyword-only search (writes zero additional bytes to keep baseline hashes identical).
+    pub semantic: Option<SemanticMergeKey<'a>>,
 }
 
 /// Compute a canonical 32-byte hash over all semantic recall request parameters.
@@ -363,7 +402,22 @@ pub fn recall_query_hash(input: &RecallQueryHashInput<'_>) -> [u8; 32] {
             h.update_str(&ex.native_session_id);
         }
     }
+    // Never write a single byte when `semantic` is `None` so keyword-only cursor hashes stay
+    // byte-for-byte identical to the pre-semantic baseline (§4.6).
+    if let Some(sem) = input.semantic {
+        h.update_str(sem.spec_id);
+        h.update_u64(canonical_score(sem.threshold).to_bits());
+        h.update_u64(u64::from(sem.merge_version));
+    }
     h.finalize()
+}
+
+/// Coarse classification of an opaque cursor before full query-hash validation (§4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallCursorKind {
+    KeywordOnly,
+    Semantic,
+    Invalid,
 }
 
 /// Decoded pagination position inside an opaque `recall` cursor (§3.6).
@@ -388,14 +442,20 @@ struct CursorPayload {
     v: u8,
     qh: String,
     pos: RecallCursorPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sem: Option<bool>,
 }
 
-/// Encode an opaque recall cursor binding `query_hash` and `position` (§3.6).
-pub fn encode_recall_cursor(query_hash: &[u8; 32], position: &RecallCursorPosition) -> String {
+fn encode_cursor_payload(
+    query_hash: &[u8; 32],
+    position: &RecallCursorPosition,
+    sem: Option<bool>,
+) -> String {
     let payload = CursorPayload {
         v: 1,
         qh: base64url_encode(query_hash),
         pos: position.clone(),
+        sem,
     };
     let json_bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let mut out = String::with_capacity(CURSOR_PREFIX.len() + (json_bytes.len() * 4).div_ceil(3));
@@ -404,12 +464,20 @@ pub fn encode_recall_cursor(query_hash: &[u8; 32], position: &RecallCursorPositi
     out
 }
 
-/// Decode and validate an opaque recall cursor against `expected_query_hash` and query mode (§3.6).
-pub fn decode_recall_cursor(
-    cursor: &str,
-    expected_query_hash: &[u8; 32],
-    expect_search: bool,
-) -> Result<RecallCursorPosition, RecallInvalidReason> {
+/// Encode an opaque recall cursor binding `query_hash` and `position` (§3.6).
+pub fn encode_recall_cursor(query_hash: &[u8; 32], position: &RecallCursorPosition) -> String {
+    encode_cursor_payload(query_hash, position, None)
+}
+
+/// Encode an opaque recall cursor for a semantic-merged search page (§4.6).
+pub fn encode_semantic_recall_cursor(
+    query_hash: &[u8; 32],
+    position: &RecallCursorPosition,
+) -> String {
+    encode_cursor_payload(query_hash, position, Some(true))
+}
+
+fn parse_cursor_payload(cursor: &str) -> Result<(CursorPayload, Vec<u8>), RecallInvalidReason> {
     if cursor.len() > MAX_CURSOR_BYTES {
         return Err(RecallInvalidReason::InvalidCursor);
     }
@@ -423,16 +491,40 @@ pub fn decode_recall_cursor(
         return Err(RecallInvalidReason::InvalidCursor);
     }
     let hash_bytes = base64url_decode(&payload.qh).ok_or(RecallInvalidReason::InvalidCursor)?;
+    if let RecallCursorPosition::Search { score_bits, .. } = &payload.pos
+        && !f64::from_bits(*score_bits).is_finite()
+    {
+        return Err(RecallInvalidReason::InvalidCursor);
+    }
+    Ok((payload, hash_bytes))
+}
+
+/// Inspect whether `cursor` is a syntactically valid keyword-only cursor, semantic cursor, or invalid.
+pub fn inspect_recall_cursor(cursor: &str) -> RecallCursorKind {
+    match parse_cursor_payload(cursor) {
+        Ok((payload, _)) => {
+            if payload.sem == Some(true) {
+                RecallCursorKind::Semantic
+            } else {
+                RecallCursorKind::KeywordOnly
+            }
+        }
+        Err(_) => RecallCursorKind::Invalid,
+    }
+}
+
+/// Decode and validate an opaque recall cursor against `expected_query_hash` and query mode (§3.6).
+pub fn decode_recall_cursor(
+    cursor: &str,
+    expected_query_hash: &[u8; 32],
+    expect_search: bool,
+) -> Result<RecallCursorPosition, RecallInvalidReason> {
+    let (payload, hash_bytes) = parse_cursor_payload(cursor)?;
     if hash_bytes.as_slice() != expected_query_hash {
         return Err(RecallInvalidReason::CursorQueryMismatch);
     }
     let mode_matches = match &payload.pos {
-        RecallCursorPosition::Search { score_bits, .. } => {
-            if !f64::from_bits(*score_bits).is_finite() {
-                return Err(RecallInvalidReason::InvalidCursor);
-            }
-            expect_search
-        }
+        RecallCursorPosition::Search { .. } => expect_search,
         RecallCursorPosition::Enum { .. } => !expect_search,
     };
     if !mode_matches {
@@ -707,6 +799,7 @@ mod tests {
             as_of: None,
             include_human_only_states: false,
             exclude_session: None,
+            semantic: None,
         });
         let h2 = recall_query_hash(&RecallQueryHashInput {
             queries: &["wal2".to_string()],
@@ -717,6 +810,7 @@ mod tests {
             as_of: None,
             include_human_only_states: false,
             exclude_session: None,
+            semantic: None,
         });
         assert_ne!(h1, h2);
 
@@ -819,5 +913,122 @@ mod tests {
         let shown = extract_snippet(&text, Some(11..511), MAX_SNIPPET_CHARS);
         assert_eq!(shown.text, "w".repeat(MAX_SNIPPET_CHARS));
         assert_eq!(shown.char_start, 11);
+    }
+
+    #[test]
+    fn rrf_score_adds_one_reciprocal_rank_per_list() {
+        assert!((compute_rrf_score(Some(1), None) - 1.0 / 61.0).abs() < 1e-12);
+        assert!((compute_rrf_score(None, Some(1)) - 1.0 / 61.0).abs() < 1e-12);
+        let both = compute_rrf_score(Some(2), Some(3));
+        assert!((both - (1.0 / 62.0 + 1.0 / 63.0)).abs() < 1e-12);
+        assert_eq!(compute_rrf_score(None, None), 0.0);
+        assert_eq!(compute_rrf_score(Some(0), Some(0)), 0.0);
+
+        // Past the list depth, a keyword rank no longer lifts a semantic match, and keyword-only
+        // results come after every semantic one, still in order.
+        assert!(compute_rrf_score(Some(50), Some(3)) > compute_rrf_score(None, Some(3)));
+        assert_eq!(
+            compute_rrf_score(Some(51), Some(3)).to_bits(),
+            compute_rrf_score(None, Some(3)).to_bits()
+        );
+        assert!(compute_rrf_score(Some(51), None) < compute_rrf_score(None, Some(50)));
+        assert!(compute_rrf_score(Some(52), None) < compute_rrf_score(Some(51), None));
+    }
+
+    #[test]
+    fn recall_query_hash_matches_hardcoded_baseline_when_semantic_is_none() {
+        use crate::hash::sha256_hex;
+
+        let queries = vec!["wal".to_string()];
+        let filter = RecallProjectFilter::Only(ProjectId::from_raw("p1"));
+        let base_input = RecallQueryHashInput {
+            queries: &queries,
+            layer: RecallLayer::All,
+            projects: &filter,
+            after: Some(100),
+            before: Some(200),
+            as_of: None,
+            include_human_only_states: false,
+            exclude_session: None,
+            semantic: None,
+        };
+        let baseline = recall_query_hash(&base_input);
+        // Pre-semantic baseline digest computed directly from the original field layout:
+        // confirms zero extra bytes are fed into the hasher when `semantic` is `None`.
+        let hex = baseline.iter().fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert_eq!(
+            hex,
+            "19ea1b71baec1af52586bf1a0f43ef041a2c1817978f4111b62215aeb12f410c"
+        );
+
+        let spec_a = sha256_hex(b"spec-a");
+        let spec_b = sha256_hex(b"spec-b");
+        let h_sem = recall_query_hash(&RecallQueryHashInput {
+            semantic: Some(SemanticMergeKey {
+                spec_id: &spec_a,
+                threshold: 0.75,
+                merge_version: SEMANTIC_MERGE_VERSION,
+            }),
+            ..base_input
+        });
+        let h_diff_spec = recall_query_hash(&RecallQueryHashInput {
+            semantic: Some(SemanticMergeKey {
+                spec_id: &spec_b,
+                threshold: 0.75,
+                merge_version: SEMANTIC_MERGE_VERSION,
+            }),
+            ..base_input
+        });
+        let h_diff_thresh = recall_query_hash(&RecallQueryHashInput {
+            semantic: Some(SemanticMergeKey {
+                spec_id: &spec_a,
+                threshold: 0.80,
+                merge_version: SEMANTIC_MERGE_VERSION,
+            }),
+            ..base_input
+        });
+        let h_diff_ver = recall_query_hash(&RecallQueryHashInput {
+            semantic: Some(SemanticMergeKey {
+                spec_id: &spec_a,
+                threshold: 0.75,
+                merge_version: SEMANTIC_MERGE_VERSION + 1,
+            }),
+            ..base_input
+        });
+
+        let unique = std::collections::BTreeSet::from([
+            baseline,
+            h_sem,
+            h_diff_spec,
+            h_diff_thresh,
+            h_diff_ver,
+        ]);
+        assert_eq!(unique.len(), 5);
+
+        let pos = RecallCursorPosition::Search {
+            score_bits: 0.5_f64.to_bits(),
+            time: 1000,
+            id: "m1".into(),
+            is_memory: true,
+        };
+        let kw_cursor = encode_recall_cursor(&baseline, &pos);
+        let sem_cursor = encode_semantic_recall_cursor(&h_sem, &pos);
+        assert_eq!(
+            inspect_recall_cursor(&kw_cursor),
+            RecallCursorKind::KeywordOnly
+        );
+        assert_eq!(
+            inspect_recall_cursor(&sem_cursor),
+            RecallCursorKind::Semantic
+        );
+        assert_eq!(inspect_recall_cursor("bad"), RecallCursorKind::Invalid);
+        // Keyword cursor JSON must omit `sem` completely so it stays byte-for-byte identical.
+        let decoded_kw = base64url_decode(kw_cursor.strip_prefix(CURSOR_PREFIX).unwrap()).unwrap();
+        let kw_json: serde_json::Value = serde_json::from_slice(&decoded_kw).unwrap();
+        assert!(kw_json.get("sem").is_none());
     }
 }

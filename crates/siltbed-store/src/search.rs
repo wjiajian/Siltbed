@@ -29,8 +29,9 @@ use siltbed_core::model::{AuthorKind, EffectiveBasis, HeadState};
 use siltbed_core::recall::{
     MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, MAX_SNIPPET_CHARS,
     RecallCursorPosition, RecallInvalidReason, RecallLayer, RecallProjectFilter,
-    RecallQueryHashInput, RecallTrustTier, Snippet, decode_recall_cursor, encode_recall_cursor,
-    extract_snippet, recall_query_hash,
+    RecallQueryHashInput, RecallTrustTier, SEMANTIC_MERGE_VERSION, SemanticMergeKey, Snippet,
+    decode_recall_cursor, encode_recall_cursor, encode_semantic_recall_cursor, extract_snippet,
+    recall_query_hash,
 };
 
 use crate::evidence::QuoteOrigin;
@@ -38,6 +39,7 @@ use crate::index::IndexStore;
 use crate::projects::{collect_project_merge_group, resolve_merged_project};
 use crate::queries::load_reverified_verbatim_excerpt;
 use crate::truth::{ReadSnapshotGuard, TruthStore};
+use crate::vectors::VectorHit;
 use crate::{StoreError, parse_json, parse_stored};
 
 fn memory_hit_summary(hit: &MemoryHit) -> Summary {
@@ -104,6 +106,14 @@ impl Summary {
     }
 }
 
+/// Precomputed semantic vector candidates and merge identity passed to [`recall_with_semantic`] (§4.6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SemanticRecallInput<'a> {
+    pub spec_id: &'a str,
+    pub threshold: f64,
+    pub hits: &'a [VectorHit],
+}
+
 /// Find what matches the queries, or list the latest without any. Both databases may be read-only.
 pub fn recall(
     truth: &TruthStore,
@@ -111,7 +121,25 @@ pub fn recall(
     req: &RecallRequest,
     now_ms: i64,
 ) -> Result<RecallOutcome, StoreError> {
-    let query_hash = recall_query_hash(&RecallQueryHashInput {
+    recall_with_semantic(truth, index, req, now_ms, None)
+}
+
+/// Same as [`recall`], optionally merging precomputed semantic vector candidates (§4.6).
+///
+/// When `semantic` is `None`, follows the exact keyword-only code path and cursor format.
+pub fn recall_with_semantic(
+    truth: &TruthStore,
+    index: &IndexStore,
+    req: &RecallRequest,
+    now_ms: i64,
+    semantic: Option<SemanticRecallInput<'_>>,
+) -> Result<RecallOutcome, StoreError> {
+    if let Err(reason) = check_request_bounds(req) {
+        return Ok(RecallOutcome::InvalidRequest(reason));
+    }
+
+    let expect_search = !req.queries.is_empty();
+    let kw_input = RecallQueryHashInput {
         queries: &req.queries,
         layer: req.layer,
         projects: &req.projects,
@@ -120,10 +148,45 @@ pub fn recall(
         as_of: req.as_of,
         include_human_only_states: req.include_human_only_states,
         exclude_session: req.exclude_session.as_ref(),
+        semantic: None,
+    };
+    let kw_hash = recall_query_hash(&kw_input);
+
+    let sem_input = semantic.filter(|_| expect_search);
+    let sem_hash = sem_input.map(|sem| {
+        recall_query_hash(&RecallQueryHashInput {
+            semantic: Some(SemanticMergeKey {
+                spec_id: sem.spec_id,
+                threshold: sem.threshold,
+                merge_version: SEMANTIC_MERGE_VERSION,
+            }),
+            ..kw_input
+        })
     });
-    let cursor = match check_request(req, &query_hash) {
-        Ok(cursor) => cursor,
-        Err(reason) => return Ok(RecallOutcome::InvalidRequest(reason)),
+
+    let (cursor, use_semantic, active_hash) = match req.cursor.as_deref() {
+        None => match (sem_input, sem_hash) {
+            (Some(_), Some(sh)) => (None, true, sh),
+            _ => (None, false, kw_hash),
+        },
+        Some(cursor_str) => match decode_recall_cursor(cursor_str, &kw_hash, expect_search) {
+            Ok(pos) => {
+                // Keyword-only cursor: keep subsequent pages keyword-only even if semantic is ready (§4.6).
+                (Some(pos), false, kw_hash)
+            }
+            Err(RecallInvalidReason::CursorQueryMismatch) => match (sem_input, sem_hash) {
+                (Some(_), Some(sh)) => match decode_recall_cursor(cursor_str, &sh, expect_search) {
+                    Ok(pos) => (Some(pos), true, sh),
+                    Err(reason) => return Ok(RecallOutcome::InvalidRequest(reason)),
+                },
+                _ => {
+                    return Ok(RecallOutcome::InvalidRequest(
+                        RecallInvalidReason::CursorQueryMismatch,
+                    ));
+                }
+            },
+            Err(reason) => return Ok(RecallOutcome::InvalidRequest(reason)),
+        },
     };
 
     // A read-only connection cannot create the table inside a transaction.
@@ -134,32 +197,37 @@ pub fn recall(
     let _index_snapshot = ReadSnapshotGuard::begin(index_conn)?;
 
     let search = Search::new(truth.connection(), index_conn, req, now_ms)?;
-    let (mut page, match_quality) = if req.queries.is_empty() {
-        (enumerate::latest(&search, cursor.as_ref())?, None)
-    } else {
-        let (page, quality) = ranked::best_matches(&search, cursor.as_ref())?;
+    let (mut page, match_quality) = if expect_search {
+        let semantic_hits = use_semantic.then(|| sem_input.map(|s| s.hits)).flatten();
+        let (page, quality) = ranked::best_matches(&search, cursor.as_ref(), semantic_hits)?;
         (page, Some(quality))
+    } else {
+        (enumerate::latest(&search, cursor.as_ref())?, None)
     };
     search.reverify_page_verbatim_hits(&mut page.hits)?;
     let project_id = match &req.projects {
         RecallProjectFilter::Only(pid) => Some(pid.clone()),
         RecallProjectFilter::GlobalOnly | RecallProjectFilter::All => None,
     };
+    let next_cursor = page.next.map(|next| {
+        if use_semantic {
+            encode_semantic_recall_cursor(&active_hash, &next)
+        } else {
+            encode_recall_cursor(&active_hash, &next)
+        }
+    });
+    let semantic_flag = sem_input.map(|_| use_semantic);
     Ok(RecallOutcome::Ok(RecallResult {
         hits: page.hits,
         match_quality,
-        next_cursor: page
-            .next
-            .map(|next| encode_recall_cursor(&query_hash, &next)),
+        next_cursor,
         index_lag: truth.max_change_seq()?.saturating_sub(index.applied_seq()?),
         project_id,
+        semantic: semantic_flag,
     }))
 }
 
-fn check_request(
-    req: &RecallRequest,
-    query_hash: &[u8; 32],
-) -> Result<Option<RecallCursorPosition>, RecallInvalidReason> {
+fn check_request_bounds(req: &RecallRequest) -> Result<(), RecallInvalidReason> {
     let is_too_long = |query: &String| query.chars().count() > MAX_RECALL_QUERY_CHARS;
     if req.queries.len() > MAX_RECALL_QUERIES {
         return Err(RecallInvalidReason::TooManyQueries);
@@ -170,10 +238,7 @@ fn check_request(
     if !(1..=MAX_RECALL_LIMIT).contains(&req.limit) {
         return Err(RecallInvalidReason::InvalidLimit);
     }
-    req.cursor
-        .as_deref()
-        .map(|cursor| decode_recall_cursor(cursor, query_hash, !req.queries.is_empty()))
-        .transpose()
+    Ok(())
 }
 
 /// Some of the results, and where to go on if there are more.

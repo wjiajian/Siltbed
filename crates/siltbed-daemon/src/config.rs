@@ -53,6 +53,19 @@ pub const DEFAULT_VECTOR_BATCH_TOKEN_BUDGET: usize = 1_000;
 /// Default deadline for one background embedding batch.
 pub const DEFAULT_VECTOR_BATCH_DEADLINE: Duration = Duration::from_secs(60);
 
+/// Default maximum time a recall query waits (queueing + model load + embedding) before falling
+/// back to keyword-only search (1.5 seconds, §4.6).
+pub const DEFAULT_VECTOR_QUERY_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Default idle duration before unloading the embedding model after a query has used it (10 minutes, §4.6).
+pub const DEFAULT_VECTOR_QUERY_IDLE_UNLOAD: Duration = Duration::from_mins(10);
+
+/// Default initial backoff after a query-side embedding error (1 minute, §4.6).
+pub const DEFAULT_VECTOR_QUERY_RETRY_INITIAL: Duration = Duration::from_mins(1);
+
+/// Default maximum backoff after repeated query-side embedding errors (1 hour, §4.6).
+pub const DEFAULT_VECTOR_QUERY_RETRY_MAX: Duration = Duration::from_hours(1);
+
 /// Factory constructing an [`Embedder`] for an enabled built-in model.
 pub type EmbedderFactory =
     Arc<dyn Fn(&Path, &'static BuiltinModel) -> Arc<dyn Embedder> + Send + Sync>;
@@ -85,6 +98,10 @@ pub struct DaemonConfig {
     pub vector_retry_max: Duration,
     pub vector_batch_token_budget: usize,
     pub vector_batch_deadline: Duration,
+    pub vector_query_timeout: Duration,
+    pub vector_query_idle_unload: Duration,
+    pub vector_query_retry_initial: Duration,
+    pub vector_query_retry_max: Duration,
 }
 
 impl DaemonConfig {
@@ -112,6 +129,10 @@ impl DaemonConfig {
             vector_retry_max: DEFAULT_VECTOR_RETRY_MAX,
             vector_batch_token_budget: DEFAULT_VECTOR_BATCH_TOKEN_BUDGET,
             vector_batch_deadline: DEFAULT_VECTOR_BATCH_DEADLINE,
+            vector_query_timeout: DEFAULT_VECTOR_QUERY_TIMEOUT,
+            vector_query_idle_unload: DEFAULT_VECTOR_QUERY_IDLE_UNLOAD,
+            vector_query_retry_initial: DEFAULT_VECTOR_QUERY_RETRY_INITIAL,
+            vector_query_retry_max: DEFAULT_VECTOR_QUERY_RETRY_MAX,
         }
     }
 
@@ -189,6 +210,25 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_vector_batch_deadline(mut self, deadline: Duration) -> Self {
         self.vector_batch_deadline = deadline;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_query_timeout(mut self, timeout: Duration) -> Self {
+        self.vector_query_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_query_idle_unload(mut self, idle_unload: Duration) -> Self {
+        self.vector_query_idle_unload = idle_unload;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_query_retry_bounds(mut self, initial: Duration, max: Duration) -> Self {
+        self.vector_query_retry_initial = initial;
+        self.vector_query_retry_max = max.max(initial);
         self
     }
 

@@ -1368,6 +1368,7 @@ mod tests {
             query_prefix: "query: ",
             document_prefix: "passage: ",
             pooling: Pooling::Mean,
+            similarity_threshold: Some(0.5),
             files,
         }
     }

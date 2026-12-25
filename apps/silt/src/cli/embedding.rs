@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use siltbed_api::ApiError;
-use siltbed_core::api::human::{EmbeddingState, EmbeddingStatus};
+use siltbed_core::api::human::{EmbeddingQueryState, EmbeddingState, EmbeddingStatus};
 use siltbed_core::embedding::{EmbedKind, check_and_normalize};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_embed::catalog;
@@ -419,6 +419,9 @@ fn print_embedding_status_detail(status: &EmbeddingStatus) {
         status.state,
         EmbeddingState::Off | EmbeddingState::ConfigInvalid { .. }
     ) {
+        if let Some(qs) = status.query_state.as_ref() {
+            terminal::println(&format!("查询：     {}", describe_query_state(qs)));
+        }
         terminal::println(&format!(
             "已算：     {} 个实体（{} 条向量）",
             status.entities_stored, status.vectors_stored
@@ -432,7 +435,7 @@ fn print_embedding_status_detail(status: &EmbeddingStatus) {
     }
 }
 
-/// Format a concise one-line embedding summary for `silt status` (§4.5).
+/// Format a concise one-line embedding summary for `silt status` (§4.5, §4.6).
 pub fn format_status_line(status: Option<&EmbeddingStatus>) -> String {
     match status {
         None => {
@@ -444,10 +447,10 @@ pub fn format_status_line(status: Option<&EmbeddingStatus>) -> String {
 }
 
 fn format_status_summary(status: &EmbeddingStatus) -> String {
-    match &status.state {
-        EmbeddingState::Off => "未开启".to_owned(),
+    let mut line = match &status.state {
+        EmbeddingState::Off => return "未开启".to_owned(),
         EmbeddingState::ConfigInvalid { reason } => {
-            format!("配置无效（{}）", describe_config_reason(reason))
+            return format!("配置无效（{}）", describe_config_reason(reason));
         }
         EmbeddingState::Idle | EmbeddingState::Computing | EmbeddingState::Waiting => {
             let model = status.model.as_deref().unwrap_or("未知模型");
@@ -478,10 +481,15 @@ fn format_status_summary(status: &EmbeddingStatus) -> String {
                 None => format!("{model} 已暂停（原因：{reason}）"),
             }
         }
+    };
+    if let Some(problem) = format_query_problem(status.query_state.as_ref()) {
+        line.push('；');
+        line.push_str(&problem);
     }
+    line
 }
 
-/// Read-only embedding check printed as one line inside `silt doctor` (§4.5).
+/// Read-only embedding check printed as one line inside `silt doctor` (§4.5, §4.6).
 ///
 /// Returns `true` when embeddings are off or properly configured with ready model files.
 pub fn print_doctor_line(paths: &SiltbedPaths) -> bool {
@@ -504,10 +512,17 @@ pub fn print_doctor_line(paths: &SiltbedPaths) -> bool {
         ConfigRead::Parsed(EmbeddingChoice::Builtin(model)) => {
             match files::state(&paths.models_dir(), model) {
                 FileState::Ready => {
-                    println!(
-                        "  embedding:    {} ({} 维，模型文件齐全)",
-                        model.name, model.dimensions
-                    );
+                    if model.similarity_threshold.is_none() {
+                        println!(
+                            "  embedding:    {} ({} 维，模型文件齐全；模型未校准，不参与搜索)",
+                            model.name, model.dimensions
+                        );
+                    } else {
+                        println!(
+                            "  embedding:    {} ({} 维，模型文件齐全)",
+                            model.name, model.dimensions
+                        );
+                    }
                     true
                 }
                 FileState::Missing => {
@@ -526,6 +541,14 @@ pub fn print_doctor_line(paths: &SiltbedPaths) -> bool {
                 }
             }
         }
+    }
+}
+
+/// Print an extra line in `silt doctor` only when the running daemon reports a semantic query
+/// problem (`Uncalibrated` or `Paused`, §4.6).
+pub fn print_doctor_query_warning(status: &EmbeddingStatus) {
+    if let Some(problem) = format_query_problem(status.query_state.as_ref()) {
+        println!("  embedding:    WARN ({problem})");
     }
 }
 
@@ -606,6 +629,34 @@ fn ensure_not_symlink_or_dir(path: &Path) -> Result<(), String> {
             Err("config.toml 是符号链接或非常规文件，拒绝覆盖".to_owned())
         }
         Ok(_) => Ok(()),
+    }
+}
+
+fn describe_query_state(state: &EmbeddingQueryState) -> String {
+    match state {
+        EmbeddingQueryState::Ready => "可用".to_owned(),
+        EmbeddingQueryState::Uncalibrated => "模型未校准（不参与搜索）".to_owned(),
+        EmbeddingQueryState::Paused {
+            reason,
+            retry_at_ms,
+        } => match retry_at_ms {
+            Some(ts) => format!("已暂停（原因：{reason}，下次重试 {}）", format_ts(*ts)),
+            None => format!("已暂停（原因：{reason}）"),
+        },
+    }
+}
+
+fn format_query_problem(state: Option<&EmbeddingQueryState>) -> Option<String> {
+    match state {
+        None | Some(EmbeddingQueryState::Ready) => None,
+        Some(EmbeddingQueryState::Uncalibrated) => Some("查询未启用（模型未校准）".to_owned()),
+        Some(EmbeddingQueryState::Paused {
+            reason,
+            retry_at_ms,
+        }) => Some(match retry_at_ms {
+            Some(ts) => format!("查询已暂停（原因：{reason}，下次重试 {}）", format_ts(*ts)),
+            None => format!("查询已暂停（原因：{reason}）"),
+        }),
     }
 }
 

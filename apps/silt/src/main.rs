@@ -58,6 +58,16 @@ enum Commands {
     Eval(eval::EvalArgs),
 }
 
+/// Cap Tokio blocking-pool teardown when `silt daemon` exits so an orphaned slow model load
+/// cannot hold the process open after all stores, sockets, and locks have been closed.
+const DAEMON_RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn finish_runtime(runtime: tokio::runtime::Runtime, is_daemon: bool) {
+    if is_daemon {
+        runtime.shutdown_timeout(DAEMON_RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+}
+
 fn main() -> ExitCode {
     let started_at = std::time::Instant::now();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "hook") {
@@ -94,7 +104,10 @@ fn main() -> ExitCode {
         }
     };
 
-    runtime.block_on(run_command(cli.command, paths))
+    let is_daemon = matches!(cli.command, Commands::Daemon { .. });
+    let exit_code = runtime.block_on(run_command(cli.command, paths));
+    finish_runtime(runtime, is_daemon);
+    exit_code
 }
 
 async fn run_command(command: Commands, paths: SiltbedPaths) -> ExitCode {
@@ -302,18 +315,7 @@ async fn run_doctor(paths: &SiltbedPaths) -> ExitCode {
         ok = false;
     }
 
-    if paths.daemon_socket().exists() {
-        let client = HumanClient::new(paths.clone());
-        match client.hello().await {
-            Ok(hello) => println!(
-                "  memoryd:      running (pid {}, rpc v{}, schema v{})",
-                hello.pid, hello.rpc_version, hello.store_schema_version
-            ),
-            Err(err) => println!("  memoryd:      unreachable ({err})"),
-        }
-    } else {
-        println!("  memoryd:      stopped");
-    }
+    check_doctor_daemon(paths).await;
 
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     if !setup::print_doctor_section(paths, home.as_deref()) {
@@ -324,6 +326,26 @@ async fn run_doctor(paths: &SiltbedPaths) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+async fn check_doctor_daemon(paths: &SiltbedPaths) {
+    if !paths.daemon_socket().exists() {
+        println!("  memoryd:      stopped");
+        return;
+    }
+    let client = HumanClient::new(paths.clone());
+    match client.hello().await {
+        Ok(hello) => {
+            println!(
+                "  memoryd:      running (pid {}, rpc v{}, schema v{})",
+                hello.pid, hello.rpc_version, hello.store_schema_version
+            );
+            if let Ok(emb) = client.embedding().await {
+                cli::embedding::print_doctor_query_warning(&emb);
+            }
+        }
+        Err(err) => println!("  memoryd:      unreachable ({err})"),
     }
 }
 
@@ -612,6 +634,42 @@ mod tests {
         assert!(
             check_debug_test_isolation_against(&custom_root, Some(&isolated_home), &real_home)
                 .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn daemon_runtime_shutdown_caps_wait_for_stuck_blocking_task() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        runtime.spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking task started");
+
+        let started = Instant::now();
+        finish_runtime(runtime, true);
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "daemon runtime teardown waited {elapsed:?} for stuck blocking task"
         );
     }
 }

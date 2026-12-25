@@ -25,7 +25,7 @@ pub struct ModelFile {
 }
 
 /// Static descriptor for a built-in local embedding model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct BuiltinModel {
     pub name: &'static str,
     pub repo: &'static str,
@@ -37,8 +37,30 @@ pub struct BuiltinModel {
     pub query_prefix: &'static str,
     pub document_prefix: &'static str,
     pub pooling: Pooling,
+    /// Minimum cosine similarity required to enter semantic search; `None` means uncalibrated (§4.6).
+    pub similarity_threshold: Option<f64>,
     pub files: &'static [ModelFile],
 }
+
+impl PartialEq for BuiltinModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.repo == other.repo
+            && self.revision == other.revision
+            && self.architecture == other.architecture
+            && self.dtype == other.dtype
+            && self.dimensions == other.dimensions
+            && self.max_tokens == other.max_tokens
+            && self.query_prefix == other.query_prefix
+            && self.document_prefix == other.document_prefix
+            && self.pooling == other.pooling
+            && self.similarity_threshold.map(f64::to_bits)
+                == other.similarity_threshold.map(f64::to_bits)
+            && self.files == other.files
+    }
+}
+
+impl Eq for BuiltinModel {}
 
 const MODELSCOPE_BASE: &str = "https://modelscope.cn/models";
 
@@ -90,6 +112,8 @@ const BUILTIN_MODELS: &[BuiltinModel] = &[
         query_prefix: "query: ",
         document_prefix: "passage: ",
         pooling: Pooling::Mean,
+        // Calibrated on real questions; results are recorded in §4.6.
+        similarity_threshold: Some(0.87),
         files: E5_SMALL_FILES,
     },
     BuiltinModel {
@@ -103,6 +127,8 @@ const BUILTIN_MODELS: &[BuiltinModel] = &[
         query_prefix: "Instruct: Given a question, retrieve past coding conversations and notes that answer it\nQuery:",
         document_prefix: "",
         pooling: Pooling::LastToken,
+        // Calibrated on real questions; results are recorded in §4.6.
+        similarity_threshold: Some(0.56),
         files: QWEN3_06B_FILES,
     },
 ];

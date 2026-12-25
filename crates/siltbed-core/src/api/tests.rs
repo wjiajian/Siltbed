@@ -12,9 +12,9 @@ use crate::api::agent::{
 };
 use crate::api::backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 use crate::api::human::{
-    AccessPolicy, DaemonStatus, EmbeddingState, EmbeddingStatus, HumanAccessSetRequest,
-    HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse,
-    HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    AccessPolicy, DaemonStatus, EmbeddingQueryState, EmbeddingState, EmbeddingStatus,
+    HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
     HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
@@ -436,6 +436,15 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         next_cursor: Some("rc1.next".to_string()),
         index_lag: 2,
         project_id: Some(ProjectId::from_raw("p-1")),
+        semantic: None,
+    });
+    assert_roundtrip(&RecallResult {
+        hits: vec![],
+        match_quality: Some(MatchQuality::None),
+        next_cursor: None,
+        index_lag: 0,
+        project_id: None,
+        semantic: Some(true),
     });
 
     // Purge, maintenance, backup types
@@ -735,19 +744,26 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         pending_events: 7,
         skipped_entities: 1,
         file_bytes: 8_192,
+        query_state: Some(EmbeddingQueryState::Paused {
+            reason: "runtime_error".to_string(),
+            retry_at_ms: Some(180_000),
+        }),
     };
     assert_roundtrip(&EmbeddingStatus::off());
     assert_roundtrip(&EmbeddingStatus::config_invalid("unknown_model"));
     assert_roundtrip(&EmbeddingStatus {
         state: EmbeddingState::Idle,
+        query_state: Some(EmbeddingQueryState::Ready),
         ..embedding_status.clone()
     });
     assert_roundtrip(&EmbeddingStatus {
         state: EmbeddingState::Computing,
+        query_state: Some(EmbeddingQueryState::Uncalibrated),
         ..embedding_status.clone()
     });
     assert_roundtrip(&EmbeddingStatus {
         state: EmbeddingState::Waiting,
+        query_state: None,
         ..embedding_status.clone()
     });
     assert_roundtrip(&embedding_status);
@@ -1214,4 +1230,49 @@ fn purge_cleanup_report_defaults_missing_vectors_cleaned_to_not_reported() {
     let roundtrip: PurgeCleanupReport =
         serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
     assert_eq!(roundtrip, parsed);
+}
+
+#[test]
+fn recall_result_and_embedding_status_preserve_wire_backward_compatibility() {
+    let kw_only = RecallResult {
+        hits: Vec::new(),
+        match_quality: Some(MatchQuality::None),
+        next_cursor: None,
+        index_lag: 0,
+        project_id: None,
+        semantic: None,
+    };
+    let kw_json = serde_json::to_value(&kw_only).unwrap();
+    assert!(
+        kw_json.get("semantic").is_none(),
+        "semantic=None must be omitted from JSON: {kw_json}"
+    );
+
+    // Pre-B3s3 payload without `semantic` deserializes cleanly as `None`.
+    let legacy_recall = serde_json::json!({
+        "hits": [],
+        "match_quality": "none",
+        "next_cursor": null,
+        "index_lag": 0,
+        "project_id": null
+    });
+    let parsed_recall: RecallResult = serde_json::from_value(legacy_recall).unwrap();
+    assert_eq!(parsed_recall.semantic, None);
+
+    // `EmbeddingStatus::off()` omits `query_state`, and legacy JSON without it still parses.
+    let off_json = serde_json::to_value(EmbeddingStatus::off()).unwrap();
+    assert!(off_json.get("query_state").is_none());
+    let legacy_emb = serde_json::json!({
+        "state": {"state": "idle"},
+        "model": "multilingual-e5-small",
+        "dimensions": 384,
+        "vectors_stored": 10,
+        "entities_stored": 5,
+        "pending_memories": 0,
+        "pending_events": 0,
+        "skipped_entities": 0,
+        "file_bytes": 4096
+    });
+    let parsed_emb: EmbeddingStatus = serde_json::from_value(legacy_emb).unwrap();
+    assert_eq!(parsed_emb.query_state, None);
 }

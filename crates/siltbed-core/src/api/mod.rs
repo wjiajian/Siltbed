@@ -22,9 +22,9 @@ pub use agent::{
 };
 pub use backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 pub use human::{
-    AccessPolicy, DaemonStatus, EmbeddingState, EmbeddingStatus, HumanAccessSetRequest,
-    HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse,
-    HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    AccessPolicy, DaemonStatus, EmbeddingQueryState, EmbeddingState, EmbeddingStatus,
+    HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
     HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,

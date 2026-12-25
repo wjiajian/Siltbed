@@ -556,16 +556,26 @@ async fn enabled_backfill_completes_without_changing_recall_and_unloads_after_id
     assert_eq!(done.dimensions, Some(384));
     assert!(done.file_bytes > 0);
 
-    // Search results in B3 step 2 must stay byte-for-byte identical.
-    let after_bytes = serde_json::to_vec(&agent.recall(&recall_req).await.unwrap()).unwrap();
-    assert_eq!(before_bytes, after_bytes);
-
-    // Model unloads after idle timeout (`120 ms` in test config).
+    // Model unloads after backfill-only idle timeout (`120 ms` in test config).
     let deadline = Instant::now() + Duration::from_secs(3);
     while ctrl.unload_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(ctrl.unload_calls.load(Ordering::SeqCst) >= 1);
+
+    // Once enabled, recall uses semantic merge and reports `semantic = Some(true)`.
+    let after = agent.recall(&recall_req).await.unwrap();
+    let siltbed_core::api::search::RecallOutcome::Ok(after_res) = after else {
+        panic!("expected RecallOutcome::Ok");
+    };
+    assert_eq!(after_res.semantic, Some(true));
+    assert_eq!(after_res.hits.len(), 1);
+
+    // Turning embeddings back off restores byte-for-byte identical baseline JSON.
+    write_off_config(&paths);
+    let _ = human.embedding_reload().await.unwrap();
+    let restored_bytes = serde_json::to_vec(&agent.recall(&recall_req).await.unwrap()).unwrap();
+    assert_eq!(before_bytes, restored_bytes);
 
     daemon.stop().await;
 }

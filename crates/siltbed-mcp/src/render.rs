@@ -964,6 +964,7 @@ mod tests {
             next_cursor: Some("rc1.opaque".to_string()),
             index_lag: 2,
             project_id: Some(ProjectId::from_raw("proj-1")),
+            semantic: None,
         };
 
         let out = render_recall(&result, false, DEFAULT_TOOL_RESPONSE_TOKEN_BUDGET);
@@ -994,6 +995,7 @@ mod tests {
             next_cursor: None,
             index_lag: 0,
             project_id: None,
+            semantic: None,
         };
         let out_unrecognized = render_recall(&empty, true, DEFAULT_TOOL_RESPONSE_TOKEN_BUDGET);
         assert!(

@@ -53,7 +53,7 @@ pub use purge::{
 };
 pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
-    RecallResult, count_events_sharing_text, recall,
+    RecallResult, SemanticRecallInput, count_events_sharing_text, recall, recall_with_semantic,
 };
 pub use siltbed_core::api::human::AccessPolicy;
 pub use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
@@ -77,7 +77,8 @@ pub use undo::{
 };
 pub use vectors::{
     ChunkText, CommitReport, EntityTexts, EntityVectors, MAX_VECTOR_FAILURES, PartVector,
-    VECTOR_STORE_VERSION, VectorEntity, VectorProgress, VectorStore, remove_other_vector_stores,
+    VECTOR_STORE_VERSION, VectorEntity, VectorHit, VectorProgress, VectorStore,
+    remove_other_vector_stores,
 };
 pub use verify::{VerifyBatchReport, VerifyPosition, VerifyProgress};
 

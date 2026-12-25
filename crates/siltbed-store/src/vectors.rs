@@ -9,8 +9,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -44,6 +45,7 @@ pub const MAX_VECTOR_FAILURES: u32 = 3;
 const DOMAIN_VECTOR_ENTITY_TEXTS: &str = "siltbed:vector_entity_texts:v1";
 const META_KEY_RESYNC_PENDING: &str = "resync_pending";
 const VECTOR_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+const SEARCH_DEADLINE_CHECK_BATCH: usize = 256;
 
 const VECTOR_INIT_SQL: &str = r"
 CREATE TABLE meta (
@@ -151,6 +153,18 @@ pub struct VectorProgress {
     pub skipped_entities: usize,
     pub oldest_enqueued_at: Option<i64>,
     pub file_bytes: u64,
+}
+
+/// One semantic candidate returned by [`VectorStore::search`] (§4.6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorHit {
+    pub entity: VectorEntity,
+    /// Memory version ID (`""` for events).
+    pub version_id: String,
+    pub chunk_no: usize,
+    /// Index into the query slice that achieved the highest cosine similarity.
+    pub query_index: usize,
+    pub similarity: f64,
 }
 
 /// Handle to one per-model vector database (`<root>/vectors/<spec_id>.db`).
@@ -549,6 +563,156 @@ impl VectorStore {
             oldest_enqueued_at,
             file_bytes,
         })
+    }
+
+    /// Sequentially scan `vectors`, taking each row's maximum cosine similarity across `queries`
+    /// (unit-length vectors), keeping rows at or above `threshold` and only the single closest
+    /// chunk per event or memory version (§4.6).
+    ///
+    /// Computes dot products directly from SQLite blob bytes without per-row allocations and avoids
+    /// allocating any strings for rows below `threshold`. When `deadline` is set, stops and
+    /// returns `StoreError::VectorStore { reason: "deadline_exceeded" }` once the deadline passes.
+    pub fn search(
+        &self,
+        queries: &[Vec<f32>],
+        threshold: f64,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<VectorHit>, StoreError> {
+        self.search_with_now(queries, threshold, deadline, Instant::now)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn search_with_now(
+        &self,
+        queries: &[Vec<f32>],
+        threshold: f64,
+        deadline: Option<Instant>,
+        mut now: impl FnMut() -> Instant,
+    ) -> Result<Vec<VectorHit>, StoreError> {
+        if queries.is_empty() || !threshold.is_finite() {
+            return Ok(Vec::new());
+        }
+        for q in queries {
+            if q.len() != self.dimensions || !q.iter().all(|v| v.is_finite()) {
+                return Err(StoreError::VectorStore {
+                    reason: "query_vector_invalid",
+                });
+            }
+        }
+        if deadline.is_some_and(|d| now() >= d) {
+            return Err(StoreError::VectorStore {
+                reason: "deadline_exceeded",
+            });
+        }
+
+        let Some(expected_bytes) = self.dimensions.checked_mul(4) else {
+            return Err(StoreError::VectorStore {
+                reason: "vector_dimensions_overflow",
+            });
+        };
+
+        let _snap = ReadSnapshotGuard::begin(&self.conn).map_err(map_vector_store_err)?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT entity, entity_id, version_id, chunk_no, vector FROM vectors")
+            .map_err(map_vector_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_vector_sqlite_err)?;
+
+        // Keyed by `(entity, entity_id, version_id)` so each event and each memory version keeps
+        // only its single highest-similarity chunk.
+        let mut best: HashMap<(IndexEntity, String, String), (usize, usize, f64)> = HashMap::new();
+        let mut scanned: usize = 0;
+
+        while let Some(row) = rows.next().map_err(map_vector_sqlite_err)? {
+            scanned += 1;
+            if scanned.is_multiple_of(SEARCH_DEADLINE_CHECK_BATCH)
+                && deadline.is_some_and(|d| now() >= d)
+            {
+                return Err(StoreError::VectorStore {
+                    reason: "deadline_exceeded",
+                });
+            }
+            let ValueRef::Blob(blob) = row.get_ref(4).map_err(map_vector_sqlite_err)? else {
+                continue;
+            };
+            if blob.len() != expected_bytes {
+                continue;
+            }
+            let Some((query_index, similarity)) = best_dot_le_f32(blob, queries) else {
+                continue;
+            };
+            if similarity < threshold {
+                continue;
+            }
+
+            let Ok(entity_str) = row.get_ref(0).map_err(map_vector_sqlite_err)?.as_str() else {
+                continue;
+            };
+            let Ok(entity_kind) = IndexEntity::from_db(entity_str) else {
+                continue;
+            };
+            let Ok(entity_id) = row.get_ref(1).map_err(map_vector_sqlite_err)?.as_str() else {
+                continue;
+            };
+            let Ok(version_id) = row.get_ref(2).map_err(map_vector_sqlite_err)?.as_str() else {
+                continue;
+            };
+            match entity_kind {
+                IndexEntity::Event if !version_id.is_empty() => continue,
+                IndexEntity::Memory if version_id.is_empty() => continue,
+                _ => {}
+            }
+            let chunk_no_i64: i64 = row.get(3).map_err(map_vector_sqlite_err)?;
+            let Ok(chunk_no) = usize::try_from(chunk_no_i64) else {
+                continue;
+            };
+
+            let key = (entity_kind, entity_id.to_owned(), version_id.to_owned());
+            match best.get_mut(&key) {
+                Some(entry) => {
+                    let is_better = match similarity.total_cmp(&entry.2) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => (chunk_no, query_index) < (entry.0, entry.1),
+                        std::cmp::Ordering::Less => false,
+                    };
+                    if is_better {
+                        *entry = (chunk_no, query_index, similarity);
+                    }
+                }
+                None => {
+                    best.insert(key, (chunk_no, query_index, similarity));
+                }
+            }
+        }
+
+        let mut hits: Vec<VectorHit> = best
+            .into_iter()
+            .map(
+                |((entity_kind, entity_id, version_id), (chunk_no, query_index, similarity))| {
+                    let entity = match entity_kind {
+                        IndexEntity::Memory => VectorEntity::Memory(MemoryId::from_raw(entity_id)),
+                        IndexEntity::Event => VectorEntity::Event(EventId::from_raw(entity_id)),
+                    };
+                    VectorHit {
+                        entity,
+                        version_id,
+                        chunk_no,
+                        query_index,
+                        similarity,
+                    }
+                },
+            )
+            .collect();
+
+        hits.sort_by(|a, b| {
+            b.similarity
+                .total_cmp(&a.similarity)
+                .then_with(|| a.entity.cmp(&b.entity))
+                .then_with(|| a.version_id.cmp(&b.version_id))
+                .then_with(|| a.chunk_no.cmp(&b.chunk_no))
+        });
+
+        Ok(hits)
     }
 
     /// Whether this handle has open the exact `<spec_id>.db` file under `paths.vectors_dir()`.
@@ -1357,6 +1521,33 @@ fn encode_vector(values: &[f32]) -> Vec<u8> {
     bytes
 }
 
+fn best_dot_le_f32(blob: &[u8], queries: &[Vec<f32>]) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for (q_idx, q) in queries.iter().enumerate() {
+        let sim = dot_le_f32(blob, q)?;
+        if best.is_none_or(|(_, cur)| sim > cur) {
+            best = Some((q_idx, sim));
+        }
+    }
+    best
+}
+
+fn dot_le_f32(blob: &[u8], query: &[f32]) -> Option<f64> {
+    let (chunks, remainder) = blob.as_chunks::<4>();
+    if !remainder.is_empty() || chunks.len() != query.len() {
+        return None;
+    }
+    let mut sum = 0.0_f64;
+    for (&arr, &q) in chunks.iter().zip(query.iter()) {
+        let val = f32::from_le_bytes(arr);
+        if !val.is_finite() {
+            return None;
+        }
+        sum += f64::from(val) * f64::from(q);
+    }
+    sum.is_finite().then_some(sum)
+}
+
 fn decode_vector(bytes: &[u8], dimensions: usize) -> Option<Vec<f32>> {
     let expected = dimensions.checked_mul(4)?;
     if bytes.len() != expected {
@@ -1774,5 +1965,80 @@ fn map_vector_store_err(err: StoreError) -> StoreError {
     match err {
         StoreError::Sqlite(sql_err) => map_vector_sqlite_err(sql_err),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn search_stops_mid_scan_when_deadline_expires() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
+        let truth = TruthStore::open_or_init(&paths).unwrap();
+        let identity = truth.identity().unwrap();
+        let spec_id = "a".repeat(64);
+        let vs = VectorStore::open(&paths, &identity, &spec_id, 4).unwrap();
+
+        let vec_blob = encode_vector(&[1.0_f32, 0.0, 0.0, 0.0]);
+        let hash = [7u8; 32];
+        let total_rows = SEARCH_DEADLINE_CHECK_BATCH * 3;
+        {
+            let tx = vs.conn.unchecked_transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO vectors(entity, entity_id, version_id, chunk_no, part_no, text_hash, vector)
+                     VALUES ('event', ?1, '', 0, 0, ?2, ?3)",
+                )
+                .unwrap();
+            for i in 0..total_rows {
+                stmt.execute(params![
+                    format!("ev-{i:04}"),
+                    hash.as_slice(),
+                    vec_blob.as_slice()
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        let query = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+
+        // Already-expired deadline stops immediately via the public API.
+        assert!(matches!(
+            vs.search(std::slice::from_ref(&query), 0.5, Some(start)),
+            Err(StoreError::VectorStore {
+                reason: "deadline_exceeded"
+            })
+        ));
+
+        // Deterministic mid-scan cutoff: pre-loop check passes, first batch check (at row 256)
+        // crosses the deadline and aborts before scanning the remaining rows.
+        let mut checks = 0usize;
+        let mid_res = vs.search_with_now(std::slice::from_ref(&query), 0.5, Some(deadline), || {
+            checks += 1;
+            if checks == 1 {
+                start
+            } else {
+                deadline + Duration::from_millis(1)
+            }
+        });
+        assert!(matches!(
+            mid_res,
+            Err(StoreError::VectorStore {
+                reason: "deadline_exceeded"
+            })
+        ));
+        assert_eq!(checks, 2, "must stop at the first batch check mid-scan");
+
+        // Unbounded search still returns all rows.
+        let all = vs.search(&[query], 0.5, None).unwrap();
+        assert_eq!(all.len(), total_rows);
     }
 }

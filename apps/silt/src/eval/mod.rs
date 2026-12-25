@@ -7,12 +7,13 @@ pub mod report;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use siltbed_api::ApiError;
 use siltbed_api::scene;
 use siltbed_core::api::agent::AgentRecallRequest;
+use siltbed_core::api::human::{EmbeddingQueryState, EmbeddingState};
 use siltbed_core::api::rpc::ReadProjectSelector;
 use siltbed_core::api::search::{RecallOutcome, RecallResult};
 use siltbed_core::ids::ProjectId;
@@ -37,6 +38,8 @@ use crate::eval::report::{
 };
 
 const EVAL_PROVIDER_NAME: &str = "silt_eval";
+const EVAL_SEMANTIC_WARMUP_TIMEOUT: Duration = Duration::from_secs(60);
+const EVAL_SEMANTIC_WARMUP_POLL: Duration = Duration::from_millis(200);
 
 /// Top-level arguments for `silt eval`.
 #[derive(Debug, Args)]
@@ -177,6 +180,10 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
         Err(err) => return report_api_error(&err),
     };
 
+    // Detect whether an embedding model is enabled and wait up to 60 s for semantic search to warm
+    // up before timing cases (§4.6).
+    let embedding_model = detect_and_warmup_embedding(&client, !selected.is_empty()).await;
+
     // Open `store.db` read-only solely to inspect project merge groups and corpus counts
     // (not exposed on `AgentClient`). Zero writes occur.
     let readonly_snapshot = match ReadOnlyStoreSnapshot::open(paths) {
@@ -192,10 +199,14 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
     let mut scored_cases = Vec::with_capacity(selected.len());
     let mut case_reports = Vec::with_capacity(selected.len());
     let mut errors = Vec::new();
+    let mut semantic_merged_cases = 0usize;
 
     for case in &selected {
         match run_single_case(&client, &readonly_snapshot, case, process_cwd.as_deref()).await {
-            Ok(input) => {
+            Ok((input, semantic_merged)) => {
+                if semantic_merged {
+                    semantic_merged_cases += 1;
+                }
                 let metrics = evaluate_case(&input);
                 case_reports.push(CaseReportEntry {
                     id: metrics.id.clone(),
@@ -279,12 +290,25 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
             warmup_runs: EVAL_WARMUP_RUNS,
             measured_runs: EVAL_MEASURED_RUNS,
             top_k: EVAL_TOP_K,
+            semantic_cases: embedding_model.as_ref().map(|_| semantic_merged_cases),
+            embedding_model,
         },
         metrics: metrics_report,
         cases: case_reports,
         errors,
         baseline_diff,
     };
+
+    if let (Some(model), Some(sem)) = (
+        report.meta.embedding_model.as_deref(),
+        report.meta.semantic_cases,
+    ) && sem != report.meta.selected_cases
+    {
+        eprintln!(
+            "WARNING: embedding model `{model}` only merged {sem}/{} case(s); remaining case(s) fell back to keyword-only or failed!",
+            report.meta.selected_cases
+        );
+    }
 
     print!("{}", render_summary_table(&report));
 
@@ -404,12 +428,182 @@ enum EvalCaseError {
     OutdatedDaemon(ApiError),
 }
 
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn pause_retry_wait_within(retry_at_ms: Option<i64>, remaining: Duration) -> Option<Duration> {
+    let retry_at_ms = retry_at_ms?;
+    let wait_ms = retry_at_ms.saturating_sub(now_unix_ms()).max(0);
+    let wait_dur = Duration::from_millis(u64::try_from(wait_ms).unwrap_or(u64::MAX));
+    (wait_dur < remaining).then_some(wait_dur)
+}
+
+enum WarmupOutcome {
+    Ready,
+    Skipped,
+    TimedOut,
+}
+
+async fn detect_and_warmup_embedding(client: &HumanClient, has_cases: bool) -> Option<String> {
+    detect_and_warmup_embedding_with(
+        client,
+        has_cases,
+        EVAL_SEMANTIC_WARMUP_TIMEOUT,
+        EVAL_SEMANTIC_WARMUP_POLL,
+    )
+    .await
+}
+
+async fn detect_and_warmup_embedding_with(
+    client: &HumanClient,
+    has_cases: bool,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(Ok(status)) = tokio::time::timeout_at(deadline, client.embedding()).await else {
+        return None;
+    };
+    if matches!(
+        status.state,
+        EmbeddingState::Off | EmbeddingState::ConfigInvalid { .. }
+    ) {
+        return None;
+    }
+    let model = status.model?;
+    if !has_cases {
+        return Some(model);
+    }
+
+    let outcome = tokio::time::timeout_at(
+        deadline,
+        warmup_until_semantic_ready(client, &model, status.query_state, deadline, poll_interval),
+    )
+    .await;
+    match outcome {
+        Ok(WarmupOutcome::Ready | WarmupOutcome::Skipped) => {}
+        Ok(WarmupOutcome::TimedOut) | Err(_) => {
+            eprintln!(
+                "warning: embedding model `{model}` did not report semantic=true within {}s; proceeding with evaluation",
+                timeout.as_secs()
+            );
+        }
+    }
+    Some(model)
+}
+
+async fn warmup_until_semantic_ready(
+    client: &HumanClient,
+    model: &str,
+    mut query_state: Option<EmbeddingQueryState>,
+    deadline: tokio::time::Instant,
+    poll_interval: Duration,
+) -> WarmupOutcome {
+    // Repeatedly issue a read-only global probe query until `semantic == Some(true)` or the
+    // overall warmup deadline elapses so cold model loading never skews measured runs (§4.6).
+    let probe_req = AgentRecallRequest {
+        context: scene::collect(None, EVAL_PROVIDER_NAME, &|_| None),
+        queries: vec!["siltbed warmup".to_string()],
+        layer: siltbed_core::recall::RecallLayer::Refined,
+        project: ReadProjectSelector::Global,
+        after: None,
+        before: None,
+        as_of: None,
+        include_current_session: false,
+        limit: 1,
+        cursor: None,
+    };
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return WarmupOutcome::TimedOut;
+        }
+
+        match query_state {
+            Some(EmbeddingQueryState::Uncalibrated) => {
+                eprintln!(
+                    "warning: embedding model `{model}` is uncalibrated and does not participate in semantic search"
+                );
+                return WarmupOutcome::Skipped;
+            }
+            Some(EmbeddingQueryState::Paused {
+                ref reason,
+                retry_at_ms,
+            }) => {
+                let Some(wait_dur) = pause_retry_wait_within(retry_at_ms, remaining) else {
+                    eprintln!(
+                        "warning: embedding query search for `{model}` is currently paused ({reason})"
+                    );
+                    return WarmupOutcome::Skipped;
+                };
+                if !wait_dur.is_zero() {
+                    tokio::time::sleep(wait_dur.min(poll_interval)).await;
+                    if let Ok(latest) = client.embedding().await {
+                        if matches!(
+                            latest.state,
+                            EmbeddingState::Off | EmbeddingState::ConfigInvalid { .. }
+                        ) {
+                            return WarmupOutcome::Skipped;
+                        }
+                        query_state = latest.query_state;
+                    }
+                    continue;
+                }
+            }
+            Some(EmbeddingQueryState::Ready) | None => {}
+        }
+
+        if let Ok(RecallOutcome::Ok(res)) = client.agent_recall(&probe_req).await
+            && res.semantic == Some(true)
+        {
+            return WarmupOutcome::Ready;
+        }
+
+        if let Ok(latest) = client.embedding().await {
+            if matches!(
+                latest.state,
+                EmbeddingState::Off | EmbeddingState::ConfigInvalid { .. }
+            ) {
+                return WarmupOutcome::Skipped;
+            }
+            query_state = latest.query_state;
+            if matches!(
+                query_state,
+                Some(EmbeddingQueryState::Uncalibrated | EmbeddingQueryState::Paused { .. })
+            ) {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if let Some(EmbeddingQueryState::Paused { retry_at_ms, .. }) = query_state
+                    && pause_retry_wait_within(retry_at_ms, rem) == Some(Duration::ZERO)
+                {
+                    if rem.is_zero() {
+                        return WarmupOutcome::TimedOut;
+                    }
+                    tokio::time::sleep(rem.min(poll_interval)).await;
+                }
+                continue;
+            }
+        }
+
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return WarmupOutcome::TimedOut;
+        }
+        tokio::time::sleep(rem.min(poll_interval)).await;
+    }
+}
+
 async fn run_single_case(
     client: &HumanClient,
     snapshot: &ReadOnlyStoreSnapshot,
     case: &EvalCase,
     process_cwd: Option<&Path>,
-) -> Result<EvaluatedCaseInput, EvalCaseError> {
+) -> Result<(EvaluatedCaseInput, bool), EvalCaseError> {
     let resolved_cwd = case.cwd.as_deref().map(|raw| {
         let p = Path::new(raw);
         if p.is_absolute() {
@@ -453,10 +647,14 @@ async fn run_single_case(
 
     let mut latencies_ms = Vec::with_capacity(EVAL_MEASURED_RUNS);
     let mut last_result: Option<RecallResult> = None;
+    let mut all_measured_semantic = true;
     for _ in 0..EVAL_MEASURED_RUNS {
         let started = Instant::now();
         let res = execute_recall(client, &req).await?;
         latencies_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        if res.semantic != Some(true) {
+            all_measured_semantic = false;
+        }
         last_result = Some(res);
     }
 
@@ -470,17 +668,20 @@ async fn run_single_case(
         CaseProjectScope::Global
     };
 
-    Ok(EvaluatedCaseInput {
-        id: case.id.clone(),
-        split: case.split,
-        category: case.category,
-        project_scope,
-        expect: case.expect.clone(),
-        related: case.related.clone(),
-        hits: result.hits,
-        match_quality: result.match_quality,
-        latencies_ms,
-    })
+    Ok((
+        EvaluatedCaseInput {
+            id: case.id.clone(),
+            split: case.split,
+            category: case.category,
+            project_scope,
+            expect: case.expect.clone(),
+            related: case.related.clone(),
+            hits: result.hits,
+            match_quality: result.match_quality,
+            latencies_ms,
+        },
+        all_measured_semantic,
+    ))
 }
 
 async fn execute_recall(
@@ -626,5 +827,309 @@ mod tests {
 
         let after_seq = ReadOnlyStoreSnapshot::read_latest_seq(&paths).expect("seq after");
         assert_ne!(before.latest_seq, after_seq);
+    }
+
+    #[cfg(unix)]
+    fn unix_now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn eval_warmup_caps_total_time_when_probe_blocks() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use siltbed_core::api::human::EmbeddingStatus;
+        use siltbed_core::api::rpc::{HelloResponse, RPC_VERSION};
+        use siltbed_core::model::MatchQuality;
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sbe5a")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = SiltbedPaths::from_root(dir.path().join("s"));
+        std::fs::create_dir_all(paths.run_dir()).unwrap();
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+
+        let sock = paths.validated_daemon_socket().unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/hello",
+                get(|| async {
+                    Json(HelloResponse {
+                        service: "siltbed-memoryd".into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        rpc_version: RPC_VERSION,
+                        store_schema_version: 3,
+                        sqlite_version: "3.51.3".into(),
+                        pid: std::process::id(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/human/embedding",
+                post(|| async {
+                    Json(EmbeddingStatus {
+                        state: EmbeddingState::Idle,
+                        model: Some("multilingual-e5-small".into()),
+                        dimensions: Some(384),
+                        vectors_stored: 1,
+                        entities_stored: 1,
+                        pending_memories: 0,
+                        pending_events: 0,
+                        skipped_entities: 0,
+                        file_bytes: 4096,
+                        query_state: Some(EmbeddingQueryState::Ready),
+                    })
+                }),
+            )
+            .route(
+                "/v1/human/agent_recall",
+                post(move || {
+                    let entered = Arc::clone(&entered_slot);
+                    let release = Arc::clone(&release_slot);
+                    async move {
+                        let tx = entered.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        let rx = release.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                        }
+                        Json(RecallOutcome::Ok(RecallResult {
+                            hits: vec![],
+                            match_quality: Some(MatchQuality::None),
+                            next_cursor: None,
+                            index_lag: 0,
+                            project_id: None,
+                            semantic: Some(false),
+                        }))
+                    }
+                }),
+            );
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        let client = HumanClient::new(paths);
+        let started = Instant::now();
+        let model = tokio::time::timeout(
+            Duration::from_secs(2),
+            detect_and_warmup_embedding_with(
+                &client,
+                true,
+                Duration::from_millis(180),
+                Duration::from_millis(30),
+            ),
+        )
+        .await
+        .expect("warmup must respect total timeout even when probe blocks");
+        let elapsed = started.elapsed();
+
+        assert_eq!(model.as_deref(), Some("multilingual-e5-small"));
+        assert!(
+            entered_rx.await.is_ok(),
+            "probe must have reached the handler"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "warmup exceeded total timeout cap: {elapsed:?}"
+        );
+
+        let _ = release_tx.send(());
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn eval_warmup_waits_for_recoverable_pause_and_skips_uncalibrated_or_long_pause() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use siltbed_core::api::human::EmbeddingStatus;
+        use siltbed_core::api::rpc::{HelloResponse, RPC_VERSION};
+        use siltbed_core::model::MatchQuality;
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sbe5b")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = SiltbedPaths::from_root(dir.path().join("s"));
+        std::fs::create_dir_all(paths.run_dir()).unwrap();
+
+        let retry_at = unix_now_ms() + 140;
+        let query_state = Arc::new(Mutex::new(Some(EmbeddingQueryState::Paused {
+            reason: "runtime_error".into(),
+            retry_at_ms: Some(retry_at),
+        })));
+        let semantic_ready = Arc::new(AtomicBool::new(false));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let saw_semantic_true = Arc::new(AtomicBool::new(false));
+
+        let qs_emb = Arc::clone(&query_state);
+        let ready_emb = Arc::clone(&semantic_ready);
+        let probes_rec = Arc::clone(&probe_calls);
+        let ready_rec = Arc::clone(&semantic_ready);
+        let saw_rec = Arc::clone(&saw_semantic_true);
+
+        let sock = paths.validated_daemon_socket().unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/hello",
+                get(|| async {
+                    Json(HelloResponse {
+                        service: "siltbed-memoryd".into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        rpc_version: RPC_VERSION,
+                        store_schema_version: 3,
+                        sqlite_version: "3.51.3".into(),
+                        pid: std::process::id(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/human/embedding",
+                post(move || {
+                    let qs_lock = Arc::clone(&qs_emb);
+                    let ready_flag = Arc::clone(&ready_emb);
+                    async move {
+                        let mut guard = qs_lock.lock().unwrap();
+                        if let Some(EmbeddingQueryState::Paused {
+                            retry_at_ms: Some(ts),
+                            ..
+                        }) = *guard
+                            && unix_now_ms() >= ts
+                        {
+                            *guard = Some(EmbeddingQueryState::Ready);
+                            ready_flag.store(true, Ordering::SeqCst);
+                        }
+                        let qs = guard.clone();
+                        Json(EmbeddingStatus {
+                            state: EmbeddingState::Idle,
+                            model: Some("multilingual-e5-small".into()),
+                            dimensions: Some(384),
+                            vectors_stored: 1,
+                            entities_stored: 1,
+                            pending_memories: 0,
+                            pending_events: 0,
+                            skipped_entities: 0,
+                            file_bytes: 4096,
+                            query_state: qs,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v1/human/agent_recall",
+                post(move || {
+                    let probes = Arc::clone(&probes_rec);
+                    let ready = Arc::clone(&ready_rec);
+                    let saw = Arc::clone(&saw_rec);
+                    async move {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        let is_ready = ready.load(Ordering::SeqCst);
+                        if is_ready {
+                            saw.store(true, Ordering::SeqCst);
+                        }
+                        Json(RecallOutcome::Ok(RecallResult {
+                            hits: vec![],
+                            match_quality: Some(MatchQuality::None),
+                            next_cursor: None,
+                            index_lag: 0,
+                            project_id: None,
+                            semantic: Some(is_ready),
+                        }))
+                    }
+                }),
+            );
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        let client = HumanClient::new(paths);
+
+        // 1. Paused with retry inside budget (140 ms < 2 s): must keep waiting and reach semantic=true.
+        let m1 = detect_and_warmup_embedding_with(
+            &client,
+            true,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+        )
+        .await;
+        assert_eq!(m1.as_deref(), Some("multilingual-e5-small"));
+        assert!(
+            saw_semantic_true.load(Ordering::SeqCst),
+            "warmup must wait through a pause whose retry_at_ms falls within the budget"
+        );
+        assert!(probe_calls.load(Ordering::SeqCst) >= 1);
+
+        // 2. Paused with retry BEYOND budget (60 s > 500 ms): skip promptly without probing.
+        let calls_before_long = probe_calls.load(Ordering::SeqCst);
+        *query_state.lock().unwrap() = Some(EmbeddingQueryState::Paused {
+            reason: "runtime_error".into(),
+            retry_at_ms: Some(unix_now_ms() + 60_000),
+        });
+        let started_long = Instant::now();
+        let m2 = detect_and_warmup_embedding_with(
+            &client,
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(25),
+        )
+        .await;
+        assert_eq!(m2.as_deref(), Some("multilingual-e5-small"));
+        assert!(started_long.elapsed() < Duration::from_millis(300));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), calls_before_long);
+
+        // 3. Uncalibrated model: skip immediately without probing.
+        *query_state.lock().unwrap() = Some(EmbeddingQueryState::Uncalibrated);
+        let started_uncal = Instant::now();
+        let m3 = detect_and_warmup_embedding_with(
+            &client,
+            true,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+        )
+        .await;
+        assert_eq!(m3.as_deref(), Some("multilingual-e5-small"));
+        assert!(started_uncal.elapsed() < Duration::from_millis(300));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), calls_before_long);
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
     }
 }

@@ -32,14 +32,17 @@ use siltbed_core::budget::estimate_tokens;
 use siltbed_core::ids::MemoryId;
 use siltbed_core::trust::WriteActor;
 use siltbed_rpc::RPC_VERSION;
-use siltbed_store::{count_events_sharing_text, finish_purge, recall};
+use siltbed_store::{count_events_sharing_text, finish_purge};
 use tracing::warn;
 
 use crate::collect::CollectError;
 use crate::error::{HttpError, StrictJson, store_error_code};
 use crate::maintenance::halt_if_cleanup_saw_corruption;
-use crate::routes::{agent, execute_open_target, resolve_bootstrap_budget};
-use crate::state::{AppState, RECALL_INDEX_WAIT_TIMEOUT};
+use crate::routes::{
+    DaemonRecallInput, RecallProjectSpec, agent, execute_open_target, execute_recall,
+    resolve_bootstrap_budget,
+};
+use crate::state::AppState;
 use crate::writer::Priority;
 
 pub(crate) async fn handle_review(
@@ -356,22 +359,22 @@ pub(crate) async fn handle_recall(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<RecallRequest>,
 ) -> Result<Json<RecallOutcome>, HttpError> {
-    let Some(progress) = state
-        .index
-        .wait_for_seq(state.last_api_write_seq(), RECALL_INDEX_WAIT_TIMEOUT)
-        .await
-    else {
-        return Err(HttpError::index_not_ready());
-    };
-
-    let now_ms = state.now_ms();
-    let outcome = state
-        .readers
-        .with_truth_and_index(progress.generation, move |truth, index| {
-            recall(truth, index, &req, now_ms)
-        })
-        .await
-        .map_err(|err| state.map_read_error(err))?;
+    let outcome = execute_recall(
+        &state,
+        DaemonRecallInput {
+            queries: req.queries,
+            layer: req.layer,
+            project: RecallProjectSpec::Filter(req.projects),
+            after: req.after,
+            before: req.before,
+            as_of: req.as_of,
+            include_human_only_states: req.include_human_only_states,
+            exclude_session: req.exclude_session,
+            limit: req.limit,
+            cursor: req.cursor,
+        },
+    )
+    .await?;
 
     Ok(Json(outcome))
 }

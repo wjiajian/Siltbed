@@ -13,13 +13,23 @@ use siltbed_core::api::limits::{
     DEFAULT_BOOTSTRAP_TOKEN_BUDGET, MAX_BOOTSTRAP_TOKEN_BUDGET, MAX_REQUEST_BODY_BYTES,
 };
 use siltbed_core::api::read::OpenEventsRequest;
-use siltbed_core::api::rpc::{OpenOutcome, OpenTarget, ShutdownRequest, ShutdownResponse};
+use siltbed_core::api::rpc::{
+    OpenOutcome, OpenTarget, ReadProjectSelector, ShutdownRequest, ShutdownResponse,
+};
+use siltbed_core::api::search::{RecallOutcome, RecallRequest};
 use siltbed_core::model::AgentAccessMode;
+use siltbed_core::recall::{
+    ExcludeSession, MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, RecallCursorKind,
+    RecallLayer, RecallProjectFilter, inspect_recall_cursor,
+};
 use siltbed_rpc::{HelloResponse, RPC_VERSION, routes};
-use siltbed_store::{StoreError, TruthStore};
+use siltbed_store::{
+    ProjectIdentity, SemanticRecallInput, StoreError, TruthStore, recall_with_semantic,
+};
 
 use crate::error::{HttpError, StrictJson};
-use crate::state::AppState;
+use crate::state::{AppState, RECALL_INDEX_WAIT_TIMEOUT};
+use crate::vector_thread::PreparedSemantic;
 
 /// Build the complete `/v1/*` Axum router with strict header/body validation (§3.14).
 pub(crate) fn build_router(state: AppState) -> Router {
@@ -222,6 +232,137 @@ pub(crate) fn resolve_bootstrap_budget(budget: Option<usize>) -> Result<usize, H
             "token_budget exceeds maximum allowed",
         )),
     }
+}
+
+pub(crate) enum RecallProjectSpec {
+    Filter(RecallProjectFilter),
+    Agent {
+        selector: ReadProjectSelector,
+        identity: ProjectIdentity,
+    },
+}
+
+pub(crate) struct DaemonRecallInput {
+    pub(crate) queries: Vec<String>,
+    pub(crate) layer: RecallLayer,
+    pub(crate) project: RecallProjectSpec,
+    pub(crate) after: Option<i64>,
+    pub(crate) before: Option<i64>,
+    pub(crate) as_of: Option<i64>,
+    pub(crate) include_human_only_states: bool,
+    pub(crate) exclude_session: Option<ExcludeSession>,
+    pub(crate) limit: usize,
+    pub(crate) cursor: Option<String>,
+}
+
+/// Shared recall pipeline used by `/v1/agent/recall`, `/v1/human/recall`, and
+/// `/v1/human/agent_recall` (§3.5, §4.6).
+///
+/// Computes query vectors and scans the active vector store BEFORE borrowing a read-only SQLite
+/// connection from the reader pool. Queryless enumeration and unconfigured embeddings never touch
+/// the embedder or vector store.
+pub(crate) async fn execute_recall(
+    state: &AppState,
+    input: DaemonRecallInput,
+) -> Result<RecallOutcome, HttpError> {
+    // Wait up to 500 ms for the index to catch up to the latest API write (§3.14).
+    let Some(progress) = state
+        .index
+        .wait_for_seq(state.last_api_write_seq(), RECALL_INDEX_WAIT_TIMEOUT)
+        .await
+    else {
+        return Err(HttpError::index_not_ready());
+    };
+
+    let bounds_ok = !input.queries.is_empty()
+        && input.queries.len() <= MAX_RECALL_QUERIES
+        && input
+            .queries
+            .iter()
+            .all(|q| q.chars().count() <= MAX_RECALL_QUERY_CHARS)
+        && (1..=MAX_RECALL_LIMIT).contains(&input.limit);
+
+    let prepared = if bounds_ok {
+        match input.cursor.as_deref().map(inspect_recall_cursor) {
+            None | Some(RecallCursorKind::Semantic) => {
+                state.vectors.prepare_semantic_recall(&input.queries).await
+            }
+            Some(RecallCursorKind::KeywordOnly) => {
+                // Keyword-only pagination cursor stays keyword-only without waiting on the model (§4.6).
+                if state.vectors.is_configured() {
+                    PreparedSemantic::Fallback
+                } else {
+                    PreparedSemantic::Disabled
+                }
+            }
+            Some(RecallCursorKind::Invalid) => PreparedSemantic::Disabled,
+        }
+    } else {
+        PreparedSemantic::Disabled
+    };
+
+    let now_ms = state.now_ms();
+    state
+        .readers
+        .with_truth_and_index(progress.generation, move |truth, index| {
+            let (projects, agent_project_id) = match input.project {
+                RecallProjectSpec::Filter(filter) => (filter, None),
+                RecallProjectSpec::Agent { selector, identity } => match selector {
+                    ReadProjectSelector::Global => (RecallProjectFilter::GlobalOnly, None),
+                    ReadProjectSelector::All => (RecallProjectFilter::All, None),
+                    ReadProjectSelector::Id(pid) => {
+                        (RecallProjectFilter::Only(pid.clone()), Some(pid))
+                    }
+                    ReadProjectSelector::Current => match truth.find_project(&identity)? {
+                        Some(pid) => (RecallProjectFilter::Only(pid.clone()), Some(pid)),
+                        None => (RecallProjectFilter::GlobalOnly, None),
+                    },
+                },
+            };
+
+            let store_req = RecallRequest {
+                queries: input.queries,
+                layer: input.layer,
+                projects,
+                after: input.after,
+                before: input.before,
+                as_of: input.as_of,
+                include_human_only_states: input.include_human_only_states,
+                exclude_session: input.exclude_session,
+                limit: input.limit,
+                cursor: input.cursor,
+            };
+
+            let (sem_input, force_semantic_false) = match &prepared {
+                PreparedSemantic::Ready {
+                    spec_id,
+                    threshold,
+                    hits,
+                } => (
+                    Some(SemanticRecallInput {
+                        spec_id,
+                        threshold: *threshold,
+                        hits,
+                    }),
+                    false,
+                ),
+                PreparedSemantic::Fallback => (None, true),
+                PreparedSemantic::Disabled => (None, false),
+            };
+
+            let mut outcome = recall_with_semantic(truth, index, &store_req, now_ms, sem_input)?;
+            if let RecallOutcome::Ok(ref mut result) = outcome {
+                if agent_project_id.is_some() {
+                    result.project_id = agent_project_id;
+                }
+                if force_semantic_false {
+                    result.semantic = Some(false);
+                }
+            }
+            Ok(outcome)
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))
 }
 
 pub(crate) fn execute_open_target(

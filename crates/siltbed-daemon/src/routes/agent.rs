@@ -17,9 +17,9 @@ use siltbed_core::api::memory::{
     ValidationFailure,
 };
 use siltbed_core::api::rpc::{
-    BootstrapProjectSelector, BootstrapResponse, EmptyRequest, OpenOutcome, ReadProjectSelector,
+    BootstrapProjectSelector, BootstrapResponse, EmptyRequest, OpenOutcome,
 };
-use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::api::search::RecallOutcome;
 use siltbed_core::bootstrap::render_bootstrap;
 use siltbed_core::budget::estimate_tokens;
 use siltbed_core::model::{
@@ -27,15 +27,18 @@ use siltbed_core::model::{
     ValidInterval, is_valid_native_session_id, is_valid_provider, validate_no_nul,
     validate_remember_limits,
 };
-use siltbed_core::recall::{ExcludeSession, RecallProjectFilter};
+use siltbed_core::recall::ExcludeSession;
 use siltbed_core::redact::redact;
 use siltbed_core::trust::WriteActor;
-use siltbed_store::{EnsureProjectOutcome, ProjectIdentity, StoreError, recall};
+use siltbed_store::{EnsureProjectOutcome, ProjectIdentity, StoreError};
 use tracing::warn;
 
 use crate::error::{HttpError, StrictJson, store_error_code};
-use crate::routes::{execute_open_target, resolve_bootstrap_budget};
-use crate::state::{AccessPolicyCell, AppState, RECALL_INDEX_WAIT_TIMEOUT, ResolvedAgentContext};
+use crate::routes::{
+    DaemonRecallInput, RecallProjectSpec, execute_open_target, execute_recall,
+    resolve_bootstrap_budget,
+};
+use crate::state::{AccessPolicyCell, AppState, ResolvedAgentContext};
 use crate::writer::Priority;
 
 pub(crate) async fn handle_access(
@@ -138,21 +141,12 @@ pub(crate) async fn handle_recall(
     Ok(Json(outcome))
 }
 
-/// Shared recall implementation used by both `/v1/agent/recall` and `/v1/human/agent_recall` (§3.5).
+/// Shared recall implementation used by both `/v1/agent/recall` and `/v1/human/agent_recall` (§3.5, §4.6).
 pub(crate) async fn run_agent_recall(
     state: &AppState,
     req: AgentRecallRequest,
 ) -> Result<RecallOutcome, HttpError> {
     let resolved = state.resolve_agent_context(&req.context).await?;
-
-    // Wait up to 500 ms for the index to catch up to the latest API write (§3.14).
-    let Some(progress) = state
-        .index
-        .wait_for_seq(state.last_api_write_seq(), RECALL_INDEX_WAIT_TIMEOUT)
-        .await
-    else {
-        return Err(HttpError::index_not_ready());
-    };
 
     let exclude_session = if req.include_current_session {
         None
@@ -165,42 +159,25 @@ pub(crate) async fn run_agent_recall(
             })
     };
 
-    let now_ms = state.now_ms();
-    let project_selector = req.project;
-    let identity = resolved.identity;
-
-    state
-        .readers
-        .with_truth_and_index(progress.generation, move |truth, index| {
-            let (projects, resolved_project_id) = match project_selector {
-                ReadProjectSelector::Global => (RecallProjectFilter::GlobalOnly, None),
-                ReadProjectSelector::All => (RecallProjectFilter::All, None),
-                ReadProjectSelector::Id(pid) => (RecallProjectFilter::Only(pid.clone()), Some(pid)),
-                ReadProjectSelector::Current => match truth.find_project(&identity)? {
-                    Some(pid) => (RecallProjectFilter::Only(pid.clone()), Some(pid)),
-                    None => (RecallProjectFilter::GlobalOnly, None),
-                },
-            };
-            let store_req = RecallRequest {
-                queries: req.queries,
-                layer: req.layer,
-                projects,
-                after: req.after,
-                before: req.before,
-                as_of: req.as_of,
-                include_human_only_states: false,
-                exclude_session,
-                limit: req.limit,
-                cursor: req.cursor,
-            };
-            let mut outcome = recall(truth, index, &store_req, now_ms)?;
-            if let RecallOutcome::Ok(ref mut result) = outcome {
-                result.project_id = resolved_project_id;
-            }
-            Ok(outcome)
-        })
-        .await
-        .map_err(|err| state.map_read_error(err))
+    execute_recall(
+        state,
+        DaemonRecallInput {
+            queries: req.queries,
+            layer: req.layer,
+            project: RecallProjectSpec::Agent {
+                selector: req.project,
+                identity: resolved.identity,
+            },
+            after: req.after,
+            before: req.before,
+            as_of: req.as_of,
+            include_human_only_states: false,
+            exclude_session,
+            limit: req.limit,
+            cursor: req.cursor,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn handle_open(

@@ -74,7 +74,7 @@ pub enum RecallOutcome {
     InvalidRequest(RecallInvalidReason),
 }
 
-/// Successful retrieval or queryless enumeration result (§3.6).
+/// Successful retrieval or queryless enumeration result (§3.6, §4.6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecallResult {
     pub hits: Vec<RecallHit>,
@@ -86,6 +86,10 @@ pub struct RecallResult {
     /// Project matched by `Current` or selected via `Id`; `None` for `Global`, `All`, or unrecognized `Current`.
     #[serde(default)]
     pub project_id: Option<ProjectId>,
+    /// `None` when no embedding model is configured (or queryless enumeration); `Some(true)`
+    /// when semantic vectors participated; `Some(false)` when search fell back to keywords only (§4.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<bool>,
 }
 
 /// One scored or enumerated retrieval hit (§3.6).

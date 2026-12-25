@@ -208,6 +208,11 @@ fn print_recall_outcome(outcome: RecallOutcome) -> ExitCode {
             ExitCode::FAILURE
         }
         RecallOutcome::Ok(result) => {
+            if result.semantic == Some(false) {
+                terminal::eprintln(
+                    "提示：本次查询仅使用了关键词检索（向量检索暂不可用，可运行 `silt embedding status` 查看原因）。",
+                );
+            }
             let quality = result.match_quality.map_or("", |q| match q {
                 MatchQuality::Strong => " match_quality=strong",
                 MatchQuality::Weak => " match_quality=weak",

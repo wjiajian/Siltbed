@@ -53,6 +53,12 @@ pub struct EvalReportMeta {
     pub warmup_runs: usize,
     pub measured_runs: usize,
     pub top_k: usize,
+    /// Enabled embedding model name during the run, if any (§4.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+    /// Number of cases whose measured runs all used semantic merge (`semantic = true`, §4.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_cases: Option<usize>,
 }
 
 /// Content-free per-case result included in the report (§3.16).
@@ -264,6 +270,21 @@ pub fn render_summary_table(report: &EvalReport) -> String {
         "  counts:    total={} selected={} skipped={} evaluated={} errors={}",
         m.total_cases_in_file, m.selected_cases, m.skipped_cases, m.evaluated_cases, m.error_cases
     );
+    if let Some(model) = m.embedding_model.as_deref() {
+        let merged = m.semantic_cases.unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "  embedding: model={model} semantic_merged={merged}/{}",
+            m.selected_cases
+        );
+        if merged != m.selected_cases {
+            let _ = writeln!(
+                out,
+                "  WARNING:   only {merged}/{} case(s) merged semantic vectors; remaining case(s) used keyword-only or failed!",
+                m.selected_cases
+            );
+        }
+    }
     out.push('\n');
 
     write_table_header(&mut out);
@@ -465,6 +486,8 @@ mod tests {
                 warmup_runs: 1,
                 measured_runs: 5,
                 top_k: 10,
+                embedding_model: None,
+                semantic_cases: None,
             },
             metrics: EvalMetricsReport {
                 overall: summarize_metrics(&[]),
@@ -535,5 +558,23 @@ mod tests {
         assert!(table.contains("only in current: case-new"));
         assert!(table.contains("only in baseline: case-old"));
         assert!(table.contains("+0.1000"));
+    }
+
+    #[test]
+    fn table_renders_embedding_model_and_warns_when_semantic_cases_differ_from_selected() {
+        let mut report = sample_report("9999");
+        report.meta.selected_cases = 5;
+        report.meta.evaluated_cases = 5;
+        report.meta.embedding_model = Some("multilingual-e5-small".to_string());
+        report.meta.semantic_cases = Some(5);
+
+        let all_ok = render_summary_table(&report);
+        assert!(all_ok.contains("embedding: model=multilingual-e5-small semantic_merged=5/5"));
+        assert!(!all_ok.contains("WARNING:"));
+
+        report.meta.semantic_cases = Some(3);
+        let partial = render_summary_table(&report);
+        assert!(partial.contains("embedding: model=multilingual-e5-small semantic_merged=3/5"));
+        assert!(partial.contains("WARNING:"));
     }
 }

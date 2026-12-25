@@ -124,6 +124,7 @@ fn start_fake_server(
                     next_cursor: None,
                     index_lag: 0,
                     project_id: None,
+                    semantic: None,
                 }))
             }),
         )
@@ -235,6 +236,7 @@ fn start_fake_server(
                     next_cursor: None,
                     index_lag: 0,
                     project_id: None,
+                    semantic: None,
                 }))
             }),
         )
@@ -427,6 +429,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             next_cursor: None,
             index_lag: 0,
             project_id: None,
+            semantic: None,
         })
     );
     assert_eq!(

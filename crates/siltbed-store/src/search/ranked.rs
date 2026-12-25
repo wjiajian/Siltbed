@@ -16,8 +16,9 @@ use siltbed_core::lexical::{
 use siltbed_core::model::MatchQuality;
 use siltbed_core::recall::{
     DocTokenSet, FTS_MAX_ROWS, FTS_MIN_RESULTS, MIN_HIT_COVERAGE, RARE_TERMS_MIN_RESULTS,
-    RecallCursorPosition, canonical_score, classify_match_quality, common_term_df_threshold,
-    compare_search_key, compute_coverage, compute_hybrid_score, compute_idf, normalize_bm25,
+    RecallCursorPosition, SEMANTIC_MAX_CANDIDATES, canonical_score, classify_match_quality,
+    common_term_df_threshold, compare_search_key, compute_coverage, compute_hybrid_score,
+    compute_idf, compute_rrf_score, normalize_bm25,
 };
 
 use super::{
@@ -25,6 +26,7 @@ use super::{
     read_event_text,
 };
 use crate::StoreError;
+use crate::vectors::{VectorEntity, VectorHit};
 
 macro_rules! by_word_sql {
     ($layer:literal) => {
@@ -48,6 +50,19 @@ macro_rules! by_word_sql {
 // The sign of a row ID tells the layers apart, so each search reads only its own.
 pub(crate) const MEMORIES_BY_WORD_SQL: &str = by_word_sql!("docs_fts.rowid < 0");
 pub(crate) const EVENTS_BY_WORD_SQL: &str = by_word_sql!("docs_fts.rowid > 0");
+
+/// Point lookup in `docs` by its unique key with the same coarse project/time filter as FTS (§4.6).
+const DOC_BY_KEY_SQL: &str = "
+SELECT docid, char_start, char_end
+FROM docs
+WHERE entity = :entity
+  AND entity_id = :entity_id
+  AND version_id = :version_id
+  AND chunk_no = :chunk_no
+  AND (:projects IS NULL OR project_id IS NULL
+       OR project_id IN (SELECT value FROM json_each(:projects)))
+  AND occurred_at BETWEEN :from AND :to
+";
 
 pub(super) fn create_vocabulary_table(index: &Connection) -> Result<(), StoreError> {
     index.execute_batch(
@@ -139,7 +154,8 @@ fn best_place(
 struct Match {
     summary: Summary,
     focus: Range<usize>,
-    query: usize,
+    /// Index into `Ranking::queries`, or `None` for a vector-only hit with no matching query terms.
+    query: Option<usize>,
     score: f64,
     coverage: f64,
 }
@@ -162,8 +178,9 @@ struct Ranking {
 pub(super) fn best_matches(
     search: &Search,
     cursor: Option<&RecallCursorPosition>,
+    semantic_hits: Option<&[VectorHit]>,
 ) -> Result<(Page, MatchQuality), StoreError> {
-    let ranking = rank(search)?;
+    let ranking = rank(search, semantic_hits)?;
     let matches = &ranking.matches;
     let start = match cursor {
         Some(RecallCursorPosition::Search {
@@ -194,8 +211,9 @@ pub(super) fn best_matches(
         .map(|query| ranking.frequencies.query_term_dfs(query))
         .collect();
     let hits = page.iter().map(|m| {
-        let query_terms = &query_term_maps[m.query];
+        let query_terms = m.query.and_then(|idx| query_term_maps.get(idx));
         let pick = |text: &str, part| {
+            let query_terms = query_terms?;
             let tokens = tokenize_part(text, part);
             best_place(text, &tokens, query_terms)
         };
@@ -210,27 +228,93 @@ pub(super) fn best_matches(
 }
 
 /// Poor matches count as none.
-fn rank(search: &Search) -> Result<Ranking, StoreError> {
-    let queries: Vec<FtsQuery> = search
-        .req
-        .queries
-        .iter()
-        .filter_map(|query| build_fts_query(query))
-        .collect();
+fn rank(search: &Search, semantic_hits: Option<&[VectorHit]>) -> Result<Ranking, StoreError> {
+    let mut queries = Vec::with_capacity(search.req.queries.len());
+    let mut req_to_fts = Vec::with_capacity(search.req.queries.len());
+    for raw in &search.req.queries {
+        if let Some(q) = build_fts_query(raw) {
+            req_to_fts.push(Some(queries.len()));
+            queries.push(q);
+        } else {
+            req_to_fts.push(None);
+        }
+    }
     let frequencies = Frequencies::read(search.index, queries.iter().flat_map(|q| &q.terms))?;
-    let mut matches = Matcher::new(search, &queries, &frequencies).matches()?;
-    let quality = classify_match_quality(matches.iter().map(|m| m.coverage).fold(0.0, f64::max));
+    let mut matcher = Matcher::new(search, &queries, &frequencies);
+    let mut hits = matcher.keyword_matches()?;
+    let quality = classify_match_quality(hits.iter().map(|m| m.coverage).fold(0.0, f64::max));
     if quality == MatchQuality::None {
-        matches.clear();
+        hits.clear();
     }
     // Of the whole ranking, not of a page, so that pages neither repeat nor skip results.
-    matches.retain(|m| m.coverage >= MIN_HIT_COVERAGE);
+    hits.retain(|m| m.coverage >= MIN_HIT_COVERAGE);
+
+    if let Some(vec_hits) = semantic_hits
+        && !hits.is_empty()
+    {
+        let semantic_candidates = matcher.semantic_candidates(vec_hits)?;
+        merge_semantic_rrf(&mut hits, semantic_candidates, &req_to_fts);
+    }
+
     Ok(Ranking {
-        matches,
+        matches: hits,
         quality,
         queries,
         frequencies,
     })
+}
+
+/// Merge surviving semantic candidates into the final keyword ranking using RRF (§4.6).
+fn merge_semantic_rrf(
+    matches: &mut Vec<Match>,
+    semantic_candidates: Vec<(Rc<Doc>, usize)>,
+    req_to_fts: &[Option<usize>],
+) {
+    let mut semantic_rank_by_key: HashMap<ResultKey, usize> =
+        HashMap::with_capacity(semantic_candidates.len());
+    for (idx, (doc, _)) in semantic_candidates.iter().enumerate() {
+        semantic_rank_by_key.insert(doc.summary.result.clone(), idx + 1);
+    }
+
+    let mut in_keyword: HashSet<ResultKey> = HashSet::with_capacity(matches.len());
+    for (idx, m) in matches.iter_mut().enumerate() {
+        let kw_rank = idx + 1;
+        let sem_rank = semantic_rank_by_key.get(&m.summary.result).copied();
+        in_keyword.insert(m.summary.result.clone());
+        m.score = compute_rrf_score(Some(kw_rank), sem_rank);
+    }
+
+    for (idx, (doc, query_index)) in semantic_candidates.into_iter().enumerate() {
+        if in_keyword.contains(&doc.summary.result) {
+            continue;
+        }
+        let sem_rank = idx + 1;
+        let coverage = doc.coverage.iter().copied().fold(0.0, f64::max);
+        // Prefer the winning semantic query if it shares tokens with this chunk; otherwise use any
+        // query that appears in the chunk, or `None` to excerpt from the start of the chunk.
+        let preferred_fts = req_to_fts.get(query_index).copied().flatten();
+        let query = preferred_fts
+            .filter(|&qi| doc.coverage.get(qi).copied().unwrap_or(0.0) > 0.0)
+            .or_else(|| {
+                doc.coverage
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .rev()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .and_then(|(qi, cov)| (cov > 0.0).then_some(qi))
+            });
+        let score = compute_rrf_score(None, Some(sem_rank));
+        matches.push(Match {
+            summary: doc.summary.clone(),
+            focus: doc.focus.clone(),
+            query,
+            score,
+            coverage,
+        });
+    }
+
+    matches.sort_by(|a, b| compare_search_key(a.key(), b.key()));
 }
 
 /// All results at once: the kind and ID of each, and the bits of its score and coverage.
@@ -243,7 +327,7 @@ pub(crate) fn whole_ranking(
 ) -> (MatchQuality, Vec<(String, u64, u64)>) {
     create_vocabulary_table(index).unwrap();
     let search = Search::new(truth, index, req, now_ms).unwrap();
-    let ranking = rank(&search).unwrap();
+    let ranking = rank(&search, None).unwrap();
     let rows = ranking.matches.iter().map(|m| {
         let (score, _, id, is_memory) = m.key();
         let kind = if is_memory { "m" } else { "e" };
@@ -327,7 +411,7 @@ impl<'s> Matcher<'s> {
         }
     }
 
-    fn matches(mut self) -> Result<Vec<Match>, StoreError> {
+    fn keyword_matches(&mut self) -> Result<Vec<Match>, StoreError> {
         let mut layers = Vec::new();
         if self.search.wants_events() {
             layers.push(Layer::Events);
@@ -350,9 +434,112 @@ impl<'s> Matcher<'s> {
                 self.add(&doc, number, bm25);
             }
         }
-        let mut matches: Vec<Match> = self.best.into_values().collect();
+        let mut matches: Vec<Match> = std::mem::take(&mut self.best).into_values().collect();
         matches.sort_by(|a, b| compare_search_key(a.key(), b.key()));
         Ok(matches)
+    }
+
+    /// Re-hydrate up to [`SEMANTIC_MAX_CANDIDATES`] distinct surviving semantic candidates through
+    /// `docs` coarse filtering and the exact same truth-store filters used by keyword search (§4.6).
+    fn semantic_candidates(
+        &mut self,
+        hits: &[VectorHit],
+    ) -> Result<Vec<(Rc<Doc>, usize)>, StoreError> {
+        let (from, to) = self.search.time_range();
+        let mut out = Vec::with_capacity(hits.len().min(SEMANTIC_MAX_CANDIDATES));
+        let mut seen: HashSet<ResultKey> = HashSet::with_capacity(SEMANTIC_MAX_CANDIDATES);
+
+        for hit in hits {
+            if out.len() >= SEMANTIC_MAX_CANDIDATES {
+                break;
+            }
+            let (entity_str, entity_id, layer) = match &hit.entity {
+                VectorEntity::Memory(id) => {
+                    if !self.search.wants_memories() {
+                        continue;
+                    }
+                    ("memory", id.as_str(), Layer::Memories)
+                }
+                VectorEntity::Event(id) => {
+                    if !self.search.wants_events() {
+                        continue;
+                    }
+                    ("event", id.as_str(), Layer::Events)
+                }
+            };
+            let Ok(chunk_no_i64) = i64::try_from(hit.chunk_no) else {
+                continue;
+            };
+            let doc_row: Option<(i64, usize, usize)> = {
+                let mut stmt = self.search.index.prepare_cached(DOC_BY_KEY_SQL)?;
+                stmt.query_row(
+                    named_params! {
+                        ":entity": entity_str,
+                        ":entity_id": entity_id,
+                        ":version_id": hit.version_id,
+                        ":chunk_no": chunk_no_i64,
+                        ":projects": self.search.projects,
+                        ":from": from,
+                        ":to": to,
+                    },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+            };
+            let Some((row_id, char_start, char_end)) = doc_row else {
+                continue;
+            };
+            let Some(doc) = self.load_by_key(
+                row_id,
+                layer,
+                entity_id,
+                &hit.version_id,
+                char_start..char_end,
+            )?
+            else {
+                continue;
+            };
+            if seen.insert(doc.summary.result.clone()) {
+                out.push((doc, hit.query_index));
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_by_key(
+        &mut self,
+        row_id: i64,
+        layer: Layer,
+        entity_id: &str,
+        version_id: &str,
+        focus: Range<usize>,
+    ) -> Result<Option<Rc<Doc>>, StoreError> {
+        if let Some(doc) = self.docs.get(&row_id) {
+            return Ok(doc.clone());
+        }
+        let doc = match layer {
+            Layer::Memories => {
+                let memory = self.search.memory(version_id)?;
+                memory.and_then(|(memory, text)| {
+                    (memory.memory_id.as_str() == entity_id).then(|| {
+                        self.doc(memory_hit_summary(&memory), WHOLE_TEXT, &tokenize(&text))
+                    })
+                })
+            }
+            Layer::Events => {
+                let event = self
+                    .events
+                    .get_or_read(entity_id, || self.search.event(entity_id, read_event_text))?;
+                event.map(|event| {
+                    let EventText { summary, text } = &*event;
+                    let tokens = tokenize_part(&text.text, text.bytes_of(&focus));
+                    self.doc(summary.clone(), focus, &tokens)
+                })
+            }
+        };
+        let doc = doc.map(Rc::new);
+        self.docs.insert(row_id, doc.clone());
+        Ok(doc)
     }
 
     /// Look at every memory, because the index leaves out those that only people get to see.
@@ -380,7 +567,7 @@ impl<'s> Matcher<'s> {
         let mut new = Match {
             summary: doc.summary.clone(),
             focus: doc.focus.clone(),
-            query,
+            query: Some(query),
             score: compute_hybrid_score(query_coverage, bm25, doc.summary.trust_tier),
             coverage: max_coverage,
         };
@@ -461,30 +648,10 @@ impl<'s> Matcher<'s> {
         if let Some(doc) = self.docs.get(&row_id) {
             return Ok(doc.clone());
         }
-        let doc = match layer {
-            Layer::Memories => {
-                let version_id: String = row.get("version_id")?;
-                let memory = self.search.memory(&version_id)?;
-                memory.map(|(memory, text)| {
-                    self.doc(memory_hit_summary(&memory), WHOLE_TEXT, &tokenize(&text))
-                })
-            }
-            Layer::Events => {
-                let focus = row.get("char_start")?..row.get("char_end")?;
-                let id: String = row.get("entity_id")?;
-                let event = self
-                    .events
-                    .get_or_read(&id, || self.search.event(&id, read_event_text))?;
-                event.map(|event| {
-                    let EventText { summary, text } = &*event;
-                    let tokens = tokenize_part(&text.text, text.bytes_of(&focus));
-                    self.doc(summary.clone(), focus.clone(), &tokens)
-                })
-            }
-        };
-        let doc = doc.map(Rc::new);
-        self.docs.insert(row_id, doc.clone());
-        Ok(doc)
+        let entity_id: String = row.get("entity_id")?;
+        let version_id: String = row.get("version_id")?;
+        let focus = row.get("char_start")?..row.get("char_end")?;
+        self.load_by_key(row_id, layer, &entity_id, &version_id, focus)
     }
 
     fn doc(&self, summary: Summary, focus: Range<usize>, tokens: &[Token]) -> Doc {

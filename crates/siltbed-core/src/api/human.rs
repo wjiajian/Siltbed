@@ -287,7 +287,20 @@ pub enum EmbeddingState {
     },
 }
 
-/// Snapshot of the daemon's optional local embedding subsystem (`POST /v1/human/embedding`, §4.5).
+/// Query-time semantic search state reported inside [`EmbeddingStatus`] (§4.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum EmbeddingQueryState {
+    Ready,
+    Uncalibrated,
+    Paused {
+        reason: String,
+        #[serde(default)]
+        retry_at_ms: Option<i64>,
+    },
+}
+
+/// Snapshot of the daemon's optional local embedding subsystem (`POST /v1/human/embedding`, §4.5, §4.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingStatus {
     pub state: EmbeddingState,
@@ -307,6 +320,8 @@ pub struct EmbeddingStatus {
     pub skipped_entities: usize,
     #[serde(default)]
     pub file_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_state: Option<EmbeddingQueryState>,
 }
 
 impl EmbeddingStatus {
@@ -322,6 +337,7 @@ impl EmbeddingStatus {
             pending_events: 0,
             skipped_entities: 0,
             file_bytes: 0,
+            query_state: None,
         }
     }
 
@@ -339,6 +355,7 @@ impl EmbeddingStatus {
             pending_events: 0,
             skipped_entities: 0,
             file_bytes: 0,
+            query_state: None,
         }
     }
 }
