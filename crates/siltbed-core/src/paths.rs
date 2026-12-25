@@ -92,6 +92,16 @@ impl SiltbedPaths {
         self.root.join("config.toml")
     }
 
+    /// Vector stores, one file for each `EmbedSpec`.
+    pub fn vectors_dir(&self) -> PathBuf {
+        self.root.join("vectors")
+    }
+
+    /// Embedding model files that the user downloaded.
+    pub fn models_dir(&self) -> PathBuf {
+        self.root.join("models")
+    }
+
     pub fn store_db(&self) -> PathBuf {
         self.root.join("store.db")
     }

@@ -298,6 +298,10 @@ async fn run_doctor(paths: &SiltbedPaths) -> ExitCode {
         }
     );
 
+    if !cli::embedding::print_doctor_line(paths) {
+        ok = false;
+    }
+
     if paths.daemon_socket().exists() {
         let client = HumanClient::new(paths.clone());
         match client.hello().await {

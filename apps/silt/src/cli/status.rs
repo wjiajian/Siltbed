@@ -9,6 +9,7 @@ use siltbed_core::api::human::HumanBackupRequest;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
 
+use crate::cli::embedding;
 use crate::cli::format::{format_ts, human_client, report_api_error};
 use crate::cli::terminal;
 
@@ -56,6 +57,10 @@ pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
         .map_or_else(|| "unknown".to_string(), |l| l.to_string());
     terminal::println(&format!(
         "index:    {idx_state} (applied_seq={applied}, lag={lag})"
+    ));
+    terminal::println(&format!(
+        "embedding: {}",
+        embedding::format_status_line(status.embedding.as_ref())
     ));
 
     let s = &status.store;

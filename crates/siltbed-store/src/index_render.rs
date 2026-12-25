@@ -1,16 +1,18 @@
-//! Single authoritative entity -> derived index document renderer (§3.6, §3.7).
+//! Single authoritative entity -> derived index document / chunk text renderer (§3.6, §3.7).
 //!
-//! Both incremental `IndexStore::catch_up` and full `IndexStore::rebuild` call
-//! `render_entity` so incremental indexing and full rebuilds produce identical rows.
+//! Both `index.db` (`IndexStore::catch_up`, `IndexStore::rebuild`) and vector stores
+//! (`VectorStore::pending_texts`, `VectorStore::commit`) share the same entity -> chunked text
+//! pipeline so both stores see identical entity texts without running FTS tokenization for vectors.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use siltbed_core::chunk::{chunk_text, effective_event_text, format_memory_index_text};
+use siltbed_core::chunk::{TextChunk, chunk_text, effective_event_text, format_memory_index_text};
 use siltbed_core::ingest::ToolAction;
 use siltbed_core::lexical::{FtsColumn, Token, column_text, tokenize, tokenize_part};
 
+use crate::truth::map_sqlite_err;
 use crate::{StoreError, parse_json};
 
-/// Entity discriminator stored in `change_log.entity` and `docs.entity`.
+/// Entity discriminator stored in `change_log.entity`, `docs.entity`, and vector tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum IndexEntity {
     Event,
@@ -34,6 +36,16 @@ impl IndexEntity {
             }),
         }
     }
+}
+
+/// One deterministic rendered text chunk for a memory version or transcript event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkText {
+    /// Memory version ID (`""` for events).
+    pub version_id: String,
+    /// Chunk ordinal within the entity/version (`0` for memories).
+    pub chunk_no: usize,
+    pub text: String,
 }
 
 /// One deterministic row pair for `docs` and `docs_fts`.
@@ -78,6 +90,64 @@ impl Words {
     }
 }
 
+/// Whether `entity` / `id` still exists in `truth` (regardless of archive/supersede state).
+pub(crate) fn entity_exists(
+    truth_conn: &Connection,
+    entity: IndexEntity,
+    id: &str,
+) -> Result<bool, StoreError> {
+    let sql = match entity {
+        IndexEntity::Event => "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1)",
+        IndexEntity::Memory => "SELECT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
+    };
+    truth_conn
+        .prepare_cached(sql)
+        .map_err(map_sqlite_err)?
+        .query_row([id], |row| row.get(0))
+        .map_err(map_sqlite_err)
+}
+
+/// Render one truth-store entity into plain chunk texts (no FTS tokenization).
+///
+/// Missing, archived, or superseded entities, and events with no text/actions, yield an empty `Vec`.
+pub(crate) fn render_entity_texts(
+    truth_conn: &Connection,
+    entity: IndexEntity,
+    entity_id: &str,
+) -> Result<Vec<ChunkText>, StoreError> {
+    match entity {
+        IndexEntity::Event => {
+            let Some(src) = load_event_source(truth_conn, entity_id)? else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::with_capacity(src.chunks.len());
+            for chunk in src.chunks {
+                let slice = src.effective.get(chunk.bytes).unwrap_or("");
+                out.push(ChunkText {
+                    version_id: String::new(),
+                    chunk_no: chunk.chunk_no,
+                    text: slice.to_string(),
+                });
+            }
+            Ok(out)
+        }
+        IndexEntity::Memory => {
+            let Some(src) = load_memory_source(truth_conn, entity_id)? else {
+                return Ok(Vec::new());
+            };
+            Ok(src
+                .versions
+                .into_iter()
+                .map(|ver| ChunkText {
+                    version_id: ver.version_id,
+                    chunk_no: 0,
+                    text: ver.combined,
+                })
+                .collect())
+        }
+    }
+}
+
 /// Render one truth-store entity into all derived `docs` + `docs_fts` rows.
 ///
 /// Missing, archived, or superseded entities yield an empty `Vec`, which causes the
@@ -93,12 +163,25 @@ pub(crate) fn render_entity(
     }
 }
 
-fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedDoc>, StoreError> {
-    let mut stmt = truth_conn.prepare_cached(
-        "SELECT provider, author_kind, text, actions, occurred_at, recorded_at
-         FROM events
-         WHERE id = ?1",
-    )?;
+struct EventSource {
+    provider: String,
+    author_kind: String,
+    effective_time: i64,
+    effective: String,
+    chunks: Vec<TextChunk>,
+}
+
+fn load_event_source(
+    truth_conn: &Connection,
+    event_id: &str,
+) -> Result<Option<EventSource>, StoreError> {
+    let mut stmt = truth_conn
+        .prepare_cached(
+            "SELECT provider, author_kind, text, actions, occurred_at, recorded_at
+             FROM events
+             WHERE id = ?1",
+        )
+        .map_err(map_sqlite_err)?;
     let row: Option<(String, String, String, String, Option<i64>, i64)> = stmt
         .query_row(params![event_id], |r| {
             Ok((
@@ -110,24 +193,39 @@ fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedD
                 r.get(5)?,
             ))
         })
-        .optional()?;
+        .optional()
+        .map_err(map_sqlite_err)?;
 
     let Some((provider, author_kind, text, actions_json, occurred_at, recorded_at)) = row else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
 
     let actions: Vec<ToolAction> = parse_json(&actions_json, "events.actions")?;
     let effective = effective_event_text(&text, &actions);
     if effective.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
-    let project_id = load_event_coarse_project_id(truth_conn, event_id)?;
-    let effective_time = occurred_at.unwrap_or(recorded_at);
+    let effective = effective.into_owned();
     let chunks = chunk_text(&effective);
-    let mut out = Vec::with_capacity(chunks.len());
+    Ok(Some(EventSource {
+        provider,
+        author_kind,
+        effective_time: occurred_at.unwrap_or(recorded_at),
+        effective,
+        chunks,
+    }))
+}
 
-    for chunk in chunks {
+fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedDoc>, StoreError> {
+    let Some(src) = load_event_source(truth_conn, event_id)? else {
+        return Ok(Vec::new());
+    };
+
+    let project_id = load_event_coarse_project_id(truth_conn, event_id)?;
+    let mut out = Vec::with_capacity(src.chunks.len());
+
+    for chunk in src.chunks {
         out.push(RenderedDoc {
             entity: IndexEntity::Event,
             entity_id: event_id.to_string(),
@@ -137,10 +235,10 @@ fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedD
             char_end: chunk.char_end,
             scope: None,
             project_id: project_id.clone(),
-            provider: Some(provider.clone()),
-            author_kind: Some(author_kind.clone()),
-            occurred_at: Some(effective_time),
-            words: Words::new(&tokenize_part(&effective, chunk.bytes)),
+            provider: Some(src.provider.clone()),
+            author_kind: Some(src.author_kind.clone()),
+            occurred_at: Some(src.effective_time),
+            words: Words::new(&tokenize_part(&src.effective, chunk.bytes)),
         });
     }
 
@@ -187,13 +285,50 @@ struct RawMemoryRow {
     superseded_by: Option<String>,
 }
 
-fn render_memory(truth_conn: &Connection, memory_id: &str) -> Result<Vec<RenderedDoc>, StoreError> {
-    let mut mem_stmt = truth_conn.prepare_cached(
-        "SELECT scope, project_id, head_version_id, head_state,
-                effective_version_id, archived_at, superseded_by
-         FROM memories
-         WHERE id = ?1",
-    )?;
+struct MemoryVersionSource {
+    version_id: String,
+    combined: String,
+    author_kind: String,
+    provider: Option<String>,
+    recorded_at: i64,
+}
+
+struct MemorySource {
+    scope: String,
+    project_id: Option<String>,
+    versions: Vec<MemoryVersionSource>,
+}
+
+/// Return the sorted version IDs that should be indexed for an active (non-archived,
+/// non-superseded) memory row.
+pub(crate) fn active_memory_version_ids(
+    effective_version_id: Option<&str>,
+    head_version_id: &str,
+    head_state: &str,
+) -> Vec<String> {
+    let mut version_ids: Vec<String> = Vec::with_capacity(2);
+    if let Some(eff_vid) = effective_version_id {
+        version_ids.push(eff_vid.to_string());
+    }
+    if head_state != "dismissed" && !version_ids.iter().any(|v| v == head_version_id) {
+        version_ids.push(head_version_id.to_string());
+    }
+    version_ids.sort();
+    version_ids
+}
+
+fn load_memory_source(
+    truth_conn: &Connection,
+    memory_id: &str,
+) -> Result<Option<MemorySource>, StoreError> {
+    let mut mem_stmt = truth_conn
+        .prepare_cached(
+            "SELECT scope, project_id, head_version_id, head_state,
+                    effective_version_id, archived_at, superseded_by
+             FROM memories
+             WHERE id = ?1",
+        )
+        .map_err(map_sqlite_err)?;
     let mem_row: Option<RawMemoryRow> = mem_stmt
         .query_row(params![memory_id], |r| {
             Ok(RawMemoryRow {
@@ -206,38 +341,39 @@ fn render_memory(truth_conn: &Connection, memory_id: &str) -> Result<Vec<Rendere
                 superseded_by: r.get(6)?,
             })
         })
-        .optional()?;
+        .optional()
+        .map_err(map_sqlite_err)?;
 
     let Some(mem) = mem_row else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
 
     if mem.archived_at.is_some() || mem.superseded_by.is_some() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
-    let mut version_ids: Vec<String> = Vec::with_capacity(2);
-    if let Some(eff_vid) = mem.effective_version_id {
-        version_ids.push(eff_vid);
-    }
-    if mem.head_state != "dismissed" && !version_ids.iter().any(|v| v == &mem.head_version_id) {
-        version_ids.push(mem.head_version_id);
-    }
-    version_ids.sort();
+    let version_ids = active_memory_version_ids(
+        mem.effective_version_id.as_deref(),
+        &mem.head_version_id,
+        &mem.head_state,
+    );
 
-    let mut ver_stmt = truth_conn.prepare_cached(
-        "SELECT title, body, author_kind, provider, recorded_at
-         FROM memory_versions
-         WHERE id = ?1 AND memory_id = ?2",
-    )?;
-    let mut out = Vec::with_capacity(version_ids.len());
+    let mut ver_stmt = truth_conn
+        .prepare_cached(
+            "SELECT title, body, author_kind, provider, recorded_at
+             FROM memory_versions
+             WHERE id = ?1 AND memory_id = ?2",
+        )
+        .map_err(map_sqlite_err)?;
+    let mut versions = Vec::with_capacity(version_ids.len());
 
     for vid in version_ids {
         let ver_row: Option<(String, String, String, Option<String>, i64)> = ver_stmt
             .query_row(params![vid, memory_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
-            .optional()?;
+            .optional()
+            .map_err(map_sqlite_err)?;
 
         let Some((title, body, author_kind, provider, recorded_at)) = ver_row else {
             return Err(StoreError::CorruptData {
@@ -245,21 +381,42 @@ fn render_memory(truth_conn: &Connection, memory_id: &str) -> Result<Vec<Rendere
             });
         };
 
-        let combined = format_memory_index_text(&title, &body);
+        versions.push(MemoryVersionSource {
+            version_id: vid,
+            combined: format_memory_index_text(&title, &body),
+            author_kind,
+            provider,
+            recorded_at,
+        });
+    }
 
+    Ok(Some(MemorySource {
+        scope: mem.scope,
+        project_id: mem.project_id,
+        versions,
+    }))
+}
+
+fn render_memory(truth_conn: &Connection, memory_id: &str) -> Result<Vec<RenderedDoc>, StoreError> {
+    let Some(src) = load_memory_source(truth_conn, memory_id)? else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(src.versions.len());
+    for ver in src.versions {
         out.push(RenderedDoc {
             entity: IndexEntity::Memory,
             entity_id: memory_id.to_string(),
-            version_id: vid,
+            version_id: ver.version_id,
             chunk_no: 0,
             char_start: 0,
-            char_end: combined.chars().count(),
-            scope: Some(mem.scope.clone()),
-            project_id: mem.project_id.clone(),
-            provider,
-            author_kind: Some(author_kind),
-            occurred_at: Some(recorded_at),
-            words: Words::new(&tokenize(&combined)),
+            char_end: ver.combined.chars().count(),
+            scope: Some(src.scope.clone()),
+            project_id: src.project_id.clone(),
+            provider: ver.provider,
+            author_kind: Some(ver.author_kind),
+            occurred_at: Some(ver.recorded_at),
+            words: Words::new(&tokenize(&ver.combined)),
         });
     }
 

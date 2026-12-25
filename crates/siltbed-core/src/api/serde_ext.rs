@@ -256,6 +256,7 @@ impl<'de> Deserialize<'de> for DomainError {
 pub(crate) fn intern_cleanup_reason(reason: &str) -> &'static str {
     const KNOWN_REASONS: &[&str] = &[
         "nothing_pending",
+        "not_reported",
         "new_backup_not_created",
         "previous_steps_incomplete",
         "backup_delete_failed",
@@ -271,6 +272,7 @@ pub(crate) fn intern_cleanup_reason(reason: &str) -> &'static str {
         "index_mismatch",
         "invalid_index_path",
         "index_read_only",
+        "vector_store_error",
         "store_corrupt",
         "store_missing",
         "store_already_exists",

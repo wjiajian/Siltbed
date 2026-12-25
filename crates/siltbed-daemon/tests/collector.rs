@@ -1922,7 +1922,8 @@ async fn purged_project_rescan_does_not_recreate_project_or_accept_replayed_reme
                 truth.purge(&siltbed_store::PurgeTarget::Project(purge_pid), purge_now)?;
             assert!(matches!(outcome, siltbed_store::PurgeOutcome::Purged(_)));
             let (mut idx, _) = IndexStore::open(&purge_paths, &id_for_idx)?;
-            let cleanup = siltbed_store::finish_purge(truth, &mut idx, &purge_paths, purge_now)?;
+            let cleanup =
+                siltbed_store::finish_purge(truth, &mut idx, &mut None, &purge_paths, purge_now)?;
             assert!(cleanup.complete);
             Ok(())
         })

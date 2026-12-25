@@ -4,6 +4,7 @@
 mod b1_migrations_and_imports;
 mod b1_undo;
 mod b3_access_policy;
+mod b3_vectors;
 mod m2a_boundaries;
 mod m2a_claims;
 mod m2a_evidence;

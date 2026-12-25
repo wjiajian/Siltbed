@@ -18,12 +18,16 @@ mod maintenance;
 mod readers;
 mod routes;
 mod state;
+mod vector_thread;
 pub mod writer;
 
 pub use config::{
     DEFAULT_BACKUP_CHECK_INTERVAL, DEFAULT_BACKUP_INITIAL_DELAY, DEFAULT_BACKUP_MIN_AGE_MS,
     DEFAULT_INDEX_RETRY_INITIAL, DEFAULT_INDEX_RETRY_MAX, DEFAULT_SHUTDOWN_GRACE,
-    DEFAULT_SWEEP_INTERVAL, DaemonConfig, vendor_homes_from_home,
+    DEFAULT_SWEEP_INTERVAL, DEFAULT_VECTOR_BATCH_DEADLINE, DEFAULT_VECTOR_BATCH_TOKEN_BUDGET,
+    DEFAULT_VECTOR_IDLE_UNLOAD, DEFAULT_VECTOR_MAX_WAIT, DEFAULT_VECTOR_MIN_PENDING,
+    DEFAULT_VECTOR_RETRY_INITIAL, DEFAULT_VECTOR_RETRY_MAX, DaemonConfig, EmbedderFactory,
+    default_embedder_factory, vendor_homes_from_home,
 };
 pub use error::DaemonError;
 
@@ -189,7 +193,7 @@ impl BoundDaemon {
         let readers = ReaderPool::new(config.paths.clone(), self.identity.clone());
         let (index, index_thread) = match index_thread::spawn(
             config.paths.clone(),
-            self.identity,
+            self.identity.clone(),
             readers.clone(),
             &writer,
             config.index_retry_initial,
@@ -198,6 +202,20 @@ impl BoundDaemon {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = tokio::task::spawn_blocking(move || writer_thread.shut_down()).await;
+                drop(guard);
+                return Err(DaemonError::Io(err));
+            }
+        };
+
+        // 2b. Optional background embedding worker (stays dormant when unconfigured).
+        let (vectors, vector_thread) = match vector_thread::spawn(&config, self.identity, &writer) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    writer_thread.shut_down();
+                    index_thread.shut_down();
+                })
+                .await;
                 drop(guard);
                 return Err(DaemonError::Io(err));
             }
@@ -215,6 +233,7 @@ impl BoundDaemon {
             Err(err) => {
                 let _ = tokio::task::spawn_blocking(move || {
                     writer_thread.shut_down();
+                    vector_thread.shut_down();
                     index_thread.shut_down();
                 })
                 .await;
@@ -224,7 +243,13 @@ impl BoundDaemon {
         };
 
         // 4. Maintenance scheduler (startup pending purge retry, hourly sweep, daily backup).
-        let maintenance = Maintenance::new(&config, writer.clone(), index.clone(), readers.clone());
+        let maintenance = Maintenance::new(
+            &config,
+            writer.clone(),
+            index.clone(),
+            vectors.clone(),
+            readers.clone(),
+        );
         let maintenance_task = maintenance.clone().spawn(startup_rx);
 
         let shutdown_notify = Arc::new(Notify::new());
@@ -240,6 +265,7 @@ impl BoundDaemon {
             access_policy: Arc::new(AccessPolicyCell::new(self.initial_access_policy)),
             writer,
             index,
+            vectors,
             readers,
             collector,
             maintenance,
@@ -291,12 +317,13 @@ impl BoundDaemon {
             }
         }
 
-        // Ordered teardown (§3.13): maintenance -> collector -> writer (drains High, drops Low)
-        // -> indexer -> reader pool -> unlink socket -> release flock.
+        // Ordered teardown (§3.13, §4.5): maintenance -> collector -> writer (drains High, drops Low)
+        // -> vector worker -> indexer -> reader pool -> unlink socket -> release flock.
         maintenance_task.shut_down().await;
         let _ = tokio::task::spawn_blocking(move || {
             collector_thread.shut_down();
             writer_thread.shut_down();
+            vector_thread.shut_down();
             index_thread.shut_down();
         })
         .await;
@@ -674,13 +701,14 @@ mod tests {
         let readers = ReaderPool::new(paths.clone(), identity.clone());
         let (index, index_thread) = index_thread::spawn(
             paths.clone(),
-            identity,
+            identity.clone(),
             readers.clone(),
             &writer,
             config.index_retry_initial,
             config.index_retry_max,
         )
         .unwrap();
+        let (vectors, vector_thread) = vector_thread::spawn(&config, identity, &writer).unwrap();
         let (collector, collector_thread) = collect::spawn(
             CollectorConfig {
                 paths: paths.clone(),
@@ -691,7 +719,13 @@ mod tests {
             writer.clone(),
         )
         .unwrap();
-        let maintenance = Maintenance::new(&config, writer.clone(), index.clone(), readers.clone());
+        let maintenance = Maintenance::new(
+            &config,
+            writer.clone(),
+            index.clone(),
+            vectors.clone(),
+            readers.clone(),
+        );
         let shutdown_notify = Arc::new(Notify::new());
         let state = AppState {
             paths: paths.clone(),
@@ -704,6 +738,7 @@ mod tests {
             access_policy: Arc::new(AccessPolicyCell::new(AccessPolicy::default_full())),
             writer,
             index,
+            vectors,
             readers,
             collector,
             maintenance,
@@ -777,6 +812,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             collector_thread.shut_down();
             writer_thread.shut_down();
+            vector_thread.shut_down();
             index_thread.shut_down();
         })
         .await
@@ -1415,6 +1451,7 @@ mod tests {
             index_applied_seq: Some(0),
             truth_wal_truncated: CleanupStepStatus::Done,
             index_wal_truncated: CleanupStepStatus::Done,
+            vectors_cleaned: CleanupStepStatus::Done,
             new_backup: CleanupStepStatus::Failed {
                 reason: "source_corrupt",
             },
@@ -1514,13 +1551,14 @@ mod tests {
         let readers = ReaderPool::new(paths.clone(), identity.clone());
         let (index, index_thread) = index_thread::spawn(
             paths.clone(),
-            identity,
+            identity.clone(),
             readers.clone(),
             &writer,
             config.index_retry_initial,
             config.index_retry_max,
         )
         .unwrap();
+        let (vectors, vector_thread) = vector_thread::spawn(&config, identity, &writer).unwrap();
         let (collector, collector_thread) = collect::spawn(
             CollectorConfig {
                 paths: paths.clone(),
@@ -1531,7 +1569,13 @@ mod tests {
             writer.clone(),
         )
         .unwrap();
-        let maintenance = Maintenance::new(&config, writer.clone(), index.clone(), readers.clone());
+        let maintenance = Maintenance::new(
+            &config,
+            writer.clone(),
+            index.clone(),
+            vectors.clone(),
+            readers.clone(),
+        );
         let shutdown_notify = Arc::new(Notify::new());
         let test_gate = Arc::new(crate::state::InFlightTestGate::default());
         let state = AppState {
@@ -1545,6 +1589,7 @@ mod tests {
             access_policy: Arc::new(AccessPolicyCell::new(AccessPolicy::default_full())),
             writer: writer.clone(),
             index: index.clone(),
+            vectors,
             readers,
             collector,
             maintenance,
@@ -1793,6 +1838,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             collector_thread.shut_down();
             writer_thread.shut_down();
+            vector_thread.shut_down();
             index_thread.shut_down();
         })
         .await

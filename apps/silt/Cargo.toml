@@ -22,6 +22,7 @@ siltbed-adapters = { workspace = true }
 siltbed-api = { workspace = true }
 siltbed-core = { workspace = true }
 siltbed-daemon = { workspace = true }
+siltbed-embed = { workspace = true }
 siltbed-human-api = { workspace = true }
 siltbed-mcp = { workspace = true }
 siltbed-store = { workspace = true }

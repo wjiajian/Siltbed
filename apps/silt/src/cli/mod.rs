@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod approval;
+pub mod embedding;
 pub mod format;
 pub mod ingest;
 pub mod preview;
@@ -19,6 +20,7 @@ use siltbed_core::paths::SiltbedPaths;
 
 use self::access::AccessArgs;
 use self::approval::{ApproveArgs, ArchiveArgs, DismissArgs, MemoryActionArgs};
+use self::embedding::EmbeddingArgs;
 use self::ingest::IngestArgs;
 use self::preview::PreviewArgs;
 use self::purge::PurgeArgs;
@@ -32,6 +34,8 @@ use self::undo::UndoSessionArgs;
 pub enum HumanCommand {
     /// Show or update the global agent access policy (`full`, `write-only`, `human-only`).
     Access(AccessArgs),
+    /// Manage optional local embedding models and background vector computation.
+    Embedding(EmbeddingArgs),
     /// Show memoryd, index, truth store, and project status.
     Status,
     /// List pending memory reviews, or process them interactively (`--interactive`).
@@ -78,6 +82,7 @@ pub enum HumanCommand {
 pub async fn run(command: HumanCommand, paths: SiltbedPaths) -> ExitCode {
     match command {
         HumanCommand::Access(args) => access::run_access(&paths, args).await,
+        HumanCommand::Embedding(args) => embedding::run_embedding(&paths, args).await,
         HumanCommand::Status => status::run_status(&paths).await,
         HumanCommand::Review(args) => review::run_review(&paths, args).await,
         HumanCommand::Recall(args) => read::run_recall(&paths, args).await,

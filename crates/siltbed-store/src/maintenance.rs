@@ -16,6 +16,7 @@ use crate::backup::{
 use crate::index::IndexStore;
 use crate::purge::check_purged_content;
 use crate::truth::{TruthStore, has_open, is_busy_or_locked, map_sqlite_err};
+use crate::vectors::{VectorCleanError, VectorStore, remove_other_vector_stores};
 use crate::{StoreError, backup};
 
 /// `meta` key persisted inside the hard-delete transaction until [`finish_purge`] completes (§3.11).
@@ -27,6 +28,7 @@ pub(crate) enum CleanupStep {
     IndexCatchUp,
     TruthWalTruncate,
     IndexWalTruncate,
+    VectorsClean,
     NewBackup,
     DeleteOldBackups,
     ClearPendingFlag,
@@ -90,24 +92,25 @@ pub(crate) fn read_purge_cleanup_pending(conn: &Connection) -> Result<Option<i64
     }
 }
 
-/// Complete hard-delete cleanup after [`TruthStore::purge`] (§3.10, §3.11):
-/// catch up `index.db`, truncate WAL on both stores, create a fresh backup,
-/// destroy all older backups and orphaned backup temp files, and clear
-/// `meta.purge_cleanup_pending` only when every step succeeds.
+/// Complete hard-delete cleanup after [`TruthStore::purge`] (§3.10, §3.11, `MODULES_AND_ACCESS.md` §4.5):
+/// catch up `index.db`, truncate WAL on both stores, prune the active vector store (or remove it on
+/// error) and remove all other vector stores, create a fresh backup, destroy all older backups and
+/// orphaned backup temp files, and clear `meta.purge_cleanup_pending` only when every step succeeds.
 ///
 /// Without a cleanup pending this does nothing, because it would cost all older backups for no
-/// reason. `truth` and `index` must be the databases in `paths`; anything else is an error, and
-/// nothing is touched. After that, failures only show up in the report.
+/// reason. `truth`, `index`, and any active `vectors` store must be the databases in `paths`;
+/// anything else is an error, and nothing is touched. After that, failures only show up in the report.
 ///
 /// Steps that remain safe after an earlier failure still run, except old backups
 /// are never deleted unless the new backup succeeded.
 pub fn finish_purge(
     truth: &mut TruthStore,
     index: &mut IndexStore,
+    vectors: &mut Option<VectorStore>,
     paths: &SiltbedPaths,
     now_ms: i64,
 ) -> Result<PurgeCleanupReport, StoreError> {
-    finish_purge_failing_at(None, truth, index, paths, now_ms)
+    finish_purge_failing_at(None, truth, index, vectors, paths, now_ms)
 }
 
 /// [`finish_purge`], pretending that the step `failing` fails.
@@ -115,11 +118,12 @@ pub(crate) fn finish_purge_failing_at(
     failing: Option<CleanupStep>,
     truth: &mut TruthStore,
     index: &mut IndexStore,
+    vectors: &mut Option<VectorStore>,
     paths: &SiltbedPaths,
     now_ms: i64,
 ) -> Result<PurgeCleanupReport, StoreError> {
     backup::format_backup_filename(now_ms)?;
-    check_files_are_in(paths, truth, index)?;
+    check_files_are_in(paths, truth, index, vectors.as_ref())?;
     check_purged_content(truth.connection())?;
     if truth.purge_cleanup_pending()?.is_none() {
         return Ok(nothing_pending(index, paths));
@@ -135,6 +139,9 @@ pub(crate) fn finish_purge_failing_at(
     });
     let (index_wal_truncated, _) = run(CleanupStep::IndexWalTruncate, failing, || {
         was_truncated(index.checkpoint_truncate())
+    });
+    let (vectors_cleaned, _) = run(CleanupStep::VectorsClean, failing, || {
+        clean_vectors_for_purge(truth, vectors, paths)
     });
     let (new_backup, created) = run(CleanupStep::NewBackup, failing, || {
         match create_backup(truth, paths, now_ms).map_err(reason_of)? {
@@ -172,6 +179,7 @@ pub(crate) fn finish_purge_failing_at(
         &index_caught_up,
         &truth_wal_truncated,
         &index_wal_truncated,
+        &vectors_cleaned,
         &new_backup,
         &old_backups_removed,
         &quarantine_listed,
@@ -200,6 +208,7 @@ pub(crate) fn finish_purge_failing_at(
         index_applied_seq: index.applied_seq().ok(),
         truth_wal_truncated,
         index_wal_truncated,
+        vectors_cleaned,
         new_backup,
         new_backup_path: created.map(|backup| backup.path),
         old_backups_removed,
@@ -211,11 +220,37 @@ pub(crate) fn finish_purge_failing_at(
     })
 }
 
-/// Cleaning up deletes backups, so make sure that they are backups of `truth`.
+fn clean_vectors_for_purge(
+    truth: &TruthStore,
+    vectors: &mut Option<VectorStore>,
+    paths: &SiltbedPaths,
+) -> Result<(), &'static str> {
+    let keep_spec_id = if let Some(vs) = vectors.as_mut() {
+        match vs.clean_for_purge(truth) {
+            Ok(()) => Some(vs.spec_id().to_string()),
+            Err(VectorCleanError::Truth(err) | VectorCleanError::CleanupFailed(err)) => {
+                return Err(reason_of(err));
+            }
+            Err(VectorCleanError::Vector) => {
+                // Close the broken vector handle before removing its files so SQLite releases the WAL.
+                drop(vectors.take());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    remove_other_vector_stores(paths, keep_spec_id.as_deref()).map_err(reason_of)?;
+    Ok(())
+}
+
+/// Cleaning up deletes backups and vector stores, so make sure all handles belong to `paths`.
 fn check_files_are_in(
     paths: &SiltbedPaths,
     truth: &TruthStore,
     index: &IndexStore,
+    vectors: Option<&VectorStore>,
 ) -> Result<(), StoreError> {
     if !has_open(truth.connection(), &paths.store_db())? {
         return Err(StoreError::UnsafePath {
@@ -225,6 +260,13 @@ fn check_files_are_in(
     if !index.is_in(paths)? {
         return Err(StoreError::UnsafePath {
             context: "purge_cleanup_index_db",
+        });
+    }
+    if let Some(vs) = vectors
+        && !vs.is_in(paths)?
+    {
+        return Err(StoreError::UnsafePath {
+            context: "purge_cleanup_vector_db",
         });
     }
     Ok(())
@@ -240,6 +282,7 @@ fn nothing_pending(index: &IndexStore, paths: &SiltbedPaths) -> PurgeCleanupRepo
         index_applied_seq: index.applied_seq().ok(),
         truth_wal_truncated: skipped.clone(),
         index_wal_truncated: skipped.clone(),
+        vectors_cleaned: skipped.clone(),
         new_backup: skipped.clone(),
         new_backup_path: None,
         old_backups_removed: skipped.clone(),
@@ -329,6 +372,7 @@ fn reason_of(error: StoreError) -> &'static str {
         StoreError::IndexMismatch { .. } => "index_mismatch",
         StoreError::InvalidIndexPath { .. } => "invalid_index_path",
         StoreError::IndexReadOnly => "index_read_only",
+        StoreError::VectorStore { .. } => "vector_store_error",
         StoreError::StoreCorrupt { .. } => "store_corrupt",
         StoreError::StoreMissing => "store_missing",
         StoreError::StoreAlreadyExists => "store_already_exists",

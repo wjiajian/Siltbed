@@ -1,7 +1,8 @@
 //! Periodic and startup maintenance: `startup_maintenance`, `sweep_evidence`, daily backups,
 //! and retrying unfinished `finish_purge` cleanups (§3.13).
 //!
-//! Lock ordering invariant (§3.13): `maintenance_lock -> writer job -> index_lock`.
+//! Lock ordering invariant (§3.13, §4.5):
+//! `maintenance_lock -> writer job -> index_lock -> vectors_lock`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use crate::config::DaemonConfig;
 use crate::error::{HttpError, store_error_code};
 use crate::index_thread::IndexHandle;
 use crate::readers::ReaderPool;
+use crate::vector_thread::VectorHandle;
 use crate::writer::{Priority, WriterError, WriterHandle};
 
 const SWEEP_PAGE_LIMIT: usize = 100;
@@ -36,6 +38,7 @@ pub(crate) struct Maintenance {
     clock: Clock,
     writer: WriterHandle,
     index: IndexHandle,
+    vectors: VectorHandle,
     readers: ReaderPool,
     lock: Arc<Mutex<()>>,
     sweep_interval: Duration,
@@ -55,6 +58,7 @@ impl Maintenance {
         config: &DaemonConfig,
         writer: WriterHandle,
         index: IndexHandle,
+        vectors: VectorHandle,
         readers: ReaderPool,
     ) -> Self {
         Self {
@@ -62,6 +66,7 @@ impl Maintenance {
             clock: Arc::clone(&config.clock),
             writer,
             index,
+            vectors,
             readers,
             lock: Arc::new(Mutex::new(())),
             sweep_interval: config.sweep_interval,
@@ -146,6 +151,7 @@ impl Maintenance {
 
         let paths = self.paths.clone();
         let index = self.index.clone();
+        let vectors = self.vectors.clone();
         let writer_for_corrupt = self.writer.clone();
         let now_ms = self.now_ms();
 
@@ -154,11 +160,11 @@ impl Maintenance {
             .run(Priority::Low, move |truth| {
                 let _guard = guard;
                 index.borrow_for_cleanup(|idx_opt| match idx_opt.as_mut() {
-                    Some(idx) => {
-                        let report = finish_purge(truth, idx, &paths, now_ms)?;
+                    Some(idx) => vectors.borrow_for_cleanup(|vec_opt| {
+                        let report = finish_purge(truth, idx, vec_opt, &paths, now_ms)?;
                         halt_if_cleanup_saw_corruption(&writer_for_corrupt, &report);
                         Ok(Some(report))
-                    }
+                    }),
                     None => Ok(None),
                 })
             })
@@ -311,6 +317,12 @@ pub(crate) fn halt_if_cleanup_saw_corruption(writer: &WriterHandle, report: &Pur
         return;
     }
     if let CleanupStepStatus::Failed { reason } = report.truth_wal_truncated
+        && reason == "store_corrupt"
+    {
+        writer.halt(reason);
+        return;
+    }
+    if let CleanupStepStatus::Failed { reason } = report.vectors_cleaned
         && reason == "store_corrupt"
     {
         writer.halt(reason);

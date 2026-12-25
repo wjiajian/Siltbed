@@ -12,12 +12,13 @@ use crate::api::agent::{
 };
 use crate::api::backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 use crate::api::human::{
-    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
-    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
-    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
+    AccessPolicy, DaemonStatus, EmbeddingState, EmbeddingStatus, HumanAccessSetRequest,
+    HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse,
+    HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
+    MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
 };
 use crate::api::maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 use crate::api::memory::{
@@ -464,6 +465,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         index_wal_truncated: CleanupStepStatus::Skipped {
             reason: "nothing_pending",
         },
+        vectors_cleaned: CleanupStepStatus::Done,
         new_backup: CleanupStepStatus::Failed { reason: "io_error" },
         new_backup_path: Some(PathBuf::from("/tmp/b.db")),
         old_backups_removed: CleanupStepStatus::Skipped {
@@ -720,6 +722,35 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         error_code: "io_error".to_string(),
         backoff_until_ms: Some(9_000),
     };
+    let embedding_status = EmbeddingStatus {
+        state: EmbeddingState::Paused {
+            reason: "model_missing".to_string(),
+            retry_at_ms: Some(120_000),
+        },
+        model: Some("multilingual-e5-small".to_string()),
+        dimensions: Some(384),
+        vectors_stored: 12,
+        entities_stored: 5,
+        pending_memories: 2,
+        pending_events: 7,
+        skipped_entities: 1,
+        file_bytes: 8_192,
+    };
+    assert_roundtrip(&EmbeddingStatus::off());
+    assert_roundtrip(&EmbeddingStatus::config_invalid("unknown_model"));
+    assert_roundtrip(&EmbeddingStatus {
+        state: EmbeddingState::Idle,
+        ..embedding_status.clone()
+    });
+    assert_roundtrip(&EmbeddingStatus {
+        state: EmbeddingState::Computing,
+        ..embedding_status.clone()
+    });
+    assert_roundtrip(&EmbeddingStatus {
+        state: EmbeddingState::Waiting,
+        ..embedding_status.clone()
+    });
+    assert_roundtrip(&embedding_status);
     assert_roundtrip(&DaemonStatus {
         version: "0.1.0".to_string(),
         rpc_version: RPC_VERSION,
@@ -733,6 +764,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         projects: vec![project_summary],
         memory_imports: MemoryImportSummary::default(),
         access_policy: Some(AccessPolicy::default_full()),
+        embedding: Some(embedding_status),
     });
     assert_roundtrip(&AgentAccessResponse {
         agent_mode: crate::model::AgentAccessMode::WriteOnly,
@@ -1153,4 +1185,33 @@ fn a_reason_unknown_to_the_client_does_not_hide_the_rest_of_the_response() {
     let step: CleanupStepStatus =
         serde_json::from_str(r#"{"outcome":"failed","detail":{"reason":"added_later"}}"#).unwrap();
     assert_eq!(step, CleanupStepStatus::Failed { reason: "unknown" });
+}
+
+#[test]
+fn purge_cleanup_report_defaults_missing_vectors_cleaned_to_not_reported() {
+    let raw = serde_json::json!({
+        "index_caught_up": {"outcome": "done"},
+        "index_applied_seq": 1,
+        "truth_wal_truncated": {"outcome": "done"},
+        "index_wal_truncated": {"outcome": "done"},
+        "new_backup": {"outcome": "done"},
+        "new_backup_path": null,
+        "old_backups_removed": {"outcome": "done"},
+        "deleted_backups": [],
+        "undeleted_backups": [],
+        "pending_flag_cleared": {"outcome": "done"},
+        "quarantine_listed": {"outcome": "done"},
+        "quarantine_entries": [],
+        "complete": true
+    });
+    let parsed: PurgeCleanupReport = serde_json::from_value(raw).unwrap();
+    assert_eq!(
+        parsed.vectors_cleaned,
+        CleanupStepStatus::Skipped {
+            reason: "not_reported"
+        }
+    );
+    let roundtrip: PurgeCleanupReport =
+        serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+    assert_eq!(roundtrip, parsed);
 }

@@ -271,7 +271,8 @@ fn m2b_finish_purge_real_pipeline_leaves_zero_byte_residue_across_all_root_files
         Some(1_700_000_100_500)
     );
 
-    let cleanup = finish_purge(&mut truth, &mut index, &paths, 1_700_000_101_000).unwrap();
+    let cleanup =
+        finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_101_000).unwrap();
     assert!(cleanup.complete, "expected complete cleanup: {cleanup:?}");
     assert_eq!(cleanup.index_caught_up, CleanupStepStatus::Done);
     assert_eq!(cleanup.truth_wal_truncated, CleanupStepStatus::Done);
@@ -336,7 +337,8 @@ fn m2b_finish_purge_real_fault_readonly_backups_and_ro_index_retry() {
     ));
     {
         let _guard = ModeGuard::set(&paths.backups_dir(), 0o500, 0o700);
-        let rep = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_100).unwrap();
+        let rep =
+            finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_100).unwrap();
         assert!(!rep.complete);
         assert_eq!(rep.index_caught_up, CleanupStepStatus::Done);
         assert_eq!(rep.truth_wal_truncated, CleanupStepStatus::Done);
@@ -351,7 +353,8 @@ fn m2b_finish_purge_real_fault_readonly_backups_and_ro_index_retry() {
         assert!(old_bak.path.is_file());
         assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(2_000));
     }
-    let rep_ok = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_200).unwrap();
+    let rep_ok =
+        finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_200).unwrap();
     assert!(rep_ok.complete);
     assert!(!old_bak.path.exists());
     assert_eq!(truth.purge_cleanup_pending().unwrap(), None);
@@ -362,7 +365,14 @@ fn m2b_finish_purge_real_fault_readonly_backups_and_ro_index_retry() {
         PurgeOutcome::Purged(_)
     ));
     let mut ro_index = IndexStore::open_read_only(&paths, &truth.identity().unwrap()).unwrap();
-    let rep_ro = finish_purge(&mut truth, &mut ro_index, &paths, 1_700_000_200_700).unwrap();
+    let rep_ro = finish_purge(
+        &mut truth,
+        &mut ro_index,
+        &mut None,
+        &paths,
+        1_700_000_200_700,
+    )
+    .unwrap();
     assert!(!rep_ro.complete);
     assert_eq!(
         rep_ro.index_caught_up,
@@ -380,7 +390,7 @@ fn m2b_finish_purge_real_fault_readonly_backups_and_ro_index_retry() {
     assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(2_300));
     drop(ro_index);
 
-    let rep2 = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_800).unwrap();
+    let rep2 = finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_800).unwrap();
     assert!(rep2.complete);
     assert_eq!(truth.purge_cleanup_pending().unwrap(), None);
 }
@@ -427,7 +437,8 @@ fn m2b_finish_purge_is_not_done_while_an_old_backup_is_left() {
             );
         };
         set_flag("uchg");
-        let report = finish_purge(&mut truth, &mut index, &paths, 1_700_000_300_002).unwrap();
+        let report =
+            finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_300_002).unwrap();
         set_flag("nouchg");
         assert!(!report.complete);
         let reason = "backup_delete_failed";
@@ -440,7 +451,8 @@ fn m2b_finish_purge_is_not_done_while_an_old_backup_is_left() {
         assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(2_000));
     }
 
-    let report = finish_purge(&mut truth, &mut index, &paths, 1_700_000_300_003).unwrap();
+    let report =
+        finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_300_003).unwrap();
     assert!(report.complete);
     assert!(!before.path.exists() && !between.path.exists());
 }
@@ -483,7 +495,8 @@ fn m2b_finish_purge_real_fault_wal_readers_blocking_truth_and_index() {
         };
         assert!(!p_rep.wal_truncated);
 
-        let rep = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_300).unwrap();
+        let rep =
+            finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_300).unwrap();
         assert!(!rep.complete);
         assert_eq!(rep.index_caught_up, CleanupStepStatus::Done);
         assert_eq!(
@@ -497,7 +510,7 @@ fn m2b_finish_purge_real_fault_wal_readers_blocking_truth_and_index() {
         assert_eq!(rep.old_backups_removed, CleanupStepStatus::Done);
         assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(2_100));
     }
-    let rep1 = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_400).unwrap();
+    let rep1 = finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_400).unwrap();
     assert!(rep1.complete);
     assert_eq!(truth.purge_cleanup_pending().unwrap(), None);
 
@@ -517,7 +530,8 @@ fn m2b_finish_purge_real_fault_wal_readers_blocking_truth_and_index() {
             .query_row("SELECT count(*) FROM docs", [], |r| r.get(0))
             .unwrap();
 
-        let rep = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_500).unwrap();
+        let rep =
+            finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_500).unwrap();
         assert!(!rep.complete);
         assert_eq!(rep.index_caught_up, CleanupStepStatus::Done);
         assert_eq!(rep.truth_wal_truncated, CleanupStepStatus::Done);
@@ -529,7 +543,7 @@ fn m2b_finish_purge_real_fault_wal_readers_blocking_truth_and_index() {
         );
         assert_eq!(truth.purge_cleanup_pending().unwrap(), Some(2_200));
     }
-    let rep2 = finish_purge(&mut truth, &mut index, &paths, 1_700_000_200_600).unwrap();
+    let rep2 = finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_200_600).unwrap();
     assert!(rep2.complete);
     assert_eq!(truth.purge_cleanup_pending().unwrap(), None);
 }
@@ -561,6 +575,15 @@ fn assert_fault_report(
             assert_eq!(rep.truth_wal_truncated, CleanupStepStatus::Done);
             assert!(matches!(
                 rep.index_wal_truncated,
+                CleanupStepStatus::Failed { .. }
+            ));
+        }
+        CleanupStep::VectorsClean => {
+            assert_eq!(rep.index_caught_up, CleanupStepStatus::Done);
+            assert_eq!(rep.truth_wal_truncated, CleanupStepStatus::Done);
+            assert_eq!(rep.index_wal_truncated, CleanupStepStatus::Done);
+            assert!(matches!(
+                rep.vectors_cleaned,
                 CleanupStepStatus::Failed { .. }
             ));
         }
@@ -599,6 +622,7 @@ fn m2b_finish_purge_every_step_fault_matrix_and_retry() {
         CleanupStep::IndexCatchUp,
         CleanupStep::TruthWalTruncate,
         CleanupStep::IndexWalTruncate,
+        CleanupStep::VectorsClean,
         CleanupStep::NewBackup,
         CleanupStep::DeleteOldBackups,
         CleanupStep::ClearPendingFlag,
@@ -632,6 +656,7 @@ fn m2b_finish_purge_every_step_fault_matrix_and_retry() {
             Some(fault),
             &mut truth,
             &mut index,
+            &mut None,
             &paths,
             1_700_000_300_100,
         )
@@ -644,7 +669,8 @@ fn m2b_finish_purge_every_step_fault_matrix_and_retry() {
         );
         assert_fault_report(fault, &rep, &old_bak);
 
-        let retry = finish_purge(&mut truth, &mut index, &paths, 1_700_000_300_200).unwrap();
+        let retry =
+            finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_300_200).unwrap();
         assert!(retry.complete, "retry after {fault:?} must complete");
         assert_eq!(truth.purge_cleanup_pending().unwrap(), None);
         assert!(!old_bak.path.exists());
@@ -676,7 +702,8 @@ fn m2b_finish_purge_reports_quarantine_entries_without_auto_deleting_them() {
         truth.purge(&PurgeTarget::Memory(mid), 2_000).unwrap(),
         PurgeOutcome::Purged(_)
     ));
-    let cleanup = finish_purge(&mut truth, &mut index, &paths, 1_700_000_401_000).unwrap();
+    let cleanup =
+        finish_purge(&mut truth, &mut index, &mut None, &paths, 1_700_000_401_000).unwrap();
     assert!(cleanup.complete);
     assert_eq!(cleanup.quarantine_entries, vec![qdir.clone()]);
     assert!(

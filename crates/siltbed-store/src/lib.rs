@@ -21,6 +21,7 @@ mod tests;
 mod truth;
 mod types;
 mod undo;
+mod vectors;
 mod verify;
 mod wal_check;
 
@@ -74,6 +75,10 @@ pub use undo::{
     UndoSessionOutcome, UndoSessionPlanOutcome, UndoSessionReport, UndoSkipReason,
     UndoSkippedMemory,
 };
+pub use vectors::{
+    ChunkText, CommitReport, EntityTexts, EntityVectors, MAX_VECTOR_FAILURES, PartVector,
+    VECTOR_STORE_VERSION, VectorEntity, VectorProgress, VectorStore, remove_other_vector_stores,
+};
 pub use verify::{VerifyBatchReport, VerifyPosition, VerifyProgress};
 
 use std::str::FromStr;
@@ -106,6 +111,8 @@ pub enum StoreError {
     InvalidIndexPath { context: &'static str },
     #[error("attempted write operation on a read-only index handle")]
     IndexReadOnly,
+    #[error("vector store error ({reason})")]
+    VectorStore { reason: &'static str },
     #[error("truth store database is corrupt ({reason})")]
     StoreCorrupt { reason: &'static str },
     #[error("truth store database is missing while prior usage traces exist")]

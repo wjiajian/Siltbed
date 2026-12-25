@@ -36,6 +36,10 @@ pub const HUMAN_AGENT_RECALL: &str = "/v1/human/agent_recall";
 pub const HUMAN_ACCESS: &str = "/v1/human/access";
 pub const HUMAN_ACCESS_SET: &str = "/v1/human/access_set";
 
+// Human embedding routes
+pub const HUMAN_EMBEDDING: &str = "/v1/human/embedding";
+pub const HUMAN_EMBEDDING_RELOAD: &str = "/v1/human/embedding_reload";
+
 // Human hard-delete routes
 pub const HUMAN_PURGE_PLAN: &str = "/v1/human/purge_plan";
 pub const HUMAN_PURGE: &str = "/v1/human/purge";

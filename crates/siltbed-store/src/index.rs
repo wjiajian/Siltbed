@@ -19,11 +19,11 @@ use crate::backup::{
     INDEX_DB_NAME, INDEX_FILE_NAMES, STORE_FILE_NAMES, create_private_empty_file, op_fsync_dir,
     op_remove_file, same_file_identity, set_file_mode_0600, validate_existing_dir,
 };
-use crate::index_render::{IndexEntity, RenderedDoc, render_entity};
+use crate::index_render::{IndexEntity, RenderedDoc, entity_exists, render_entity};
 use crate::truth::{
-    CHANGE_LOG_NONCE_BYTES, ReadSnapshotGuard, StoreIdentity, TruthStore, configure_connection,
-    ensure_wal_mode, forget_clean_pages, has_open, is_busy_or_locked, open_connection,
-    read_change_log_nonce, truncate_wal,
+    ChangePosition, ReadSnapshotGuard, StoreIdentity, TruthStore, change_positions_match_truth,
+    configure_connection, ensure_wal_mode, forget_clean_pages, has_open, is_busy_or_locked,
+    open_connection, parse_change_positions, read_latest_change_log_position, truncate_wal,
 };
 use crate::{INDEX_RENDER_VERSION, INDEX_TOKENIZER_VERSION, StoreError, assert_sqlite_version};
 
@@ -138,9 +138,6 @@ pub struct RebuildReport {
 const CLOSED: StoreError = StoreError::IndexMismatch {
     reason: IndexMismatchReason::OpenFailed,
 };
-
-/// A row of `change_log`: its `seq` and `nonce`, or `(0, [])` for the time before the first one.
-type ChangePosition = (i64, Vec<u8>);
 
 /// Handle to the rebuildable derived index database (`index.db`).
 pub struct IndexStore {
@@ -267,11 +264,8 @@ impl IndexStore {
         let Some((applied, seen)) = read_positions(conn)? else {
             return Ok(None);
         };
-        for (seq, nonce) in [&applied, &seen] {
-            if *seq != 0 && read_change_log_nonce(truth.connection(), *seq)?.as_ref() != Some(nonce)
-            {
-                return Ok(None);
-            }
+        if !change_positions_match_truth(truth.connection(), &applied, &seen)? {
+            return Ok(None);
         }
         Ok(Some(applied.0))
     }
@@ -633,37 +627,6 @@ fn read_changes(truth: &Connection, after: i64, until: i64) -> Result<ChangedEnt
     })
 }
 
-fn entity_exists(truth: &Connection, entity: IndexEntity, id: &str) -> Result<bool, StoreError> {
-    let sql = match entity {
-        IndexEntity::Event => "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1)",
-        IndexEntity::Memory => "SELECT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
-    };
-    Ok(truth
-        .prepare_cached(sql)?
-        .query_row([id], |row| row.get(0))?)
-}
-
-fn read_latest_change_log_position(truth: &Connection) -> Result<ChangePosition, StoreError> {
-    let row: Option<ChangePosition> = truth
-        .query_row(
-            "SELECT seq, nonce FROM change_log ORDER BY seq DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    match row {
-        None => Ok((0, Vec::new())),
-        Some((seq, nonce)) => {
-            if seq < 1 || nonce.len() != CHANGE_LOG_NONCE_BYTES {
-                return Err(StoreError::CorruptData {
-                    context: "change_log.nonce",
-                });
-            }
-            Ok((seq, nonce))
-        }
-    }
-}
-
 fn set_positions(
     tx: &Transaction<'_>,
     applied: &ChangePosition,
@@ -680,23 +643,7 @@ fn set_positions(
 /// The last change that is in the index, and the last one that the store had when anything was last
 /// read from it. `None` if they make no sense.
 fn read_positions(conn: &Connection) -> rusqlite::Result<Option<(ChangePosition, ChangePosition)>> {
-    let read = |seq_key, nonce_key| -> rusqlite::Result<Option<ChangePosition>> {
-        let position = match (read_meta(conn, seq_key)?, read_meta(conn, nonce_key)?) {
-            (Some(Value::Integer(seq)), Some(Value::Blob(nonce))) => (seq, nonce),
-            _ => return Ok(None),
-        };
-        let nonce_bytes = if position.0 == 0 {
-            0
-        } else {
-            CHANGE_LOG_NONCE_BYTES
-        };
-        Ok(Some(position).filter(|(_, nonce)| nonce.len() == nonce_bytes))
-    };
-    let applied = read("applied_seq", "applied_nonce")?;
-    let seen = read("seen_seq", "seen_nonce")?;
-    Ok(applied
-        .zip(seen)
-        .filter(|(applied, seen)| (0..=seen.0).contains(&applied.0)))
+    parse_change_positions(|key| read_meta(conn, key))
 }
 
 fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<Value>> {

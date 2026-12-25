@@ -1,10 +1,13 @@
-//! Configuration for `memoryd` (§3.13, §3.14).
+//! Configuration for `memoryd` (§3.13, §3.14, §4.5).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use siltbed_adapters::VendorHomes;
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_embed::catalog::BuiltinModel;
+use siltbed_embed::{Embedder, LocalEmbedder};
 
 use crate::clock::{Clock, system_clock};
 
@@ -29,6 +32,36 @@ pub const DEFAULT_INDEX_RETRY_INITIAL: Duration = Duration::from_secs(1);
 /// Default maximum backoff when opening `index.db` fails (60 seconds, §3.13).
 pub const DEFAULT_INDEX_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// Default pending entity threshold before starting background embedding (32 entities, §4.5).
+pub const DEFAULT_VECTOR_MIN_PENDING: usize = 32;
+
+/// Default maximum time a pending event waits before starting background embedding (5 minutes, §4.5).
+pub const DEFAULT_VECTOR_MAX_WAIT: Duration = Duration::from_mins(5);
+
+/// Default idle duration before unloading the embedding model from memory (60 seconds, §4.5).
+pub const DEFAULT_VECTOR_IDLE_UNLOAD: Duration = Duration::from_secs(60);
+
+/// Default initial pause duration after a global embedding failure (1 minute, §4.5).
+pub const DEFAULT_VECTOR_RETRY_INITIAL: Duration = Duration::from_mins(1);
+
+/// Default maximum pause duration after repeated global embedding failures (1 hour, §4.5).
+pub const DEFAULT_VECTOR_RETRY_MAX: Duration = Duration::from_hours(1);
+
+/// Default target token budget per background embedding batch (~1000 tokens, §4.5).
+pub const DEFAULT_VECTOR_BATCH_TOKEN_BUDGET: usize = 1_000;
+
+/// Default deadline for one background embedding batch.
+pub const DEFAULT_VECTOR_BATCH_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Factory constructing an [`Embedder`] for an enabled built-in model.
+pub type EmbedderFactory =
+    Arc<dyn Fn(&Path, &'static BuiltinModel) -> Arc<dyn Embedder> + Send + Sync>;
+
+/// Default embedder factory creating lazy [`LocalEmbedder`] instances.
+pub fn default_embedder_factory() -> EmbedderFactory {
+    Arc::new(|models_dir, model| Arc::new(LocalEmbedder::new(models_dir, model)))
+}
+
 /// Runtime configuration for [`crate::BoundDaemon`].
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -44,6 +77,14 @@ pub struct DaemonConfig {
     pub shutdown_grace: Duration,
     pub index_retry_initial: Duration,
     pub index_retry_max: Duration,
+    pub embedder_factory: EmbedderFactory,
+    pub vector_min_pending: usize,
+    pub vector_max_wait: Duration,
+    pub vector_idle_unload: Duration,
+    pub vector_retry_initial: Duration,
+    pub vector_retry_max: Duration,
+    pub vector_batch_token_budget: usize,
+    pub vector_batch_deadline: Duration,
 }
 
 impl DaemonConfig {
@@ -63,6 +104,14 @@ impl DaemonConfig {
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             index_retry_initial: DEFAULT_INDEX_RETRY_INITIAL,
             index_retry_max: DEFAULT_INDEX_RETRY_MAX,
+            embedder_factory: default_embedder_factory(),
+            vector_min_pending: DEFAULT_VECTOR_MIN_PENDING,
+            vector_max_wait: DEFAULT_VECTOR_MAX_WAIT,
+            vector_idle_unload: DEFAULT_VECTOR_IDLE_UNLOAD,
+            vector_retry_initial: DEFAULT_VECTOR_RETRY_INITIAL,
+            vector_retry_max: DEFAULT_VECTOR_RETRY_MAX,
+            vector_batch_token_budget: DEFAULT_VECTOR_BATCH_TOKEN_BUDGET,
+            vector_batch_deadline: DEFAULT_VECTOR_BATCH_DEADLINE,
         }
     }
 
@@ -97,6 +146,49 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
         self.shutdown_grace = grace;
+        self
+    }
+
+    #[must_use]
+    pub fn with_embedder_factory(mut self, factory: EmbedderFactory) -> Self {
+        self.embedder_factory = factory;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_min_pending(mut self, min_pending: usize) -> Self {
+        self.vector_min_pending = min_pending;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_max_wait(mut self, max_wait: Duration) -> Self {
+        self.vector_max_wait = max_wait;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_idle_unload(mut self, idle_unload: Duration) -> Self {
+        self.vector_idle_unload = idle_unload;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_retry_bounds(mut self, initial: Duration, max: Duration) -> Self {
+        self.vector_retry_initial = initial;
+        self.vector_retry_max = max.max(initial);
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_batch_token_budget(mut self, budget: usize) -> Self {
+        self.vector_batch_token_budget = budget;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_batch_deadline(mut self, deadline: Duration) -> Self {
+        self.vector_batch_deadline = deadline;
         self
     }
 

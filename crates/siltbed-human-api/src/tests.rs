@@ -16,12 +16,12 @@ use siltbed_core::api::agent::{
 };
 use siltbed_core::api::backup::BackupOutcome;
 use siltbed_core::api::human::{
-    AccessPolicy, DaemonStatus, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
-    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
-    MemoryImportSummary, ScanReport,
+    AccessPolicy, DaemonStatus, EmbeddingStatus, HumanApproveRequest, HumanArchiveRequest,
+    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, MemoryImportSummary, ScanReport,
 };
 use siltbed_core::api::limits::MAX_RESPONSE_BODY_BYTES;
 use siltbed_core::api::memory::{
@@ -308,8 +308,17 @@ fn start_fake_server(
                     projects: vec![],
                     memory_imports: MemoryImportSummary::default(),
                     access_policy: Some(AccessPolicy::default_full()),
+                    embedding: Some(EmbeddingStatus::off()),
                 })
             }),
+        )
+        .route(
+            routes::HUMAN_EMBEDDING,
+            post(|Json(_req): Json<EmptyRequest>| async move { Json(EmbeddingStatus::off()) }),
+        )
+        .route(
+            routes::HUMAN_EMBEDDING_RELOAD,
+            post(|Json(_req): Json<EmptyRequest>| async move { Json(EmbeddingStatus::off()) }),
         )
         .route(
             routes::HUMAN_BACKUP,
@@ -656,6 +665,11 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
         PurgeOutcome::NotFound
     );
     assert!(human.status().await.unwrap().index_ready);
+    assert_eq!(human.embedding().await.unwrap(), EmbeddingStatus::off());
+    assert_eq!(
+        human.embedding_reload().await.unwrap(),
+        EmbeddingStatus::off()
+    );
     assert_eq!(
         human
             .backup(&HumanBackupRequest::default())

@@ -1,0 +1,33 @@
+[package]
+name = "siltbed-embed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional local embedding models, verified model file downloads, and config helpers for Siltbed."
+
+[lints]
+workspace = true
+
+[dependencies]
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
+serde_json = { workspace = true }
+siltbed-core = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { version = "0.23.2", default-features = false }
+toml_edit = { workspace = true }
+tracing = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11.1", features = ["metal", "accelerate"] }
+candle-nn = { version = "0.11.1", features = ["metal", "accelerate"] }
+candle-transformers = { version = "0.11.1", features = ["metal", "accelerate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

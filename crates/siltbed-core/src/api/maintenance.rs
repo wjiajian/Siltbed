@@ -57,6 +57,12 @@ impl<'de> Deserialize<'de> for CleanupStepStatus {
     }
 }
 
+fn default_not_reported() -> CleanupStepStatus {
+    CleanupStepStatus::Skipped {
+        reason: "not_reported",
+    }
+}
+
 /// Detailed step-by-step report returned by `finish_purge` (§3.10, §3.11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeCleanupReport {
@@ -64,6 +70,8 @@ pub struct PurgeCleanupReport {
     pub index_applied_seq: Option<i64>,
     pub truth_wal_truncated: CleanupStepStatus,
     pub index_wal_truncated: CleanupStepStatus,
+    #[serde(default = "default_not_reported")]
+    pub vectors_cleaned: CleanupStepStatus,
     pub new_backup: CleanupStepStatus,
     pub new_backup_path: Option<PathBuf>,
     pub old_backups_removed: CleanupStepStatus,

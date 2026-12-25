@@ -22,12 +22,13 @@ pub use agent::{
 };
 pub use backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 pub use human::{
-    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
-    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
-    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, MemoryImportSummary, ScanReport, SourceErrorBrief,
+    AccessPolicy, DaemonStatus, EmbeddingState, EmbeddingStatus, HumanAccessSetRequest,
+    HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse,
+    HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
+    MemoryImportSummary, ScanReport, SourceErrorBrief,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{

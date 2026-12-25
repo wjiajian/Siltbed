@@ -7,12 +7,12 @@ use axum::Json;
 use axum::extract::State;
 use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
 use siltbed_core::api::human::{
-    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
-    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
-    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, ReviewCursor, ScanReport,
+    AccessPolicy, DaemonStatus, EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest,
+    HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest,
+    HumanDismissArchiveRequest, HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest,
+    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
+    HumanPurgeResponse, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRevokeRequest, HumanUnpinRequest, ReviewCursor, ScanReport,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
@@ -471,6 +471,20 @@ pub(crate) async fn handle_access_set(
     Ok(Json(updated))
 }
 
+pub(crate) async fn handle_embedding(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Json<EmbeddingStatus> {
+    Json(state.vectors.status())
+}
+
+pub(crate) async fn handle_embedding_reload(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Json<EmbeddingStatus> {
+    Json(state.vectors.reload().await)
+}
+
 pub(crate) async fn handle_purge_plan(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<HumanPurgePlanRequest>,
@@ -499,11 +513,12 @@ pub(crate) async fn handle_purge(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<HumanPurgeRequest>,
 ) -> Result<Json<HumanPurgeResponse>, HttpError> {
-    // Lock order (§3.13): maintenance_lock -> writer job -> index_lock.
+    // Lock order (§3.13, §4.5): maintenance_lock -> writer job -> index_lock -> vectors_lock.
     let guard = state.maintenance.lock().await;
     let now_ms = state.now_ms();
     let paths = state.paths.clone();
     let index = state.index.clone();
+    let vectors = state.vectors.clone();
     let writer_for_corrupt = state.writer.clone();
 
     let response = state
@@ -513,22 +528,24 @@ pub(crate) async fn handle_purge(
             let outcome = truth.purge_planned(&req.target, &req.plan_token, now_ms)?;
             let cleanup = if matches!(&outcome, PurgeOutcome::Purged(_)) {
                 index.borrow_for_cleanup(|idx_opt| match idx_opt.as_mut() {
-                    Some(idx) => match finish_purge(truth, idx, &paths, now_ms) {
-                        Ok(report) => {
-                            halt_if_cleanup_saw_corruption(&writer_for_corrupt, &report);
-                            Some(report)
-                        }
-                        Err(err) => {
-                            if let Some(reason) = err.corruption() {
-                                writer_for_corrupt.halt(reason);
+                    Some(idx) => vectors.borrow_for_cleanup(|vec_opt| {
+                        match finish_purge(truth, idx, vec_opt, &paths, now_ms) {
+                            Ok(report) => {
+                                halt_if_cleanup_saw_corruption(&writer_for_corrupt, &report);
+                                Some(report)
                             }
-                            warn!(
-                                code = store_error_code(&err),
-                                "finish_purge failed after purge commit"
-                            );
-                            None
+                            Err(err) => {
+                                if let Some(reason) = err.corruption() {
+                                    writer_for_corrupt.halt(reason);
+                                }
+                                warn!(
+                                    code = store_error_code(&err),
+                                    "finish_purge failed after purge commit"
+                                );
+                                None
+                            }
                         }
-                    },
+                    }),
                     // Index not open yet: leave cleanup to startup/maintenance retry (§3.13).
                     None => None,
                 })
@@ -577,6 +594,7 @@ pub(crate) async fn handle_status(
         projects,
         memory_imports: state.collector.memory_imports(),
         access_policy: Some(state.access_policy()),
+        embedding: Some(state.vectors.status()),
     }))
 }
 

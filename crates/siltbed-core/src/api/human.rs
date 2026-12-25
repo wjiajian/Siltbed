@@ -269,6 +269,80 @@ pub struct HumanAccessSetRequest {
     pub require_terminal: Option<bool>,
 }
 
+/// High-level state of the optional background embedding worker (§4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum EmbeddingState {
+    Off,
+    ConfigInvalid {
+        reason: String,
+    },
+    Idle,
+    Computing,
+    Waiting,
+    Paused {
+        reason: String,
+        #[serde(default)]
+        retry_at_ms: Option<i64>,
+    },
+}
+
+/// Snapshot of the daemon's optional local embedding subsystem (`POST /v1/human/embedding`, §4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingStatus {
+    pub state: EmbeddingState,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+    #[serde(default)]
+    pub vectors_stored: usize,
+    #[serde(default)]
+    pub entities_stored: usize,
+    #[serde(default)]
+    pub pending_memories: usize,
+    #[serde(default)]
+    pub pending_events: usize,
+    #[serde(default)]
+    pub skipped_entities: usize,
+    #[serde(default)]
+    pub file_bytes: u64,
+}
+
+impl EmbeddingStatus {
+    /// Disabled embedding status (default when unconfigured or turned off).
+    pub const fn off() -> Self {
+        Self {
+            state: EmbeddingState::Off,
+            model: None,
+            dimensions: None,
+            vectors_stored: 0,
+            entities_stored: 0,
+            pending_memories: 0,
+            pending_events: 0,
+            skipped_entities: 0,
+            file_bytes: 0,
+        }
+    }
+
+    /// Invalid configuration status carrying a fixed machine-readable reason code.
+    pub fn config_invalid(reason: impl Into<String>) -> Self {
+        Self {
+            state: EmbeddingState::ConfigInvalid {
+                reason: reason.into(),
+            },
+            model: None,
+            dimensions: None,
+            vectors_stored: 0,
+            entities_stored: 0,
+            pending_memories: 0,
+            pending_events: 0,
+            skipped_entities: 0,
+            file_bytes: 0,
+        }
+    }
+}
+
 /// Response payload for `POST /v1/human/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -286,6 +360,8 @@ pub struct DaemonStatus {
     pub memory_imports: MemoryImportSummary,
     #[serde(default)]
     pub access_policy: Option<AccessPolicy>,
+    #[serde(default)]
+    pub embedding: Option<EmbeddingStatus>,
 }
 
 /// Request payload for `POST /v1/human/backup`.

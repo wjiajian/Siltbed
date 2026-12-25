@@ -21,6 +21,7 @@ use crate::error::HttpError;
 use crate::index_thread::IndexHandle;
 use crate::maintenance::Maintenance;
 use crate::readers::{ReadError, ReaderPool};
+use crate::vector_thread::VectorHandle;
 use crate::writer::WriterHandle;
 
 /// Maximum time `recall` waits for the index to catch up to the last API write (§3.14).
@@ -123,6 +124,7 @@ pub(crate) struct AppState {
     pub(crate) access_policy: Arc<AccessPolicyCell>,
     pub(crate) writer: WriterHandle,
     pub(crate) index: IndexHandle,
+    pub(crate) vectors: VectorHandle,
     pub(crate) readers: ReaderPool,
     pub(crate) collector: CollectorHandle,
     pub(crate) maintenance: Maintenance,

@@ -158,6 +158,7 @@ fn m2b_open_or_init_refuses_silent_create_on_every_usage_trace_with_zero_writes(
         IndexDb,
         BackupFile,
         QuarantineEntry,
+        VectorStoreFile,
     }
 
     for with_zero_byte_store in [false, true] {
@@ -166,6 +167,7 @@ fn m2b_open_or_init_refuses_silent_create_on_every_usage_trace_with_zero_writes(
             TraceKind::IndexDb,
             TraceKind::BackupFile,
             TraceKind::QuarantineEntry,
+            TraceKind::VectorStoreFile,
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let paths = SiltbedPaths::from_root(tmp.path());
@@ -187,6 +189,11 @@ fn m2b_open_or_init_refuses_silent_create_on_every_usage_trace_with_zero_writes(
                 }
                 TraceKind::QuarantineEntry => {
                     fs::create_dir_all(paths.quarantine_dir().join("store-1700000000000")).unwrap();
+                }
+                TraceKind::VectorStoreFile => {
+                    fs::create_dir(paths.vectors_dir()).unwrap();
+                    let spec = "a".repeat(64);
+                    fs::write(paths.vectors_dir().join(format!("{spec}.db")), b"vec").unwrap();
                 }
             }
 

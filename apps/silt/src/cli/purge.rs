@@ -1,6 +1,8 @@
 //! Interactive hard-delete command (`silt purge memory|event|session|project <id>`, §3.10, §3.15).
 
 use std::collections::HashMap;
+use std::fs;
+use std::io;
 use std::process::ExitCode;
 
 use clap::{Args, ValueEnum};
@@ -95,7 +97,7 @@ pub async fn run_purge(paths: &SiltbedPaths, args: PurgeArgs) -> ExitCode {
 
         match exec_resp.outcome {
             PurgeOutcome::Purged(report) => {
-                print_purge_report(&report, exec_resp.cleanup.as_ref());
+                print_purge_report(paths, &report, exec_resp.cleanup.as_ref());
                 return ExitCode::SUCCESS;
             }
             PurgeOutcome::PlanChanged(updated_plan) => {
@@ -283,8 +285,23 @@ fn print_preview_memories(plan: &PurgePlan) {
     }
 }
 
-fn print_purge_report(report: &PurgeReport, cleanup: Option<&PurgeCleanupReport>) {
-    terminal::println(&format!(
+fn print_purge_report(
+    paths: &SiltbedPaths,
+    report: &PurgeReport,
+    cleanup: Option<&PurgeCleanupReport>,
+) {
+    for line in format_purge_report_lines(paths, report, cleanup) {
+        terminal::println(&line);
+    }
+}
+
+fn format_purge_report_lines(
+    paths: &SiltbedPaths,
+    report: &PurgeReport,
+    cleanup: Option<&PurgeCleanupReport>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
         "Purge complete: sessions_deleted={} events_deleted={} memories_deleted={} tombstones_written={}",
         report.sessions_deleted,
         report.events_deleted,
@@ -292,20 +309,21 @@ fn print_purge_report(report: &PurgeReport, cleanup: Option<&PurgeCleanupReport>
         report.tombstones_written
     ));
     if report.evidence_rows_purged > 0 || report.verbatim_memories_revoked > 0 {
-        terminal::println(&format!(
+        lines.push(format!(
             "  evidence_rows_purged={} verbatim_memories_revoked={}",
             report.evidence_rows_purged, report.verbatim_memories_revoked
         ));
     }
     if !report.wal_truncated {
-        terminal::println(
-            "Warning: WAL was not truncated immediately (another reader may be active); memoryd will retry cleanup.",
+        lines.push(
+            "Warning: WAL was not truncated immediately (another reader may be active); memoryd will retry cleanup."
+                .to_string(),
         );
     }
     if !report.retained_memories.is_empty() {
-        terminal::println("Retained memories requiring manual review:");
+        lines.push("Retained memories requiring manual review:".to_string());
         for notice in &report.retained_memories {
-            terminal::println(&format!(
+            lines.push(format!(
                 "  {} ({})",
                 notice.memory_id,
                 notice.reason.as_str()
@@ -315,46 +333,92 @@ fn print_purge_report(report: &PurgeReport, cleanup: Option<&PurgeCleanupReport>
 
     match cleanup {
         Some(c) if c.complete => {
-            terminal::println(
-                "Cleanup: complete (index caught up, WAL truncated, backups rotated).",
-            );
+            let vectors_not_reported = is_vectors_not_reported(&c.vectors_cleaned);
+            if vectors_not_reported {
+                lines.push(
+                    "Cleanup: complete (index caught up, WAL truncated, vectors not reported, backups rotated)."
+                        .to_string(),
+                );
+                if vectors_dir_has_entries(paths) {
+                    lines.push(
+                        "Notice: vector files are present in vectors/, and the running memoryd did not report vector cleanup; update or restart memoryd to clean them."
+                            .to_string(),
+                    );
+                }
+            } else {
+                lines.push(
+                    "Cleanup: complete (index caught up, WAL truncated, vectors cleaned, backups rotated)."
+                        .to_string(),
+                );
+            }
             if !c.quarantine_entries.is_empty() {
-                terminal::println(
-                    "Notice: quarantined directories are never auto-deleted and may still contain old bytes:",
+                lines.push(
+                    "Notice: quarantined directories are never auto-deleted and may still contain old bytes:"
+                        .to_string(),
                 );
                 for entry in &c.quarantine_entries {
-                    terminal::println(&format!("  {}", entry.display()));
+                    lines.push(format!("  {}", entry.display()));
                 }
             }
         }
         Some(c) => {
-            terminal::println(&format!(
-                "Cleanup: incomplete (index={} truth_wal={} index_wal={} backup={} old_backups={} pending_cleared={}); memoryd will retry.",
+            lines.push(format!(
+                "Cleanup: incomplete (index={} truth_wal={} index_wal={} vectors={} backup={} old_backups={} pending_cleared={}); memoryd will retry.",
                 step_label(&c.index_caught_up),
                 step_label(&c.truth_wal_truncated),
                 step_label(&c.index_wal_truncated),
+                step_label(&c.vectors_cleaned),
                 step_label(&c.new_backup),
                 step_label(&c.old_backups_removed),
                 step_label(&c.pending_flag_cleared),
             ));
+            if is_vectors_not_reported(&c.vectors_cleaned) && vectors_dir_has_entries(paths) {
+                lines.push(
+                    "Notice: vector files are present in vectors/, and the running memoryd did not report vector cleanup; update or restart memoryd to clean them."
+                        .to_string(),
+                );
+            }
             if !c.undeleted_backups.is_empty() {
-                terminal::println(&format!(
+                lines.push(format!(
                     "  undeleted backups: {}",
                     c.undeleted_backups.join(", ")
                 ));
             }
             if !c.quarantine_entries.is_empty() {
-                terminal::println("  quarantined directories (manual removal if desired):");
+                lines.push("  quarantined directories (manual removal if desired):".to_string());
                 for entry in &c.quarantine_entries {
-                    terminal::println(&format!("    {}", entry.display()));
+                    lines.push(format!("    {}", entry.display()));
                 }
             }
         }
         None => {
-            terminal::println(
-                "Cleanup: deferred (index was not open yet; memoryd will finish cleanup automatically).",
+            lines.push(
+                "Cleanup: deferred (index was not open yet; memoryd will finish cleanup automatically)."
+                    .to_string(),
             );
         }
+    }
+
+    lines
+}
+
+fn is_vectors_not_reported(status: &CleanupStepStatus) -> bool {
+    matches!(
+        status,
+        CleanupStepStatus::Skipped {
+            reason: "not_reported"
+        }
+    )
+}
+
+fn vectors_dir_has_entries(paths: &SiltbedPaths) -> bool {
+    let dir = paths.vectors_dir();
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+            fs::read_dir(&dir).map_or(true, |mut rd| rd.next().is_some())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Ok(_) | Err(_) => true,
     }
 }
 
@@ -396,5 +460,86 @@ fn print_remaining_count(total: usize, shown: usize) {
     let remaining = total.saturating_sub(shown);
     if remaining > 0 {
         terminal::println(&format!("    ... and {remaining} more"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> PurgeReport {
+        PurgeReport {
+            sessions_deleted: 0,
+            events_deleted: 0,
+            memories_deleted: 1,
+            projects_scrubbed: 0,
+            sessions_text_purged: 0,
+            tombstones_written: 1,
+            issues_deleted: 0,
+            evidence_rows_purged: 0,
+            verbatim_memories_revoked: 0,
+            deleted_memories: Vec::new(),
+            superseded_archived: Vec::new(),
+            retained_memories: Vec::new(),
+            commit_seq: Some(5),
+            wal_truncated: true,
+        }
+    }
+
+    fn old_daemon_cleanup() -> PurgeCleanupReport {
+        // Simulates deserializing a response from an older daemon without `vectors_cleaned`.
+        serde_json::from_str(
+            r#"{
+                "complete": true,
+                "index_caught_up": {"outcome": "done"},
+                "index_applied_seq": 5,
+                "truth_wal_truncated": {"outcome": "done"},
+                "index_wal_truncated": {"outcome": "done"},
+                "new_backup": {"outcome": "done"},
+                "new_backup_path": null,
+                "old_backups_removed": {"outcome": "done"},
+                "deleted_backups": [],
+                "undeleted_backups": [],
+                "pending_flag_cleared": {"outcome": "done"},
+                "quarantine_listed": {"outcome": "done"},
+                "quarantine_entries": []
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn old_daemon_unreported_vectors_never_says_vectors_cleaned_and_warns_when_files_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
+        let report = sample_report();
+        let cleanup = old_daemon_cleanup();
+
+        // Without vectors/ files: never claims "vectors cleaned", notes vectors not reported,
+        // and does not emit the update/restart warning.
+        let out_empty = format_purge_report_lines(&paths, &report, Some(&cleanup)).join("\n");
+        assert!(
+            !out_empty.contains("vectors cleaned"),
+            "must not claim vectors cleaned: {out_empty}"
+        );
+        assert!(
+            out_empty.contains("vectors not reported"),
+            "must say vectors were not reported: {out_empty}"
+        );
+        assert!(
+            !out_empty.contains("restart") && !out_empty.contains("update"),
+            "should not warn when vectors/ has no files: {out_empty}"
+        );
+
+        // With a file inside vectors/: prompts to update or restart memoryd.
+        std::fs::create_dir_all(paths.vectors_dir()).unwrap();
+        std::fs::write(paths.vectors_dir().join("old.db"), b"vec").unwrap();
+        let out_with_files = format_purge_report_lines(&paths, &report, Some(&cleanup)).join("\n");
+        assert!(!out_with_files.contains("vectors cleaned"));
+        assert!(out_with_files.contains("vectors not reported"));
+        assert!(
+            out_with_files.contains("update or restart"),
+            "must prompt to update or restart memoryd when vectors/ has files: {out_with_files}"
+        );
     }
 }

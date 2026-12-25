@@ -26,6 +26,7 @@ use crate::backup::{
     validate_regular_file_in_dir, verify_required_meta,
 };
 use crate::purge::{check_purged_content, check_wal_keeps_purges};
+use crate::vectors::parse_vector_store_filename;
 use crate::wal_check::verify_wal;
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
@@ -42,6 +43,9 @@ pub(crate) const TOMBSTONE_HMAC_KEY_BYTES: usize = 32;
 
 /// Length in bytes of `change_log.nonce` (§3.7, §3.9).
 pub(crate) const CHANGE_LOG_NONCE_BYTES: usize = 16;
+
+/// A row of `change_log`: its `seq` and `nonce`, or `(0, [])` before the first change.
+pub(crate) type ChangePosition = (i64, Vec<u8>);
 
 /// Total wall-clock budget for retrying `PRAGMA journal_mode = WAL` on concurrent open (§3.4, M1-61, M1-120).
 const MAX_WAL_RETRY_DURATION: Duration = Duration::from_secs(5);
@@ -954,6 +958,29 @@ fn has_other_usage_traces(paths: &SiltbedPaths) -> Result<bool, StoreError> {
         }
     }
 
+    let vectors_dir = paths.vectors_dir();
+    if validate_existing_dir(&vectors_dir, "vectors_dir")? {
+        for entry in fs::read_dir(&vectors_dir)? {
+            let entry = entry?;
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str() else {
+                continue;
+            };
+            if parse_vector_store_filename(name).is_none() {
+                continue;
+            }
+            let path = vectors_dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+    }
+
     let quarantine_dir = paths.quarantine_dir();
     if validate_existing_dir(&quarantine_dir, "quarantine_dir")?
         && let Some(entry) = fs::read_dir(&quarantine_dir)?.next()
@@ -970,8 +997,13 @@ pub(crate) fn read_change_log_nonce(
     conn: &Connection,
     seq: i64,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    let mut stmt = conn.prepare_cached("SELECT nonce FROM change_log WHERE seq = ?1")?;
-    let nonce: Option<Vec<u8>> = stmt.query_row([seq], |row| row.get(0)).optional()?;
+    let mut stmt = conn
+        .prepare_cached("SELECT nonce FROM change_log WHERE seq = ?1")
+        .map_err(map_sqlite_err)?;
+    let nonce: Option<Vec<u8>> = stmt
+        .query_row([seq], |row| row.get(0))
+        .optional()
+        .map_err(map_sqlite_err)?;
     if let Some(ref bytes) = nonce
         && bytes.len() != CHANGE_LOG_NONCE_BYTES
     {
@@ -980,6 +1012,70 @@ pub(crate) fn read_change_log_nonce(
         });
     }
     Ok(nonce)
+}
+
+/// Read the latest `(seq, nonce)` in `change_log`, or `(0, [])` when `change_log` is empty.
+pub(crate) fn read_latest_change_log_position(
+    conn: &Connection,
+) -> Result<ChangePosition, StoreError> {
+    let row: Option<ChangePosition> = conn
+        .prepare_cached("SELECT seq, nonce FROM change_log ORDER BY seq DESC LIMIT 1")
+        .map_err(map_sqlite_err)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(map_sqlite_err)?;
+    match row {
+        None => Ok((0, Vec::new())),
+        Some((seq, nonce)) => {
+            if seq < 1 || nonce.len() != CHANGE_LOG_NONCE_BYTES {
+                return Err(StoreError::CorruptData {
+                    context: "change_log.nonce",
+                });
+            }
+            Ok((seq, nonce))
+        }
+    }
+}
+
+/// Parse stored `applied_*` and `seen_*` metadata values into validated `(applied, seen)`
+/// positions, returning `None` if any value is missing, malformed, or out of order.
+pub(crate) fn parse_change_positions(
+    mut read_key: impl FnMut(&str) -> rusqlite::Result<Option<rusqlite::types::Value>>,
+) -> rusqlite::Result<Option<(ChangePosition, ChangePosition)>> {
+    use rusqlite::types::Value;
+
+    let mut read = |seq_key: &str, nonce_key: &str| -> rusqlite::Result<Option<ChangePosition>> {
+        let position = match (read_key(seq_key)?, read_key(nonce_key)?) {
+            (Some(Value::Integer(seq)), Some(Value::Blob(nonce))) => (seq, nonce),
+            _ => return Ok(None),
+        };
+        let nonce_bytes = if position.0 == 0 {
+            0
+        } else {
+            CHANGE_LOG_NONCE_BYTES
+        };
+        Ok(Some(position).filter(|(_, nonce)| nonce.len() == nonce_bytes))
+    };
+    let applied = read("applied_seq", "applied_nonce")?;
+    let seen = read("seen_seq", "seen_nonce")?;
+    Ok(applied
+        .zip(seen)
+        .filter(|(applied, seen)| (0..=seen.0).contains(&applied.0)))
+}
+
+/// Check that both `applied` and `seen` positions still exist in `truth`'s `change_log` with
+/// identical nonces. A `seq == 0` position needs no `change_log` row.
+pub(crate) fn change_positions_match_truth(
+    truth: &Connection,
+    applied: &ChangePosition,
+    seen: &ChangePosition,
+) -> Result<bool, StoreError> {
+    for (seq, nonce) in [applied, seen] {
+        if *seq != 0 && read_change_log_nonce(truth, *seq)?.as_ref() != Some(nonce) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Load the 32-byte CSPRNG `tombstone_hmac_key` from `meta` inside an active connection/tx.

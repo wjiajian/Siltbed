@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
 use siltbed_core::api::human::{
-    AccessPolicy, DaemonStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
-    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
-    HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, ScanReport,
+    AccessPolicy, DaemonStatus, EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest,
+    HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest,
+    HumanDismissArchiveRequest, HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest,
+    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
+    HumanPurgeResponse, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRevokeRequest, HumanUnpinRequest, ScanReport,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
@@ -185,6 +185,21 @@ impl HumanClient {
     pub async fn access_set(&self, req: &HumanAccessSetRequest) -> Result<AccessPolicy, ApiError> {
         self.connector
             .post_json(routes::HUMAN_ACCESS_SET, req)
+            .await
+    }
+
+    /// Read the current background embedding worker status via `POST /v1/human/embedding` (§4.5).
+    pub async fn embedding(&self) -> Result<EmbeddingStatus, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_EMBEDDING, &EmptyRequest {})
+            .await
+    }
+
+    /// Ask the daemon to re-read `config.toml` and reload the embedding worker via
+    /// `POST /v1/human/embedding_reload` (§4.5).
+    pub async fn embedding_reload(&self) -> Result<EmbeddingStatus, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_EMBEDDING_RELOAD, &EmptyRequest {})
             .await
     }
 

@@ -7,6 +7,7 @@ pub mod bootstrap;
 pub mod budget;
 pub mod chunk;
 pub mod claims;
+pub mod embedding;
 pub mod hash;
 pub mod ids;
 pub mod ingest;

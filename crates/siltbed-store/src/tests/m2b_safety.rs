@@ -115,7 +115,14 @@ impl Home {
     }
 
     pub(super) fn finish(&mut self, now_ms: i64) -> crate::PurgeCleanupReport {
-        finish_purge(&mut self.truth, &mut self.index, &self.paths, now_ms).unwrap()
+        finish_purge(
+            &mut self.truth,
+            &mut self.index,
+            &mut None,
+            &self.paths,
+            now_ms,
+        )
+        .unwrap()
     }
 
     pub(super) fn back_up(&self, now_ms: i64) -> BackupInfo {
@@ -475,7 +482,13 @@ fn m2b_21_cleaning_up_goes_on_after_the_index_could_not_be_replaced() {
 
     let root = home.paths.root().to_path_buf();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
-    let report = finish_purge(&mut home.truth, &mut home.index, &home.paths, 5_000);
+    let report = finish_purge(
+        &mut home.truth,
+        &mut home.index,
+        &mut None,
+        &home.paths,
+        5_000,
+    );
     let query = RecallRequest {
         queries: vec!["ordinary".into()],
         ..RecallRequest::default()
@@ -493,7 +506,13 @@ fn m2b_21_cleaning_up_goes_on_after_the_index_could_not_be_replaced() {
 
     // Another store's directory is still refused.
     let other = Home::new();
-    let result = finish_purge(&mut home.truth, &mut home.index, &other.paths, 5_001);
+    let result = finish_purge(
+        &mut home.truth,
+        &mut home.index,
+        &mut None,
+        &other.paths,
+        5_001,
+    );
     assert!(matches!(result, Err(StoreError::UnsafePath { .. })));
 
     let report = home.finish(5_002);
@@ -518,7 +537,13 @@ fn m2b_21_a_closed_index_is_not_taken_for_one_of_another_store() {
     assert!(matches!(failure, Err(StoreError::Io(_))), "{failure:?}");
 
     let mut other = Home::new();
-    let result = finish_purge(&mut other.truth, &mut home.index, &other.paths, 5_000);
+    let result = finish_purge(
+        &mut other.truth,
+        &mut home.index,
+        &mut None,
+        &other.paths,
+        5_000,
+    );
     assert!(
         matches!(
             result,
@@ -1675,15 +1700,33 @@ fn m2b_05_cleaning_up_touches_only_the_files_of_the_store_that_needs_it() {
     let mut in_memory = IndexStore::open_in_memory(&home.truth.identity().unwrap()).unwrap();
     let refusals = [
         (
-            finish_purge(&mut home.truth, &mut home.index, &other.paths, 5_000),
+            finish_purge(
+                &mut home.truth,
+                &mut home.index,
+                &mut None,
+                &other.paths,
+                5_000,
+            ),
             "purge_cleanup_store_db",
         ),
         (
-            finish_purge(&mut home.truth, &mut other.index, &home.paths, 5_000),
+            finish_purge(
+                &mut home.truth,
+                &mut other.index,
+                &mut None,
+                &home.paths,
+                5_000,
+            ),
             "purge_cleanup_index_db",
         ),
         (
-            finish_purge(&mut home.truth, &mut in_memory, &home.paths, 5_000),
+            finish_purge(
+                &mut home.truth,
+                &mut in_memory,
+                &mut None,
+                &home.paths,
+                5_000,
+            ),
             "purge_cleanup_index_db",
         ),
     ];
@@ -1712,7 +1755,13 @@ fn m2b_05_cleaning_up_refuses_files_that_were_replaced_after_they_were_opened() 
         fs::rename(&path, &aside).unwrap();
         fs::copy(&aside, &path).unwrap();
 
-        let result = finish_purge(&mut home.truth, &mut home.index, &home.paths, 5_000);
+        let result = finish_purge(
+            &mut home.truth,
+            &mut home.index,
+            &mut None,
+            &home.paths,
+            5_000,
+        );
         assert!(
             matches!(result, Err(StoreError::UnsafePath { .. })),
             "{name}"
@@ -1731,6 +1780,7 @@ fn m2b_05_restoring_the_new_backup_before_the_old_ones_are_gone_goes_on_cleaning
         Some(CleanupStep::DeleteOldBackups),
         &mut home.truth,
         &mut home.index,
+        &mut None,
         &home.paths,
         4_000,
     )
@@ -1749,7 +1799,7 @@ fn m2b_05_restoring_the_new_backup_before_the_old_ones_are_gone_goes_on_cleaning
     assert_eq!(restored.purge_cleanup_pending, Some(3_000));
     let mut truth = TruthStore::open_or_init(&paths).unwrap();
     let (mut index, _) = IndexStore::open(&paths, &truth.identity().unwrap()).unwrap();
-    let report = finish_purge(&mut truth, &mut index, &paths, 4_002).unwrap();
+    let report = finish_purge(&mut truth, &mut index, &mut None, &paths, 4_002).unwrap();
     assert!(report.complete, "{report:?}");
     assert_eq!(
         files_with(&paths.backups_dir(), SECRET),
@@ -4116,7 +4166,7 @@ fn mixed_wal_and_main_pages_after_passive_checkpoint_are_rejected_everywhere() {
         );
 
         // 2. finish_purge -> StoreCorrupt, zero file changes, old backup kept.
-        let finish_err = finish_purge(&mut truth, &mut index, &p, 4_100).unwrap_err();
+        let finish_err = finish_purge(&mut truth, &mut index, &mut None, &p, 4_100).unwrap_err();
         assert!(
             matches!(finish_err, StoreError::StoreCorrupt { .. }),
             "revert_pending={revert_pending_flag}: finish_purge={finish_err:?}"
@@ -4199,7 +4249,13 @@ fn check_purged_content_detects_count_mismatches_and_each_entity_kind() {
             })
         ));
         assert!(matches!(
-            finish_purge(&mut home.truth, &mut home.index, &home.paths, 4_000),
+            finish_purge(
+                &mut home.truth,
+                &mut home.index,
+                &mut None,
+                &home.paths,
+                4_000
+            ),
             Err(StoreError::StoreCorrupt {
                 reason: "tombstone_count"
             })
@@ -4234,7 +4290,13 @@ fn check_purged_content_detects_count_mismatches_and_each_entity_kind() {
             })
         ));
         assert!(matches!(
-            finish_purge(&mut home.truth, &mut home.index, &home.paths, 4_000),
+            finish_purge(
+                &mut home.truth,
+                &mut home.index,
+                &mut None,
+                &home.paths,
+                4_000
+            ),
             Err(StoreError::StoreCorrupt {
                 reason: "tombstone_count"
             })

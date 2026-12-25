@@ -62,6 +62,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
         // Human access policy routes
         .route(routes::HUMAN_ACCESS, post(human::handle_access))
         .route(routes::HUMAN_ACCESS_SET, post(human::handle_access_set))
+        // Human embedding routes
+        .route(routes::HUMAN_EMBEDDING, post(human::handle_embedding))
+        .route(
+            routes::HUMAN_EMBEDDING_RELOAD,
+            post(human::handle_embedding_reload),
+        )
         // Human hard-delete routes
         .route(routes::HUMAN_PURGE_PLAN, post(human::handle_purge_plan))
         .route(routes::HUMAN_PURGE, post(human::handle_purge))

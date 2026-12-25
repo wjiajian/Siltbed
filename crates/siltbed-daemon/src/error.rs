@@ -78,6 +78,7 @@ pub(crate) fn store_error_code(err: &StoreError) -> &'static str {
             error_codes::INDEX_NOT_READY
         }
         StoreError::IndexReadOnly => "index_read_only",
+        StoreError::VectorStore { .. } => "vector_store_error",
         StoreError::StoreCorrupt { .. } => error_codes::STORE_CORRUPT,
         StoreError::StoreMissing => "store_missing",
         StoreError::StoreAlreadyExists => "store_already_exists",

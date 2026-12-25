@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/siltbed-core",
     "crates/siltbed-adapters",
+    "crates/siltbed-embed",
     "crates/siltbed-store",
     "crates/siltbed-rpc",
     "crates/siltbed-api",
@@ -36,6 +37,7 @@ must_use_candidate = "allow"
 [workspace.dependencies]
 siltbed-core = { path = "crates/siltbed-core" }
 siltbed-adapters = { path = "crates/siltbed-adapters" }
+siltbed-embed = { path = "crates/siltbed-embed" }
 siltbed-store = { path = "crates/siltbed-store" }
 siltbed-rpc = { path = "crates/siltbed-rpc" }
 siltbed-human-api = { path = "crates/siltbed-human-api" }
