@@ -99,7 +99,7 @@ fn m2b_open_or_init_fresh_dir_creates_private_permissions_and_reopens_cleanly() 
     let paths = SiltbedPaths::from_root(&root);
 
     let mut store = TruthStore::open_or_init(&paths).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     assert_eq!(store.store_epoch().unwrap(), 1);
     assert!(store.integrity_check().unwrap());
 
@@ -145,7 +145,7 @@ fn m2b_open_or_init_zero_byte_store_without_traces_initializes_and_hardens_mode(
     fs::write(paths.backups_dir().join("README.txt"), b"unrelated").unwrap();
 
     let store = TruthStore::open_or_init(&paths).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     assert!(store.integrity_check().unwrap());
     assert_eq!(file_mode(&root) & 0o077, 0);
     assert_eq!(file_mode(&paths.store_db()), 0o600);

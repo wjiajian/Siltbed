@@ -43,7 +43,12 @@ pub(crate) fn read_from(
     let mut reader = adapter.open(source, state).unwrap();
     for batch_idx in 0..100_000 {
         let batch = reader.next_batch(limits).unwrap();
-        assert!(batch.events.len() <= limits.max_events.clamp(1, crate::MAX_BATCH_EVENTS));
+        assert!(
+            batch.events.len() <= crate::MAX_BATCH_EVENTS,
+            "batch {batch_idx} emitted {} events (> {})",
+            batch.events.len(),
+            crate::MAX_BATCH_EVENTS
+        );
         assert!(
             batch.issues.len() <= MAX_ISSUES_PER_BATCH,
             "batch {batch_idx} emitted {} issues (> {MAX_ISSUES_PER_BATCH})",

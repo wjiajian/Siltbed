@@ -194,6 +194,20 @@ pub struct SourceErrorBrief {
     pub backoff_until_ms: Option<i64>,
 }
 
+/// Summary of external memory-file imports observed during collection (§2.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryImportSummary {
+    pub files: usize,
+    pub imported: usize,
+    pub updated: usize,
+    pub project_unknown: usize,
+    pub too_large: usize,
+    pub invalid_format: usize,
+    pub blocked: usize,
+    pub unreadable: usize,
+    pub rejected: usize,
+}
+
 /// Response payload for `POST /v1/human/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -207,6 +221,8 @@ pub struct DaemonStatus {
     pub writes_halted_reason: Option<String>,
     pub source_errors: Vec<SourceErrorBrief>,
     pub projects: Vec<ProjectSummary>,
+    #[serde(default)]
+    pub memory_imports: MemoryImportSummary,
 }
 
 /// Request payload for `POST /v1/human/backup`.
@@ -232,4 +248,6 @@ pub struct ScanReport {
     pub attributions_updated: usize,
     pub verifications_run: usize,
     pub source_errors: Vec<SourceErrorBrief>,
+    #[serde(default)]
+    pub memory_imports: MemoryImportSummary,
 }

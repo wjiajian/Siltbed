@@ -1,5 +1,6 @@
 //! The collector thread: finds transcripts, parses them, and hands them to the writer (§3.13).
 
+mod claude_memory;
 mod logic;
 mod round;
 #[cfg(test)]
@@ -14,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use siltbed_adapters::{ParseLimits, VendorHomes};
-use siltbed_core::api::human::{ScanReport, SourceErrorBrief};
+use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_store::{StoreError, TruthStore};
 use thiserror::Error;
@@ -60,6 +61,7 @@ struct Shared {
     wake: Condvar,
     stop_flag: Arc<AtomicBool>,
     source_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
+    memory_imports: Arc<Mutex<MemoryImportSummary>>,
 }
 
 impl Shared {
@@ -127,11 +129,13 @@ pub(crate) fn spawn_with_limits(
     let ro_truth = TruthStore::open_read_only(&config.paths.store_db())?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let source_errors = Arc::new(Mutex::new(Vec::new()));
+    let memory_imports = Arc::new(Mutex::new(MemoryImportSummary::default()));
     let shared = Arc::new(Shared {
         state: Mutex::new(LoopState::default()),
         wake: Condvar::new(),
         stop_flag: Arc::clone(&stop_flag),
         source_errors: Arc::clone(&source_errors),
+        memory_imports: Arc::clone(&memory_imports),
     });
 
     let mut runner = CollectorRunner::new(
@@ -143,6 +147,7 @@ pub(crate) fn spawn_with_limits(
         limits,
         stop_flag,
         source_errors,
+        memory_imports,
     );
 
     // Register initial directory watches before returning so edits right after `spawn()` are caught.
@@ -182,6 +187,15 @@ impl CollectorHandle {
     pub fn source_errors(&self) -> Vec<SourceErrorBrief> {
         self.shared
             .source_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Summary of external memory-file imports from the most recent collection round (§2.3).
+    pub fn memory_imports(&self) -> MemoryImportSummary {
+        self.shared
+            .memory_imports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()

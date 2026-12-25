@@ -16,8 +16,8 @@ use crate::api::human::{
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ReviewCursor,
-    ScanReport, SourceErrorBrief,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
+    MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
 };
 use crate::api::maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 use crate::api::memory::{
@@ -730,6 +730,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         writes_halted_reason: None,
         source_errors: vec![err_brief.clone()],
         projects: vec![project_summary],
+        memory_imports: MemoryImportSummary::default(),
     });
     assert_roundtrip(&HumanBackupRequest {
         rotate_keep: Some(7),
@@ -744,7 +745,19 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         attributions_updated: 1,
         verifications_run: 2,
         source_errors: vec![err_brief],
+        memory_imports: MemoryImportSummary::default(),
     });
+
+    // Older daemons omitting `memory_imports` must still deserialize cleanly (`RPC_VERSION` unchanged).
+    let old_scan: ScanReport = serde_json::from_value(json!({
+        "sources_scanned": 1,
+        "batches_ingested": 2,
+        "attributions_updated": 0,
+        "verifications_run": 1,
+        "source_errors": []
+    }))
+    .unwrap();
+    assert_eq!(old_scan.memory_imports, MemoryImportSummary::default());
 }
 
 #[test]

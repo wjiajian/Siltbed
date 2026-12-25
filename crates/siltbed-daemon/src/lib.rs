@@ -115,7 +115,7 @@ impl BoundDaemon {
             fs::remove_file(&socket_path)?;
         }
 
-        let truth = TruthStore::open_or_init(&config.paths)?;
+        let truth = TruthStore::open_or_init_at(&config.paths, config.now_ms())?;
         let store_schema_version = truth.schema_version()?;
         let identity = truth.identity()?;
 

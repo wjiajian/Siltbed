@@ -1413,12 +1413,12 @@ async fn version_upgrade_rescans_and_preserves_known_authors_when_t3_unreadable(
     let _ = collector.scan().await.unwrap();
     let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
 
-    // `parser_version` upgraded immediately (0 -> 1) without losing `human / t3_user_web`.
+    // `parser_version` upgraded immediately (0 -> 2) without losing `human / t3_user_web`.
     let st_p = ro
         .source_state("codex", &format!("rollout:{uuid_parser}"))
         .unwrap()
         .unwrap();
-    assert_eq!(st_p.parser_version, 1);
+    assert_eq!(st_p.parser_version, 2);
 
     // `author_rule_version` stayed deferred (still 0) because T3 was locked.
     let st_a = ro

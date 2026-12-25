@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::de::MapAccess;
 use serde_json::{Map, Value};
-use siltbed_core::ingest::ToolAction;
+use siltbed_core::ingest::{MAX_CLIENT_ID_CHARS, ToolAction};
 use siltbed_core::model::{AuthorKind, OriginKind, TranscriptRole};
 use siltbed_core::time::parse_rfc3339_ms;
 
 use crate::json::{
-    Field, FromJson, PathString, Record, SessionIdString, ShortString, TextOrList, parse,
-    read_bounded_map,
+    Field, FromJson, MAX_SHORT_FIELD_CHARS, PathString, Record, SessionIdString, ShortString,
+    TextOrList, parse, read_bounded_map,
 };
 use crate::reader::{
     Author, BadLine, ItemRef, JsonlReader, Line, LineParser, Sink, TextItem, Versions,
@@ -31,7 +31,7 @@ use crate::{
 };
 
 const PROVIDER_ID: &str = "codex";
-const PARSER_VERSION: i64 = 1;
+const PARSER_VERSION: i64 = 2;
 const AUTHOR_RULE_VERSION: i64 = 1;
 const LOCATOR_PREFIX: &str = "rollout:";
 /// Directories below `archived_sessions/` that are looked into.
@@ -205,10 +205,32 @@ struct Envelope {
     metadata: Field<Metadata>,
 }
 
+/// Codex `client_id` string capped at [`MAX_CLIENT_ID_CHARS`] (512) characters (§2.1).
+/// Overlong or wrong-type values become [`Field::WrongType`] so the message is still ingested
+/// without a `client_id` (and marked `client_id_conflict` when T3-hosted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientIdString(String);
+
+impl ClientIdString {
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl FromJson for ClientIdString {
+    fn from_str(value: &str) -> Option<Self> {
+        if value.len() <= MAX_CLIENT_ID_CHARS || value.chars().count() <= MAX_CLIENT_ID_CHARS {
+            Some(Self(value.to_owned()))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Metadata {
-    client_id: Field<ShortString>,
+    client_id: Field<ClientIdString>,
 }
 
 #[derive(Default, Deserialize)]
@@ -217,7 +239,7 @@ struct Payload {
     #[serde(rename = "type")]
     kind: Field<String>,
     item: Field<Item>,
-    client_id: Field<ShortString>,
+    client_id: Field<ClientIdString>,
 }
 
 /// The fields of all kinds of items.
@@ -227,7 +249,7 @@ struct Item {
     #[serde(rename = "type")]
     kind: Field<String>,
     id: Field<String>,
-    client_id: Field<ShortString>,
+    client_id: Field<ClientIdString>,
     content: Field<Vec<Block>>,
     phase: Field<ShortString>,
     command: Field<TextOrList<String>>,
@@ -349,6 +371,12 @@ impl LineParser for CodexParser {
         match kind.as_str() {
             "UserMessage" | "AgentMessage" | "CommandExecution" | "FileChange" | "McpToolCall" => {}
             "Reasoning" | "ImageView" | "Extension" => return Ok(()),
+            "ContextCompaction" => {
+                // v1 reported this as unknown_line_type; keep counting it toward the group's
+                // problem-line cap so v2 produces identical action-group boundaries (§2.1).
+                sink.count_group_problem_line();
+                return Ok(());
+            }
             other => {
                 sink.unknown_type(&format!("item_completed/{other}"));
                 return Ok(());
@@ -398,25 +426,40 @@ impl CodexParser {
         &self,
         at: ItemRef,
         item: Item,
-        other_client_ids: [Field<ShortString>; 2],
+        other_client_ids: [Field<ClientIdString>; 2],
         sink: &mut Sink,
     ) -> Result<(), BadLine> {
         // `client_id` may appear in up to three locations across Codex versions. If two distinct
-        // non-empty values disagree, omit `client_id` and say so in the author of T3 prompts, so
-        // that they cannot match another T3 message by text.
+        // non-empty values disagree, or any value has the wrong type or exceeds 512 chars, omit
+        // `client_id` and mark T3 prompts `client_id_conflict` so they cannot fall back to text
+        // matching (§2.1). Any wrong-type or >200-char `client_id` was rejected as a bad line by
+        // parser v1, so keep any open action group intact and count this line toward its cap so
+        // tombstones from v1 still block deleted action groups on reread.
         let mut client_id: Option<String> = None;
         let mut conflict = false;
+        let mut v1_rejected = false;
         let [payload_client_id, metadata_client_id] = other_client_ids;
         for field in [item.client_id, payload_client_id, metadata_client_id] {
-            if let Some(id) = field
-                .optional()?
-                .map(ShortString::into_inner)
-                .filter(|id| !id.is_empty())
-            {
-                match &client_id {
-                    None => client_id = Some(id),
-                    Some(prev) if *prev == id => {}
-                    Some(_) => conflict = true,
+            match field {
+                Field::Missing | Field::Null => {}
+                Field::WrongType => {
+                    conflict = true;
+                    v1_rejected = true;
+                }
+                Field::Valid(raw) => {
+                    let id = raw.into_inner();
+                    if id.len() > MAX_SHORT_FIELD_CHARS
+                        && id.chars().count() > MAX_SHORT_FIELD_CHARS
+                    {
+                        v1_rejected = true;
+                    }
+                    if !id.is_empty() {
+                        match &client_id {
+                            None => client_id = Some(id),
+                            Some(prev) if *prev == id => {}
+                            Some(_) => conflict = true,
+                        }
+                    }
                 }
             }
         }
@@ -427,8 +470,8 @@ impl CodexParser {
                 author = CLIENT_ID_CONFLICT;
             }
         }
-        let text = join_text(item.content, "UserMessage", "text", sink)?;
-        sink.text(TextItem {
+        let text = join_text(item.content, "UserMessage", "text", &["local_image"], sink)?;
+        let item = TextItem {
             at,
             role: TranscriptRole::User,
             author,
@@ -439,7 +482,13 @@ impl CodexParser {
                 ("thread_source", self.head.thread_source()),
                 ("client_id", client_id.as_deref()),
             ]),
-        });
+        };
+        if v1_rejected {
+            sink.count_group_problem_line();
+            sink.text_keeping_group(item);
+        } else {
+            sink.text(item);
+        }
         Ok(())
     }
 
@@ -472,7 +521,7 @@ fn agent_item(kind: &str, at: ItemRef, item: Item, sink: &mut Sink) -> Result<()
     let action = match kind {
         "AgentMessage" => {
             let phase = item.phase.optional()?;
-            let text = join_text(item.content, "AgentMessage", "Text", sink)?;
+            let text = join_text(item.content, "AgentMessage", "Text", &[], sink)?;
             sink.text(TextItem {
                 at,
                 role: TranscriptRole::Assistant,
@@ -537,11 +586,13 @@ impl SessionHead {
     }
 }
 
-/// The text of all blocks of the given kind, reporting unknown block types via `sink`.
+/// The text of all blocks of the given kind, silently skipping `ignored_kinds` and reporting
+/// unknown block types via `sink`.
 fn join_text(
     content: Field<Vec<Block>>,
     line_type: &str,
     kind: &str,
+    ignored_kinds: &[&str],
     sink: &mut Sink,
 ) -> Result<String, BadLine> {
     let mut texts = Vec::new();
@@ -549,7 +600,7 @@ fn join_text(
         let block_kind = block.kind.required_text()?;
         if block_kind == kind {
             texts.push(block.text.required()?);
-        } else {
+        } else if !ignored_kinds.contains(&block_kind.as_str()) {
             sink.unknown_block(line_type, &block_kind);
         }
     }

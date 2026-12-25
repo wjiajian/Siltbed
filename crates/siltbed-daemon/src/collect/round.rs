@@ -14,7 +14,7 @@ use siltbed_adapters::{
     DiscoveredSource, ParseLimits, SessionMeta, SourceState as AdapterSourceState,
     TranscriptAdapter, VendorHomes,
 };
-use siltbed_core::api::human::{ScanReport, SourceErrorBrief};
+use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief};
 use siltbed_core::ingest::{MAX_INGEST_BATCH_EVENTS, NormalizedEvent, SourceCursor, is_t3_verdict};
 use siltbed_core::model::TranscriptRole;
 use siltbed_core::t3::{T3Session, T3Sessions};
@@ -26,6 +26,7 @@ use tracing::warn;
 
 use crate::clock::Clock;
 use crate::collect::CollectError;
+use crate::collect::claude_memory::ClaudeMemoryImporter;
 use crate::collect::logic::{
     AttributionCheckInput, AttributionCheckState, FileSig, ReadPlan, SourceOrderKey, T3FileSig,
     backoff_duration_ms, compute_attribution_stamp, plan_source_read, project_identity_from_meta,
@@ -183,9 +184,11 @@ pub(crate) struct CollectorRunner {
     limits: ParseLimits,
     stop_flag: Arc<AtomicBool>,
     shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
+    shared_memory_imports: Arc<Mutex<MemoryImportSummary>>,
     backoff: HashMap<(String, String), BackoffEntry>,
     t3_cache: T3Cache,
     last_checks: HashMap<(String, String), AttributionCheckState>,
+    claude_memory: ClaudeMemoryImporter,
 }
 
 impl CollectorRunner {
@@ -199,6 +202,7 @@ impl CollectorRunner {
         limits: ParseLimits,
         stop_flag: Arc<AtomicBool>,
         shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
+        shared_memory_imports: Arc<Mutex<MemoryImportSummary>>,
     ) -> Self {
         Self {
             ro_truth,
@@ -209,9 +213,11 @@ impl CollectorRunner {
             limits,
             stop_flag,
             shared_errors,
+            shared_memory_imports,
             backoff: HashMap::new(),
             t3_cache: T3Cache::new(),
             last_checks: HashMap::new(),
+            claude_memory: ClaudeMemoryImporter::default(),
         }
     }
 
@@ -234,7 +240,11 @@ impl CollectorRunner {
         self.prune_vanished_errors(&discovered);
 
         self.t3_cache.begin_round(t3_db_path.as_deref());
-        let outcome = self.run_round_inner(&discovered, t3_db_path.as_deref());
+        let outcome = self.run_round_inner(
+            &discovered,
+            resolved_homes.claude.as_deref(),
+            t3_db_path.as_deref(),
+        );
         self.t3_cache.end_round();
         self.publish_errors();
         outcome
@@ -243,6 +253,7 @@ impl CollectorRunner {
     fn run_round_inner(
         &mut self,
         discovered: &[DiscoveredWithMeta],
+        claude_home: Option<&Path>,
         t3_db_path: Option<&Path>,
     ) -> Result<ScanReport, CollectError> {
         let mut report = ScanReport {
@@ -251,6 +262,7 @@ impl CollectorRunner {
             attributions_updated: 0,
             verifications_run: 0,
             source_errors: Vec::new(),
+            memory_imports: MemoryImportSummary::default(),
         };
 
         let mut incomplete_sessions: HashSet<(String, String)> = HashSet::new();
@@ -303,6 +315,27 @@ impl CollectorRunner {
                 self.run_attribution_phase(discovered, &incomplete_sessions, t3_db_path)?;
             report.attributions_updated = updated;
         }
+
+        // Step 4.5: Import Claude Code memory files after attribution and before verification (§2.3).
+        self.check_can_run()?;
+        let stop_flag = &self.stop_flag;
+        let writer = &self.writer;
+        let check_can_run = || {
+            if stop_flag.load(Ordering::Relaxed) || writer.halted_reason().is_some() {
+                Err(CollectError::Stopped)
+            } else {
+                Ok(())
+            }
+        };
+        let memory_imports = self.claude_memory.run(
+            claude_home,
+            &self.ro_truth,
+            &self.writer,
+            &self.clock,
+            &check_can_run,
+        )?;
+        self.publish_memory_imports(&memory_imports);
+        report.memory_imports = memory_imports;
 
         // Step 5: drain `verify_changed_events` at the end of every round (even empty ones, §3.13).
         loop {
@@ -1166,6 +1199,14 @@ impl CollectorRunner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = snapshot;
+    }
+
+    fn publish_memory_imports(&self, summary: &MemoryImportSummary) {
+        let mut guard = self
+            .shared_memory_imports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = summary.clone();
     }
 
     fn check_can_run(&self) -> Result<(), CollectError> {

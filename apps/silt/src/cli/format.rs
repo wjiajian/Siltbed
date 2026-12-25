@@ -45,6 +45,21 @@ pub fn format_opt_ts(ms: Option<i64>) -> String {
     ms.map_or_else(|| "none".to_string(), format_ts)
 }
 
+/// Parse `<provider>:<native_session_id>` shared by `dismiss --session` and `undo-session`.
+pub fn parse_session_spec<'a>(raw: &'a str, label: &str) -> Result<(&'a str, &'a str), String> {
+    let Some((provider, native_session_id)) = raw.split_once(':') else {
+        return Err(format!(
+            "invalid {label} value: expected `<provider>:<native_session_id>`"
+        ));
+    };
+    if provider.is_empty() || native_session_id.is_empty() {
+        return Err(format!(
+            "invalid {label} value: both provider and session ID must be non-empty"
+        ));
+    }
+    Ok((provider, native_session_id))
+}
+
 /// Parse an RFC 3339 timestamp, `YYYY-MM-DD` date (midnight UTC), or integer epoch milliseconds.
 pub fn parse_time_arg(raw: &str, flag: &str) -> Result<i64, String> {
     let trimmed = raw.trim();

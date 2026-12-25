@@ -16,17 +16,21 @@ use siltbed_core::redact::{
 use uuid::Uuid;
 
 use crate::backup::{
-    STORE_FILE_NAMES, STORE_SIDECAR_NAMES, SqliteHeader, create_private_empty_file,
-    ensure_private_dir, op_fsync_dir, parse_backup_filename, quarantine_store_files,
-    read_sqlite_header, reconcile_quarantine, safe_remove_regular_file, same_file_identity,
-    set_file_mode_0600, sqlite_immutable_uri, validate_existing_dir, validate_regular_file_in_dir,
-    verify_required_meta,
+    BackupOutcome, STORE_FILE_NAMES, STORE_SIDECAR_NAMES, SqliteHeader, create_backup,
+    create_private_empty_file, ensure_private_dir, op_fsync_dir, parse_backup_filename,
+    quarantine_store_files, read_sqlite_header, reconcile_quarantine, safe_remove_regular_file,
+    same_file_identity, set_file_mode_0600, sqlite_immutable_uri, validate_existing_dir,
+    validate_regular_file_in_dir, verify_required_meta,
 };
 use crate::purge::{check_purged_content, check_wal_keeps_purges};
 use crate::wal_check::verify_wal;
 use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_memory_imports.sql");
+
+/// Ordered schema migration scripts; index `i` upgrades from schema version `i` to `i + 1`.
+const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] = [MIGRATION_0001, MIGRATION_0002];
 
 /// Length in bytes of the CSPRNG-generated `tombstone_hmac_key` stored in `meta`.
 pub(crate) const TOMBSTONE_HMAC_KEY_BYTES: usize = 32;
@@ -121,8 +125,16 @@ pub struct TruthStore {
 
 impl TruthStore {
     /// Open an existing `store.db` or initialize a brand-new one only when no prior
-    /// usage traces exist (§3.11). Intended for daemon startup.
+    /// usage traces exist (§3.11). Uses timestamp `0` if a pre-upgrade backup is needed;
+    /// callers with a clock (such as `memoryd`) should use [`Self::open_or_init_at`].
     pub fn open_or_init(paths: &SiltbedPaths) -> Result<Self, StoreError> {
+        Self::open_or_init_at(paths, 0)
+    }
+
+    /// Open an existing `store.db` (backing up with `now_ms` before upgrading an older schema
+    /// version per §2.2) or initialize a brand-new one only when no prior usage traces exist
+    /// (§3.11). Intended for daemon startup.
+    pub fn open_or_init_at(paths: &SiltbedPaths, now_ms: i64) -> Result<Self, StoreError> {
         assert_sqlite_version()?;
         let root = paths.root();
         let root_exists = validate_existing_dir(root, "root_dir")?;
@@ -167,7 +179,7 @@ impl TruthStore {
                 // Creating the store was cut off before its first commit.
                 return Self::create_and_init_store(paths, true);
             }
-            return Self::open_existing_strict(&store_path, wal_non_empty);
+            return Self::open_existing_strict(paths, &store_path, wal_non_empty, now_ms);
         }
 
         if root_exists && has_usage_traces(paths)? {
@@ -255,9 +267,25 @@ impl TruthStore {
         Self::migrate(conn, false)
     }
 
-    fn open_existing_strict(store_path: &Path, wal_non_empty: bool) -> Result<Self, StoreError> {
-        // Pre-check read-only before opening read-write so corrupt or future-version
-        // databases are rejected without modifying files or creating WAL/SHM sidecars.
+    fn from_conn(conn: Connection) -> Self {
+        Self {
+            conn,
+            redactor_override: None,
+            pending_verify: None,
+            is_round_verified: false,
+            #[cfg(test)]
+            verify_limits: crate::verify::VerifyLimits::default(),
+        }
+    }
+
+    fn open_existing_strict(
+        paths: &SiltbedPaths,
+        store_path: &Path,
+        wal_non_empty: bool,
+        now_ms: i64,
+    ) -> Result<Self, StoreError> {
+        // Pre-check read-only before opening read-write so corrupt, future-version, or
+        // un-backupable older-schema databases are rejected without modifying files.
         {
             let probe = open_probe(store_path, wal_non_empty)?;
             let probe_ver: u32 = probe
@@ -278,9 +306,21 @@ impl TruthStore {
                 check_wal_keeps_purges(&probe, store_path)?;
                 check_purged_content(&probe)?;
             }
+            if probe_ver < STORE_SCHEMA_VERSION {
+                // Create a verified formal backup before upgrading an existing older database (§2.2).
+                let probe_store = Self::from_conn(probe);
+                match create_backup(&probe_store, paths, now_ms)? {
+                    BackupOutcome::Created(_) => {}
+                    BackupOutcome::SourceCorrupt => {
+                        return Err(StoreError::StoreCorrupt {
+                            reason: "upgrade_backup_source_corrupt",
+                        });
+                    }
+                }
+            }
         }
 
-        let conn = open_connection(store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        let mut conn = open_connection(store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(map_sqlite_err)?;
         configure_truth_wal_durability(&conn)?;
 
@@ -299,14 +339,11 @@ impl TruthStore {
         }
         let _ = verify_required_meta(&conn, current_version)?;
 
-        Ok(Self {
-            conn,
-            redactor_override: None,
-            pending_verify: None,
-            is_round_verified: false,
-            #[cfg(test)]
-            verify_limits: crate::verify::VerifyLimits::default(),
-        })
+        if current_version < STORE_SCHEMA_VERSION {
+            upgrade_existing_in_tx(&mut conn)?;
+        }
+
+        Ok(Self::from_conn(conn))
     }
 
     fn create_and_init_store(
@@ -368,13 +405,15 @@ impl TruthStore {
                 found: current_version,
             });
         }
-        if current_version == 0 {
+        if current_version < STORE_SCHEMA_VERSION {
             let mut hmac_key = [0u8; TOMBSTONE_HMAC_KEY_BYTES];
-            getrandom::fill(&mut hmac_key)
-                .map_err(|err| StoreError::RandomFailed(err.to_string()))?;
+            if current_version == 0 {
+                getrandom::fill(&mut hmac_key)
+                    .map_err(|err| StoreError::RandomFailed(err.to_string()))?;
+            }
 
             // Acquire write lock via IMMEDIATE and re-read user_version inside the
-            // transaction so concurrent first opens never race on DDL.
+            // transaction so concurrent opens never race on DDL (§2.2, §3.4).
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
@@ -398,20 +437,19 @@ impl TruthStore {
                     rusqlite::params![store_id, device_id, hmac_key.as_slice()],
                 )
                 .map_err(map_sqlite_err)?;
+                apply_migrations_from(&tx, 1)?;
+                tx.pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+                    .map_err(map_sqlite_err)?;
+                tx.commit().map_err(map_sqlite_err)?;
+            } else if tx_version < STORE_SCHEMA_VERSION {
+                apply_migrations_from(&tx, tx_version)?;
                 tx.pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
                     .map_err(map_sqlite_err)?;
                 tx.commit().map_err(map_sqlite_err)?;
             }
         }
 
-        Ok(Self {
-            conn,
-            redactor_override: None,
-            pending_verify: None,
-            is_round_verified: false,
-            #[cfg(test)]
-            verify_limits: crate::verify::VerifyLimits::default(),
-        })
+        Ok(Self::from_conn(conn))
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
@@ -468,10 +506,7 @@ impl TruthStore {
     }
 
     pub(crate) fn redact_text(&self, text: &str) -> Result<RedactionResult, RedactError> {
-        match self.redactor_override {
-            Some(cfg) => redact_with_config(text, cfg),
-            None => redact(text),
-        }
+        redact_text_with(self.redactor_override, text)
     }
 
     #[cfg(test)]
@@ -503,6 +538,76 @@ impl TruthStore {
     /// Write the WAL back and empty it. Returns `false` if another connection prevents that.
     pub(crate) fn checkpoint_wal_truncate(&self) -> Result<bool, StoreError> {
         truncate_wal(&self.conn)
+    }
+
+    pub(crate) fn redactor_override(&self) -> Option<RedactorConfig> {
+        self.redactor_override
+    }
+}
+
+/// Apply all migration scripts after `from_version` up to [`STORE_SCHEMA_VERSION`] inside an
+/// active transaction.
+fn apply_migrations_from(tx: &Transaction<'_>, from_version: u32) -> Result<(), StoreError> {
+    let start = usize::try_from(from_version).unwrap_or(MIGRATIONS.len());
+    for sql in MIGRATIONS.get(start..).unwrap_or(&[]) {
+        tx.execute_batch(sql).map_err(map_sqlite_err)?;
+    }
+    Ok(())
+}
+
+/// Upgrade an already-initialized database from its current `user_version` to
+/// [`STORE_SCHEMA_VERSION`] atomically in a single `IMMEDIATE` transaction (§2.2).
+fn upgrade_existing_in_tx(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sqlite_err)?;
+    let tx_version: u32 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sqlite_err)?;
+    if tx_version > STORE_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion { found: tx_version });
+    }
+    if tx_version == 0 {
+        return Err(StoreError::StoreCorrupt {
+            reason: "schema_version_zero",
+        });
+    }
+    if tx_version < STORE_SCHEMA_VERSION {
+        apply_migrations_from(&tx, tx_version)?;
+        tx.pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+    }
+    Ok(())
+}
+
+/// Open an in-memory SQLite connection migrated strictly up to `target_version`
+/// (`1..=STORE_SCHEMA_VERSION`), used to verify backup schemas of any supported version (§2.2).
+pub(crate) fn open_in_memory_at_version(target_version: u32) -> Result<Connection, StoreError> {
+    if target_version == 0 || target_version > STORE_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion {
+            found: target_version,
+        });
+    }
+    let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
+    configure_connection(&conn).map_err(map_sqlite_err)?;
+    let end = usize::try_from(target_version).unwrap_or(MIGRATIONS.len());
+    for sql in MIGRATIONS.get(..end).unwrap_or(&[]) {
+        conn.execute_batch(sql).map_err(map_sqlite_err)?;
+    }
+    conn.pragma_update(None, "user_version", target_version)
+        .map_err(map_sqlite_err)?;
+    Ok(conn)
+}
+
+/// Run redaction with an optional test override config.
+pub(crate) fn redact_text_with(
+    redactor_override: Option<RedactorConfig>,
+    text: &str,
+) -> Result<RedactionResult, RedactError> {
+    match redactor_override {
+        Some(cfg) => redact_with_config(text, cfg),
+        None => redact(text),
     }
 }
 

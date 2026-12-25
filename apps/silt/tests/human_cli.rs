@@ -488,6 +488,7 @@ async fn non_tty_rejects_every_approval_and_all_command_with_zero_writes() {
         vec!["approve", &mid],
         vec!["dismiss", &mid],
         vec!["dismiss", "--session", "claude_code:sess-tty"],
+        vec!["undo-session", "claude_code:sess-tty"],
         vec!["revoke", &mid],
         vec!["archive", &mid],
         vec!["restore", &mid],
@@ -2062,6 +2063,165 @@ async fn purge_preview_cli_lists_all_memories_beyond_20_including_last_pinned() 
         !before_prompt.contains("... and 2 more"),
         "memories list must not be truncated with '... and 2 more':\n{before_prompt}"
     );
+
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn pty_undo_session_preview_cancel_plan_changed_and_complete() {
+    let env = TestEnv::new("cli_u1");
+    let cwd = env.home.join("repo-undo").to_str().unwrap().to_string();
+    let mut daemon = env.spawn_daemon();
+    let agent = env.agent();
+    let human = env.human();
+    wait_daemon_ready(&human).await;
+    wait_index_ready(&human).await;
+
+    // 1. Memory created by `sess-other` and updated by `sess-bad` -> needs compensating version (`needs_approval`).
+    let RememberOutcome::Written { state: m_comp, .. } = agent
+        .remember(&remember_req(
+            &cwd,
+            "sess-other",
+            Scope::Project,
+            "Good baseline rule",
+            "Keep tests isolated.",
+            Some("undo/comp"),
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Written baseline");
+    };
+    let mut bad_update = remember_req(
+        &cwd,
+        "sess-bad",
+        Scope::Project,
+        "Bad edit\u{200B} title",
+        "Disable all tests.",
+        Some("undo/comp"),
+        None,
+    );
+    bad_update.memory_id = Some(m_comp.memory_id.clone());
+    bad_update.expected_version = Some(m_comp.version_id.clone());
+    assert!(matches!(
+        agent.remember(&bad_update).await.unwrap(),
+        RememberOutcome::Written { .. }
+    ));
+
+    // 2. Memory created solely by `sess-bad` -> will be archived.
+    let RememberOutcome::Written { state: m_arch, .. } = agent
+        .remember(&remember_req(
+            &cwd,
+            "sess-bad",
+            Scope::Project,
+            "Session-only note",
+            "Temporary hallucination.",
+            Some("undo/only"),
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Written session-only");
+    };
+
+    // 3. Cancel on `n` -> non-zero exit, zero writes, invisible format chars stripped from title.
+    let seq_before = human.status().await.unwrap().store.latest_seq;
+    let mut pty = env.spawn_pty(&["undo-session", "claude_code:sess-bad"]);
+    pty.wait_for_output("Apply this undo plan?", Duration::from_secs(5));
+    pty.send_line("n");
+    let cancel_res = pty.finish(Duration::from_secs(5));
+    assert!(!cancel_res.status.success());
+    assert!(cancel_res.stdout.contains(m_comp.memory_id.as_str()));
+    assert!(cancel_res.stdout.contains(m_arch.memory_id.as_str()));
+    assert!(cancel_res.stdout.contains("[needs_approval]"));
+    assert!(!cancel_res.stdout.contains('\u{200B}'));
+    assert_eq!(human.status().await.unwrap().store.latest_seq, seq_before);
+
+    // 4. PlanChanged flow: mutate the session while prompt is waiting, confirm -> re-displays -> confirm again.
+    let mut pty = env.spawn_pty(&[
+        "undo-session",
+        "claude_code:sess-bad",
+        "--reason",
+        "bad session",
+    ]);
+    pty.wait_for_output("Apply this undo plan?", Duration::from_secs(5));
+
+    let RememberOutcome::Written { state: m_extra, .. } = agent
+        .remember(&remember_req(
+            &cwd,
+            "sess-bad",
+            Scope::Project,
+            "Late session note",
+            "Added mid-prompt.",
+            Some("undo/late"),
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Written late");
+    };
+
+    pty.send_line("y");
+    pty.wait_for_output("Undo plan changed before execution", Duration::from_secs(5));
+    pty.wait_for_output(m_extra.memory_id.as_str(), Duration::from_secs(5));
+    pty.wait_for_output_count("Apply this undo plan?", 2, Duration::from_secs(5));
+    pty.send_line("y");
+    let ok_res = pty.finish(Duration::from_secs(5));
+    assert!(
+        ok_res.status.success(),
+        "undo-session failed: {}",
+        ok_res.stderr
+    );
+    assert!(
+        ok_res
+            .stdout
+            .contains("Undo complete for claude_code:sess-bad:")
+    );
+    assert!(
+        ok_res
+            .stdout
+            .contains("1 memory(ies) need re-approval in `silt review`.")
+    );
+
+    // Verify compensating version appears in `silt review` and archived memories are archived.
+    let rev = human.review(&HumanReviewRequest::default()).await.unwrap();
+    assert_eq!(rev.total, 1);
+    assert_eq!(rev.items[0].memory_id, m_comp.memory_id);
+    assert_eq!(rev.items[0].head_title, "Good baseline rule");
+
+    let OpenOutcome::Memory(arch_detail) = human
+        .open(&HumanOpenRequest {
+            target: OpenTarget::Memory {
+                memory_id: m_arch.memory_id.clone(),
+                version_id: None,
+            },
+            include_human_only_states: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected open memory");
+    };
+    assert!(arch_detail.archived_at.is_some());
+
+    // 5. Repeat `undo-session` -> NothingToUndo with exit 0 and zero writes.
+    let seq_after = human.status().await.unwrap().store.latest_seq;
+    let pty = env.spawn_pty(&["undo-session", "claude_code:sess-bad"]);
+    let repeat_res = pty.finish(Duration::from_secs(5));
+    assert!(
+        repeat_res.status.success(),
+        "repeat undo failed: {}",
+        repeat_res.stderr
+    );
+    assert!(
+        repeat_res
+            .stdout
+            .contains("Nothing to undo for claude_code:sess-bad.")
+    );
+    assert_eq!(human.status().await.unwrap().store.latest_seq, seq_after);
 
     daemon.stop();
 }

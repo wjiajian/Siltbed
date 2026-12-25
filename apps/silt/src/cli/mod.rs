@@ -9,6 +9,7 @@ pub mod read;
 pub mod review;
 pub mod status;
 pub mod terminal;
+pub mod undo;
 
 use std::process::ExitCode;
 
@@ -22,6 +23,7 @@ use self::purge::PurgeArgs;
 use self::read::{OpenArgs, RecallArgs};
 use self::review::ReviewArgs;
 use self::status::BackupArgs;
+use self::undo::UndoSessionArgs;
 
 /// Human-facing subcommands flattened into the top-level `silt` CLI.
 #[derive(Debug, Subcommand)]
@@ -46,6 +48,9 @@ pub enum HumanCommand {
     Approve(ApproveArgs),
     /// Interactively dismiss a proposed memory version or session (requires an interactive terminal).
     Dismiss(DismissArgs),
+    /// Interactively undo agent-written memories from a session (requires an interactive terminal).
+    #[command(name = "undo-session")]
+    UndoSession(UndoSessionArgs),
     /// Interactively revoke a memory's effective version (requires an interactive terminal).
     Revoke(MemoryActionArgs),
     /// Interactively archive a memory (requires an interactive terminal).
@@ -78,6 +83,7 @@ pub async fn run(command: HumanCommand, paths: SiltbedPaths) -> ExitCode {
         HumanCommand::Stop => status::run_stop(&paths).await,
         HumanCommand::Approve(args) => approval::run_approve(&paths, args).await,
         HumanCommand::Dismiss(args) => approval::run_dismiss(&paths, args).await,
+        HumanCommand::UndoSession(args) => undo::run_undo_session(&paths, args).await,
         HumanCommand::Revoke(args) => approval::run_revoke(&paths, args).await,
         HumanCommand::Archive(args) => approval::run_archive(&paths, args).await,
         HumanCommand::Restore(args) => approval::run_restore(&paths, args).await,

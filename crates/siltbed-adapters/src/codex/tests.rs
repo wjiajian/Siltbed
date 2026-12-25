@@ -205,7 +205,7 @@ fn assert_all_invariants(events: &[NormalizedEvent], issues: &[IngestIssue]) {
 #[test]
 fn provider_id_and_versions() {
     assert_eq!(CodexAdapter.provider_id(), "codex");
-    assert_eq!(PARSER_VERSION, 1);
+    assert_eq!(PARSER_VERSION, 2);
     assert_eq!(AUTHOR_RULE_VERSION, 1);
 }
 
@@ -1570,7 +1570,7 @@ fn dedupe_key_and_field_validation_edge_cases() {
     let (_, transcript) = read_bytes_with_session(UUID_1, &raw);
     assert_all_invariants(&transcript.events, &transcript.issues);
 
-    assert_eq!(transcript.events.len(), 2);
+    assert_eq!(transcript.events.len(), 3);
     assert_eq!(
         transcript.events[0].dedupe_key,
         format!("{UUID_1}:{max_text_id}")
@@ -1581,13 +1581,19 @@ fn dedupe_key_and_field_validation_edge_cases() {
         format!("{UUID_1}:{max_action_id}:actions")
     );
     assert_eq!(transcript.events[1].dedupe_key.len(), MAX_EVENT_KEY_LEN);
+    // `client_id: 99` omits `client_id` and keeps ingesting the message (§2.1).
+    assert_eq!(
+        transcript.events[2].dedupe_key,
+        format!("{UUID_1}:u-bad-cid")
+    );
+    assert!(transcript.events[2].vendor_meta.get("client_id").is_none());
 
     let count = |reason: &str| {
         let of_reason = transcript.issues.iter().filter(|i| i.reason == reason);
         of_reason.count()
     };
     assert_eq!(count("invalid_key"), 5);
-    assert_eq!(count("unexpected_shape"), 21);
+    assert_eq!(count("unexpected_shape"), 20);
     assert_eq!(count("invalid_line_type"), 1);
     assert_eq!(count("invalid_utf8"), 1);
 }
@@ -2325,6 +2331,7 @@ fn seeded_corruption_never_panics_never_escalates_to_human_and_keeps_valid_keys(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn overlong_originator_and_short_fields_bound_memory_and_fail_closed() {
     // 1 MiB originator + 199 short user messages: originator must be rejected at parse time,
     // author downgraded to unknown/unattributed, and total vendor_meta across all events < 1 MiB.
@@ -2401,24 +2408,41 @@ fn overlong_originator_and_short_fields_bound_memory_and_fail_closed() {
         }));
     }
 
-    // Overlong `client_id` and `phase` are rejected as `unexpected_shape`.
+    // `client_id` allows up to 512 chars; >512 drops `client_id` and marks T3 as
+    // `client_id_conflict` without failing the line. Overlong `phase` still fails as
+    // `unexpected_shape` (§2.1).
+    let over_client_id = "c".repeat(MAX_CLIENT_ID_CHARS + 1);
     let head = json!({"type": "session_meta", "ordinal": 0, "payload": {"id": UUID_1, "originator": "T3 Code", "thread_source": "user"}});
-    let bad_cid = json!({
+    let ok_241_cid = "q".repeat(241);
+    let ok_cid_line = json!({
         "type": "event_msg",
         "ordinal": 1,
         "payload": {
             "type": "item_completed",
             "item": {
                 "type": "UserMessage",
+                "id": "u-241-cid",
+                "client_id": ok_241_cid,
+                "content": [{"type": "text", "text": "answered prompt"}]
+            }
+        }
+    });
+    let bad_cid = json!({
+        "type": "event_msg",
+        "ordinal": 2,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "UserMessage",
                 "id": "u-long-cid",
-                "client_id": over,
+                "client_id": over_client_id,
                 "content": [{"type": "text", "text": "hello"}]
             }
         }
     });
     let bad_phase = json!({
         "type": "event_msg",
-        "ordinal": 2,
+        "ordinal": 3,
         "payload": {
             "type": "item_completed",
             "item": {
@@ -2429,10 +2453,469 @@ fn overlong_originator_and_short_fields_bound_memory_and_fail_closed() {
             }
         }
     });
-    let (_, tr) = read_str_with_session(UUID_1, &format!("{head}\n{bad_cid}\n{bad_phase}\n"));
-    assert_eq!(tr.events, []);
-    assert_eq!(tr.issues.len(), 2);
-    assert!(tr.issues.iter().all(|i| i.reason == "unexpected_shape"));
+    let (_, tr) = read_str_with_session(
+        UUID_1,
+        &format!("{head}\n{ok_cid_line}\n{bad_cid}\n{bad_phase}\n"),
+    );
+    assert_eq!(tr.events.len(), 2);
+    assert_eq!(tr.events[0].vendor_meta["client_id"], ok_241_cid);
+    assert_eq!(tr.events[0].author_basis, "t3_unattributed");
+    assert!(tr.events[1].vendor_meta.get("client_id").is_none());
+    assert_eq!(tr.events[1].author_kind, AuthorKind::Unknown);
+    assert_eq!(tr.events[1].author_basis, "client_id_conflict");
+    assert_eq!(tr.issues.len(), 1);
+    assert_eq!(tr.issues[0].reason, "unexpected_shape");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn b1_context_compaction_local_image_and_512_client_id() {
+    let head = json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {"id": UUID_1, "originator": "T3 Code", "thread_source": "user"}
+    });
+    let cid_512 = "x".repeat(MAX_CLIENT_ID_CHARS);
+    let cid_513 = "y".repeat(MAX_CLIENT_ID_CHARS + 1);
+    let lines = [
+        head.to_string(),
+        // UserMessage with local_image + text and 512-char client_id.
+        json!({
+            "type": "event_msg",
+            "ordinal": 1,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-img",
+                    "client_id": cid_512,
+                    "content": [
+                        {"type": "local_image", "path": "/private/secret-screenshot.png"},
+                        {"type": "text", "text": "Look at this screenshot."}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+        // Action before ContextCompaction.
+        json!({
+            "type": "event_msg",
+            "ordinal": 2,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-1",
+                    "command": ["cargo", "test"],
+                    "exit_code": 0
+                }
+            }
+        })
+        .to_string(),
+        // ContextCompaction (only type + id): silently skipped, must NOT close action group.
+        json!({
+            "type": "event_msg",
+            "ordinal": 3,
+            "payload": {
+                "type": "item_completed",
+                "item": {"type": "ContextCompaction", "id": "cc-1"}
+            }
+        })
+        .to_string(),
+        // Action after ContextCompaction + AgentMessage: both actions attach to AgentMessage.
+        json!({
+            "type": "event_msg",
+            "ordinal": 4,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-2",
+                    "command": ["cargo", "clippy"],
+                    "exit_code": 0
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "event_msg",
+            "ordinal": 5,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "msg-1",
+                    "phase": "final_answer",
+                    "content": [{"type": "Text", "text": "Done."}]
+                }
+            }
+        })
+        .to_string(),
+        // Wrong-type and >512 client_id both ingest without client_id and mark T3 conflict.
+        json!({
+            "type": "event_msg",
+            "ordinal": 6,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-bad-type",
+                    "client_id": {"nested": true},
+                    "content": [{"type": "text", "text": "bad type prompt"}]
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "event_msg",
+            "ordinal": 7,
+            "metadata": {"client_id": cid_513},
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-over-512",
+                    "content": [{"type": "text", "text": "overlong cid prompt"}]
+                }
+            }
+        })
+        .to_string(),
+    ];
+
+    let raw = format!("{}\n", lines.join("\n"));
+    let (_, tr) = read_str_with_session(UUID_1, &raw);
+    assert_all_invariants(&tr.events, &tr.issues);
+    assert_eq!(tr.issues, []);
+    assert_eq!(tr.events.len(), 4);
+
+    // 1. local_image silently dropped, path never leaked, 512-char client_id kept.
+    assert_eq!(tr.events[0].text, "Look at this screenshot.");
+    assert!(!tr.events[0].text.contains("secret-screenshot"));
+    assert_eq!(tr.events[0].vendor_meta["client_id"], cid_512);
+    assert_eq!(tr.events[0].author_basis, "t3_unattributed");
+
+    // 2. ContextCompaction did not split the action group before AgentMessage.
+    assert_eq!(tr.events[1].dedupe_key, format!("{UUID_1}:msg-1"));
+    assert_eq!(tr.events[1].text, "Done.");
+    assert_eq!(tr.events[1].actions.len(), 2);
+    assert_eq!(tr.events[1].actions[0].target, "cargo test");
+    assert_eq!(tr.events[1].actions[1].target, "cargo clippy");
+
+    // 3 & 4. Wrong-type and >512 client_id ingest without client_id and mark T3 conflict.
+    for ev in &tr.events[2..4] {
+        assert!(ev.vendor_meta.get("client_id").is_none());
+        assert_eq!(ev.author_kind, AuthorKind::Unknown);
+        assert_eq!(ev.author_basis, "client_id_conflict");
+    }
+
+    // Non-T3 session with wrong-type client_id keeps its interactive human author.
+    let desktop_head = json!({
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {"id": UUID_1, "originator": "Codex Desktop", "thread_source": "user"}
+    });
+    let desktop_msg = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "UserMessage",
+                "id": "u-desk",
+                "client_id": 42,
+                "content": [{"type": "text", "text": "desktop msg"}]
+            }
+        }
+    });
+    let (_, tr_desk) = read_str_with_session(UUID_1, &format!("{desktop_head}\n{desktop_msg}\n"));
+    assert_eq!(tr_desk.issues, []);
+    assert_eq!(tr_desk.events.len(), 1);
+    assert!(tr_desk.events[0].vendor_meta.get("client_id").is_none());
+    assert_eq!(tr_desk.events[0].author_kind, AuthorKind::Human);
+    assert_eq!(tr_desk.events[0].author_basis, "codex_interactive");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn b1_v1_rejected_client_id_user_messages_preserve_action_group_boundaries() {
+    let head = json!({
+        "timestamp": "2026-12-25T09:00:00.000Z",
+        "type": "session_meta",
+        "ordinal": 0,
+        "payload": {"id": UUID_1, "originator": "T3 Code", "thread_source": "user"}
+    });
+    let cid_241 = "q".repeat(241);
+    let cid_513 = "z".repeat(MAX_CLIENT_ID_CHARS + 1);
+
+    let cmd = |ord: i64, id: &str, cmd_str: &str, ts_str: &str| {
+        json!({
+            "timestamp": ts_str,
+            "type": "event_msg",
+            "ordinal": ord,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": id,
+                    "command": cmd_str,
+                    "exit_code": 0
+                }
+            }
+        })
+        .to_string()
+    };
+
+    // Case 1: standalone action group (A -> 241-char client_id user -> B -> task_complete)
+    // Case 2: merged into AgentMessage (C -> 241-char client_id user -> D -> M)
+    // Case 3: wrong-type payload.client_id and >512 metadata.client_id also keep group intact.
+    let lines = [
+        head.to_string(),
+        cmd(1, "cmd-a", "echo A", "2026-12-25T09:00:01.000Z"),
+        json!({
+            "timestamp": "2026-12-25T09:00:02.000Z",
+            "type": "event_msg",
+            "ordinal": 2,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-241-a",
+                    "client_id": cid_241,
+                    "content": [{"type": "text", "text": "Prompt during standalone group."}]
+                }
+            }
+        })
+        .to_string(),
+        cmd(3, "cmd-b", "echo B", "2026-12-25T09:00:03.000Z"),
+        json!({
+            "timestamp": "2026-12-25T09:00:04.000Z",
+            "type": "event_msg",
+            "ordinal": 4,
+            "payload": {"type": "task_complete"}
+        })
+        .to_string(),
+        cmd(5, "cmd-c", "echo C", "2026-12-25T09:00:05.000Z"),
+        json!({
+            "timestamp": "2026-12-25T09:00:06.000Z",
+            "type": "event_msg",
+            "ordinal": 6,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-241-b",
+                    "client_id": cid_241,
+                    "content": [{"type": "text", "text": "Prompt during assistant group."}]
+                }
+            }
+        })
+        .to_string(),
+        cmd(7, "cmd-d", "echo D", "2026-12-25T09:00:07.000Z"),
+        json!({
+            "timestamp": "2026-12-25T09:00:08.000Z",
+            "type": "event_msg",
+            "ordinal": 8,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "msg-m",
+                    "phase": "final_answer",
+                    "content": [{"type": "Text", "text": "Assistant M."}]
+                }
+            }
+        })
+        .to_string(),
+        cmd(9, "cmd-e", "echo E", "2026-12-25T09:00:09.000Z"),
+        json!({
+            "timestamp": "2026-12-25T09:00:10.000Z",
+            "type": "event_msg",
+            "ordinal": 10,
+            "payload": {
+                "type": "item_completed",
+                "client_id": 123,
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-bad-payload-cid",
+                    "content": [{"type": "text", "text": "Wrong-type payload client_id."}]
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "timestamp": "2026-12-25T09:00:11.000Z",
+            "type": "event_msg",
+            "ordinal": 11,
+            "metadata": {"client_id": cid_513},
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-over512-meta-cid",
+                    "content": [{"type": "text", "text": "Over-512 metadata client_id."}]
+                }
+            }
+        })
+        .to_string(),
+        cmd(12, "cmd-f", "echo F", "2026-12-25T09:00:12.000Z"),
+        json!({
+            "timestamp": "2026-12-25T09:00:13.000Z",
+            "type": "event_msg",
+            "ordinal": 13,
+            "payload": {"type": "task_complete"}
+        })
+        .to_string(),
+    ];
+
+    let raw = format!("{}\n", lines.join("\n"));
+    let (_, tr) = read_str_with_session(UUID_1, &raw);
+    assert_all_invariants(&tr.events, &tr.issues);
+    assert_eq!(tr.issues, []);
+    assert_eq!(tr.events.len(), 7);
+
+    // Group 1: standalone A:actions with [echo A, echo B], followed by staged user prompt.
+    assert_eq!(tr.events[0].dedupe_key, format!("{UUID_1}:cmd-a:actions"));
+    let targets_0: Vec<&str> = tr.events[0]
+        .actions
+        .iter()
+        .map(|a| a.target.as_str())
+        .collect();
+    assert_eq!(targets_0, vec!["echo A", "echo B"]);
+    assert_eq!(tr.events[1].dedupe_key, format!("{UUID_1}:u-241-a"));
+    assert_eq!(tr.events[1].vendor_meta["client_id"], cid_241);
+    assert_eq!(tr.events[1].author_basis, "t3_unattributed");
+
+    // Group 2: staged user prompt + AgentMessage M holding [echo C, echo D].
+    assert_eq!(tr.events[2].dedupe_key, format!("{UUID_1}:u-241-b"));
+    assert_eq!(tr.events[2].vendor_meta["client_id"], cid_241);
+    assert_eq!(tr.events[3].dedupe_key, format!("{UUID_1}:msg-m"));
+    assert_eq!(tr.events[3].text, "Assistant M.");
+    let targets_3: Vec<&str> = tr.events[3]
+        .actions
+        .iter()
+        .map(|a| a.target.as_str())
+        .collect();
+    assert_eq!(targets_3, vec!["echo C", "echo D"]);
+
+    // Group 3: wrong-type payload.client_id and >512 metadata.client_id kept [echo E, echo F] together.
+    assert_eq!(tr.events[4].dedupe_key, format!("{UUID_1}:cmd-e:actions"));
+    let targets_4: Vec<&str> = tr.events[4]
+        .actions
+        .iter()
+        .map(|a| a.target.as_str())
+        .collect();
+    assert_eq!(targets_4, vec!["echo E", "echo F"]);
+    for ev in &tr.events[5..7] {
+        assert!(ev.vendor_meta.get("client_id").is_none());
+        assert_eq!(ev.author_basis, "client_id_conflict");
+    }
+
+    // Reopening on every batch with max_events=1 (and every byte cut) yields the exact same result.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join(format!("rollout-2026-12-25T09-00-00-{UUID_1}.jsonl"));
+    let source = codex_source(UUID_1, &path);
+    assert_interruptions_change_nothing(&CodexAdapter, &source, raw.as_bytes());
+
+    // Open group at EOF keeps cursor at cmd-a while tracking the staged message's timestamp.
+    let open_raw = format!("{}\n{}\n{}\n", lines[0], lines[1], lines[2]);
+    let (open_session, open_tr) = read_str_with_session(UUID_1, &open_raw);
+    assert_eq!(open_tr.events, []);
+    assert_eq!(
+        open_tr.state.cursor.byte_offset,
+        (lines[0].len() + 1) as u64
+    );
+    let open_session = open_session.unwrap();
+    assert_eq!(open_session.started_at, ts("2026-12-25T09:00:01.000Z"));
+    assert_eq!(open_session.last_event_at, ts("2026-12-25T09:00:02.000Z"));
+
+    // 100 mixed ContextCompaction + 241-char client_id lines hit MAX_GROUP_PROBLEM_LINES, closing
+    // the group without issues and keeping every batch within MAX_BATCH_EVENTS (200).
+    let mut cap_lines = vec![
+        head.to_string(),
+        cmd(1, "cmd-cap", "echo cap", "2026-12-25T09:00:01.000Z"),
+    ];
+    for i in 0..100i64 {
+        if i % 2 == 0 {
+            cap_lines.push(
+                json!({
+                    "timestamp": "2026-12-25T09:00:02.000Z",
+                    "type": "event_msg",
+                    "ordinal": i + 2,
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {
+                            "type": "UserMessage",
+                            "id": format!("u-cap-{i}"),
+                            "client_id": cid_241,
+                            "content": [{"type": "text", "text": format!("cap msg {i}")}]
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        } else {
+            cap_lines.push(
+                json!({
+                    "timestamp": "2026-12-25T09:00:02.000Z",
+                    "type": "event_msg",
+                    "ordinal": i + 2,
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "ContextCompaction", "id": format!("cc-{i}")}
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+    cap_lines.push(
+        json!({
+            "timestamp": "2026-12-25T09:00:03.000Z",
+            "type": "event_msg",
+            "ordinal": 200,
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "AgentMessage",
+                    "id": "msg-after-cap",
+                    "content": [{"type": "Text", "text": "After cap."}]
+                }
+            }
+        })
+        .to_string(),
+    );
+    let cap_raw = format!("{}\n", cap_lines.join("\n"));
+    let cap_path = dir
+        .path()
+        .join(format!("rollout-2026-12-25T09-01-00-{UUID_1}.jsonl"));
+    fs::write(&cap_path, &cap_raw).unwrap();
+    let cap_source = codex_source(UUID_1, &cap_path);
+    let cap_whole = read_all(&CodexAdapter, &cap_source);
+    let cap_one = read_from(
+        &CodexAdapter,
+        &cap_source,
+        &SourceState::default(),
+        &ParseLimits {
+            max_events: 1,
+            ..ParseLimits::default()
+        },
+        true,
+    );
+    assert_eq!(cap_one.events, cap_whole.events);
+    assert_eq!(cap_one.state, cap_whole.state);
+    assert_eq!(cap_whole.issues, []);
+    assert_eq!(cap_whole.events.len(), 52);
+    assert_eq!(
+        cap_whole.events[0].dedupe_key,
+        format!("{UUID_1}:cmd-cap:actions")
+    );
+    assert_eq!(
+        cap_whole.events[51].dedupe_key,
+        format!("{UUID_1}:msg-after-cap")
+    );
+    assert_eq!(cap_whole.events[51].actions, []);
 }
 
 #[test]

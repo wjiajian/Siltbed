@@ -165,9 +165,17 @@ fn fresh_install_all_three_clients_doctor_and_clean_uninstall() {
     let stable_str = stable.to_str().unwrap();
     let link_meta = fs::symlink_metadata(&stable).expect("stable symlink created");
     assert!(link_meta.file_type().is_symlink());
+    let installed_program = fs::canonicalize(&stable).unwrap();
     assert_eq!(
-        fs::canonicalize(&stable).unwrap(),
-        fs::canonicalize(silt_bin()).unwrap()
+        installed_program.parent().unwrap(),
+        fs::canonicalize(env.home.join(".siltbed").join("programs")).unwrap()
+    );
+    let installed_name = installed_program.file_name().unwrap().to_str().unwrap();
+    assert!(installed_name.starts_with("silt-") && installed_name.len() == "silt-".len() + 16);
+    assert_eq!(mode_bits(&installed_program), 0o700);
+    assert_eq!(
+        siltbed_core::hash::sha256_hex(&fs::read(&installed_program).unwrap()),
+        siltbed_core::hash::sha256_hex(&fs::read(silt_bin()).unwrap())
     );
 
     // Verify Claude Code settings.json structure (exact hook, no `matcher`).
@@ -190,11 +198,12 @@ fn fresh_install_all_three_clients_doctor_and_clean_uninstall() {
         })
     );
 
-    // Verify fake `claude` CLI calls.
+    // Verify fake `claude` CLI calls (initial plan + locked re-plan + mcp add).
     let calls = env.read_claude_calls();
     assert_eq!(
         calls,
         vec![
+            "mcp get siltbed".to_string(),
             "mcp get siltbed".to_string(),
             format!("mcp add --scope user siltbed -- {stable_str} mcp --client claude_code"),
         ]
@@ -1168,8 +1177,9 @@ exit 0
             .all(|c| !c.starts_with("mcp remove"))
     );
 
-    // 3. Re-check right before remove: 1st `mcp get` returns exact, 2nd `mcp get` returns
-    //    entry with newly added Environment -> `claude mcp remove` must NOT run.
+    // 3. Re-check right before remove: initial plan (1st) and locked re-plan (2nd) see exact
+    //    match, then pre-remove re-check (3rd) sees newly added Environment -> `claude mcp remove`
+    //    must NOT run.
     let stable_str = env.stable_silt().to_string_lossy().to_string();
     let racy_script = format!(
         r#"#!/bin/sh
@@ -1183,7 +1193,7 @@ if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then
   fi
   N=$((N + 1))
   printf '%s\n' "$N" > "$CNT_FILE"
-  if [ "$N" -eq 1 ]; then
+  if [ "$N" -le 2 ]; then
     printf 'siltbed:\n  Scope: User config (available in all your projects)\n  Status: - Not checked\n  Type: stdio\n  Command: %s\n  Args: mcp --client claude_code\n\nTo remove this server, run: claude mcp remove siltbed -s user\n' "{stable}"
   else
     printf 'siltbed:\n  Scope: User config (available in all your projects)\n  Status: - Not checked\n  Type: stdio\n  Command: %s\n  Args: mcp --client claude_code\n  Environment:\n    API_KEY=do-not-print-me-777\n\nTo remove this server, run: claude mcp remove siltbed -s user\n' "{stable}"
@@ -1210,8 +1220,12 @@ exit 0
     let race_calls = &env.read_claude_calls()[calls_before_race..];
     assert_eq!(
         race_calls,
-        &["mcp get siltbed".to_string(), "mcp get siltbed".to_string()],
-        "expected exactly two `mcp get` calls and no `mcp remove`"
+        &[
+            "mcp get siltbed".to_string(),
+            "mcp get siltbed".to_string(),
+            "mcp get siltbed".to_string(),
+        ],
+        "expected initial plan, locked re-plan, and pre-remove re-check `mcp get` calls and no `mcp remove`"
     );
     assert!(
         race_stderr.contains("claude mcp remove --scope user siltbed"),

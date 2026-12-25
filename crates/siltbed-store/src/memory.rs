@@ -18,7 +18,7 @@ use siltbed_core::model::{
     validate_reason_limit, validate_remember_limits,
 };
 use siltbed_core::quote::locate_quote;
-use siltbed_core::redact::REDACTOR_VERSION;
+use siltbed_core::redact::{REDACTOR_VERSION, RedactorConfig};
 use siltbed_core::trust::{
     ArchivePolicyOutcome, BootstrapCandidate, BootstrapDecision, BootstrapEligibility,
     MemoryGuardState, PromotionDenialReason, TRUST_GATE_VERSION, WriteActor,
@@ -30,7 +30,7 @@ use crate::evidence::{
     examine_message, find_candidate_events, message_of_event,
 };
 use crate::ingest::is_session_tombstoned;
-use crate::truth::{TruthStore, load_tombstone_hmac_key};
+use crate::truth::{TruthStore, load_tombstone_hmac_key, redact_text_with};
 #[cfg(test)]
 use crate::types::{
     ApplyEvidenceVerificationRequest, EvidenceMatchInput, RecheckEvidenceOutcome,
@@ -204,19 +204,19 @@ fn load_supersede_target_info(
 }
 
 #[derive(Debug, Clone)]
-struct MemoryRow {
-    id: String,
-    scope: Scope,
-    project_id: Option<String>,
-    lifecycle: Lifecycle,
-    topic_key: Option<String>,
-    head_version_id: String,
-    head_state: HeadState,
-    effective_version_id: Option<String>,
-    effective_basis: Option<EffectiveBasis>,
-    superseded_by: Option<String>,
-    pinned_at: Option<i64>,
-    archived_at: Option<i64>,
+pub(crate) struct MemoryRow {
+    pub(crate) id: String,
+    pub(crate) scope: Scope,
+    pub(crate) project_id: Option<String>,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) topic_key: Option<String>,
+    pub(crate) head_version_id: String,
+    pub(crate) head_state: HeadState,
+    pub(crate) effective_version_id: Option<String>,
+    pub(crate) effective_basis: Option<EffectiveBasis>,
+    pub(crate) superseded_by: Option<String>,
+    pub(crate) pinned_at: Option<i64>,
+    pub(crate) archived_at: Option<i64>,
 }
 
 impl MemoryRow {
@@ -237,17 +237,17 @@ impl MemoryRow {
 }
 
 #[derive(Debug, Clone)]
-struct VersionRow {
-    id: String,
-    memory_id: String,
-    supersedes_memory_id: Option<String>,
-    origin_project_id: Option<String>,
-    stance: Stance,
-    body: String,
-    provider: Option<String>,
-    native_session_id: Option<String>,
-    recorded_at: i64,
-    content_hash: [u8; 32],
+pub(crate) struct VersionRow {
+    pub(crate) id: String,
+    pub(crate) memory_id: String,
+    pub(crate) supersedes_memory_id: Option<String>,
+    pub(crate) origin_project_id: Option<String>,
+    pub(crate) stance: Stance,
+    pub(crate) body: String,
+    pub(crate) provider: Option<String>,
+    pub(crate) native_session_id: Option<String>,
+    pub(crate) recorded_at: i64,
+    pub(crate) content_hash: [u8; 32],
 }
 
 impl VersionRow {
@@ -272,7 +272,7 @@ struct EvidenceRow {
     stale_reviewed_at: Option<i64>,
 }
 
-struct RedactedRemember {
+pub(crate) struct RedactedRemember {
     title: String,
     body: String,
     reason: String,
@@ -341,89 +341,16 @@ impl TruthStore {
         req: &RememberRequest,
         now_ms: i64,
     ) -> Result<RememberOutcome, StoreError> {
-        let redacted = match self.validate_and_redact_remember(req, now_ms)? {
+        let redacted = match validate_and_redact_remember(self.redactor_override(), req, now_ms)? {
             Ok(r) => r,
             Err(failure) => return Ok(RememberOutcome::ValidationFailed(failure)),
         };
-
-        let key_scope = (
-            req.provider.as_deref().unwrap_or(""),
-            req.native_session_id.as_deref().unwrap_or(""),
-            req.project_id.as_ref().map_or("", ProjectId::as_str),
-        );
-        let idempotency_hashes = compute_idempotency_hashes(req, &redacted);
-        let c_hash = content_hash(&ContentHashInput {
-            category: req.category,
-            stance: req.stance,
-            title: &redacted.title,
-            body: &redacted.body,
-            valid_from: req.valid_from,
-            valid_to: req.valid_to,
-            expires_at: redacted.effective_expires_at,
-        });
-
         let tx = self.write_tx()?;
-
-        // 1. Idempotency check (scoped by provider + native_session_id + project_id, 24h TTL).
-        if let Some((k_hash, r_hash)) = idempotency_hashes
-            && let Some(outcome) = check_idempotency(&tx, key_scope, &k_hash, &r_hash, now_ms)?
-        {
-            return Ok(outcome);
+        let outcome = remember_in_tx(&tx, req, &redacted, now_ms)?;
+        if matches!(outcome, RememberOutcome::Written { .. }) {
+            tx.commit()?;
         }
-
-        // 1.5 Memory tombstone check (§3.10): runs AFTER idempotency and BEFORE target resolution;
-        // applies equally to Agent and Human writes (zero writes on match).
-        if is_remember_tombstoned(&tx, req, &redacted)? {
-            return Ok(RememberOutcome::RejectedPurged);
-        }
-
-        // 2. Verify referenced projects exist.
-        if let Some(failure) = verify_referenced_projects(
-            &tx,
-            req.project_id.as_ref(),
-            redacted.effective_origin_project_id.as_ref(),
-        )? {
-            return Ok(RememberOutcome::ValidationFailed(failure));
-        }
-
-        // 3. Locate target -> permissions (archived/superseded/pinned) -> active dedupe -> conflicts.
-        let (target_existing, base_version_id, dedupe) =
-            match resolve_remember_target(&tx, req, &redacted)? {
-                TargetPlan::EarlyReturn(outcome) => return Ok(outcome),
-                TargetPlan::Create { dedupe } => (None, None, dedupe),
-                TargetPlan::Update {
-                    existing,
-                    base_version_id,
-                    dedupe,
-                } => (Some(*existing), Some(base_version_id), dedupe),
-            };
-
-        // 4. Validate supersedes target (same scope & project, human confirmation for protected targets, M1-62).
-        let supersede_target = match validate_supersede_on_remember(
-            &tx,
-            req,
-            target_existing.as_ref().map(|m| m.id.as_str()),
-        )? {
-            Ok(t) => t,
-            Err(early_outcome) => return Ok(early_outcome),
-        };
-
-        // 5. Commit atomically (with opportunistic pruning of up to 100 expired idempotency keys).
-        commit_remember_tx(
-            tx,
-            &RememberCommitArgs {
-                req,
-                redacted: &redacted,
-                target_existing: target_existing.as_ref(),
-                base_version_id: base_version_id.as_ref().map(VersionId::as_str),
-                content_hash: &c_hash,
-                dedupe_hash: &dedupe,
-                supersede_target,
-                key_scope,
-                idempotency_hashes,
-                now_ms,
-            },
-        )
+        Ok(outcome)
     }
 
     /// Apply a candidate L1 evidence match result to a `memory_evidence` row (§3.9).
@@ -1238,149 +1165,7 @@ impl TruthStore {
         })
     }
 
-    fn validate_and_redact_remember(
-        &self,
-        req: &RememberRequest,
-        now_ms: i64,
-    ) -> Result<Result<RedactedRemember, ValidationFailure>, StoreError> {
-        let effective_expires_at = match req.lifecycle {
-            Lifecycle::Handoff => match req.expires_at {
-                Some(exp) => Some(exp),
-                None => match now_ms.checked_add(HANDOFF_DEFAULT_TTL_MS) {
-                    Some(exp) => Some(exp),
-                    None => return Ok(Err(ValidationFailure::InvalidExpiryOverflow)),
-                },
-            },
-            Lifecycle::Durable => req.expires_at,
-        };
-
-        if let Err(err) = validate_memory_envelope(
-            req.scope,
-            req.project_id.as_ref().map(ProjectId::as_str),
-            req.lifecycle,
-            effective_expires_at,
-            &req.title,
-        ) {
-            return Ok(Err(ValidationFailure::Domain(err)));
-        }
-        if let Err(err) = ValidInterval::new(req.valid_from, req.valid_to) {
-            return Ok(Err(ValidationFailure::Domain(err)));
-        }
-        if let Err(err) = validate_remember_limits(
-            &req.title,
-            &req.body,
-            &req.reason,
-            req.quote.as_deref(),
-            req.refs.len(),
-            req.confidence,
-            req.topic_key.as_deref(),
-        ) {
-            return Ok(Err(ValidationFailure::Domain(err)));
-        }
-
-        // Check project origin constraint (§3.3): project-scoped memories must originate in their project.
-        let effective_origin_project_id = match req.scope {
-            Scope::Project => match (&req.project_id, &req.origin_project_id) {
-                (Some(pid), Some(opid)) if pid != opid => {
-                    return Ok(Err(ValidationFailure::OriginProjectMismatch));
-                }
-                (Some(pid), _) => Some(pid.clone()),
-                (None, _) => None,
-            },
-            Scope::Global => req.origin_project_id.clone(),
-        };
-
-        // Validate NUL and identifier grammar + redactor checks on metadata fields (M1-05, M1-23).
-        if let Err(failure) = self.validate_remember_metadata(req)? {
-            return Ok(Err(failure));
-        }
-
-        // Sanitize auxiliary `git_branch` (§3.3): out-of-pattern or secret-bearing -> NULL.
-        let sanitized_git_branch = match req.git_branch.as_deref() {
-            Some(branch) => {
-                if let Err(err) = validate_no_nul("git_branch", branch) {
-                    return Ok(Err(ValidationFailure::Domain(err)));
-                }
-                if is_valid_git_branch(branch) && self.redact_text(branch)?.redaction_count() == 0 {
-                    Some(branch.to_string())
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-
-        // Redact all free-text fields before hashing or persisting.
-        let title = self.redact_text(&req.title)?.text;
-        let body = self.redact_text(&req.body)?.text;
-        let reason = self.redact_text(&req.reason)?.text;
-        let quote = match req.quote.as_deref().filter(|q| !q.trim().is_empty()) {
-            Some(q) => Some(self.redact_text(q)?.text),
-            None => None,
-        };
-        let mut refs = Vec::with_capacity(req.refs.len());
-        for r in &req.refs {
-            if let Err(err) = validate_no_nul("refs", &r.value) {
-                return Ok(Err(ValidationFailure::Domain(err)));
-            }
-            let redacted_val = self.redact_text(&r.value)?.text;
-            refs.push((r.kind, redacted_val));
-        }
-
-        Ok(Ok(RedactedRemember {
-            title,
-            body,
-            reason,
-            quote,
-            refs,
-            sanitized_git_branch,
-            effective_expires_at,
-            effective_origin_project_id,
-        }))
-    }
-
-    fn validate_remember_metadata(
-        &self,
-        req: &RememberRequest,
-    ) -> Result<Result<(), ValidationFailure>, StoreError> {
-        if let Some(p) = req.provider.as_deref() {
-            if let Err(err) = validate_no_nul("provider", p) {
-                return Ok(Err(ValidationFailure::Domain(err)));
-            }
-            if !is_valid_provider(p) || self.redact_text(p)?.redaction_count() > 0 {
-                return Ok(Err(ValidationFailure::Domain(
-                    DomainError::InvalidIdentifier { field: "provider" },
-                )));
-            }
-        }
-        if let Some(sid) = req.native_session_id.as_deref() {
-            if let Err(err) = validate_no_nul("native_session_id", sid) {
-                return Ok(Err(ValidationFailure::Domain(err)));
-            }
-            if !is_valid_native_session_id(sid) || self.redact_text(sid)?.redaction_count() > 0 {
-                return Ok(Err(ValidationFailure::Domain(
-                    DomainError::InvalidIdentifier {
-                        field: "native_session_id",
-                    },
-                )));
-            }
-        }
-        if let Some(tk) = req.topic_key.as_deref()
-            && self.redact_text(tk)?.redaction_count() > 0
-        {
-            return Ok(Err(ValidationFailure::Domain(
-                DomainError::InvalidIdentifier { field: "topic_key" },
-            )));
-        }
-        if let Some(ik) = req.idempotency_key.as_deref()
-            && let Err(err) = validate_no_nul("idempotency_key", ik)
-        {
-            return Ok(Err(ValidationFailure::Domain(err)));
-        }
-        Ok(Ok(()))
-    }
-
-    fn validate_and_redact_optional_reason(
+    pub(crate) fn validate_and_redact_optional_reason(
         &self,
         reason: Option<&str>,
     ) -> Result<Result<Option<String>, ValidationFailure>, StoreError> {
@@ -1393,6 +1178,239 @@ impl TruthStore {
         let redacted = self.redact_text(r)?.text;
         Ok(Ok(Some(redacted)))
     }
+}
+
+/// Execute the L2 `remember` state machine inside an already-open `IMMEDIATE` transaction without
+/// committing it, so callers such as [`TruthStore::import_memory`] can compose additional writes
+/// atomically in the same transaction.
+pub(crate) fn remember_in_tx(
+    tx: &Transaction<'_>,
+    req: &RememberRequest,
+    redacted: &RedactedRemember,
+    now_ms: i64,
+) -> Result<RememberOutcome, StoreError> {
+    let key_scope = (
+        req.provider.as_deref().unwrap_or(""),
+        req.native_session_id.as_deref().unwrap_or(""),
+        req.project_id.as_ref().map_or("", ProjectId::as_str),
+    );
+    let idempotency_hashes = compute_idempotency_hashes(req, redacted);
+    let c_hash = content_hash(&ContentHashInput {
+        category: req.category,
+        stance: req.stance,
+        title: &redacted.title,
+        body: &redacted.body,
+        valid_from: req.valid_from,
+        valid_to: req.valid_to,
+        expires_at: redacted.effective_expires_at,
+    });
+
+    // 1. Idempotency check (scoped by provider + native_session_id + project_id, 24h TTL).
+    if let Some((k_hash, r_hash)) = idempotency_hashes
+        && let Some(outcome) = check_idempotency(tx, key_scope, &k_hash, &r_hash, now_ms)?
+    {
+        return Ok(outcome);
+    }
+
+    // 1.5 Memory tombstone check (§3.10): runs AFTER idempotency and BEFORE target resolution;
+    // applies equally to Agent and Human writes (zero writes on match).
+    if is_remember_tombstoned(tx, req, redacted)? {
+        return Ok(RememberOutcome::RejectedPurged);
+    }
+
+    // 2. Verify referenced projects exist.
+    if let Some(failure) = verify_referenced_projects(
+        tx,
+        req.project_id.as_ref(),
+        redacted.effective_origin_project_id.as_ref(),
+    )? {
+        return Ok(RememberOutcome::ValidationFailed(failure));
+    }
+
+    // 3. Locate target -> permissions (archived/superseded/pinned) -> active dedupe -> conflicts.
+    let (target_existing, base_version_id, dedupe) =
+        match resolve_remember_target(tx, req, redacted)? {
+            TargetPlan::EarlyReturn(outcome) => return Ok(outcome),
+            TargetPlan::Create { dedupe } => (None, None, dedupe),
+            TargetPlan::Update {
+                existing,
+                base_version_id,
+                dedupe,
+            } => (Some(*existing), Some(base_version_id), dedupe),
+        };
+
+    // 4. Validate supersedes target (same scope & project, human confirmation for protected targets, M1-62).
+    let supersede_target = match validate_supersede_on_remember(
+        tx,
+        req,
+        target_existing.as_ref().map(|m| m.id.as_str()),
+    )? {
+        Ok(t) => t,
+        Err(early_outcome) => return Ok(early_outcome),
+    };
+
+    // 5. Write rows inside `tx` (with opportunistic pruning of up to 100 expired idempotency keys).
+    write_remember_in_tx(
+        tx,
+        &RememberCommitArgs {
+            req,
+            redacted,
+            target_existing: target_existing.as_ref(),
+            base_version_id: base_version_id.as_ref().map(VersionId::as_str),
+            content_hash: &c_hash,
+            dedupe_hash: &dedupe,
+            supersede_target,
+            key_scope,
+            idempotency_hashes,
+            now_ms,
+        },
+    )
+}
+
+pub(crate) fn validate_and_redact_remember(
+    redactor_override: Option<RedactorConfig>,
+    req: &RememberRequest,
+    now_ms: i64,
+) -> Result<Result<RedactedRemember, ValidationFailure>, StoreError> {
+    let effective_expires_at = match req.lifecycle {
+        Lifecycle::Handoff => match req.expires_at {
+            Some(exp) => Some(exp),
+            None => match now_ms.checked_add(HANDOFF_DEFAULT_TTL_MS) {
+                Some(exp) => Some(exp),
+                None => return Ok(Err(ValidationFailure::InvalidExpiryOverflow)),
+            },
+        },
+        Lifecycle::Durable => req.expires_at,
+    };
+
+    if let Err(err) = validate_memory_envelope(
+        req.scope,
+        req.project_id.as_ref().map(ProjectId::as_str),
+        req.lifecycle,
+        effective_expires_at,
+        &req.title,
+    ) {
+        return Ok(Err(ValidationFailure::Domain(err)));
+    }
+    if let Err(err) = ValidInterval::new(req.valid_from, req.valid_to) {
+        return Ok(Err(ValidationFailure::Domain(err)));
+    }
+    if let Err(err) = validate_remember_limits(
+        &req.title,
+        &req.body,
+        &req.reason,
+        req.quote.as_deref(),
+        req.refs.len(),
+        req.confidence,
+        req.topic_key.as_deref(),
+    ) {
+        return Ok(Err(ValidationFailure::Domain(err)));
+    }
+
+    // Check project origin constraint (§3.3): project-scoped memories must originate in their project.
+    let effective_origin_project_id = match req.scope {
+        Scope::Project => match (&req.project_id, &req.origin_project_id) {
+            (Some(pid), Some(opid)) if pid != opid => {
+                return Ok(Err(ValidationFailure::OriginProjectMismatch));
+            }
+            (Some(pid), _) => Some(pid.clone()),
+            (None, _) => None,
+        },
+        Scope::Global => req.origin_project_id.clone(),
+    };
+
+    // Validate NUL and identifier grammar + redactor checks on metadata fields (M1-05, M1-23).
+    if let Err(failure) = validate_remember_metadata(redactor_override, req)? {
+        return Ok(Err(failure));
+    }
+
+    // Sanitize auxiliary `git_branch` (§3.3): out-of-pattern or secret-bearing -> NULL.
+    let sanitized_git_branch = match req.git_branch.as_deref() {
+        Some(branch) => {
+            if let Err(err) = validate_no_nul("git_branch", branch) {
+                return Ok(Err(ValidationFailure::Domain(err)));
+            }
+            if is_valid_git_branch(branch)
+                && redact_text_with(redactor_override, branch)?.redaction_count() == 0
+            {
+                Some(branch.to_string())
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    // Redact all free-text fields before hashing or persisting.
+    let title = redact_text_with(redactor_override, &req.title)?.text;
+    let body = redact_text_with(redactor_override, &req.body)?.text;
+    let reason = redact_text_with(redactor_override, &req.reason)?.text;
+    let quote = match req.quote.as_deref().filter(|q| !q.trim().is_empty()) {
+        Some(q) => Some(redact_text_with(redactor_override, q)?.text),
+        None => None,
+    };
+    let mut refs = Vec::with_capacity(req.refs.len());
+    for r in &req.refs {
+        if let Err(err) = validate_no_nul("refs", &r.value) {
+            return Ok(Err(ValidationFailure::Domain(err)));
+        }
+        let redacted_val = redact_text_with(redactor_override, &r.value)?.text;
+        refs.push((r.kind, redacted_val));
+    }
+
+    Ok(Ok(RedactedRemember {
+        title,
+        body,
+        reason,
+        quote,
+        refs,
+        sanitized_git_branch,
+        effective_expires_at,
+        effective_origin_project_id,
+    }))
+}
+
+fn validate_remember_metadata(
+    redactor_override: Option<RedactorConfig>,
+    req: &RememberRequest,
+) -> Result<Result<(), ValidationFailure>, StoreError> {
+    if let Some(p) = req.provider.as_deref() {
+        if let Err(err) = validate_no_nul("provider", p) {
+            return Ok(Err(ValidationFailure::Domain(err)));
+        }
+        if !is_valid_provider(p) || redact_text_with(redactor_override, p)?.redaction_count() > 0 {
+            return Ok(Err(ValidationFailure::Domain(
+                DomainError::InvalidIdentifier { field: "provider" },
+            )));
+        }
+    }
+    if let Some(sid) = req.native_session_id.as_deref() {
+        if let Err(err) = validate_no_nul("native_session_id", sid) {
+            return Ok(Err(ValidationFailure::Domain(err)));
+        }
+        if !is_valid_native_session_id(sid)
+            || redact_text_with(redactor_override, sid)?.redaction_count() > 0
+        {
+            return Ok(Err(ValidationFailure::Domain(
+                DomainError::InvalidIdentifier {
+                    field: "native_session_id",
+                },
+            )));
+        }
+    }
+    if let Some(tk) = req.topic_key.as_deref()
+        && redact_text_with(redactor_override, tk)?.redaction_count() > 0
+    {
+        return Ok(Err(ValidationFailure::Domain(
+            DomainError::InvalidIdentifier { field: "topic_key" },
+        )));
+    }
+    if let Some(ik) = req.idempotency_key.as_deref()
+        && let Err(err) = validate_no_nul("idempotency_key", ik)
+    {
+        return Ok(Err(ValidationFailure::Domain(err)));
+    }
+    Ok(Ok(()))
 }
 
 fn compute_idempotency_hashes(
@@ -2070,8 +2088,8 @@ fn compute_next_memory_state(
     }
 }
 
-fn commit_remember_tx(
-    tx: Transaction<'_>,
+fn write_remember_in_tx(
+    tx: &Transaction<'_>,
     args: &RememberCommitArgs<'_>,
 ) -> Result<RememberOutcome, StoreError> {
     let device_id: String =
@@ -2100,7 +2118,7 @@ fn commit_remember_tx(
     );
 
     upsert_memory_header(
-        &tx,
+        tx,
         args,
         &memory_id,
         &version_id,
@@ -2108,15 +2126,15 @@ fn commit_remember_tx(
         next_eff_vid.as_deref(),
         next_eff_basis,
     )?;
-    insert_memory_version_row(&tx, args, &memory_id, &version_id, &device_id)?;
-    insert_memory_refs_rows(&tx, &version_id, &args.redacted.refs)?;
+    insert_memory_version_row(tx, args, &memory_id, &version_id, &device_id)?;
+    insert_memory_refs_rows(tx, &version_id, &args.redacted.refs)?;
 
     let source_state =
-        insert_pending_evidence_if_quoted(&tx, &version_id, args.redacted.quote.as_deref())?;
+        insert_pending_evidence_if_quoted(tx, &version_id, args.redacted.quote.as_deref())?;
 
     if args.req.actor == WriteActor::Human {
         insert_review(
-            &tx,
+            tx,
             &ReviewInsert {
                 memory_id: memory_id.as_str(),
                 version_id: version_id.as_str(),
@@ -2129,13 +2147,12 @@ fn commit_remember_tx(
         )?;
     }
 
-    let supersede_applied = apply_immediate_supersede_if_ready(&tx, args, &memory_id, &version_id)?;
+    let supersede_applied = apply_immediate_supersede_if_ready(tx, args, &memory_id, &version_id)?;
 
-    prune_expired_idempotency_keys(&tx, args.now_ms)?;
-    persist_idempotency_key(&tx, args, &memory_id, &version_id)?;
+    prune_expired_idempotency_keys(tx, args.now_ms)?;
+    persist_idempotency_key(tx, args, &memory_id, &version_id)?;
 
-    let commit_seq = append_change_log(&tx, "memory", memory_id.as_str(), "upsert")?;
-    tx.commit()?;
+    let commit_seq = append_change_log(tx, "memory", memory_id.as_str(), "upsert")?;
 
     let is_effective = next_eff_vid.as_deref() == Some(version_id.as_str());
     Ok(RememberOutcome::Written {
@@ -2154,7 +2171,7 @@ fn commit_remember_tx(
     })
 }
 
-fn insert_memory_refs_rows(
+pub(crate) fn insert_memory_refs_rows(
     tx: &Transaction<'_>,
     version_id: &VersionId,
     refs: &[(RefKind, String)],
@@ -2310,12 +2327,35 @@ fn upsert_memory_header(
     Ok(())
 }
 
-fn insert_memory_version_row(
+pub(crate) struct MemoryVersionInsert<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) memory_id: &'a str,
+    pub(crate) base_version_id: Option<&'a str>,
+    pub(crate) supersedes_memory_id: Option<&'a str>,
+    pub(crate) origin_project_id: Option<&'a str>,
+    pub(crate) category: &'a str,
+    pub(crate) stance: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) body: &'a str,
+    pub(crate) reason: &'a str,
+    pub(crate) author_kind: &'a str,
+    pub(crate) provider: Option<&'a str>,
+    pub(crate) native_session_id: Option<&'a str>,
+    pub(crate) git_branch: Option<&'a str>,
+    pub(crate) device_id: &'a str,
+    pub(crate) confidence: f64,
+    pub(crate) valid_from: Option<i64>,
+    pub(crate) valid_to: Option<i64>,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) recorded_at: i64,
+    pub(crate) redactor_version: i64,
+    pub(crate) content_hash: &'a [u8; 32],
+    pub(crate) dedupe_hash: &'a [u8; 32],
+}
+
+pub(crate) fn insert_memory_version_columns(
     tx: &Transaction<'_>,
-    args: &RememberCommitArgs<'_>,
-    memory_id: &MemoryId,
-    version_id: &VersionId,
-    device_id: &str,
+    row: &MemoryVersionInsert<'_>,
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO memory_versions (
@@ -2332,35 +2372,73 @@ fn insert_memory_version_row(
             ?22, ?23
          )",
         params![
-            version_id.as_str(),
-            memory_id.as_str(),
-            args.base_version_id,
-            args.req.supersedes_memory_id.as_ref().map(MemoryId::as_str),
-            args.redacted
-                .effective_origin_project_id
-                .as_ref()
-                .map(ProjectId::as_str),
-            args.req.category.as_str(),
-            args.req.stance.as_str(),
-            &args.redacted.title,
-            &args.redacted.body,
-            &args.redacted.reason,
-            args.req.actor.as_str(),
-            args.req.provider.as_deref(),
-            args.req.native_session_id.as_deref(),
-            args.redacted.sanitized_git_branch.as_deref(),
-            device_id,
-            args.req.confidence,
-            args.req.valid_from,
-            args.req.valid_to,
-            args.redacted.effective_expires_at,
-            args.now_ms,
-            i64::from(REDACTOR_VERSION),
-            args.content_hash.as_slice(),
-            args.dedupe_hash.as_slice(),
+            row.id,
+            row.memory_id,
+            row.base_version_id,
+            row.supersedes_memory_id,
+            row.origin_project_id,
+            row.category,
+            row.stance,
+            row.title,
+            row.body,
+            row.reason,
+            row.author_kind,
+            row.provider,
+            row.native_session_id,
+            row.git_branch,
+            row.device_id,
+            row.confidence,
+            row.valid_from,
+            row.valid_to,
+            row.expires_at,
+            row.recorded_at,
+            row.redactor_version,
+            row.content_hash.as_slice(),
+            row.dedupe_hash.as_slice(),
         ],
     )?;
     Ok(())
+}
+
+fn insert_memory_version_row(
+    tx: &Transaction<'_>,
+    args: &RememberCommitArgs<'_>,
+    memory_id: &MemoryId,
+    version_id: &VersionId,
+    device_id: &str,
+) -> Result<(), StoreError> {
+    insert_memory_version_columns(
+        tx,
+        &MemoryVersionInsert {
+            id: version_id.as_str(),
+            memory_id: memory_id.as_str(),
+            base_version_id: args.base_version_id,
+            supersedes_memory_id: args.req.supersedes_memory_id.as_ref().map(MemoryId::as_str),
+            origin_project_id: args
+                .redacted
+                .effective_origin_project_id
+                .as_ref()
+                .map(ProjectId::as_str),
+            category: args.req.category.as_str(),
+            stance: args.req.stance.as_str(),
+            title: &args.redacted.title,
+            body: &args.redacted.body,
+            reason: &args.redacted.reason,
+            author_kind: args.req.actor.as_str(),
+            provider: args.req.provider.as_deref(),
+            native_session_id: args.req.native_session_id.as_deref(),
+            git_branch: args.redacted.sanitized_git_branch.as_deref(),
+            device_id,
+            confidence: args.req.confidence,
+            valid_from: args.req.valid_from,
+            valid_to: args.req.valid_to,
+            expires_at: args.redacted.effective_expires_at,
+            recorded_at: args.now_ms,
+            redactor_version: i64::from(REDACTOR_VERSION),
+            content_hash: args.content_hash,
+            dedupe_hash: args.dedupe_hash,
+        },
+    )
 }
 
 fn prune_expired_idempotency_keys(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
@@ -3194,7 +3272,7 @@ fn finish_candidate_promotion_tx(
     }
 }
 
-fn revoke_effective_in_tx(
+pub(crate) fn revoke_effective_in_tx(
     tx: &Transaction<'_>,
     mem: &MemoryRow,
     eff_ver: &VersionRow,
@@ -3359,13 +3437,13 @@ fn project_exists(tx: &Transaction<'_>, project_id: &str) -> Result<bool, StoreE
     Ok(found.is_some())
 }
 
-fn find_active_by_topic(
-    tx: &Transaction<'_>,
+pub(crate) fn find_active_by_topic(
+    conn: &Connection,
     scope: Scope,
     project_id: Option<&str>,
     topic_key: &str,
 ) -> Result<Option<MemoryRow>, StoreError> {
-    let row_id: Option<String> = tx
+    let row_id: Option<String> = conn
         .query_row(
             "SELECT id FROM memories
              WHERE scope = ?1
@@ -3380,7 +3458,7 @@ fn find_active_by_topic(
         .optional()?;
 
     match row_id {
-        Some(id) => load_memory(tx, &id),
+        Some(id) => load_memory(conn, &id),
         None => Ok(None),
     }
 }
@@ -3419,7 +3497,10 @@ fn has_human_revoke_on_version(
     Ok(found.is_some())
 }
 
-fn load_memory(conn: &Connection, memory_id: &str) -> Result<Option<MemoryRow>, StoreError> {
+pub(crate) fn load_memory(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Option<MemoryRow>, StoreError> {
     let raw = conn
         .query_row(
             "SELECT id, scope, project_id, lifecycle, topic_key,
@@ -3489,7 +3570,10 @@ fn load_memory(conn: &Connection, memory_id: &str) -> Result<Option<MemoryRow>, 
     }))
 }
 
-fn load_version(conn: &Connection, version_id: &str) -> Result<Option<VersionRow>, StoreError> {
+pub(crate) fn load_version(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Option<VersionRow>, StoreError> {
     let raw = conn
         .query_row(
             "SELECT id, memory_id, supersedes_memory_id, origin_project_id, stance, body,

@@ -240,13 +240,26 @@ struct ActionGroup {
     /// Vendor call IDs, to match results that arrive on later lines.
     call_ids: Vec<Option<String>>,
     actions: Vec<ToolAction>,
+    /// Text items that must not split this group (e.g. messages v1 rejected as bad lines);
+    /// delivered atomically with the closing group event (§2.1).
+    deferred: Vec<NormalizedEvent>,
     /// Problem lines encountered since this group opened; reaching [`MAX_GROUP_PROBLEM_LINES`]
     /// closes the group deterministically so bad lines cannot stall a reader.
     problem_lines: usize,
 }
 
+/// One or more events that must be delivered in the same batch because they share a single
+/// resumable cursor boundary (`after`).
+struct ReadyUnit {
+    events: Vec<NormalizedEvent>,
+    after: Position,
+}
+
 enum LineOp {
-    Text(TextItem),
+    Text {
+        item: TextItem,
+        closes_group: bool,
+    },
     Action {
         at: ItemRef,
         author: Author,
@@ -259,6 +272,7 @@ enum LineOp {
     },
     LastActionResult(bool),
     EndTurn,
+    CountGroupProblem,
     UnknownType(String),
 }
 
@@ -279,13 +293,16 @@ pub(crate) struct Sink {
     line_ops: Vec<LineOp>,
     /// Whether the current line already emitted an issue (at most one per line).
     line_has_issue: bool,
-    /// Whether the current line was a problem line (bad, unknown type, or invalid key).
+    /// Whether the current line was a problem line (bad, unknown type, invalid key, or
+    /// silently counted to preserve v1 group boundaries).
     line_had_problem: bool,
     /// Items of the current line below this number were emitted by an earlier read.
     skip_items: u64,
     group: Option<ActionGroup>,
-    /// Finished events, each with the position that follows it.
-    ready: VecDeque<(NormalizedEvent, Position)>,
+    /// Finished atomic event units, each with the position that follows it.
+    ready: VecDeque<ReadyUnit>,
+    /// Total events currently queued in `ready`.
+    ready_event_count: usize,
     issues: Vec<IngestIssue>,
     reported_types: HashSet<String>,
     earliest: Option<i64>,
@@ -295,7 +312,26 @@ pub(crate) struct Sink {
 impl Sink {
     /// Emit text. Assistant text takes along the actions that led up to it.
     pub fn text(&mut self, item: TextItem) {
-        self.line_ops.push(LineOp::Text(item));
+        self.line_ops.push(LineOp::Text {
+            item,
+            closes_group: true,
+        });
+    }
+
+    /// Emit text without closing an open action group: if a group is open, the event is staged
+    /// inside it and delivered atomically when the group closes; otherwise it is delivered
+    /// immediately (§2.1).
+    pub fn text_keeping_group(&mut self, item: TextItem) {
+        self.line_ops.push(LineOp::Text {
+            item,
+            closes_group: false,
+        });
+    }
+
+    /// Count this line toward [`MAX_GROUP_PROBLEM_LINES`] without recording an issue, preserving
+    /// v1 action-group boundaries for lines v1 rejected or flagged as unknown (§2.1).
+    pub fn count_group_problem_line(&mut self) {
+        self.line_ops.push(LineOp::CountGroupProblem);
     }
 
     /// Emit a tool call. `call_id` lets [`Sink::action_result`] find it again.
@@ -349,12 +385,26 @@ impl Sink {
         }
     }
 
-    fn apply_text(&mut self, mut item: TextItem) {
+    fn push_ready(&mut self, events: Vec<NormalizedEvent>, after: Position) {
+        if events.is_empty() {
+            return;
+        }
+        self.ready_event_count = self.ready_event_count.saturating_add(events.len());
+        self.ready.push_back(ReadyUnit { events, after });
+    }
+
+    fn pop_ready(&mut self) -> Option<ReadyUnit> {
+        let unit = self.ready.pop_front()?;
+        self.ready_event_count = self.ready_event_count.saturating_sub(unit.events.len());
+        Some(unit)
+    }
+
+    fn apply_text(&mut self, mut item: TextItem, closes_group: bool) {
         self.saw_time(item.at.occurred_at);
         if !self.take_item(&item.at) {
             return;
         }
-        if item.role != TranscriptRole::Assistant {
+        if closes_group && item.role != TranscriptRole::Assistant {
             self.close_group(self.before_last_item());
         }
         if item.text.trim().is_empty() {
@@ -369,7 +419,30 @@ impl Sink {
             vendor_meta.insert("text_truncated".into(), true.into());
             quoted_spans = clamp_spans(quoted_spans, item.text.chars().count());
         }
-        let actions = self.group.take().map_or_else(Vec::new, |g| g.actions);
+        if !closes_group {
+            let event = NormalizedEvent {
+                quoted_spans,
+                text: item.text,
+                role: item.role,
+                actions: Vec::new(),
+                vendor_meta: Value::Object(vendor_meta),
+                ..self.event_shell(item.at, item.author)
+            };
+            if let Some(group) = &mut self.group {
+                group.deferred.push(event);
+                // Keep every atomic unit within MAX_BATCH_EVENTS even if one line emits many items.
+                if group.deferred.len() >= MAX_BATCH_EVENTS - 1 {
+                    self.close_group(self.here);
+                }
+            } else {
+                self.push_ready(vec![event], self.here);
+            }
+            return;
+        }
+        let (actions, deferred) = self
+            .group
+            .take()
+            .map_or_else(|| (Vec::new(), Vec::new()), |g| (g.actions, g.deferred));
         let event = NormalizedEvent {
             quoted_spans,
             text: item.text,
@@ -378,7 +451,10 @@ impl Sink {
             vendor_meta: Value::Object(vendor_meta),
             ..self.event_shell(item.at, item.author)
         };
-        self.ready.push_back((event, self.here));
+        let mut events = Vec::with_capacity(deferred.len() + 1);
+        events.extend(deferred);
+        events.push(event);
+        self.push_ready(events, self.here);
     }
 
     fn apply_action(
@@ -407,6 +483,7 @@ impl Sink {
             author,
             call_ids: Vec::new(),
             actions: Vec::new(),
+            deferred: Vec::new(),
             problem_lines: 0,
         });
         group.call_ids.push(call_id);
@@ -525,7 +602,10 @@ impl Sink {
             actions: group.actions,
             ..self.event_shell(at, group.author)
         };
-        self.ready.push_back((event, next));
+        let mut events = Vec::with_capacity(1 + group.deferred.len());
+        events.push(event);
+        events.extend(group.deferred);
+        self.push_ready(events, next);
     }
 
     /// Count one item; `false` if an earlier read already emitted it.
@@ -593,11 +673,11 @@ impl Sink {
         let mut ops = std::mem::take(&mut self.line_ops);
         let text_count = ops
             .iter()
-            .filter(|op| matches!(op, LineOp::Text(_)))
+            .filter(|op| matches!(op, LineOp::Text { .. }))
             .count();
         if text_count == 1 {
             for op in &mut ops {
-                if let LineOp::Text(item) = op {
+                if let LineOp::Text { item, .. } = op {
                     strip_memory_blocks_in_place(&mut item.text);
                 }
             }
@@ -605,13 +685,13 @@ impl Sink {
             let blocks: Vec<&str> = ops
                 .iter()
                 .filter_map(|op| match op {
-                    LineOp::Text(item) => Some(item.text.as_str()),
+                    LineOp::Text { item, .. } => Some(item.text.as_str()),
                     _ => None,
                 })
                 .collect();
             let mut stripped = strip_memory_blocks_across(&blocks).into_iter();
             for op in &mut ops {
-                if let LineOp::Text(item) = op
+                if let LineOp::Text { item, .. } = op
                     && let Some(text) = stripped.next()
                 {
                     item.text = text;
@@ -621,7 +701,7 @@ impl Sink {
 
         for op in ops {
             match op {
-                LineOp::Text(item) => self.apply_text(item),
+                LineOp::Text { item, closes_group } => self.apply_text(item, closes_group),
                 LineOp::Action {
                     at,
                     author,
@@ -631,6 +711,7 @@ impl Sink {
                 LineOp::ActionResult { call_id, ok } => self.apply_action_result(&call_id, ok),
                 LineOp::LastActionResult(ok) => self.apply_last_action_result(ok),
                 LineOp::EndTurn => self.close_group(self.here),
+                LineOp::CountGroupProblem => self.line_had_problem = true,
                 LineOp::UnknownType(kind) => {
                     if let Some(line) = line {
                         self.apply_unknown_type(&kind, line);
@@ -982,6 +1063,7 @@ impl<P: LineParser> JsonlReader<P> {
                 skip_items: 0,
                 group: None,
                 ready: VecDeque::new(),
+                ready_event_count: 0,
                 issues: Vec::new(),
                 reported_types: HashSet::new(),
                 earliest: None,
@@ -1109,7 +1191,7 @@ impl<P: LineParser> JsonlReader<P> {
     ) -> bool {
         let over_budget = read_bytes.saturating_add(raw_len) > max_bytes
             || self.sink.issues.len() >= MAX_ISSUES_PER_BATCH
-            || self.sink.ready.len() >= max_events;
+            || self.sink.ready_event_count >= max_events;
         over_budget && self.would_advance(batch_start)
     }
 
@@ -1228,7 +1310,7 @@ impl<P: LineParser> TranscriptReader for JsonlReader<P> {
         let batch_start = self.at;
         let mut read = 0u64;
         let mut at_end = false;
-        while !at_end && self.sink.ready.len() < max_events {
+        while !at_end && self.sink.ready_event_count < max_events {
             match self.step(batch_start, read, max_bytes, max_events)? {
                 Step::Consumed(len) => read = read.saturating_add(len),
                 Step::BudgetStop => break,
@@ -1236,13 +1318,16 @@ impl<P: LineParser> TranscriptReader for JsonlReader<P> {
             }
         }
 
-        let mut events = Vec::with_capacity(self.sink.ready.len().min(max_events));
+        let mut events = Vec::with_capacity(self.sink.ready_event_count.min(MAX_BATCH_EVENTS));
         let mut next = None;
-        while events.len() < max_events
-            && let Some((event, after)) = self.sink.ready.pop_front()
-        {
-            events.push(event);
-            next = Some(after);
+        while let Some(front) = self.sink.ready.front() {
+            if !events.is_empty() && events.len() + front.events.len() > max_events {
+                break;
+            }
+            if let Some(unit) = self.sink.pop_ready() {
+                events.extend(unit.events);
+                next = Some(unit.after);
+            }
         }
         self.at = match next {
             Some(after) if !self.sink.ready.is_empty() => after,
@@ -1340,6 +1425,22 @@ mod tests {
                     }
                     "end" => {
                         sink.end_turn();
+                        continue;
+                    }
+                    "side" => {
+                        sink.count_group_problem_line();
+                        sink.text_keeping_group(TextItem {
+                            at: at(n)?,
+                            role: TranscriptRole::User,
+                            author: agent,
+                            text: value.as_str().unwrap().into(),
+                            quoted: |_| Vec::new(),
+                            vendor_meta: Map::new(),
+                        });
+                        continue;
+                    }
+                    "silent_problem" => {
+                        sink.count_group_problem_line();
                         continue;
                     }
                     "cwd" => continue,
@@ -2505,5 +2606,101 @@ mod tests {
         );
         // Reopening with max_events=1 forces mid-line resume past the opening tag in `agent`.
         assert_interruptions_change_nothing(&ToyAdapter, &source, content.as_bytes());
+    }
+
+    #[test]
+    fn text_keeping_group_preserves_group_boundaries_and_delivers_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source_at("toy", &dir.path().join("side.jsonl"));
+
+        // 1. Standalone side text (no open group) delivers immediately; inside an open group it
+        //    stages until the group closes via end_turn, assistant text, or a normal user message.
+        let content = concat!(
+            "{\"side\":\"before\"}\n",
+            "{\"calls\":[\"a\"]}\n",
+            "{\"side\":\"mid_end\"}\n",
+            "{\"calls\":[\"b\"]}\n",
+            "{\"end\":1}\n",
+            "{\"calls\":[\"c\"]}\n",
+            "{\"side\":\"mid_agent\"}\n",
+            "{\"calls\":[\"d\"]}\n",
+            "{\"agent\":\"merged\"}\n",
+            "{\"calls\":[\"e\"]}\n",
+            "{\"side\":\"mid_user\"}\n",
+            "{\"user\":\"normal\"}\n",
+        );
+        std::fs::write(&source.path, content).unwrap();
+        let whole = read_all(&ToyAdapter, &source);
+        assert_eq!(whole.issues, []);
+        let lines: Vec<&str> = content.split_inclusive('\n').collect();
+        let mut off = Vec::with_capacity(lines.len());
+        let mut cur = 0usize;
+        for l in &lines {
+            off.push(cur);
+            cur += l.len();
+        }
+        assert_eq!(
+            outline(&whole.events),
+            vec![
+                format!("L{}.0[] before", off[0]),
+                format!("L{}.0:actions[a?,b?] ", off[1]),
+                format!("L{}.0[] mid_end", off[2]),
+                format!("L{}.0[] mid_agent", off[6]),
+                format!("L{}.0[c?,d?] merged", off[8]),
+                format!("L{}.0:actions[e?] ", off[9]),
+                format!("L{}.0[] mid_user", off[10]),
+                format!("L{}.0[] normal", off[11]),
+            ]
+        );
+        // Covers max_events=1..=4 (reopen=true/false), small max_bytes, and every byte cut.
+        assert_interruptions_change_nothing(&ToyAdapter, &source, content.as_bytes());
+
+        // 2. Open group at EOF keeps cursor at group start while still tracking timestamps.
+        let open_eof = "{\"calls\":[\"a\"]}\n{\"side\":\"staged\"}\n";
+        std::fs::write(&source.path, open_eof).unwrap();
+        let mut reader = ToyAdapter.open(&source, &SourceState::default()).unwrap();
+        let b = reader.next_batch(&ParseLimits::default()).unwrap();
+        assert_eq!(b.events, []);
+        assert_eq!(b.next.cursor.byte_offset, 0);
+        let session = b.session.expect("session metadata should be reported");
+        assert_eq!(session.started_at, Some(0));
+        assert_eq!(
+            session.last_event_at,
+            i64::try_from("{\"calls\":[\"a\"]}\n".len()).ok()
+        );
+
+        // 3. 100 mixed `side` and `silent_problem` lines hit MAX_GROUP_PROBLEM_LINES, closing the
+        //    group with zero issues and staying well under MAX_BATCH_EVENTS (200).
+        let mut cap_content = String::from("{\"calls\":[\"a\"]}\n");
+        for i in 0..MAX_GROUP_PROBLEM_LINES {
+            if i % 2 == 0 {
+                let _ = writeln!(cap_content, "{{\"side\":\"s{i}\"}}");
+            } else {
+                cap_content.push_str("{\"silent_problem\":1}\n");
+            }
+        }
+        cap_content.push_str("{\"agent\":\"after_cap\"}\n");
+        std::fs::write(&source.path, &cap_content).unwrap();
+        let limits_one = ParseLimits {
+            max_events: 1,
+            ..ParseLimits::default()
+        };
+        let whole_cap = read_all(&ToyAdapter, &source);
+        let one_by_one = read_from(
+            &ToyAdapter,
+            &source,
+            &SourceState::default(),
+            &limits_one,
+            true,
+        );
+        assert_eq!(one_by_one.events, whole_cap.events);
+        assert_eq!(one_by_one.state, whole_cap.state);
+        assert_eq!(whole_cap.issues, []);
+        // 1 closed action group + 50 staged side messages + 1 standalone assistant event.
+        assert_eq!(whole_cap.events.len(), 52);
+        assert_eq!(whole_cap.events[0].dedupe_key, "L0.0:actions");
+        assert_eq!(whole_cap.events[0].actions.len(), 1);
+        assert_eq!(whole_cap.events[51].text, "after_cap");
+        assert_eq!(whole_cap.events[51].actions, []);
     }
 }

@@ -618,6 +618,7 @@ fn a_panicking_collector_thread_answers_those_who_wait() {
         wake: std::sync::Condvar::new(),
         stop_flag: Arc::default(),
         source_errors: Arc::default(),
+        memory_imports: Arc::default(),
     };
     let (waiter, reply) = tokio::sync::oneshot::channel();
     shared.lock_state().pending_scans.push(waiter);

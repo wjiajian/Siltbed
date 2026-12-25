@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 use siltbed_core::hash::sha256_hex;
 
+use super::autostart::AutostartAction;
 use super::codex::{CodexEditResult, edit_codex_config_install, edit_codex_config_uninstall};
 use super::json_edit::{
     JsonEditResult, edit_antigravity_mcp_install, edit_antigravity_mcp_uninstall,
     edit_claude_settings_install, edit_claude_settings_uninstall,
 };
+use super::program::{PathSiltStatus, ProgramAction};
 use super::shell::{
-    format_hook_command, format_manual_claude_mcp_add, format_manual_claude_mcp_remove,
+    format_hook_command, format_manual_claude_mcp_add, format_manual_claude_mcp_remove, shell_quote,
 };
 
 /// Supported AI coding clients for `silt setup`.
@@ -244,34 +246,42 @@ impl SymlinkAction {
     }
 }
 
-/// Complete setup plan across `<root>/bin/silt` and all considered clients.
+/// Complete setup plan across program installation, `<root>/bin/silt`, clients, and autostart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupPlan {
     pub mode: SetupMode,
+    pub program: ProgramAction,
+    pub debug_build_warning: bool,
     pub symlink: SymlinkAction,
+    pub path_silt: PathSiltStatus,
     pub skipped_clients: Vec<(ClientTarget, PathBuf)>,
     pub files: Vec<PlannedFile>,
     pub claude_mcp: Option<ClaudeMcpAction>,
+    pub autostart: AutostartAction,
     pub remind_codex_hooks: bool,
 }
 
 impl SetupPlan {
     pub fn has_writes(&self) -> bool {
-        self.symlink.requires_write()
+        self.program.requires_write()
+            || self.symlink.requires_write()
             || self.files.iter().any(|f| f.action.requires_write())
             || self
                 .claude_mcp
                 .as_ref()
                 .is_some_and(ClaudeMcpAction::requires_write)
+            || self.autostart.requires_write()
     }
 
     pub fn has_problems(&self) -> bool {
-        self.symlink.is_problem()
+        self.program.is_problem()
+            || self.symlink.is_problem()
             || self.files.iter().any(|f| f.action.is_problem())
             || self
                 .claude_mcp
                 .as_ref()
                 .is_some_and(ClaudeMcpAction::is_problem)
+            || self.autostart.is_problem()
     }
 }
 
@@ -672,7 +682,9 @@ pub fn format_plan_report(plan: &SetupPlan) -> String {
     };
     let _ = writeln!(out, "silt setup plan ({mode_label}):");
 
+    write_program_plan(&mut out, plan.mode, &plan.program, plan.debug_build_warning);
     write_symlink_plan(&mut out, &plan.symlink);
+    write_path_silt_hint(&mut out, plan.mode, &plan.path_silt);
     for (client, dir) in &plan.skipped_clients {
         let _ = writeln!(
             out,
@@ -687,8 +699,165 @@ pub fn format_plan_report(plan: &SetupPlan) -> String {
     if let Some(mcp) = &plan.claude_mcp {
         write_claude_mcp_plan(&mut out, mcp);
     }
+    write_autostart_plan(&mut out, &plan.autostart);
 
     out
+}
+
+fn write_program_plan(
+    out: &mut String,
+    mode: SetupMode,
+    program: &ProgramAction,
+    debug_build_warning: bool,
+) {
+    if mode == SetupMode::Install && debug_build_warning {
+        let _ = writeln!(
+            out,
+            "  [program] WARNING: installing from a debug build; for daily use, run `cargo build --release && target/release/silt setup`"
+        );
+    }
+    match program {
+        ProgramAction::NoChange {
+            target_path,
+            reason,
+        } => {
+            if mode == SetupMode::Install {
+                let _ = writeln!(
+                    out,
+                    "  [program] unchanged {} ({reason})",
+                    target_path.display()
+                );
+            }
+        }
+        ProgramAction::Install { target_path, .. } => {
+            let _ = writeln!(
+                out,
+                "  [program] install {} (0700, verify with `--version`)",
+                target_path.display()
+            );
+        }
+        ProgramAction::Conflict { path, reason } => {
+            let _ = writeln!(out, "  [program] CONFLICT {}: {reason}", path.display());
+        }
+    }
+}
+
+fn write_path_silt_hint(out: &mut String, mode: SetupMode, status: &PathSiltStatus) {
+    if mode != SetupMode::Install {
+        return;
+    }
+    if let PathSiltStatus::Differs { found, installed } = status {
+        let _ = writeln!(
+            out,
+            "  [path] note: `silt` on PATH resolves to {}, not {}; to replace it with a symlink, run: ln -sf {} {}",
+            found.display(),
+            installed.display(),
+            shell_quote(&installed.to_string_lossy()),
+            shell_quote(&found.to_string_lossy()),
+        );
+    }
+}
+
+fn write_autostart_plan(out: &mut String, autostart: &AutostartAction) {
+    match autostart {
+        AutostartAction::NoChange { reason } => {
+            let _ = writeln!(out, "  [autostart] unchanged ({reason})");
+        }
+        AutostartAction::Enable {
+            plist_path,
+            currently_loaded,
+            ..
+        } => {
+            let reload = if *currently_loaded {
+                "bootout existing, "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  [autostart] enable {} (create 0644, {reload}stop running daemon if any, launchctl bootstrap)",
+                plist_path.display()
+            );
+        }
+        AutostartAction::Update {
+            plist_path,
+            currently_loaded,
+            ..
+        } => {
+            let reload = if *currently_loaded {
+                "bootout existing, "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  [autostart] update {} (backup, write 0644, {reload}stop running daemon if any, launchctl bootstrap)",
+                plist_path.display()
+            );
+        }
+        AutostartAction::LoadOnly { plist_path } => {
+            let _ = writeln!(
+                out,
+                "  [autostart] load {} (plist up to date; stop running daemon if any, launchctl bootstrap)",
+                plist_path.display()
+            );
+        }
+        AutostartAction::Disable {
+            plist_path,
+            currently_loaded,
+            ..
+        } => {
+            let bootout = if *currently_loaded {
+                "launchctl bootout, "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  [autostart] disable {} ({bootout}remove unmodified plist)",
+                plist_path.display()
+            );
+        }
+        AutostartAction::DisableUnloadOnly { plist_path } => {
+            let _ = writeln!(
+                out,
+                "  [autostart] disable {} (launchctl bootout; plist already absent)",
+                plist_path.display()
+            );
+        }
+        AutostartAction::DisableKeepModified {
+            plist_path,
+            currently_loaded,
+            reason,
+        } => {
+            let bootout = if *currently_loaded {
+                "launchctl bootout, "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  [autostart] CONFLICT {}: {bootout}{reason}",
+                plist_path.display()
+            );
+        }
+        AutostartAction::Conflict { plist_path, reason } => {
+            let _ = writeln!(
+                out,
+                "  [autostart] CONFLICT {}: {reason} (left untouched)",
+                plist_path.display()
+            );
+        }
+        AutostartAction::Skipped { reason } => {
+            let _ = writeln!(out, "  [autostart] skip: {reason}");
+        }
+        AutostartAction::Unsupported { reason } => {
+            let _ = writeln!(out, "  [autostart] UNSUPPORTED: {reason}");
+        }
+        AutostartAction::Error { detail } => {
+            let _ = writeln!(out, "  [autostart] ERROR: {detail}");
+        }
+    }
 }
 
 fn write_symlink_plan(out: &mut String, symlink: &SymlinkAction) {

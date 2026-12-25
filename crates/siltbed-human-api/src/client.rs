@@ -19,6 +19,10 @@ use siltbed_core::api::rpc::{
     BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome, ShutdownResponse,
 };
 use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::api::undo::{
+    HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoSessionOutcome,
+    UndoSessionPlanOutcome,
+};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_rpc::{ApiError, Connector, routes};
 
@@ -84,6 +88,24 @@ impl HumanClient {
     ) -> Result<BatchDismissOutcome, ApiError> {
         self.connector
             .post_json(routes::HUMAN_DISMISS_SESSION, req)
+            .await
+    }
+
+    pub async fn undo_session_plan(
+        &self,
+        req: &HumanUndoSessionPlanRequest,
+    ) -> Result<UndoSessionPlanOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_UNDO_SESSION_PLAN, req)
+            .await
+    }
+
+    pub async fn undo_session(
+        &self,
+        req: &HumanUndoSessionRequest,
+    ) -> Result<UndoSessionOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_UNDO_SESSION, req)
             .await
     }
 

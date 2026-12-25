@@ -7,12 +7,14 @@ use std::path::Path;
 
 use siltbed_core::paths::SiltbedPaths;
 
+use super::autostart::{LaunchdLoadState, inspect_autostart_doctor};
 use super::claude_cli::{find_in_path, is_executable_file};
 use super::codex::inspect_codex_config;
 use super::json_edit::{inspect_claude_settings, inspect_mcp_servers_siltbed};
 use super::ledger::stable_silt_path;
 use super::plan::ClientTarget;
-use super::shell::extract_shell_program;
+use super::program::{PathSiltStatus, inspect_path_silt, verify_program_executable};
+use super::shell::{extract_shell_program, shell_quote};
 
 /// Print the read-only client integration section of `silt doctor`.
 ///
@@ -27,11 +29,20 @@ pub fn print_doctor_section(paths: &SiltbedPaths, home: Option<&Path>) -> bool {
     if !check_symlink(paths) {
         ok = false;
     }
+    if !check_installed_program(paths) {
+        ok = false;
+    }
+    check_path_silt(paths, path_var.as_deref());
 
     let Some(home) = home else {
+        println!("    autostart:    skipped (HOME not set)");
         println!("    clients:      skipped (HOME not set)");
         return ok;
     };
+
+    if !check_autostart(paths, home, path_var.as_deref()) {
+        ok = false;
+    }
 
     if !check_claude(home, path_var.as_deref()) {
         ok = false;
@@ -44,6 +55,72 @@ pub fn print_doctor_section(paths: &SiltbedPaths, home: Option<&Path>) -> bool {
     }
 
     ok
+}
+
+fn check_installed_program(paths: &SiltbedPaths) -> bool {
+    let link = stable_silt_path(paths);
+    match fs::symlink_metadata(&link) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            println!("    program:      not installed");
+            true
+        }
+        Err(_) => true,
+        Ok(_) => {
+            if !is_executable_file(&link) {
+                return true;
+            }
+            let resolved = fs::canonicalize(&link).unwrap_or(link.clone());
+            match verify_program_executable(&link) {
+                Ok(version_line) => {
+                    println!("    program:      {version_line} ({})", resolved.display());
+                    true
+                }
+                Err(err) => {
+                    println!("    program:      ERROR ({}: {err})", resolved.display());
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn check_path_silt(paths: &SiltbedPaths, path_var: Option<&OsStr>) {
+    match inspect_path_silt(paths, path_var, None) {
+        PathSiltStatus::NotOnPath => {
+            println!("    path_silt:    not found on PATH");
+        }
+        PathSiltStatus::MatchesInstalled { path } => {
+            println!("    path_silt:    {} (matches installed)", path.display());
+        }
+        PathSiltStatus::Differs { found, installed } => {
+            println!(
+                "    path_silt:    {} (differs from {}; to link: ln -sf {} {})",
+                found.display(),
+                installed.display(),
+                shell_quote(&installed.to_string_lossy()),
+                shell_quote(&found.to_string_lossy()),
+            );
+        }
+    }
+}
+
+fn check_autostart(paths: &SiltbedPaths, home: &Path, path_var: Option<&OsStr>) -> bool {
+    let status = inspect_autostart_doctor(paths, home, path_var);
+    if !status.supported {
+        println!("    autostart:    {}", status.plist_status);
+        return true;
+    }
+    let loaded_label = match status.load_state {
+        LaunchdLoadState::Loaded => String::from("loaded"),
+        LaunchdLoadState::NotLoaded => String::from("not loaded"),
+        LaunchdLoadState::SkippedIsolatedHome => String::from("not checked (isolated HOME)"),
+        LaunchdLoadState::Error(msg) => format!("unknown ({msg})"),
+    };
+    println!(
+        "    autostart:    {}; launchd: {loaded_label}",
+        status.plist_status
+    );
+    !status.has_error
 }
 
 fn check_symlink(paths: &SiltbedPaths) -> bool {

@@ -1,6 +1,8 @@
 //! Comprehensive M1 unit, schema, state-machine, regression, query-plan, and
 //! randomized sequence tests for `siltbed-store`.
 
+mod b1_migrations_and_imports;
+mod b1_undo;
 mod m2a_boundaries;
 mod m2a_claims;
 mod m2a_evidence;

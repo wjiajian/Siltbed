@@ -17,10 +17,11 @@ use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
 
 use crate::cli::format::{
-    ReviewDisplayFocus, format_opt_ts, format_ts, human_client, print_approve_outcome,
-    print_archive_outcome, print_batch_dismiss_outcome, print_dismiss_archive_outcome,
-    print_dismiss_outcome, print_evidence_briefs, print_pin_outcome, print_restore_outcome,
-    print_review_item_full, print_revoke_outcome, print_unpin_outcome, report_api_error,
+    ReviewDisplayFocus, format_opt_ts, format_ts, human_client, parse_session_spec,
+    print_approve_outcome, print_archive_outcome, print_batch_dismiss_outcome,
+    print_dismiss_archive_outcome, print_dismiss_outcome, print_evidence_briefs, print_pin_outcome,
+    print_restore_outcome, print_review_item_full, print_revoke_outcome, print_unpin_outcome,
+    report_api_error,
 };
 use crate::cli::review::{fetch_memory_title, fetch_supersede_title};
 use crate::cli::terminal::{self, SupersedeChoice};
@@ -353,18 +354,13 @@ async fn run_dismiss_session(
     session_spec: &str,
     reason: Option<String>,
 ) -> ExitCode {
-    let Some((provider, native_session_id)) = session_spec.split_once(':') else {
-        terminal::eprintln(
-            "error: invalid `--session` value: expected `<provider>:<native_session_id>`",
-        );
-        return ExitCode::FAILURE;
+    let (provider, native_session_id) = match parse_session_spec(session_spec, "`--session`") {
+        Ok(parts) => parts,
+        Err(msg) => {
+            terminal::eprintln(&format!("error: {msg}"));
+            return ExitCode::FAILURE;
+        }
     };
-    if provider.is_empty() || native_session_id.is_empty() {
-        terminal::eprintln(
-            "error: invalid `--session` value: both provider and session ID must be non-empty",
-        );
-        return ExitCode::FAILURE;
-    }
 
     terminal::println(&format!("Target session: {provider}:{native_session_id}"));
     if !confirm_or_cancel("Dismiss all proposed memories from this session?") {

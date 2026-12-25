@@ -11,6 +11,7 @@ pub mod read;
 pub mod rpc;
 pub mod search;
 mod serde_ext;
+pub mod undo;
 
 #[cfg(test)]
 mod tests;
@@ -25,8 +26,8 @@ pub use human::{
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ScanReport,
-    SourceErrorBrief,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
+    MemoryImportSummary, ScanReport, SourceErrorBrief,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{
@@ -51,4 +52,9 @@ pub use rpc::{
 pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
     RecallResult,
+};
+pub use undo::{
+    HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoAction, UndoMemoryPlan,
+    UndoMemoryResult, UndoPlan, UndoSessionOutcome, UndoSessionPlanOutcome, UndoSessionReport,
+    UndoSkipReason, UndoSkippedMemory, compute_undo_plan_token,
 };

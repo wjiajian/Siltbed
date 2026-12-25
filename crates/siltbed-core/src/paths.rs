@@ -128,6 +128,10 @@ impl SiltbedPaths {
         self.run_dir().join("memoryd.lock")
     }
 
+    pub fn setup_lock(&self) -> PathBuf {
+        self.run_dir().join("setup.lock")
+    }
+
     pub fn daemon_socket(&self) -> PathBuf {
         self.run_dir().join("memoryd.sock")
     }

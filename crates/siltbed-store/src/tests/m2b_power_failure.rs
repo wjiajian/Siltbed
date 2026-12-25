@@ -22,7 +22,7 @@ use crate::backup::{
     FsOp, RestoreFault, reconcile_quarantine, restore_backup_with_fault, start_fs_recording,
     take_fs_recording, verify_backup_file,
 };
-use crate::{StoreError, TruthStore, create_backup, restore_backup};
+use crate::{STORE_SCHEMA_VERSION, StoreError, TruthStore, create_backup, restore_backup};
 
 /// How many calls may be cut off one after the other.
 const CUT_OFFS: usize = 2;
@@ -1654,7 +1654,7 @@ fn create_store_in_missing_dir_kill_at_every_step_retry_then_power_failure() {
                         let check_paths =
                             SiltbedPaths::from_root(check_outer.path().join(DATA_DIR));
                         let opened = TruthStore::open_or_init(&check_paths).unwrap();
-                        assert_eq!(opened.schema_version().unwrap(), 1);
+                        assert_eq!(opened.schema_version().unwrap(), STORE_SCHEMA_VERSION);
                         assert_eq!(count_events(&opened), 0);
                     }
                 }

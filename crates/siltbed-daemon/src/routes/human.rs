@@ -21,6 +21,10 @@ use siltbed_core::api::memory::{
 use siltbed_core::api::purge::{PurgeOutcome, PurgePlanOutcome};
 use siltbed_core::api::rpc::{BootstrapResponse, EmptyRequest, OpenOutcome, ShutdownResponse};
 use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::api::undo::{
+    HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoSessionOutcome,
+    UndoSessionPlanOutcome,
+};
 use siltbed_core::bootstrap::render_bootstrap;
 use siltbed_core::budget::estimate_tokens;
 use siltbed_core::ids::MemoryId;
@@ -174,6 +178,49 @@ pub(crate) async fn handle_dismiss_session(
     } = &outcome
     {
         state.record_api_write_seq(*seq);
+    }
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_undo_session_plan(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanUndoSessionPlanRequest>,
+) -> Result<Json<UndoSessionPlanOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .readers
+        .with_truth(move |truth| {
+            truth.plan_undo_session(&req.provider, &req.native_session_id, now_ms)
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_undo_session(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanUndoSessionRequest>,
+) -> Result<Json<UndoSessionOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.undo_session(
+                &req.provider,
+                &req.native_session_id,
+                &req.plan_token,
+                req.reason.as_deref(),
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let UndoSessionOutcome::Undone(ref report) = outcome
+        && let Some(seq) = report.commit_seq
+    {
+        state.record_api_write_seq(seq);
     }
     Ok(Json(outcome))
 }
@@ -479,6 +526,7 @@ pub(crate) async fn handle_status(
         writes_halted_reason: state.writer.halted_reason().map(str::to_string),
         source_errors: state.collector.source_errors(),
         projects,
+        memory_imports: state.collector.memory_imports(),
     }))
 }
 

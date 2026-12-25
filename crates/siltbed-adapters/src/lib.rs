@@ -5,6 +5,7 @@
 
 mod antigravity;
 mod claude;
+pub mod claude_memory;
 mod codex;
 mod json;
 mod reader;
@@ -108,7 +109,9 @@ pub const MAX_BATCH_EVENTS: usize = siltbed_core::ingest::MAX_INGEST_BATCH_EVENT
 pub const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Upper bounds for one [`ParseBatch`]. Values are clamped to `1..=200` events and
-/// `1..=32 MiB` raw bytes.
+/// `1..=32 MiB` raw bytes. When a closing action group carries staged events that must be
+/// delivered atomically with it (§2.1), a batch may exceed a small `max_events` to emit that
+/// single unit intact while still staying within [`MAX_BATCH_EVENTS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseLimits {
     pub max_events: usize,

@@ -4,6 +4,7 @@
 
 mod backup;
 mod evidence;
+mod imports;
 mod index;
 mod index_render;
 mod ingest;
@@ -19,6 +20,7 @@ pub mod t3;
 mod tests;
 mod truth;
 mod types;
+mod undo;
 mod verify;
 mod wal_check;
 
@@ -26,6 +28,7 @@ pub use backup::{
     BackupInfo, BackupOutcome, DEFAULT_BACKUP_KEEP, MAX_BACKUP_TIMESTAMP_MS, RestoreReport,
     RotateBackupsReport, create_backup, list_backups, restore_backup, rotate_backups,
 };
+pub use imports::{ImportOutcome, ImportRequest};
 pub use index::{
     CATCH_UP_BATCH_SIZE, CatchUpReport, IndexMismatchReason, IndexOpenOutcome, IndexStore,
     RebuildReport,
@@ -38,8 +41,8 @@ pub use maintenance::{
     CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport, finish_purge,
 };
 pub use projects::{
-    AliasConflict, EnsureProjectOutcome, EnsureProjectReport, MAX_MERGE_CHAIN_DEPTH,
-    ProjectIdentity,
+    AliasConflict, EncodedProjectIndex, EnsureProjectOutcome, EnsureProjectReport,
+    MAX_MERGE_CHAIN_DEPTH, ProjectIdentity,
 };
 pub use purge::{
     DeletedMemoryNotice, DeletedMemoryReason, MAX_PURGE_PREVIEW_EXCERPT_CHARS,
@@ -64,6 +67,11 @@ pub use types::{
     RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
     SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
 };
+pub use undo::{
+    UNDO_SESSION_REASON_PREFIX, UndoAction, UndoMemoryPlan, UndoMemoryResult, UndoPlan,
+    UndoSessionOutcome, UndoSessionPlanOutcome, UndoSessionReport, UndoSkipReason,
+    UndoSkippedMemory,
+};
 pub use verify::{VerifyBatchReport, VerifyPosition, VerifyProgress};
 
 use std::str::FromStr;
@@ -73,7 +81,7 @@ use thiserror::Error;
 
 /// Minimum required SQLite version (3.51.3 fixes a WAL corruption defect in 3.7.0..=3.51.2).
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
-pub const STORE_SCHEMA_VERSION: u32 = 1;
+pub const STORE_SCHEMA_VERSION: u32 = 2;
 pub const INDEX_RENDER_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]

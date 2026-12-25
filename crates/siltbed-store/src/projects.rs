@@ -1,13 +1,15 @@
 //! Project identity resolution, alias normalization, merge-chain traversal,
 //! longest segment-prefix lookup, and unassigned-session backfilling (§3.8).
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::ingest::{
-    ProjectAliasKind, iter_path_ancestor_prefixes, normalize_alias_path, parse_git_remote,
-    path_matches_prefix, resolve_git_common_dir, truncate_chars,
+    ProjectAliasKind, encode_claude_project_path, iter_path_ancestor_prefixes,
+    normalize_alias_path, parse_git_remote, path_matches_prefix, resolve_git_common_dir,
+    truncate_chars,
 };
 use siltbed_core::model::ProjectKind;
 
@@ -58,6 +60,23 @@ pub enum EnsureProjectOutcome {
     Resolved(EnsureProjectReport),
     /// All supplied aliases were empty, invalid, or rejected by secret redaction (zero writes).
     InvalidIdentity,
+}
+
+/// Index mapping Claude-encoded project directory names to their unique canonical project ID,
+/// built from `cwd`, `t3_workspace`, and `git_common_dir` (trailing `/.git` stripped) aliases
+/// after following `merged_into` (§2.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodedProjectIndex {
+    /// `Some(pid)` when `dir` maps to exactly one canonical project; `None` when two or more
+    /// distinct canonical projects encode to the same directory name.
+    by_dir: HashMap<String, Option<ProjectId>>,
+}
+
+impl EncodedProjectIndex {
+    /// Return the unique canonical project ID for `project_dir`, or `None` if unknown or ambiguous.
+    pub fn get_unique(&self, project_dir: &str) -> Option<&ProjectId> {
+        self.by_dir.get(project_dir)?.as_ref()
+    }
 }
 
 struct ProjectLookup {
@@ -209,6 +228,15 @@ impl TruthStore {
             backfilled_event_ids,
             commit_seq,
         }))
+    }
+
+    /// Build an index mapping Claude-encoded project directory names to their unique canonical
+    /// project ID in a single read snapshot (§2.3). Shared with [`TruthStore::import_memory`] so
+    /// discovery and write-time re-verification follow the exact same rules.
+    pub fn encoded_project_index(&self) -> Result<EncodedProjectIndex, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        build_encoded_project_index_in_conn(conn)
     }
 
     /// Resolve a filesystem path (`cwd` or `t3_workspace`) to the canonical project matching
@@ -385,6 +413,49 @@ impl TruthStore {
 
         Ok("unnamed".to_string())
     }
+}
+
+/// Build [`EncodedProjectIndex`] directly from `project_aliases` and `projects.merged_into`
+/// inside the caller's active snapshot or transaction (§2.3).
+pub(crate) fn build_encoded_project_index_in_conn(
+    conn: &Connection,
+) -> Result<EncodedProjectIndex, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT kind, value, project_id
+         FROM project_aliases
+         WHERE kind IN ('cwd', 't3_workspace', 'git_common_dir')",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut by_dir: HashMap<String, Option<ProjectId>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let kind_s: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        let project_id: String = row.get(2)?;
+        let kind = parse_stored::<ProjectAliasKind>(&kind_s, "project_aliases.kind")?;
+        let raw_path = match kind {
+            ProjectAliasKind::Cwd | ProjectAliasKind::T3Workspace => value.as_str(),
+            ProjectAliasKind::GitCommonDir => value.strip_suffix("/.git").unwrap_or(value.as_str()),
+            ProjectAliasKind::GitRemote => continue,
+        };
+        if raw_path.is_empty() {
+            continue;
+        }
+        let final_id = resolve_merged_project(conn, &project_id)?;
+        let encoded = encode_claude_project_path(raw_path);
+        match by_dir.entry(encoded) {
+            Entry::Vacant(slot) => {
+                slot.insert(Some(ProjectId::from_raw(final_id)));
+            }
+            Entry::Occupied(mut slot) => {
+                if let Some(existing) = slot.get()
+                    && existing.as_str() != final_id
+                {
+                    slot.insert(None);
+                }
+            }
+        }
+    }
+    Ok(EncodedProjectIndex { by_dir })
 }
 
 /// Follow `projects.merged_into` to the canonical project ID (depth <= 16; cycle or

@@ -169,7 +169,13 @@ pub fn read_symlink_snapshot(link_path: &Path, target_exe: &Path) -> SymlinkSnap
     };
     if meta.file_type().is_symlink() {
         match fs::read_link(link_path) {
-            Ok(target) => SymlinkSnapshot::Symlink { target },
+            Ok(target) => {
+                if target == target_exe || crate::same_path_identity(link_path, target_exe) {
+                    SymlinkSnapshot::SameFile
+                } else {
+                    SymlinkSnapshot::Symlink { target }
+                }
+            }
             Err(_) => SymlinkSnapshot::NonSymlink,
         }
     } else if fs::canonicalize(link_path).ok().as_deref() == Some(target_exe) {
@@ -804,7 +810,7 @@ impl PlannedFile {
     }
 }
 
-fn verify_present_unchanged(
+pub(crate) fn verify_present_unchanged(
     logical_path: &Path,
     expected_effective: &Path,
     expected_sha256: &str,
@@ -835,7 +841,7 @@ fn ensure_safety_dirs(paths: &SiltbedPaths) -> Result<PathBuf, LedgerError> {
     Ok(safety)
 }
 
-fn write_backup_file(
+pub(crate) fn write_backup_file(
     paths: &SiltbedPaths,
     client: &str,
     logical_path: &Path,
@@ -878,7 +884,10 @@ fn write_backup_file(
     Ok(final_name)
 }
 
-fn append_ledger_entry(paths: &SiltbedPaths, entry: &LedgerEntry) -> Result<(), LedgerError> {
+pub(crate) fn append_ledger_entry(
+    paths: &SiltbedPaths,
+    entry: &LedgerEntry,
+) -> Result<(), LedgerError> {
     let safety_dir = ensure_safety_dirs(paths)?;
     let path = safety_dir.join(LEDGER_FILENAME);
 
@@ -920,7 +929,11 @@ fn append_ledger_entry(paths: &SiltbedPaths, entry: &LedgerEntry) -> Result<(), 
     Ok(())
 }
 
-fn write_sibling_temp_file(dir: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf, LedgerError> {
+pub(crate) fn write_sibling_temp_file(
+    dir: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<PathBuf, LedgerError> {
     let tmp_path = allocate_temp_path(dir, ".siltbed.tmp")?;
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -952,7 +965,7 @@ fn write_sibling_temp_file(dir: &Path, bytes: &[u8], mode: u32) -> Result<PathBu
     Ok(tmp_path)
 }
 
-fn allocate_temp_path(dir: &Path, prefix: &str) -> Result<PathBuf, LedgerError> {
+pub(crate) fn allocate_temp_path(dir: &Path, prefix: &str) -> Result<PathBuf, LedgerError> {
     let pid = std::process::id();
     for _ in 0..1024 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -974,7 +987,7 @@ fn allocate_temp_path(dir: &Path, prefix: &str) -> Result<PathBuf, LedgerError> 
     ))
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), LedgerError> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), LedgerError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1034,18 +1047,18 @@ fn is_safe_backup_filename(name: &str) -> bool {
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_wraps)]
-fn file_mode(meta: &fs::Metadata) -> Option<u32> {
+pub(crate) fn file_mode(meta: &fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     Some(meta.permissions().mode() & 0o777)
 }
 
 #[cfg(not(unix))]
-fn file_mode(_meta: &fs::Metadata) -> Option<u32> {
+pub(crate) fn file_mode(_meta: &fs::Metadata) -> Option<u32> {
     None
 }
 
 #[cfg(unix)]
-fn set_file_mode(path: &Path, mode: u32) -> Result<(), LedgerError> {
+pub(crate) fn set_file_mode(path: &Path, mode: u32) -> Result<(), LedgerError> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| LedgerError::Io {
         context: "set_permissions",
@@ -1054,12 +1067,12 @@ fn set_file_mode(path: &Path, mode: u32) -> Result<(), LedgerError> {
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_path: &Path, _mode: u32) -> Result<(), LedgerError> {
+pub(crate) fn set_file_mode(_path: &Path, _mode: u32) -> Result<(), LedgerError> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn fsync_dir(dir: &Path) -> Result<(), LedgerError> {
+pub(crate) fn fsync_dir(dir: &Path) -> Result<(), LedgerError> {
     let file = File::open(dir).map_err(|source| LedgerError::Io {
         context: "open_dir_for_fsync",
         source,
@@ -1071,7 +1084,7 @@ fn fsync_dir(dir: &Path) -> Result<(), LedgerError> {
 }
 
 #[cfg(not(unix))]
-fn fsync_dir(_dir: &Path) -> Result<(), LedgerError> {
+pub(crate) fn fsync_dir(_dir: &Path) -> Result<(), LedgerError> {
     Ok(())
 }
 

@@ -20,7 +20,8 @@ use siltbed_core::api::human::{
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ScanReport,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
+    MemoryImportSummary, ScanReport,
 };
 use siltbed_core::api::limits::MAX_RESPONSE_BODY_BYTES;
 use siltbed_core::api::memory::{
@@ -35,6 +36,10 @@ use siltbed_core::api::rpc::{
     ShutdownResponse,
 };
 use siltbed_core::api::search::{RecallOutcome, RecallRequest, RecallResult};
+use siltbed_core::api::undo::{
+    HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoSessionOutcome,
+    UndoSessionPlanOutcome,
+};
 use siltbed_core::ids::{MemoryId, ProjectId, VersionId};
 use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
 use siltbed_core::paths::SiltbedPaths;
@@ -174,6 +179,18 @@ fn start_fake_server(
             }),
         )
         .route(
+            routes::HUMAN_UNDO_SESSION_PLAN,
+            post(|Json(_req): Json<HumanUndoSessionPlanRequest>| async move {
+                Json(UndoSessionPlanOutcome::NothingToUndo { skipped: vec![] })
+            }),
+        )
+        .route(
+            routes::HUMAN_UNDO_SESSION,
+            post(|Json(_req): Json<HumanUndoSessionRequest>| async move {
+                Json(UndoSessionOutcome::NothingToUndo { skipped: vec![] })
+            }),
+        )
+        .route(
             routes::HUMAN_REVOKE,
             post(|Json(_req): Json<HumanRevokeRequest>| async move {
                 Json(RevokeOutcome::NoEffectiveVersion)
@@ -289,6 +306,7 @@ fn start_fake_server(
                     writes_halted_reason: None,
                     source_errors: vec![],
                     projects: vec![],
+                    memory_imports: MemoryImportSummary::default(),
                 })
             }),
         )
@@ -319,6 +337,7 @@ fn start_fake_server(
                         attributions_updated: 0,
                         verifications_run: 1,
                         source_errors: vec![],
+                        memory_imports: MemoryImportSummary::default(),
                     })
                 },
             ),
@@ -503,6 +522,28 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             ..
         }
     ));
+    assert_eq!(
+        human
+            .undo_session_plan(&HumanUndoSessionPlanRequest {
+                provider: "claude_code".to_string(),
+                native_session_id: "s-1".to_string(),
+            })
+            .await
+            .unwrap(),
+        UndoSessionPlanOutcome::NothingToUndo { skipped: vec![] }
+    );
+    assert_eq!(
+        human
+            .undo_session(&HumanUndoSessionRequest {
+                provider: "claude_code".to_string(),
+                native_session_id: "s-1".to_string(),
+                plan_token: "00".repeat(32),
+                reason: None,
+            })
+            .await
+            .unwrap(),
+        UndoSessionOutcome::NothingToUndo { skipped: vec![] }
+    );
     assert_eq!(
         human
             .revoke(&HumanRevokeRequest {

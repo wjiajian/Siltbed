@@ -137,7 +137,7 @@ async fn run_command(command: Commands, paths: SiltbedPaths) -> ExitCode {
         Commands::Hook { .. } => ExitCode::SUCCESS,
         Commands::Doctor => run_doctor(&paths).await,
         Commands::Human(cmd) => cli::run(cmd, paths).await,
-        Commands::Setup(args) => setup::run_setup(&args, &paths),
+        Commands::Setup(args) => setup::run_setup(&args, &paths).await,
         Commands::Eval(args) => eval::run(args, paths).await,
     }
 }
@@ -337,7 +337,7 @@ fn check_debug_test_isolation_against(
     )
 }
 
-#[cfg(all(debug_assertions, unix))]
+#[cfg(unix)]
 fn path_dev_ino(path: &std::path::Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
@@ -346,8 +346,7 @@ fn path_dev_ino(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
-#[cfg(debug_assertions)]
-fn same_path_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_path_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(unix)]
     match (path_dev_ino(a), path_dev_ino(b)) {
         (Some(id_a), Some(id_b)) => return id_a == id_b,
@@ -380,7 +379,6 @@ fn is_default_data_root(data_root: &std::path::Path, real_home: &std::path::Path
     false
 }
 
-#[cfg(debug_assertions)]
 fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
@@ -399,8 +397,8 @@ fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-#[cfg(all(debug_assertions, unix))]
-fn real_home_dir() -> Option<std::path::PathBuf> {
+#[cfg(unix)]
+pub(crate) fn real_home_dir() -> Option<std::path::PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -465,8 +463,8 @@ fn real_home_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-#[cfg(all(debug_assertions, not(unix)))]
-fn real_home_dir() -> Option<std::path::PathBuf> {
+#[cfg(not(unix))]
+pub(crate) fn real_home_dir() -> Option<std::path::PathBuf> {
     None
 }
 

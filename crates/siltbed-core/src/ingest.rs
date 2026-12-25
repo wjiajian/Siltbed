@@ -33,6 +33,9 @@ pub const MAX_ALIAS_PATH_BYTES: usize = 4096;
 /// Maximum character length of a string value inside single-layer `vendor_meta` (§3.8).
 pub const MAX_VENDOR_META_STR_CHARS: usize = 200;
 
+/// Maximum character length of Codex `client_id` (§2.1, `VENDOR_FORMATS.md` §2).
+pub const MAX_CLIENT_ID_CHARS: usize = 512;
+
 /// Lightweight summary of a tool call without storing full tool outputs or raw reasoning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolAction {
@@ -738,6 +741,14 @@ pub fn iter_path_ancestor_prefixes(normalized_path: &str) -> PathAncestorPrefixe
     PathAncestorPrefixes {
         current: valid.then_some(normalized_path),
     }
+}
+
+/// Encode a filesystem project path using Claude Code's project-directory rule: every character
+/// outside `[A-Za-z0-9]` becomes `'-'` (`VENDOR_FORMATS.md` §1.1, §2.3).
+pub fn encode_claude_project_path(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// Safely truncate `text` to at most `max_chars` Unicode scalar values without splitting UTF-8.

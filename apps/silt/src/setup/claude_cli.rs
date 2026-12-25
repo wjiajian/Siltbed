@@ -73,6 +73,7 @@ pub fn probe_claude_mcp(claude_bin: Option<&Path>, silt_bin: &str) -> ClaudeMcpP
         claude_bin,
         &["mcp", "get", "siltbed"],
         CLAUDE_CLI_TIMEOUT,
+        "`claude`",
     ) {
         Ok(r) => r,
         Err(detail) => return ClaudeMcpProbe::Error { detail },
@@ -139,7 +140,7 @@ pub fn run_claude_mcp_add(claude_bin: &Path, silt_bin: &str) -> Result<(), Strin
         "--client",
         "claude_code",
     ];
-    let res = run_command_with_timeout(claude_bin, &args, CLAUDE_CLI_TIMEOUT)?;
+    let res = run_command_with_timeout(claude_bin, &args, CLAUDE_CLI_TIMEOUT, "`claude`")?;
     if res.timed_out {
         return Err(String::from("`claude mcp add` timed out after 20s"));
     }
@@ -153,7 +154,7 @@ pub fn run_claude_mcp_add(claude_bin: &Path, silt_bin: &str) -> Result<(), Strin
 /// Remove Siltbed from Claude Code via `claude mcp remove --scope user siltbed`.
 pub fn run_claude_mcp_remove(claude_bin: &Path) -> Result<(), String> {
     let args = ["mcp", "remove", "--scope", "user", "siltbed"];
-    let res = run_command_with_timeout(claude_bin, &args, CLAUDE_CLI_TIMEOUT)?;
+    let res = run_command_with_timeout(claude_bin, &args, CLAUDE_CLI_TIMEOUT, "`claude`")?;
     if res.timed_out {
         return Err(String::from("`claude mcp remove` timed out after 20s"));
     }
@@ -278,17 +279,18 @@ fn is_user_scope(val: &str) -> bool {
         || lower.starts_with("user config(")
 }
 
-struct CommandResult {
-    exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
+pub(crate) struct CommandResult {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     exe: &Path,
     args: &[&str],
     timeout: Duration,
+    label: &str,
 ) -> Result<CommandResult, String> {
     let mut child = Command::new(exe)
         .args(args)
@@ -296,7 +298,7 @@ fn run_command_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("failed to spawn `claude`: {}", err.kind()))?;
+        .map_err(|err| format!("failed to spawn {label}: {}", err.kind()))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -329,7 +331,7 @@ fn run_command_with_timeout(
                 let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err(format!("failed waiting on `claude`: {}", err.kind()));
+                return Err(format!("failed waiting on {label}: {}", err.kind()));
             }
         }
     };

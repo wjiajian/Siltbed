@@ -16,11 +16,11 @@ use siltbed_core::claims::{Author, Claim, Merged, Versions};
 use siltbed_core::hash::{sha256_hex_prefixed, tombstone_event_hmac, tombstone_session_hmac};
 use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::ingest::{
-    EventReading, INGEST_ISSUE_TTL_MS, IngestIssue, MAX_ALIAS_PATH_BYTES, MAX_INGEST_BATCH_EVENTS,
-    MAX_VENDOR_META_STR_CHARS, NormalizedEvent, SourceCursor, ToolAction, derive_event_id,
-    derive_session_id, event_content_hash, is_author_pending, is_t3_verdict, is_valid_event_key,
-    is_valid_fingerprint, is_valid_issue_line_type, is_valid_issue_shape, is_valid_snake_code,
-    is_valid_vendor_meta_key, normalize_alias_path,
+    EventReading, INGEST_ISSUE_TTL_MS, IngestIssue, MAX_ALIAS_PATH_BYTES, MAX_CLIENT_ID_CHARS,
+    MAX_INGEST_BATCH_EVENTS, MAX_VENDOR_META_STR_CHARS, NormalizedEvent, SourceCursor, ToolAction,
+    derive_event_id, derive_session_id, event_content_hash, is_author_pending, is_t3_verdict,
+    is_valid_event_key, is_valid_fingerprint, is_valid_issue_line_type, is_valid_issue_shape,
+    is_valid_snake_code, is_valid_vendor_meta_key, normalize_alias_path,
 };
 use siltbed_core::model::{
     AuthorKind, OriginKind, TranscriptRole, is_valid_native_session_id, is_valid_provider,
@@ -962,9 +962,12 @@ impl TruthStore {
                 serde_json::Value::Null | serde_json::Value::Bool(_) => true,
                 serde_json::Value::Number(_) => self.meta_entry_clean(k, v),
                 serde_json::Value::String(s) => {
-                    !s.contains('\0')
-                        && s.chars().count() <= MAX_VENDOR_META_STR_CHARS
-                        && self.meta_entry_clean(k, v)
+                    let limit = if k == "client_id" {
+                        MAX_CLIENT_ID_CHARS
+                    } else {
+                        MAX_VENDOR_META_STR_CHARS
+                    };
+                    !s.contains('\0') && s.chars().count() <= limit && self.meta_entry_clean(k, v)
                 }
                 serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
             };
@@ -2750,13 +2753,24 @@ fn record_all_issues_in_tx(
         }
     }
 
+    // On the first batch of a full reread, remove stale issues from older parser versions in the
+    // same transaction so resolved parser bugs do not keep showing in `status` (§2.1).
+    let cleared_old_issues = if ctx.batch.reread {
+        tx.execute(
+            "DELETE FROM ingest_issues WHERE source_id = ?1 AND parser_version < ?2",
+            params![source_id, parser_version],
+        )?
+    } else {
+        0
+    };
+
     for rec in &coalesced {
         if upsert_single_issue(tx, source_id, parser_version, rec, now_ms, expires_at)? {
             acc.issues_recorded += 1;
         }
     }
 
-    prune_expired_issues(tx, now_ms)
+    Ok(cleared_old_issues + prune_expired_issues(tx, now_ms)?)
 }
 
 struct StoredIssueRow {

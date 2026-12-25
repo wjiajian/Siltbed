@@ -60,6 +60,18 @@ pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
         if s.purge_cleanup_pending { "yes" } else { "no" }
     ));
 
+    let mi = &status.memory_imports;
+    terminal::println(&format!(
+        "imports:  files={} project_unknown={} too_large={} invalid_format={} blocked={} unreadable={} rejected={}",
+        mi.files,
+        mi.project_unknown,
+        mi.too_large,
+        mi.invalid_format,
+        mi.blocked,
+        mi.unreadable,
+        mi.rejected
+    ));
+
     if !s.issues.is_empty() {
         terminal::println("issues:");
         for issue in &s.issues {
@@ -122,6 +134,19 @@ pub async fn run_scan(paths: &SiltbedPaths) -> ExitCode {
         report.batches_ingested,
         report.attributions_updated,
         report.verifications_run
+    ));
+    let mi = &report.memory_imports;
+    terminal::println(&format!(
+        "Memory imports: files={} imported={} updated={} project_unknown={} too_large={} invalid_format={} blocked={} unreadable={} rejected={}",
+        mi.files,
+        mi.imported,
+        mi.updated,
+        mi.project_unknown,
+        mi.too_large,
+        mi.invalid_format,
+        mi.blocked,
+        mi.unreadable,
+        mi.rejected
     ));
     if !report.source_errors.is_empty() {
         terminal::println("Source errors:");

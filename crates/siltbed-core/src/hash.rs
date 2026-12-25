@@ -22,6 +22,8 @@ const DOMAIN_TOMBSTONE_SESSION: &str = "siltbed:tombstone:session:v1";
 const DOMAIN_TOMBSTONE_EVENT: &str = "siltbed:tombstone:event:v1";
 const DOMAIN_TOMBSTONE_MEMORY_ID: &str = "siltbed:tombstone:memory_id:v1";
 const DOMAIN_TOMBSTONE_MEMORY_DEDUPE: &str = "siltbed:tombstone:memory_dedupe:v1";
+const DOMAIN_IMPORT_LOCATOR: &str = "siltbed:import:locator:v1";
+const DOMAIN_IMPORT_CONTENT: &str = "siltbed:import:content:v1";
 
 const SHA256_BLOCK_SIZE: usize = 64;
 
@@ -447,6 +449,28 @@ pub fn tombstone_memory_dedupe_hmac(key: &[u8], version_dedupe_hash: &[u8]) -> [
     hmac_sha256(key, &msg)
 }
 
+/// Canonical HMAC-SHA256 locator key for an external memory import row (§2.2).
+pub fn import_locator_hmac(key: &[u8], source: &str, locator: &str) -> [u8; 32] {
+    let mut msg =
+        Vec::with_capacity(DOMAIN_IMPORT_LOCATOR.len() + source.len() + locator.len() + 24);
+    push_len_prefixed(&mut msg, DOMAIN_IMPORT_LOCATOR.as_bytes());
+    push_len_prefixed(&mut msg, source.as_bytes());
+    push_len_prefixed(&mut msg, locator.as_bytes());
+    hmac_sha256(key, &msg)
+}
+
+/// Canonical HMAC-SHA256 content digest for an external memory import row (§2.2, §2.3).
+pub fn import_content_hmac(key: &[u8], category: Category, title: &str, body: &str) -> [u8; 32] {
+    let cat = category.as_str();
+    let mut msg =
+        Vec::with_capacity(DOMAIN_IMPORT_CONTENT.len() + cat.len() + title.len() + body.len() + 32);
+    push_len_prefixed(&mut msg, DOMAIN_IMPORT_CONTENT.as_bytes());
+    push_len_prefixed(&mut msg, cat.as_bytes());
+    push_len_prefixed(&mut msg, title.as_bytes());
+    push_len_prefixed(&mut msg, body.as_bytes());
+    hmac_sha256(key, &msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +705,22 @@ mod tests {
         assert_ne!(
             tombstone_event_hmac(&[0x42u8; 32], "claude_code", "k1"),
             tombstone_event_hmac(&[0x43u8; 32], "claude_code", "k1")
+        );
+        assert_ne!(
+            import_locator_hmac(&key, "claude_memory", "a/b.md"),
+            import_locator_hmac(&key, "claude_memory", "a/c.md")
+        );
+        assert_ne!(
+            import_locator_hmac(&key, "ab", "c"),
+            import_locator_hmac(&key, "a", "bc")
+        );
+        assert_ne!(
+            import_content_hmac(&key, Category::Fact, "t", "b"),
+            import_content_hmac(&key, Category::Preference, "t", "b")
+        );
+        assert_ne!(
+            import_content_hmac(&key, Category::Fact, "ab", "c"),
+            import_content_hmac(&key, Category::Fact, "a", "bc")
         );
     }
 }

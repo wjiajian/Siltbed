@@ -1658,8 +1658,9 @@ pub(crate) fn verify_backup_file(
     }
 
     // A backup that lacks a table opens like any other, and fails only once it has replaced the
-    // store. As soon as there is a second migration, a backup may also have an older schema.
-    if schema_of(&conn)? != schema_of(TruthStore::open_in_memory()?.connection())? {
+    // store. Verify against the exact migration schema for the backup's own `user_version` (§2.2).
+    let expected_conn = crate::truth::open_in_memory_at_version(user_version)?;
+    if schema_of(&conn)? != schema_of(&expected_conn)? {
         return Err(StoreError::StoreCorrupt {
             reason: "backup_schema_mismatch",
         });

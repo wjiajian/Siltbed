@@ -39,6 +39,11 @@ pub(crate) fn build_router(state: AppState) -> Router {
             routes::HUMAN_DISMISS_SESSION,
             post(human::handle_dismiss_session),
         )
+        .route(
+            routes::HUMAN_UNDO_SESSION_PLAN,
+            post(human::handle_undo_session_plan),
+        )
+        .route(routes::HUMAN_UNDO_SESSION, post(human::handle_undo_session))
         .route(routes::HUMAN_REVOKE, post(human::handle_revoke))
         .route(routes::HUMAN_ARCHIVE, post(human::handle_archive))
         .route(routes::HUMAN_RESTORE, post(human::handle_restore))
