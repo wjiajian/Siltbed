@@ -2,7 +2,7 @@
 
 本文档定义 `store.db`（真相库）与 `index.db`（可重建衍生索引库）的精确表结构、约束、触发器与运行期不变量。
 
-> **迁移纪律**：在首个真实用户数据入库前，[0001_init.sql](../crates/siltbed-store/migrations/0001_init.sql) 可原地迭代；投入真实使用后，仅允许按 `PRAGMA user_version` 递增追加迁移脚本。`index.db` 永不做原地迁移，任何元信息不匹配直接整库重建。
+> **迁移纪律**：在首个真实用户数据入库前，[0001_init.sql](../crates/siltbed-store/migrations/0001_init.sql) 可原地迭代；投入真实使用后，仅允许按 `PRAGMA user_version` 递增追加迁移脚本。**2026-12-25 起库里已有真实数据，`0001_init.sql` 不得再改**；当前版本为 2（[0002_memory_imports.sql](../crates/siltbed-store/migrations/0002_memory_imports.sql)）。`index.db` 永不做原地迁移，任何元信息不匹配直接整库重建。
 
 ---
 
@@ -18,6 +18,7 @@
 - **库级 PRAGMA 与写事务**：
   - `store.db`：`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;`（L2 精炼记忆丢了无处重建，优先持久化安全；后两项让 macOS 真正写到盘上，在其他系统上不起作用）；切换到 WAL 时若已是 WAL 则跳过，遇到忙锁进行有限重试（总时长 ≤ 5 秒，含 SQLite 自身忙锁等待：切换期间将 `busy_timeout` 设为 `0` 由外层统一计时退避，**每次退避之后、下一次 SQLite 查询或模式切换操作之前再次核对剩余预算，超限即立刻中止且不再发起 SQLite 调用**；结束后无论成败均恢复为 `5000`，仅在恢复成功后才标记已恢复，失败则由 `Drop` 兜底重试）并确认实际模式为 `wal`。
   - 所有写操作使用 `BEGIN IMMEDIATE` 事务；首次初始化迁移在 `IMMEDIATE` 事务内重新读取 `user_version`，防止并发首次打开竞态执行 DDL。
+  - 旧版本的库由可写打开（`TruthStore::open_or_init_at`）升级：先做一份经核验的正式备份，做不出就不升级、不启动；再把缺的脚本与 `user_version` 放在同一个 `IMMEDIATE` 事务里提交。只读打开不升级，照常读旧版本。备份按它自己的 `user_version` 核对表结构，旧版本的备份可以恢复，下次打开时再升级。
   - `index.db`：`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`（纯衍生可重建）。
 - **连接模型**：`memoryd` 内部维护**单写线程 + 有限只读连接池**；启动时通过 `TruthStore::open_or_init` 打开真相库（拒绝在存在历史痕迹时静默新建空库）并执行 `TruthStore::startup_maintenance`（WAL 截断、清理遗留备份临时文件、检查 `meta.purge_cleanup_pending`）；`store.db` 每日定时通过 `VACUUM INTO` 生成经核验的备份并保留最新 7 份，执行人类硬删除（`purge`）后经 `finish_purge` 完成索引追赶、双库 WAL 截断、生成新备份与销毁旧备份。
 
@@ -35,7 +36,7 @@
 ### 2.2 L1 规范化事件归档（`sources`, `sessions`, `events`, `session_events`, `tombstones`, `ingest_issues`）
 - **确定性 `UUIDv8` 主键与批次入库（`ingest_batch`）**：`sessions.id` 由 `(provider, native_session_id)`、`events.id` 由事件的全部内容（`dedupe_key`、正文、作者、引用区间、时间等，`recorded_at` 除外）经带域分隔的长度前缀 SHA-256 截断为 RFC 9562 `UUIDv8` 导出，保证重建后不变。单批归属一个来源 `(provider, locator)`，最多 200 条事件，在单一 `BEGIN IMMEDIATE` 事务内执行游标 JSON 值前值校验（不符返回 `CursorConflict` 零写入）、会话 upsert（一批至多一个会话；非空覆盖、空值不覆盖、`started_at` 取最小、`last_event_at` 取最大、缺失父会话按需建空行、父会话有墓碑则跳过、仅忽略自指与真实成环而不设任意层数上限）、墓碑过滤、批内同一个键按与跨批相同的规则逐次合并、写入缺少的事件、更新关联、清理没有会话再关联的事件、issue 记录与过期清理、游标推进与 `change_log`；重放同一批零写入、`change_log` 零新增。
 - **来源字段与游标严控（不放日志内容）**：`sources.locator` 命中脱敏器、或本来就以 `sha256:` 开头时改存 `sha256:<小写十六进制>`（查写一致，防凭据落盘与路径碰撞）；`sources.fingerprint` 仅接受 16–128 位小写十六进制；`sources.last_error` 仅存 `[a-z0-9_]{1,64}` 错误码（CHECK 约束）；`SourceCursor` 只有两个整数 `byte_offset`（行首位置）与 `item`（该行已入库条目数），没有可以携带文字的字段。
-- **强制库内脱敏与单条故障隔离**：正文、动作 `kind/tool/target`、会话 `title`/`cwd` 均在 `siltbed-store` 内强制脱敏并按偏移映射换算 `quoted_spans` 与 `t3_quoted_spans`；`cwd` 须为绝对路径 ≤ 4096 字节且归一前后均不被脱敏命中，否则存 `NULL`。事件与会话的 `vendor_meta` 仅接受单层对象，键为 `[A-Za-z0-9_.]{1,64}`，值为数字、布尔、空值或 ≤ 200 字符字符串；凡不合格式或「键」「值」「`键: "值"`」任一形式命中脱敏器的条目单独丢弃，不影响事件。`author_basis` 须匹配 `[a-z0-9_]{1,64}`。单条事件遇到脱敏失败、标识不合法或区间越界时跳过该条并记录结构化 `ingest_issues`（`redaction_failed`、`invalid_identity`、`invalid_span`），不拖垮整批。
+- **强制库内脱敏与单条故障隔离**：正文、动作 `kind/tool/target`、会话 `title`/`cwd` 均在 `siltbed-store` 内强制脱敏并按偏移映射换算 `quoted_spans` 与 `t3_quoted_spans`；`cwd` 须为绝对路径 ≤ 4096 字节且归一前后均不被脱敏命中，否则存 `NULL`。事件与会话的 `vendor_meta` 仅接受单层对象，键为 `[A-Za-z0-9_.]{1,64}`，值为数字、布尔、空值或 ≤ 200 字符字符串（`client_id` 为 ≤ 512）；凡不合格式或「键」「值」「`键: "值"`」任一形式命中脱敏器的条目单独丢弃，不影响事件。`author_basis` 须匹配 `[a-z0-9_]{1,64}`。单条事件遇到脱敏失败、标识不合法或区间越界时跳过该条并记录结构化 `ingest_issues`（`redaction_failed`、`invalid_identity`、`invalid_span`），不拖垮整批。
 - **会话元数据与 `text_purged_at`（`sessions`）**：记录 `(provider, native_session_id)`、`project_id`（可空，未归类按 `unsorted` 外发策略处理）、`parent_session_id`（建局部索引 `ix_sessions_parent`）、脱敏后的会话标题 `title`、工作目录 `cwd`（建未归类局部索引 `ix_sessions_unassigned_cwd`）、`vendor_meta`、时间范围与 `text_purged_at INTEGER`。任一事件被硬删除或入库命中事件墓碑时，清空所在会话的 `title` 与 `vendor_meta`、删除它的 `ingest_issues` 并写入 `text_purged_at`，此后该会话永不再接受这两个字段与适配器传来的 issue（重放仍零变化）。
 - **不可变的事件（`events`）**：一行是「一份日志怎样说一条消息」，写入后不再改变；内容哈希覆盖 `(role, 脱敏后 text, 脱敏后 actions)`。`(provider, dedupe_key)` 标识消息，建普通索引 `ix_events_key(provider, dedupe_key, COALESCE(occurred_at, recorded_at) DESC)` 与 `ix_events_key_id(provider, dedupe_key, id)`，**不唯一**：说法不同的会话各有一行，说法相同的共用一行，后者使按 `id` 读取消息各种读法时无需临时排序。原生事件 ID 优先；缺失原生 ID 时采用稳定来源坐标与内容指纹组合，绝不因两句相同“继续”静默丢消息。建局部索引 `ix_events_verify_candidates(provider, occurred_at, id)` 加速真人候选时间窗查询并消除临时排序。
 - **每个会话自己的说法（`session_events`）**：每个会话对每条消息至多关联一行。`parser_version`、`author_rule_version`、`redactor_version` 与 `ordinal`、`inherited`、`source_id` 都在关联上。会话再次读到同一条消息时，任一版本更低则保留原来的；有更高且无更低则采用新说法（作者规则版本与内容都不变时，原来的待定与 T3 结论继续按分量参与比较）；版本全同时，内容或时间不同则保留原来的内容、作者一律改为 `unknown`，并记 `dedupe_content_conflict`；内容相同则作者只会变得更不可信（说是真人的与待定的并存时算待定），只有 T3 的判定能证实待定的、推翻自己先前的结论，日志标出的引用区间总取并集，T3 加上的那些随它的结论一起取舍（完整规则见 PHASE_1A_PLAN §3.8）。采用新说法就改为关联另一行，来自该会话的证据跟着改指新行；来源会话未知且不是 `matched` 的证据，在它的项目里没有会话再关联旧行时也改指新行；旧行没有会话再关联时，其余证据也改指新行，旧行删除。关联的任何变化都写 `change_log(event, upsert)`，删除写 `delete`。
@@ -47,6 +48,7 @@
 - **三层删除墓碑（`tombstones`）**：`target` ∈ `session | event | memory`，存标准 RFC 2104 `HMAC-SHA256`（对域分隔的长度前缀规范编码：`session` 覆盖 `(provider, native_session_id)`、`event` 覆盖 `(provider, dedupe_key)`、`memory` 同时写 `HMAC(memory_id)` 与每个版本的 `HMAC(dedupe_hash)`），防止分叉会话、厂商 JSONL 重扫或 `remember`（含人类写入，命中时在幂等键之后、定位目标之前返回 `RejectedPurged` 且零写入）让已删内容复活。
 
 ### 2.3 L2 精炼记忆与双指针版本链（`memories`, `memory_versions`, `memory_reviews`, `memory_evidence`, `memory_refs`, `idempotency_keys`）
+- **外部记忆文件的导入记录（`memory_imports`）**：主键 `(source, locator_hmac)`，另有 `content_hmac` 与 `memory_id`。路径与内容只存带密钥的 HMAC（密钥同 `tombstone_hmac_key`），硬删除后不留文件名与原文。记忆被硬删除时 `memory_id` 由外键置空，空值表示这个文件永不再导入。规则见 PHASE_1B_PLAN §2.3。
 - **双版本指针**：
   - `head_version_id` + `head_state`（`proposed | active | dismissed`）：指向最新一次写入或提议。
   - `effective_version_id` + `effective_basis`（`human_approved | human_verbatim | policy_override`）：指向当前**可自动注入 `bootstrap`** 的生效版本。

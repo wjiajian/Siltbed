@@ -17,7 +17,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 | M3 | Claude、Codex、Antigravity 适配器，T3 增强，合成样本 | core（合并规则）、adapters、store（T3 只读）、fixtures | 审查完毕：最后一轮的 1 个阻塞问题（M3-55，重新判定作者的触发条件）在 M4 中落实 |
 | M4 | `memoryd`：写线程、采集调度、索引追赶、`/v1/*`、按需拉起、备份 | store、core、daemon、api | 已审一轮，7 个阻塞问题已修并合并 |
 | M5 | 5 个 MCP 工具、Hook、人类 CLI、`setup` | mcp、api、apps/silt | 三块已合并；已审一轮，8 个阻塞问题已修并合并 |
-| M6 | 验收门禁端到端测试、评测运行器、P0-5 与 P0-6 | 全部 | 代码完成：评测运行器、门禁测试、推迟的细节都已合并，审查一轮的 10 个阻塞问题已修；P0-5、P0-6 待用户参与 |
+| M6 | 验收门禁端到端测试、评测运行器、P0-5 与 P0-6 | 全部 | 代码完成：评测运行器、门禁测试、推迟的细节都已合并，审查一轮的 10 个阻塞问题已修。P0-6 完成（30 题与基线）；P0-5 没有实测，2026-12-25 用户决定跳过；评测题只有 30 道，补到 100 道移到 1B 的 B2 |
 
 ## 2. 全局约定
 
@@ -132,7 +132,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 
 ### 3.4 `0001_init.sql` 原地修订
 
-尚无真实数据，按迁移纪律可原地改：
+当时尚无真实数据，按迁移纪律原地修订。2026-12-25 起已有真实数据，不得再改（见 `PHASE_1B_PLAN.md` §2.2）：
 
 - `memory_versions`：加 `reason TEXT NOT NULL`、`git_branch TEXT`、`redactor_version INTEGER NOT NULL`、`expires_at INTEGER`、`origin_project_id TEXT REFERENCES projects(id)`；`dedupe_hash` 去掉 `UNIQUE`，改普通索引。
 - `memories`：删除 `expires_at` 与 `origin_project_id` 及相关 CHECK；加 `CHECK ((head_state = 'active') = (effective_version_id IS head_version_id))`；`superseded_by` 去掉 `ON DELETE SET NULL`，改为默认的拒绝删除，迫使硬删除显式处理（§3.10），并加非空局部索引。
@@ -255,7 +255,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 - **游标不放日志内容**：`SourceCursor` 只有两个整数，`byte_offset`（行首在解压后内容中的位置）与 `item`（该行已入库的条目数），没有可以携带文字的字段。凑不齐的动作不得暂存，做法见 §3.12。
 - **来源字段**：`locator` 被脱敏命中时，改存 `sha256:<十六进制>`；本来就以 `sha256:` 开头的也同样换算（查找时规则相同，不会互相冲突，也不丢日志）；`fingerprint` 只接受 16–128 位小写十六进制，否则 `InvalidBatch`。`sources.last_error` 只存 `[a-z0-9_]{1,64}` 的错误码。
 - **脱敏在 store 内执行**，不信任调用方：正文、动作的 `kind`、`tool`、`target`、会话标题、`cwd`。两种引用区间都按偏移映射换算。`cwd` 被脱敏命中时存空。
-- **`vendor_meta`**（事件与会话）只接受单层对象：键为 `[A-Za-z0-9_.]{1,64}`，值为数字、布尔、空值或不超过 200 字符的字符串。不符合、或「键」「值」「键: 值」「键: "值"」任一形式被脱敏命中的条目（数字按其文字形式同样检查），单独丢弃该条，不影响事件。`author_basis` 须为 `[a-z0-9_]{1,64}`，否则按标识不合法处理。
+- **`vendor_meta`**（事件与会话）只接受单层对象：键为 `[A-Za-z0-9_.]{1,64}`，值为数字、布尔、空值或不超过 200 字符的字符串（Codex 的 `client_id` 为 512，见 `PHASE_1B_PLAN.md` §2.1）。不符合、或「键」「值」「键: 值」「键: "值"」任一形式被脱敏命中的条目（数字按其文字形式同样检查），单独丢弃该条，不影响事件。`author_basis` 须为 `[a-z0-9_]{1,64}`，否则按标识不合法处理。
 - **单条失败不拖垮整批**：脱敏失败、标识不合法（厂商、会话 ID 同 §3.3；`dedupe_key` 与 `native_event_id` 为 1–256 个可见 ASCII 字符且不被脱敏命中；会话 ID 被命中同样算不合法）或区间越界时，跳过该事件，记一条不含原文的 issue（`redaction_failed`、`invalid_identity`、`invalid_span`），其余照常，游标照常推进。标识不合法或有墓碑的会话，连同它指定的项目一起忽略，指定了不存在的项目也不使整批失败；其他会话指定不存在的项目仍是调用方错误。
 - **事件是「一份日志怎样说一条消息」，写入后不再改变**。`event.id` 由它的全部内容确定性导出：厂商、`dedupe_key`、原生 ID、角色、脱敏后正文、动作、作者、来源、依据、`quoted_spans`、`t3_quoted_spans`、`vendor_meta`、时间（带域分隔的 SHA-256 截断为 UUIDv8）。`session.id` 由 `(provider, native_session_id)` 导出。所以重建后 ID 不变，说法不同则 ID 不同。
   - **消息**由 `(provider, dedupe_key)` 标识。分叉、复制出来的会话会带着同一个键；说法完全相同时共用一行事件，不同时各有一行。每个会话对每条消息至多关联一行，就是**它自己的日志**所说的那一行。于是一个会话改口，不会改变别的会话说过什么，也不需要比较「谁说得对」。
@@ -575,7 +575,7 @@ M2a 复审期间，M2b 与 M3 并行实施（涉及的文件不同）；其余�
 | Codex | `~/.codex/config.toml` 的 `[mcp_servers.siltbed]`，含 `env_vars = ["T3CODE_THREAD_ID"]` | 同一文件的 `[[hooks.SessionStart]]`；用户还要在 Codex 里用 `/hooks` 信任它 |
 | Antigravity | `~/.gemini/config/mcp_config.json` | 没有对应的事件，由 `bootstrap` 工具代替 |
 
-- 命令一律写稳定路径 `<root>/bin/silt`：一个指向当前程序的符号链接，由 `setup` 更新。
+- 命令一律写稳定路径 `<root>/bin/silt`：一个符号链接，由 `setup` 更新；1B 起指向 `<root>/programs/silt-<哈希前 16 位>`，见 `PHASE_1B_PLAN.md` §2.5。
 - 只处理已存在主目录的客户端。只加自己的条目，其余内容、次序、注释与权限不变；格式读不懂就不动它，报告后处理下一个。重复运行零改动。
 - 稳定路径没有建好（被别的文件占着、更新失败）时，不写任何客户端的配置：里面的命令运行不了。
 - 先显示将要加的内容，确认后写：原文件复制到 `<root>/backups/file_safety/`（0600），账本 `ledger.jsonl` 只记路径、时间、动作与前后的 SHA-256，不记内容。写入用同目录临时文件加改名，符号链接写到它指向的文件。写之前再核对一次文件的内容与权限都没有变过。

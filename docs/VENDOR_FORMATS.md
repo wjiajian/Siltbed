@@ -18,7 +18,7 @@
 ## 1. Claude Code（`provider = "claude_code"`）
 
 **位置**：`<claude_home>/projects/<编码后的 cwd>/<session-uuid>.jsonl`；子 Agent 在 `<session-uuid>/subagents/agent-<id>.jsonl`。文件名与 `subagents/` 的上级目录名都必须是 UUID：不是 UUID 的目录不进入，不是 UUID 的 `.jsonl` 只计数。
-同目录的 `tool-results/`、`memory/`、`subagents/model-calls/`、`*.json`、`*.record` 不采集。
+同目录的 `tool-results/`、`memory/`（格式见 §1.1，另行导入）、`subagents/model-calls/`、`*.json`、`*.record` 不采集。
 
 **行结构**：`type` ∈ `user | assistant | system | attachment` 的行带有 `uuid`、`parentUuid`、`sessionId`、`timestamp`（ISO 8601）、`cwd`、`gitBranch`、`version`、`entrypoint`、`isSidechain`。
 
@@ -75,6 +75,32 @@
 
 **`vendor_meta` 白名单**：用户事件带判定作者用到的字段：`entrypoint`、`promptSource`、`origin.kind`、`turnOrigin`、`isMeta`、`isSidechain`、`isCompactSummary`（缺失的不写）；会话带 `entrypoint`、`version`。助手事件不带。
 
+### 1.1 Claude 自己的记忆文件
+
+> 2026-12-25 在 36 个文件上实测，只统计了键名、类型与长度。
+
+**位置**：`<claude_home>/projects/<编码后的项目路径>/memory/<name>.md`，外加一个索引 `MEMORY.md`（不采集）。编码规则：路径中每个非 `[A-Za-z0-9]` 字符换成 `-`。目录里可能没有任何会话日志。
+
+```markdown
+---
+name: example-name
+description: 一句话说明
+metadata:
+  node_type: memory
+  type: feedback
+  originSessionId: 00000000-0000-4000-8000-000000000000
+  modified: 2026-01-02T03:04:05.678Z
+---
+
+正文（Markdown，可含 [[其他记忆的 name]]）
+```
+
+- `name`、`description`、`metadata.type` 全部都有；`node_type`、`originSessionId`、`modified` 约七成有。键在冒号后可能有多个空格。`description` 约三分之一带双引号（按 JSON 字符串解）；单引号按 YAML 规则，`''` 表示一个引号；其余是裸文字，可含冒号。
+- `type` 实测为 `project`、`feedback`、`reference`、`user`。
+- 大小多在 0.5–5 KB，最大约 55 KB。`description` 最长 168 字符。
+- `modified` 在正文不变时也会变，不能用来判断内容有没有变。
+- 头部缺失或没有闭合的 `---`、`name` 与 `description` 都没有（或都为空），都按格式不对跳过；只缺一个时用另一个作标题，但 `description` 超长时必须有 `name`。未知的键忽略。
+
 ## 2. Codex（`provider = "codex"`）
 
 **位置**：`<codex_home>/sessions/YYYY/MM/DD/rollout-<时间>-<uuid>.jsonl[.zst]` 与 `<codex_home>/archived_sessions/…`。会话会从 `sessions/` 移到 `archived_sessions/`，并从 `.jsonl` 变成 `.jsonl.zst`；内容不变，靠幂等键去重。
@@ -87,12 +113,12 @@
 
 | `item.type` | 处理 |
 | :--- | :--- |
-| `UserMessage` | `content[]` 中 `type=text` 的 `text`，以 `\n` 连接 → `role=user`。该条目已不含 AGENTS.md、`environment_context` 等注入 |
+| `UserMessage` | `content[]` 中 `type=text` 的 `text`，以 `\n` 连接 → `role=user`；`local_image`（只有 `path`）静默跳过。该条目已不含 AGENTS.md、`environment_context` 等注入 |
 | `AgentMessage` | `content[]` 中 `type=Text` 的 `text` → `role=assistant`；`phase`（`commentary` / `final_answer`）进 `vendor_meta` |
 | `CommandExecution` | 动作：`kind=command`，`tool=shell`，`target=command`（数组以空格连接后截断），`ok = exit_code==0`；跳过 `aggregated_output` |
 | `FileChange` | 动作：`kind=file_change`，`target` = `changes` 的键（路径），每个路径一条；跳过 diff 与内容；`ok = status=="completed"` |
 | `McpToolCall` | 动作：`kind=mcp`，`tool=<server>.<tool>`；跳过参数与结果 |
-| `Reasoning`、`ImageView`、`Extension` | 静默跳过 |
+| `Reasoning`、`ImageView`、`Extension`、`ContextCompaction` | 静默跳过，不结束动作组 |
 
 `response_item`、`token_usage_record`、`world_state`、`turn_context`、`compacted`，以及 `event_msg` 的 `token_count`、`thread_settings_applied`、`task_started`、`task_complete`、`turn_aborted` 静默跳过（`task_complete`、`turn_aborted` 用于结束一轮动作聚合）。
 
@@ -109,7 +135,7 @@
 | `originator ∈ {"Codex Desktop", "codex-tui"}` 且 `thread_source=user` | `human` | `direct` | `codex_interactive` |
 | 其余（含 `codex_exec`） | `unknown` | `unknown` | `unattributed` |
 
-同一条消息出现两个不同的 `client_id` 时，不写 `client_id`；若会话由 T3 Code 托管（表中第四行），作者依据改为 `client_id_conflict`（仍为 `unknown`）。这是日志自己的矛盾，看多少次 T3 也解决不了，所以算作日志的定论；同一条消息的其他副本也不能再判为真人（`PHASE_1A_PLAN.md` §3.8、§3.12）。
+`client_id` 最长 512 字符（T3 Code 里回答提问生成的 ID 实测 241 字符）。同一条消息出现两个不同的 `client_id`，或 `client_id` 过长、类型不对时，消息照常入库但不写 `client_id`；若会话由 T3 Code 托管（表中第四行），作者依据改为 `client_id_conflict`（仍为 `unknown`）。这是日志自己的矛盾，看多少次 T3 也解决不了，所以算作日志的定论；同一条消息的其他副本也不能再判为真人（`PHASE_1A_PLAN.md` §3.8、§3.12）。
 
 **`vendor_meta` 白名单**：用户事件带 `originator`、`thread_source`、`client_id`；助手事件带 `phase`；会话带 `originator`、`thread_source`、`cli_version`。
 **会话信息**：`cwd`、`git.repository_url`（作为 `git_remote`）、`parent_thread_id` 取自首行。会话 ID 用文件名中的 uuid。
