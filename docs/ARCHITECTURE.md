@@ -71,6 +71,7 @@
 apps/silt (唯一二进制 `silt`)
  ├── siltbed-core       [纯领域类型、ID、枚举、信任门控、CJK 预算器；零 I/O]
  ├── siltbed-adapters   [TranscriptAdapter trait、各家日志解析、T3 作者判定；仅依赖 core，无 DB]
+ ├── siltbed-embed      [Embedder trait、内置本地模型、模型下载；仅依赖 core，无 DB]
  ├── siltbed-store      [store.db & index.db 迁移与存取；唯一直接依赖 rusqlite]
  ├── siltbed-rpc        [/v1 路径、错误码、UDS 连接；能访问任何路径，MCP 不得依赖]
  ├── siltbed-api        [AgentApi；供 CLI/MCP/Tauri 复用]

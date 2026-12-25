@@ -5,6 +5,7 @@
 1. **严格的 Crate 依赖边界**：
    - `siltbed-core`：纯领域逻辑、无任何 I/O、无数据库或网络依赖。
    - `siltbed-adapters`：只依赖 `siltbed-core`，不依赖 `rusqlite` 或 `siltbed-store`。
+   - `siltbed-embed`：只依赖 `siltbed-core`；模型运行库与下载用的网络库只在这里，不得碰数据库。
    - `siltbed-store`：唯一直接依赖 `rusqlite` 的 crate；启动必须断言 SQLite >= 3.51.3。
    - `siltbed-mcp`：仅依赖 `siltbed-core` 与 `siltbed-api` 中的 `AgentApi`，**禁止引入 `HumanApi`**（审批、锁定、硬删除在编译期对 MCP 不可见）。
 2. **禁止在初始化阶段编造假工具或假数据**：
