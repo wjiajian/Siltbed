@@ -51,6 +51,10 @@ pub const MATCH_QUALITY_STRONG_THRESHOLD: f64 = 0.6;
 /// Named threshold for `MatchQuality::Weak` (§3.6, calibrated in M6).
 pub const MATCH_QUALITY_WEAK_THRESHOLD: f64 = 0.3;
 
+/// A result that covers less than this of every query is left out, however good the best one is.
+/// Lower than the threshold for `Weak`: right answers often score just below it.
+pub const MIN_HIT_COVERAGE: f64 = 0.25;
+
 /// Trust-tier score multipliers (§3.6).
 pub const TRUST_WEIGHT_HUMAN_APPROVED: f64 = 1.0;
 pub const TRUST_WEIGHT_HUMAN_VERBATIM: f64 = 0.95;

@@ -887,6 +887,296 @@ fn m2b_search_trust_tier_ordering() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn b2_search_per_hit_coverage_threshold_pagination_and_all_below_none() {
+    use siltbed_core::recall::MIN_HIT_COVERAGE;
+
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let pid = create_proj(&mut truth, "/repo/per-hit-threshold", 1_000);
+
+    // Background docs keep IDF stable and non-degenerate.
+    for i in 0..10 {
+        ingest_one(
+            &mut truth,
+            &format!("/l/bg-{i}"),
+            &format!("s-bg-{i}"),
+            Some(&pid),
+            &format!("dk-bg-{i}"),
+            &format!("backgroundnoise filler{i}"),
+            AuthorKind::Human,
+            Some(1_500 + i),
+            1_500 + i,
+        );
+    }
+
+    // Document frequencies across the 15 docs are 3 ("zephyrok"), 2 ("cobaltok"), 2 ("amberok"),
+    // and 3 ("quartok"), so coverages are 1.0 (`e_full`), 0.5 (`e_half`, `m_half`), and ~0.225
+    // (`e_low_a`, `e_low_b`, both below `MIN_HIT_COVERAGE`).
+    let e_full = ingest_one(
+        &mut truth,
+        "/l/full",
+        "s-full",
+        Some(&pid),
+        "dk-full",
+        "zephyrok cobaltok amberok quartok",
+        AuthorKind::Human,
+        Some(2_000),
+        2_000,
+    );
+    let e_half = ingest_one(
+        &mut truth,
+        "/l/half",
+        "s-half",
+        Some(&pid),
+        "dk-half",
+        "zephyrok cobaltok",
+        AuthorKind::Human,
+        Some(2_100),
+        2_100,
+    );
+    let mut mem_req = base_project_req(pid.as_str(), "amberok", "quartok");
+    mem_req.native_session_id = Some("s-mem".into());
+    let (m_half, vm, _) = unwrap_written(truth.remember(&mem_req, 2_200).unwrap());
+    approve_head(&mut truth, &m_half, &vm, 2_201);
+
+    let e_low_a = ingest_one(
+        &mut truth,
+        "/l/low-a",
+        "s-low-a",
+        Some(&pid),
+        "dk-low-a",
+        "zephyrok",
+        AuthorKind::Human,
+        Some(2_300),
+        2_300,
+    );
+    let e_low_b = ingest_one(
+        &mut truth,
+        "/l/low-b",
+        "s-low-b",
+        Some(&pid),
+        "dk-low-b",
+        "quartok rescueonlyterm",
+        AuthorKind::Human,
+        Some(2_400),
+        2_400,
+    );
+
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
+    idx.catch_up(&truth).unwrap();
+
+    let req = RecallRequest {
+        queries: vec!["zephyrok cobaltok amberok quartok".into()],
+        projects: RecallProjectFilter::Only(pid.clone()),
+        limit: 20,
+        ..RecallRequest::default()
+    };
+    let all_at_once = unwrap_recall_ok(recall(&truth, &idx, &req, 5_000).unwrap());
+    assert_eq!(all_at_once.match_quality, Some(MatchQuality::Strong));
+    assert!(all_at_once.next_cursor.is_none());
+
+    let kept_ids: BTreeSet<String> = all_at_once.hits.iter().map(hit_id).collect();
+    assert_eq!(
+        kept_ids,
+        BTreeSet::from([
+            format!("e:{e_full}"),
+            format!("e:{e_half}"),
+            format!("m:{m_half}"),
+        ])
+    );
+    assert!(!kept_ids.contains(&format!("e:{e_low_a}")));
+    assert!(!kept_ids.contains(&format!("e:{e_low_b}")));
+    assert!(
+        all_at_once
+            .hits
+            .iter()
+            .all(|h| h.coverage >= MIN_HIT_COVERAGE)
+    );
+
+    // Paginating with limit=1 must return the exact same ordered sequence of hits and scores.
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = unwrap_recall_ok(
+            recall(
+                &truth,
+                &idx,
+                &RecallRequest {
+                    limit: 1,
+                    cursor,
+                    ..req.clone()
+                },
+                5_000,
+            )
+            .unwrap(),
+        );
+        assert_eq!(page.match_quality, Some(MatchQuality::Strong));
+        paged.extend(page.hits);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let sig = |hits: &[RecallHit]| -> Vec<(String, u64, u64)> {
+        hits.iter()
+            .map(|h| (hit_id(h), h.score.to_bits(), h.coverage.to_bits()))
+            .collect()
+    };
+    assert_eq!(sig(&paged), sig(&all_at_once.hits));
+
+    // A second query can rescue a hit whose coverage on the first query is below threshold.
+    let multi = unwrap_recall_ok(
+        recall(
+            &truth,
+            &idx,
+            &RecallRequest {
+                queries: vec![
+                    "zephyrok cobaltok amberok quartok".into(),
+                    "rescueonlyterm".into(),
+                ],
+                projects: RecallProjectFilter::Only(pid.clone()),
+                ..RecallRequest::default()
+            },
+            5_000,
+        )
+        .unwrap(),
+    );
+    let multi_ids: BTreeSet<String> = multi.hits.iter().map(hit_id).collect();
+    assert!(multi_ids.contains(&format!("e:{e_low_b}")));
+    assert!(!multi_ids.contains(&format!("e:{e_low_a}")));
+
+    // Nothing reaches `Weak` (0.3): empty even if some results pass the per-hit minimum. The best
+    // coverage is ~0.13 for the first query and ~0.28 for the second.
+    for query in [
+        "zephyrok absentone absenttwo absentthree",
+        "zephyrok backgroundnoise absentone",
+    ] {
+        let none = unwrap_recall_ok(
+            recall(
+                &truth,
+                &idx,
+                &RecallRequest {
+                    queries: vec![query.into()],
+                    projects: RecallProjectFilter::Only(pid.clone()),
+                    ..RecallRequest::default()
+                },
+                5_000,
+            )
+            .unwrap(),
+        );
+        assert_eq!(none.match_quality, Some(MatchQuality::None));
+        assert_eq!(none.hits, Vec::new());
+        assert!(none.next_cursor.is_none());
+    }
+}
+
+#[test]
+fn b2_search_multi_query_uses_max_coverage_across_all_queries_when_capped() {
+    let mut truth = TruthStore::open_in_memory().unwrap();
+    let pid = create_proj(&mut truth, "/repo/multi-query-cap", 1_000);
+
+    // 200 short events containing only `secondword` fill `FTS_MIN_RESULTS` for the second query
+    // ahead of the much longer target event.
+    let mut short_sess = make_session("s-short");
+    short_sess.project_id = Some(pid.clone());
+    let mut short_events = Vec::with_capacity(200);
+    for i in 0..200_i64 {
+        let mut ev = make_event(
+            "claude_code",
+            "s-short",
+            &format!("dk-short-{i:03}"),
+            i,
+            "secondword",
+        );
+        ev.author_kind = AuthorKind::Human;
+        ev.role = TranscriptRole::User;
+        ev.occurred_at = Some(2_000 + i);
+        short_events.push(ev);
+    }
+    assert!(matches!(
+        truth
+            .ingest_batch(
+                &IngestBatch {
+                    provider: "claude_code".into(),
+                    locator: "/l/short-batch".into(),
+                    expected_cursor: None,
+                    next_cursor: make_cursor(10),
+                    fingerprint: None,
+                    parser_version: 1,
+                    author_rule_version: 1,
+                    file: None,
+                    reread: false,
+                    sessions: vec![short_sess],
+                    events: short_events,
+                    issues: Vec::new(),
+                },
+                2_500,
+            )
+            .unwrap(),
+        IngestOutcome::Applied(_)
+    ));
+
+    // Long single-chunk event containing both `firstword` and `secondword`: enters candidates
+    // only via the first query (coverage < 0.3), while its coverage on the second query is 1.0.
+    let long_body = format!("firstword secondword {}", "longfillerword ".repeat(65));
+    let e_target = ingest_one(
+        &mut truth,
+        "/l/target-long",
+        "s-target",
+        Some(&pid),
+        "dk-target-long",
+        &long_body,
+        AuthorKind::Human,
+        Some(1_900),
+        2_600,
+    );
+
+    let mut idx = IndexStore::open_in_memory(&truth.identity().unwrap()).unwrap();
+    idx.catch_up(&truth).unwrap();
+
+    let req = RecallRequest {
+        queries: vec![
+            "firstword absentone absenttwo absentthree".into(),
+            "secondword".into(),
+        ],
+        projects: RecallProjectFilter::Only(pid),
+        limit: 50,
+        ..RecallRequest::default()
+    };
+
+    let mut all_hits = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = unwrap_recall_ok(
+            recall(
+                &truth,
+                &idx,
+                &RecallRequest {
+                    cursor,
+                    ..req.clone()
+                },
+                5_000,
+            )
+            .unwrap(),
+        );
+        all_hits.extend(page.hits);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let target_key = format!("e:{e_target}");
+    let target_hit = all_hits
+        .iter()
+        .find(|h| hit_id(h) == target_key)
+        .expect("long target event must survive threshold via max coverage across all queries");
+    assert!((target_hit.coverage - 1.0).abs() < 1e-12);
+    // Score is still computed from the winning candidate query (the first query, coverage < 0.25).
+    assert!(target_hit.score < 0.5);
+}
+
+#[test]
 fn m2b_search_tie_breaker_orders_time_desc_then_id_asc() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let pid = create_proj(&mut truth, "/repo/tie", 1_000);

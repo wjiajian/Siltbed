@@ -45,7 +45,7 @@ impl From<RecallLayerParam> for RecallLayer {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecallParams {
-    /// Search queries (0-8 strings, e.g. synonyms or multilingual terms). Omit or leave empty to list recent items.
+    /// Search queries (0-8 strings). Prefer pairing a query in the user's language with one using English keywords or identifiers. Omit or leave empty to list recent items.
     #[serde(default)]
     pub queries: Vec<String>,
     /// Layer to search: `all` (default), `refined`, or `transcripts`.
@@ -349,5 +349,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn recall_queries_schema_recommends_pairing_user_language_with_english_terms() {
+        let schema = serde_json::to_value(schemars::schema_for!(RecallParams)).unwrap();
+        let desc = schema["properties"]["queries"]["description"]
+            .as_str()
+            .expect("RecallParams.queries should have a description");
+        assert!(desc.contains("user's language"), "unexpected desc: {desc}");
+        assert!(desc.contains("English"), "unexpected desc: {desc}");
     }
 }

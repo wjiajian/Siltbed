@@ -79,10 +79,19 @@ impl EncodedProjectIndex {
     }
 }
 
+enum AliasMatch {
+    /// Matched an existing row of the same `(kind, value)`.
+    Exact(String),
+    /// Absent under its own kind, but matched the other path alias kind at the exact same path.
+    Borrowed(String),
+    None,
+}
+
 struct ProjectLookup {
     chosen_project_id: Option<String>,
     matched_by_prefix: bool,
-    alias_matches: Vec<(ProjectAliasKind, String, Option<String>)>,
+    matched_by_borrow: bool,
+    alias_matches: Vec<(ProjectAliasKind, String, AliasMatch)>,
 }
 
 impl TruthStore {
@@ -172,32 +181,13 @@ impl TruthStore {
         };
 
         // 3. Insert missing non-conflicting aliases; list conflicts without modifying or merging.
-        let mut added_aliases = Vec::new();
-        let mut conflicting_aliases = Vec::new();
-        let mut new_path_aliases: Vec<String> = Vec::new();
-
-        for (kind, value, matched_pid) in lookup.alias_matches {
-            match matched_pid {
-                None => {
-                    tx.execute(
-                        "INSERT INTO project_aliases(kind, value, project_id) VALUES (?1, ?2, ?3)",
-                        params![kind.as_str(), value, project_id_str],
-                    )?;
-                    if matches!(kind, ProjectAliasKind::Cwd | ProjectAliasKind::T3Workspace) {
-                        new_path_aliases.push(value.clone());
-                    }
-                    added_aliases.push((kind, value));
-                }
-                Some(existing_pid) if existing_pid == project_id_str => {}
-                Some(existing_pid) => {
-                    conflicting_aliases.push(AliasConflict {
-                        kind,
-                        value,
-                        existing_project_id: ProjectId::from_raw(existing_pid),
-                    });
-                }
-            }
-        }
+        let (added_aliases, conflicting_aliases, new_path_aliases) = apply_alias_matches(
+            &tx,
+            &project_id_str,
+            has_git_info,
+            lookup.matched_by_borrow,
+            lookup.alias_matches,
+        )?;
 
         // 4. Backfill unassigned sessions matching path aliases (`repo`: prefix; `dir`: exact).
         // When a `dir` upgrades to `repo`, all existing path aliases of its merge group now
@@ -569,6 +559,119 @@ fn has_git_alias(aliases: &[(ProjectAliasKind, String)]) -> bool {
     })
 }
 
+const fn is_path_alias(kind: ProjectAliasKind) -> bool {
+    matches!(kind, ProjectAliasKind::Cwd | ProjectAliasKind::T3Workspace)
+}
+
+const fn alternate_path_alias_kind(kind: ProjectAliasKind) -> Option<ProjectAliasKind> {
+    match kind {
+        ProjectAliasKind::Cwd => Some(ProjectAliasKind::T3Workspace),
+        ProjectAliasKind::T3Workspace => Some(ProjectAliasKind::Cwd),
+        ProjectAliasKind::GitRemote | ProjectAliasKind::GitCommonDir => None,
+    }
+}
+
+type AppliedAliasMatches = (
+    Vec<(ProjectAliasKind, String)>,
+    Vec<AliasConflict>,
+    Vec<String>,
+);
+
+/// Insert missing aliases (including own-kind aliases matched via the other path kind) onto
+/// `project_id_str`, and record conflicts pointing elsewhere without inserting or merging.
+fn apply_alias_matches(
+    tx: &Transaction<'_>,
+    project_id_str: &str,
+    has_git_info: bool,
+    matched_by_borrow: bool,
+    alias_matches: Vec<(ProjectAliasKind, String, AliasMatch)>,
+) -> Result<AppliedAliasMatches, StoreError> {
+    let mut added_aliases = Vec::new();
+    let mut conflicting_aliases = Vec::new();
+    let mut new_path_aliases = Vec::new();
+
+    for (kind, value, alias_match) in alias_matches {
+        match alias_match {
+            AliasMatch::Exact(existing_pid) if existing_pid == project_id_str => {}
+            AliasMatch::Exact(existing_pid) => {
+                conflicting_aliases.push(AliasConflict {
+                    kind,
+                    value,
+                    existing_project_id: ProjectId::from_raw(existing_pid),
+                });
+            }
+            AliasMatch::Borrowed(existing_pid) if existing_pid != project_id_str => {
+                conflicting_aliases.push(AliasConflict {
+                    kind,
+                    value,
+                    existing_project_id: ProjectId::from_raw(existing_pid),
+                });
+            }
+            AliasMatch::None if matched_by_borrow && is_path_alias(kind) => {
+                // Only backfill the borrowed path itself; unrelated paths in the identity
+                // may belong to a different repository.
+            }
+            AliasMatch::None | AliasMatch::Borrowed(_) => {
+                // Without Git info nothing says that a path inside another project's repository
+                // is a repository of its own.
+                if !has_git_info
+                    && is_path_alias(kind)
+                    && let Some(owner) = resolve_project_by_normalized_path(tx, &value)?
+                    && owner.as_str() != project_id_str
+                {
+                    conflicting_aliases.push(AliasConflict {
+                        kind,
+                        value,
+                        existing_project_id: owner,
+                    });
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO project_aliases(kind, value, project_id) VALUES (?1, ?2, ?3)",
+                    params![kind.as_str(), value, project_id_str],
+                )?;
+                if is_path_alias(kind) {
+                    new_path_aliases.push(value.clone());
+                }
+                added_aliases.push((kind, value));
+            }
+        }
+    }
+
+    Ok((added_aliases, conflicting_aliases, new_path_aliases))
+}
+
+fn collect_project_group_git_remotes(
+    conn: &Connection,
+    canonical_project_id: &str,
+) -> Result<HashSet<String>, StoreError> {
+    let group = collect_project_merge_group(conn, canonical_project_id)?;
+    let mut remotes = HashSet::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT value FROM project_aliases
+         WHERE project_id = ?1 AND kind = 'git_remote'",
+    )?;
+    for pid in group {
+        let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            remotes.insert(row?);
+        }
+    }
+    Ok(remotes)
+}
+
+fn borrow_blocked_by_git_remote(
+    conn: &Connection,
+    identity_git_remote: Option<&str>,
+    target_canonical_id: &str,
+) -> Result<bool, StoreError> {
+    let Some(remote) = identity_git_remote else {
+        return Ok(false);
+    };
+    let target_remotes = collect_project_group_git_remotes(conn, target_canonical_id)?;
+    Ok(!target_remotes.is_empty() && !target_remotes.contains(remote))
+}
+
 /// Shared read-only project lookup used by both [`TruthStore::find_project`] and
 /// [`TruthStore::ensure_project`] (§3.13).
 fn lookup_project(
@@ -576,32 +679,57 @@ fn lookup_project(
     normalized_aliases: Vec<(ProjectAliasKind, String)>,
     has_git_info: bool,
 ) -> Result<ProjectLookup, StoreError> {
-    let mut alias_matches: Vec<(ProjectAliasKind, String, Option<String>)> =
+    let identity_git_remote = normalized_aliases
+        .iter()
+        .find_map(|(kind, value)| (*kind == ProjectAliasKind::GitRemote).then(|| value.clone()));
+    let mut alias_matches: Vec<(ProjectAliasKind, String, AliasMatch)> =
         Vec::with_capacity(normalized_aliases.len());
-    let mut chosen_project_id: Option<String> = None;
+    let mut chosen_exact: Option<String> = None;
+    let mut chosen_borrowed: Option<String> = None;
 
     let mut stmt = conn
         .prepare_cached("SELECT project_id FROM project_aliases WHERE kind = ?1 AND value = ?2")?;
     for (kind, value) in normalized_aliases {
-        let raw_pid: Option<String> = stmt
+        let own_raw: Option<String> = stmt
             .query_row(params![kind.as_str(), value], |r| r.get(0))
             .optional()?;
-        let resolved_pid = match raw_pid {
-            Some(pid) => Some(resolve_merged_project(conn, &pid)?),
-            None => None,
-        };
-        if chosen_project_id.is_none()
-            && let Some(ref pid) = resolved_pid
+        let alias_match = if let Some(pid) = own_raw {
+            let resolved = resolve_merged_project(conn, &pid)?;
+            if chosen_exact.is_none() {
+                chosen_exact = Some(resolved.clone());
+            }
+            AliasMatch::Exact(resolved)
+        } else if let Some(other_kind) = alternate_path_alias_kind(kind)
+            && let Some(pid) = stmt
+                .query_row(params![other_kind.as_str(), value], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
         {
-            chosen_project_id = Some(pid.clone());
-        }
-        alias_matches.push((kind, value, resolved_pid));
+            let resolved = resolve_merged_project(conn, &pid)?;
+            // Do not borrow a path from another repository that already owns a different remote.
+            if borrow_blocked_by_git_remote(conn, identity_git_remote.as_deref(), &resolved)? {
+                AliasMatch::None
+            } else {
+                // Keep own-kind matches strictly ahead of borrowed cross-kind path matches.
+                if chosen_borrowed.is_none() {
+                    chosen_borrowed = Some(resolved.clone());
+                }
+                AliasMatch::Borrowed(resolved)
+            }
+        } else {
+            AliasMatch::None
+        };
+        alias_matches.push((kind, value, alias_match));
     }
 
+    let matched_by_borrow = chosen_exact.is_none() && chosen_borrowed.is_some();
+    let chosen_project_id = chosen_exact.or(chosen_borrowed);
     if chosen_project_id.is_some() || has_git_info {
         return Ok(ProjectLookup {
             chosen_project_id,
             matched_by_prefix: false,
+            matched_by_borrow,
             alias_matches,
         });
     }
@@ -609,12 +737,13 @@ fn lookup_project(
     // No exact alias matched and identity has no Git info: try ancestor `repo` prefix match
     // in alias priority order (`t3_workspace` before `cwd`, §3.13).
     for (kind, value, _) in &alias_matches {
-        if matches!(kind, ProjectAliasKind::T3Workspace | ProjectAliasKind::Cwd)
+        if is_path_alias(*kind)
             && let Some(pid) = resolve_project_by_normalized_path(conn, value)?
         {
             return Ok(ProjectLookup {
                 chosen_project_id: Some(pid.as_str().to_string()),
                 matched_by_prefix: true,
+                matched_by_borrow: false,
                 alias_matches,
             });
         }
@@ -623,6 +752,7 @@ fn lookup_project(
     Ok(ProjectLookup {
         chosen_project_id: None,
         matched_by_prefix: false,
+        matched_by_borrow: false,
         alias_matches,
     })
 }

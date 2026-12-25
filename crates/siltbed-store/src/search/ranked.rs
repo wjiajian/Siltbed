@@ -15,9 +15,9 @@ use siltbed_core::lexical::{
 };
 use siltbed_core::model::MatchQuality;
 use siltbed_core::recall::{
-    DocTokenSet, FTS_MAX_ROWS, FTS_MIN_RESULTS, RARE_TERMS_MIN_RESULTS, RecallCursorPosition,
-    canonical_score, classify_match_quality, common_term_df_threshold, compare_search_key,
-    compute_coverage, compute_hybrid_score, compute_idf, normalize_bm25,
+    DocTokenSet, FTS_MAX_ROWS, FTS_MIN_RESULTS, MIN_HIT_COVERAGE, RARE_TERMS_MIN_RESULTS,
+    RecallCursorPosition, canonical_score, classify_match_quality, common_term_df_threshold,
+    compare_search_key, compute_coverage, compute_hybrid_score, compute_idf, normalize_bm25,
 };
 
 use super::{
@@ -223,6 +223,8 @@ fn rank(search: &Search) -> Result<Ranking, StoreError> {
     if quality == MatchQuality::None {
         matches.clear();
     }
+    // Of the whole ranking, not of a page, so that pages neither repeat nor skip results.
+    matches.retain(|m| m.coverage >= MIN_HIT_COVERAGE);
     Ok(Ranking {
         matches,
         quality,
@@ -371,13 +373,16 @@ impl<'s> Matcher<'s> {
 
     /// Count a document that matches a query. A result is shown as the best of its documents.
     fn add(&mut self, doc: &Doc, query: usize, bm25: f64) {
-        let coverage = doc.coverage[query];
+        let query_coverage = doc.coverage.get(query).copied().unwrap_or(0.0);
+        // Take the best coverage across all queries even if another query's candidate cap
+        // dropped this document, while keeping score and focus tied to the winning query.
+        let max_coverage = doc.coverage.iter().copied().fold(query_coverage, f64::max);
         let mut new = Match {
             summary: doc.summary.clone(),
             focus: doc.focus.clone(),
             query,
-            score: compute_hybrid_score(coverage, bm25, doc.summary.trust_tier),
-            coverage,
+            score: compute_hybrid_score(query_coverage, bm25, doc.summary.trust_tier),
+            coverage: max_coverage,
         };
         match self.best.entry(doc.summary.result.clone()) {
             Entry::Vacant(entry) => {
@@ -385,7 +390,7 @@ impl<'s> Matcher<'s> {
             }
             Entry::Occupied(mut entry) => {
                 let known = entry.get_mut();
-                let coverage = coverage.max(known.coverage);
+                let coverage = max_coverage.max(known.coverage);
                 if compare_search_key(new.key(), known.key()).is_lt() {
                     std::mem::swap(known, &mut new);
                 }

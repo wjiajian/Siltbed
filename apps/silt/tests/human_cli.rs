@@ -2225,3 +2225,67 @@ async fn pty_undo_session_preview_cancel_plan_changed_and_complete() {
 
     daemon.stop();
 }
+
+#[tokio::test]
+async fn b2_review_list_prints_interactive_hint_when_nonempty_including_limit() {
+    let env = TestEnv::new("b2rev");
+    let cwd = env.home.join("repo-b2rev").to_str().unwrap().to_string();
+    let mut daemon = env.spawn_daemon();
+    let agent = env.agent();
+    let human = env.human();
+    wait_daemon_ready(&human).await;
+    wait_index_ready(&human).await;
+
+    // 1. Empty review queue must NOT print the interactive hint.
+    let empty_out = env.run_piped(&["review"]);
+    assert!(empty_out.status.success());
+    let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
+    assert!(empty_stdout.contains("No pending reviews."));
+    assert!(!empty_stdout.contains("silt review -i"));
+
+    // 2. Seed two pending proposals.
+    for i in 0..2 {
+        let RememberOutcome::Written { .. } = agent
+            .remember(&remember_req(
+                &cwd,
+                "sess-b2rev",
+                Scope::Project,
+                &format!("Pending hint item {i}"),
+                &format!("Body for pending hint item {i}"),
+                Some(&format!("b2rev/item-{i}")),
+                None,
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Written");
+        };
+    }
+
+    // 3. Full non-interactive listing prints both items and the trailing interactive hint.
+    let all_out = env.run_piped(&["review"]);
+    assert!(all_out.status.success());
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    assert!(all_stdout.contains("Pending reviews: 2"));
+    assert!(all_stdout.contains("[1]"));
+    assert!(all_stdout.contains("[2]"));
+    assert!(all_stdout.contains("Run `silt review -i` to review items one by one."));
+
+    // 4. Listing capped by `--limit 1` stops early after 1 item yet still prints the hint.
+    let lim_out = env.run_piped(&["review", "--limit", "1"]);
+    assert!(lim_out.status.success());
+    let lim_stdout = String::from_utf8_lossy(&lim_out.stdout);
+    assert!(lim_stdout.contains("Pending reviews: 2"));
+    assert!(lim_stdout.contains("[1]"));
+    assert!(!lim_stdout.contains("[2]"));
+    assert!(lim_stdout.contains("Run `silt review -i` to review items one by one."));
+
+    // 5. `--limit 0` prints no items and no interactive hint.
+    let zero_out = env.run_piped(&["review", "--limit", "0"]);
+    assert!(zero_out.status.success());
+    let zero_stdout = String::from_utf8_lossy(&zero_out.stdout);
+    assert!(zero_stdout.contains("No pending reviews."));
+    assert!(!zero_stdout.contains("silt review -i"));
+
+    daemon.stop();
+}

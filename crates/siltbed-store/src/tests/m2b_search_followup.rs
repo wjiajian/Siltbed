@@ -706,17 +706,22 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
     let mut truth = TruthStore::open_in_memory().unwrap();
     let pid = create_proj(&mut truth, "/repo/common", 1_000);
 
-    // 2,100 events all contain "ubiq_com_a" and "ubiq_com_b" (df = 2,100 >= max(2000, 20%)).
-    // Exactly 49 events in `s-main` + 1 event in `s-toggle` also contain "rare_pivot_tok",
-    // and 1 of the 49 omits "ubiq_com_a" to verify common terms still contribute to coverage.
-    let mut main_rows = Vec::with_capacity(2_100);
-    for i in 0..2_099usize {
+    // 4,001 events total (`common_term_df_threshold(4001) = 2,000`):
+    // - 2,001 events contain the common terms ("comalpha", "combeta", "comgamma", with `df >= 2,000`),
+    //   and 2,000 background events keep their IDF high enough that common-only fallback hits still
+    //   clear the per-hit 0.25 coverage threshold when combined with one rare term (`df = 50`).
+    // - Exactly 49 events in `s-main` + 1 event in `s-toggle` also contain "rarepivot",
+    //   and 1 of the 49 omits "comalpha" to verify common terms still contribute to coverage.
+    let mut main_rows = Vec::with_capacity(4_000);
+    for i in 0..4_000usize {
         let text = if i == 0 {
-            "rare_pivot_tok ubiq_com_b solo_rare_marker".to_string()
+            "rarepivot combeta comgamma soloraremarker".to_string()
         } else if i < 49 {
-            format!("ubiq_com_a ubiq_com_b rare_pivot_tok both_marker_{i}")
+            format!("comalpha combeta comgamma rarepivot bothmarker{i}")
+        } else if i < 2_000 {
+            format!("comalpha combeta comgamma commononly{i}")
         } else {
-            format!("ubiq_com_a ubiq_com_b common_only_{i}")
+            format!("backgroundfiller{i}")
         };
         main_rows.push((
             format!("ev-cm-{i:04}"),
@@ -743,7 +748,7 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         Some(pid.as_str()),
         &[(
             "ev-cm-toggle".to_string(),
-            "ubiq_com_a ubiq_com_b rare_pivot_tok toggle_50th".to_string(),
+            "comalpha combeta comgamma rarepivot toggle50th".to_string(),
             AuthorKind::Human,
             Some(20_000),
             20_000,
@@ -758,7 +763,7 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         &truth,
         &idx,
         &RecallRequest {
-            queries: vec!["ubiq_com_a ubiq_com_b".into()],
+            queries: vec!["comalpha combeta comgamma".into()],
             layer: RecallLayer::Transcripts,
             projects: RecallProjectFilter::Only(pid.clone()),
             ..RecallRequest::default()
@@ -773,7 +778,7 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         &truth,
         &idx,
         &RecallRequest {
-            queries: vec!["ubiq_com_a rare_pivot_tok".into()],
+            queries: vec!["comalpha combeta comgamma rarepivot".into()],
             layer: RecallLayer::Transcripts,
             projects: RecallProjectFilter::Only(pid.clone()),
             ..RecallRequest::default()
@@ -796,8 +801,8 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         }),
         "all 50 hits must come from rare-matching events"
     );
-    // Verify common term STILL participates in coverage: ev-cm-0000 (missing ubiq_com_a) has strictly
-    // lower coverage than ev-cm-0001 (which has both ubiq_com_a and rare_pivot_tok).
+    // Verify common term STILL participates in coverage: ev-cm-0000 (missing comalpha) has strictly
+    // lower coverage than ev-cm-0001 (which has all three common terms and rarepivot).
     let cov_solo = at_50_hits
         .iter()
         .find(|(id, _, _)| id == "e:ev-cm-0000")
@@ -816,7 +821,7 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         &truth,
         &idx,
         &RecallRequest {
-            queries: vec!["ubiq_com_a rare_pivot_tok".into()],
+            queries: vec!["comalpha combeta comgamma rarepivot".into()],
             layer: RecallLayer::Transcripts,
             projects: RecallProjectFilter::Only(pid),
             exclude_session: Some(ExcludeSession {
@@ -837,7 +842,7 @@ fn m2b_search_common_term_rule_both_branches_and_49_50_boundary() {
         at_49_hits.iter().any(|(id, _, _)| {
             id.strip_prefix("e:ev-cm-")
                 .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n >= 49)
+                .is_some_and(|n| (49..2_000).contains(&n))
         }),
         "all-terms fallback must pull in common-only events"
     );

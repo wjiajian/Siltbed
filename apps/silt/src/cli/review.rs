@@ -97,7 +97,7 @@ async fn run_list_review(
     let mut shown: usize = 0;
     let mut first_page = true;
 
-    loop {
+    'pages: loop {
         let page_limit = max_items.map(|cap| cap.saturating_sub(shown));
         if page_limit == Some(0) {
             break;
@@ -133,7 +133,7 @@ async fn run_list_review(
             shown += 1;
             print_review_summary(shown, item);
             if max_items.is_some_and(|cap| shown >= cap) {
-                return ExitCode::SUCCESS;
+                break 'pages;
             }
         }
 
@@ -141,6 +141,11 @@ async fn run_list_review(
         if cursor.is_none() {
             break;
         }
+    }
+
+    if shown > 0 {
+        terminal::blank_line();
+        terminal::println("Run `silt review -i` to review items one by one.");
     }
 
     ExitCode::SUCCESS
