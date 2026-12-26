@@ -3,7 +3,10 @@
 
 use regex::{Regex, RegexBuilder};
 
-use crate::redact::primitives::{ByteMatch, ensure_progress, is_exact_known_placeholder};
+use crate::redact::primitives::{
+    ByteMatch, ensure_progress, is_exact_known_placeholder, is_inside_known_placeholder_tag,
+    is_standard_uuid, looks_random_alnum_segment,
+};
 use crate::redact::{RedactError, RedactKind};
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +93,54 @@ const VENDOR_RULE_SPECS: &[VendorRuleSpec] = &[
         pattern: r"(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{36})",
         extension: RightExtension::Alnum,
     },
+    VendorRuleSpec {
+        name: "huggingface_token",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(hf_[A-Za-z0-9]{30,256})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "groq_key",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(gsk_[A-Za-z0-9]{40,256})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "xai_key",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(xai-[A-Za-z0-9]{40,256})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "replicate_token",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(r8_[A-Za-z0-9]{30,256})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "perplexity_key",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(pplx-[A-Za-z0-9]{40,256})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "tavily_key",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(tvly-(?:(?:dev|prod)-)?[A-Za-z0-9]{20,256})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "digitalocean_token",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(dop_v1_[0-9a-fA-F]{64})",
+        extension: RightExtension::Alnum,
+    },
+    VendorRuleSpec {
+        name: "modelscope_token",
+        kind: RedactKind::GenericSecret,
+        pattern: r"(?:^|[^A-Za-z0-9])(ms-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        extension: RightExtension::Alnum,
+    },
 ];
 
 pub(crate) struct CompiledVendorRule {
@@ -161,6 +212,159 @@ pub(crate) fn scan_vendor_tokens(
 
 const fn is_base64url_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Strictly linear $O(N)$ scanner for segmented `sk-` tokens (self-hosted gateways like
+/// `sk-<name>-key-<48hex>`, `sk-<name>-<48hex>`, and `OpenRouter` `sk-or-v1-<64hex>`).
+///
+/// Enforces left boundary `^|[^A-Za-z0-9]`, spans the entire contiguous `[A-Za-z0-9_-]` run
+/// starting at `sk-`, leaves `sk-ant-` to `AnthropicKey`, and emits `RedactKind::OpenAiKey`
+/// whenever any `-`/`_`-separated segment after `sk-` looks random (`len >= 16`, letter +
+/// digit, `>= 3` alpha/digit switches, `distinct >= 6`, `entropy >= 3.0`).
+pub(crate) fn scan_sk_segmented_tokens(text: &str, out: &mut Vec<ByteMatch>) {
+    const PREFIX: &str = "sk-";
+    const ANTHROPIC_PREFIX: &str = "sk-ant-";
+    let bytes = text.as_bytes();
+    let mut cursor: usize = 0;
+
+    while let Some(tail) = text.get(cursor..) {
+        let Some(rel) = tail.find(PREFIX) else {
+            break;
+        };
+        let start = cursor + rel;
+        if start > 0 && bytes.get(start - 1).is_some_and(u8::is_ascii_alphanumeric) {
+            cursor = ensure_progress(text, start, start + PREFIX.len());
+            continue;
+        }
+
+        let mut end = start + PREFIX.len();
+        while bytes.get(end).is_some_and(|&b| is_base64url_byte(b)) {
+            end += 1;
+        }
+
+        if let Some(token) = text.get(start..end) {
+            if token.starts_with(ANTHROPIC_PREFIX) {
+                cursor = if end.saturating_sub(start + ANTHROPIC_PREFIX.len()) < 20 {
+                    ensure_progress(text, start, start + ANTHROPIC_PREFIX.len())
+                } else {
+                    ensure_progress(text, start, end)
+                };
+                continue;
+            }
+            if !is_exact_known_placeholder(token)
+                && !is_inside_known_placeholder_tag(text, start, end)
+                && let Some(body) = token.get(PREFIX.len()..)
+                && body
+                    .split(['-', '_'])
+                    .any(|seg| looks_random_alnum_segment(seg, 16))
+            {
+                out.push(ByteMatch {
+                    start,
+                    end,
+                    kind: RedactKind::OpenAiKey,
+                });
+            }
+        }
+
+        cursor = ensure_progress(text, start, end);
+    }
+}
+
+/// Strictly linear $O(N)$ scanner for `<name>-key-<random>` and `<name>_key_<random>` tokens
+/// not restricted to the `sk-` prefix.
+///
+/// Scans maximal contiguous `[A-Za-z0-9_-]` runs, trims leading/trailing `-`/`_`, and emits
+/// `RedactKind::GenericSecret` when at least one alphanumeric segment precedes `-key-`/`_key_`
+/// (case-insensitive) and the segment immediately following it has length `>= 32`, looks
+/// random, and is not a standard UUID.
+pub(crate) fn scan_named_key_tokens(text: &str, out: &mut Vec<ByteMatch>) {
+    let bytes = text.as_bytes();
+    let mut cursor: usize = 0;
+
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && !bytes.get(cursor).is_some_and(|&b| is_base64url_byte(b)) {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            break;
+        }
+        let run_start = cursor;
+        while cursor < bytes.len() && bytes.get(cursor).is_some_and(|&b| is_base64url_byte(b)) {
+            cursor += 1;
+        }
+        let run_end = cursor;
+
+        let mut tok_start = run_start;
+        while tok_start < run_end
+            && bytes
+                .get(tok_start)
+                .is_some_and(|&b| matches!(b, b'-' | b'_'))
+        {
+            tok_start += 1;
+        }
+        let mut tok_end = run_end;
+        while tok_end > tok_start
+            && bytes
+                .get(tok_end - 1)
+                .is_some_and(|&b| matches!(b, b'-' | b'_'))
+        {
+            tok_end -= 1;
+        }
+
+        // Minimum valid token length: `a` (1) + `-key-` (5) + 32 = 38 bytes.
+        if tok_end.saturating_sub(tok_start) >= 38
+            && let Some(token) = text.get(tok_start..tok_end)
+            && !is_exact_known_placeholder(token)
+            && !is_inside_known_placeholder_tag(text, tok_start, tok_end)
+            && has_named_key_random_segment(token)
+        {
+            out.push(ByteMatch {
+                start: tok_start,
+                end: tok_end,
+                kind: RedactKind::GenericSecret,
+            });
+        }
+
+        cursor = ensure_progress(text, run_start, run_end);
+    }
+}
+
+fn has_named_key_random_segment(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut pos: usize = 0;
+    let mut has_name_before = false;
+    let mut prev_sep_len: usize = 0;
+    let mut prev_was_key = false;
+
+    while pos < bytes.len() {
+        let seg_start = pos;
+        while pos < bytes.len() && bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric) {
+            pos += 1;
+        }
+        let seg_end = pos;
+        let seg = token.get(seg_start..seg_end).unwrap_or("");
+
+        if prev_was_key {
+            let rest_from_seg = token.get(seg_start..).unwrap_or("");
+            if !is_standard_uuid(rest_from_seg) && looks_random_alnum_segment(seg, 32) {
+                return true;
+            }
+        }
+
+        let delim_start = pos;
+        while pos < bytes.len() && bytes.get(pos).is_some_and(|&b| matches!(b, b'-' | b'_')) {
+            pos += 1;
+        }
+        let sep_len = pos - delim_start;
+
+        prev_was_key =
+            prev_sep_len == 1 && sep_len == 1 && has_name_before && seg.eq_ignore_ascii_case("key");
+        if !seg.is_empty() {
+            has_name_before = true;
+        }
+        prev_sep_len = sep_len;
+    }
+    false
 }
 
 /// Strictly linear JWT scanner per revised §3.5 (M1-84, M1-144):

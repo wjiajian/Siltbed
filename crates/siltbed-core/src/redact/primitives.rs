@@ -437,6 +437,59 @@ pub(crate) fn byte_diversity_and_entropy(bytes: &[u8]) -> (usize, f64) {
     (distinct, entropy)
 }
 
+/// Returns `true` for a standard 36-byte hyphenated UUID (`8-4-4-4-12` ASCII hex).
+pub(crate) fn is_standard_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Returns `true` if `seg` is a purely ASCII-alphanumeric segment that looks random:
+/// - length `>= min_len`,
+/// - contains both at least one ASCII letter and at least one ASCII digit,
+/// - switches between letter and digit at least 3 times,
+/// - satisfies the §3.5 diversity and Shannon entropy bar (`distinct >= 6`, `entropy >= 3.0`).
+pub(crate) fn looks_random_alnum_segment(seg: &str, min_len: usize) -> bool {
+    let bytes = seg.as_bytes();
+    if bytes.len() < min_len {
+        return false;
+    }
+
+    let mut has_alpha = false;
+    let mut has_digit = false;
+    let mut alpha_digit_switches: usize = 0;
+    let mut prev_class: u8 = 0; // 1 = alpha, 2 = digit
+
+    for &b in bytes {
+        let cur_class = if b.is_ascii_alphabetic() {
+            has_alpha = true;
+            1
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+            2
+        } else {
+            return false;
+        };
+        if prev_class != 0 && cur_class != prev_class {
+            alpha_digit_switches += 1;
+        }
+        prev_class = cur_class;
+    }
+
+    if !has_alpha || !has_digit || alpha_digit_switches < 3 {
+        return false;
+    }
+
+    let (distinct, entropy) = byte_diversity_and_entropy(bytes);
+    distinct >= 6 && entropy >= 3.0
+}
+
 /// Returns `true` for spec-exempt placeholder values (§3.5):
 /// `${标识符}`, `$(...)`, full-uppercase `$NAME`, `<placeholder>`, all `x`/`*`,
 /// or an exact known `[REDACTED:<kind>]` placeholder.

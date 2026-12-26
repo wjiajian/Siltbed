@@ -16,7 +16,8 @@ use regex::{Regex, RegexBuilder};
 
 use crate::redact::generic::has_excluded_key_suffix;
 use crate::redact::primitives::{
-    ByteMatch, advance_one_char, is_inside_known_placeholder_tag, match_known_placeholder_at,
+    ByteMatch, advance_one_char, is_inside_known_placeholder_tag, is_standard_uuid,
+    match_known_placeholder_at,
 };
 use crate::redact::{RedactError, RedactKind};
 
@@ -454,16 +455,4 @@ impl SuffixStats {
         }
         exact_h >= 3.0
     }
-}
-
-fn is_standard_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, &c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
 }

@@ -21,6 +21,8 @@ mod url;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_b3s4;
+#[cfg(test)]
 mod tests_l1_matrix;
 #[cfg(test)]
 mod tests_l2_ref;
@@ -40,15 +42,16 @@ use crate::redact::primitives::ByteMatch;
 use crate::redact::proximity::CompiledProximityScanner;
 use crate::redact::spans::{apply_byte_matches, map_byte_matches, merge_byte_matches};
 use crate::redact::tokens::{
-    CompiledVendorRule, compile_vendor_rules, scan_jwts, scan_vendor_tokens,
+    CompiledVendorRule, compile_vendor_rules, scan_jwts, scan_named_key_tokens,
+    scan_sk_segmented_tokens, scan_vendor_tokens,
 };
 use crate::redact::url::scan_url_credentials;
 
 pub use crate::redact::primitives::is_exact_known_placeholder;
 pub use crate::redact::spans::{OffsetMap, RedactionResult, RedactionSpan};
 
-/// Bumped whenever redaction patterns or semantics change (M1 Round 9).
-pub const REDACTOR_VERSION: u32 = 11;
+/// Bumped whenever redaction patterns or semantics change.
+pub const REDACTOR_VERSION: u32 = 12;
 
 /// Default maximum input size accepted by [`redact`] (16 MiB, §3.5).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -208,6 +211,8 @@ impl CompiledRedactor {
         let mut l1_raw = Vec::new();
         scan_pem_private_keys(text, &mut l1_raw);
         scan_vendor_tokens(&self.vendor_rules, text, &mut l1_raw);
+        scan_sk_segmented_tokens(text, &mut l1_raw);
+        scan_named_key_tokens(text, &mut l1_raw);
         scan_jwts(text, &mut l1_raw);
         scan_url_credentials(text, &mut l1_raw);
         self.auth_scanners.scan_all(text, &mut l1_raw);
