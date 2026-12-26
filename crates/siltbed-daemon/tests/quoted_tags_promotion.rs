@@ -8,7 +8,7 @@ use std::fs;
 
 use serde_json::json;
 use siltbed_adapters::{
-    AntigravityAdapter, ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter, VendorHomes,
+    AntigravityAdapter, ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter,
 };
 use siltbed_core::ingest::NormalizedEvent;
 use siltbed_core::model::{AuthorKind, EffectiveBasis};
@@ -38,13 +38,7 @@ fn parse_claude_blocks(parts: &[&str]) -> NormalizedEvent {
         "message": {"role": "user", "content": blocks},
     });
     fs::write(&path, format!("{line}\n")).unwrap();
-    let src = ClaudeAdapter
-        .discover(&VendorHomes {
-            claude: Some(dir.path().into()),
-            ..VendorHomes::default()
-        })
-        .sources
-        .remove(0);
+    let src = ClaudeAdapter.discover(dir.path()).sources.remove(0);
     ClaudeAdapter
         .open(&src, &SourceState::default())
         .unwrap()
@@ -74,13 +68,7 @@ fn parse_antigravity_blocks(parts: &[&str]) -> NormalizedEvent {
         "content": blocks,
     });
     fs::write(logs.join("transcript_full.jsonl"), format!("{line}\n")).unwrap();
-    let src = AntigravityAdapter
-        .discover(&VendorHomes {
-            gemini: Some(dir.path().into()),
-            ..VendorHomes::default()
-        })
-        .sources
-        .remove(0);
+    let src = AntigravityAdapter.discover(dir.path()).sources.remove(0);
     AntigravityAdapter
         .open(&src, &SourceState::default())
         .unwrap()

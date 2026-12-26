@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::json;
-use siltbed_adapters::{ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter, VendorHomes};
+use siltbed_adapters::{ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter};
 use siltbed_core::ids::{EventId, ProjectId};
 use siltbed_core::ingest::{
     EventReading, NormalizedEvent, SourceCursor, derive_event_id, event_content_hash,
@@ -388,10 +388,7 @@ pub fn parse_claude_transcript(
     });
     fs::write(&path, format!("{line}\n")).unwrap();
 
-    let disc = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(claude_home),
-        ..VendorHomes::default()
-    });
+    let disc = ClaudeAdapter.discover(&claude_home);
     assert_eq!(disc.sources.len(), 1);
     let source = &disc.sources[0];
     let mut reader = ClaudeAdapter.open(source, &SourceState::default()).unwrap();

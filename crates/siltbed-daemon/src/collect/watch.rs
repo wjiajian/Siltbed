@@ -1,14 +1,13 @@
-//! Best-effort filesystem watcher for vendor home directories (§3.13).
+//! Best-effort filesystem watcher for enabled conversation source directories (§3.13, §8.1, §8.3).
 //!
 //! Watch setup or runtime failures only affect timeliness: each round retries watching any
-//! configured vendor directory that is not yet registered, and the 60 s fallback still collects.
+//! configured directory that is not yet registered, and the 60 s fallback still collects.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use siltbed_adapters::VendorHomes;
 use tracing::warn;
 
 type DirtyCallback = Arc<dyn Fn() + Send + Sync>;
@@ -28,12 +27,10 @@ impl DirWatcher {
         }
     }
 
-    /// Ensure all currently existing vendor root directories are watched; retry failed or
-    /// newly created directories on every call (§3.13).
-    pub(crate) fn ensure_watches(&mut self, homes: &VendorHomes) {
-        let targets = existing_vendor_dirs(homes);
-
-        // Drop stale entries for directories that disappeared so they are re-watched if recreated.
+    /// Synchronize active watches with `targets`: unwatch any directory no longer in `targets`
+    /// (e.g. a disabled or moved source) and watch all existing directories in `targets` (§8.3).
+    pub(crate) fn ensure_watches(&mut self, targets: &HashSet<PathBuf>) {
+        // Drop stale entries for directories that were disabled, moved, or disappeared.
         let stale: Vec<PathBuf> = self
             .watched
             .iter()
@@ -79,35 +76,25 @@ impl DirWatcher {
             return;
         };
         for dir in targets {
-            if self.watched.contains(&dir) {
+            if self.watched.contains(dir) {
                 continue;
             }
-            match watcher.watch(&dir, RecursiveMode::Recursive) {
+            match watcher.watch(dir, RecursiveMode::Recursive) {
                 Ok(()) => {
-                    self.watched.insert(dir);
+                    self.watched.insert(dir.clone());
                 }
                 Err(_) => {
                     warn!(
                         code = "watcher_watch_failed",
-                        "failed to watch vendor directory"
+                        "failed to watch source directory"
                     );
                 }
             }
         }
     }
-}
 
-fn existing_vendor_dirs(homes: &VendorHomes) -> HashSet<PathBuf> {
-    let mut out = HashSet::new();
-    // T3 also keeps whole worktrees in its home. Builds there would wake the collector all the time.
-    let t3 = homes.t3.as_ref().map(|dir| dir.join("userdata"));
-    for dir in [&homes.claude, &homes.codex, &homes.gemini, &t3]
-        .into_iter()
-        .flatten()
-    {
-        if std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-            out.insert(dir.clone());
-        }
+    #[cfg(test)]
+    pub(crate) fn watched_dirs(&self) -> HashSet<PathBuf> {
+        self.watched.clone()
     }
-    out
 }

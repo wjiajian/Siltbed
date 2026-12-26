@@ -402,10 +402,7 @@ fn parse_claude_direct_human(
     });
     std::fs::write(&path, format!("{line}\n")).unwrap();
     let src = siltbed_adapters::ClaudeAdapter
-        .discover(&siltbed_adapters::VendorHomes {
-            claude: Some(claude_home),
-            ..siltbed_adapters::VendorHomes::default()
-        })
+        .discover(&claude_home)
         .sources
         .remove(0);
     let ev = siltbed_adapters::ClaudeAdapter

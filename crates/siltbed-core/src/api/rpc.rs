@@ -117,3 +117,15 @@ pub struct BootstrapResponse {
     pub project_id: Option<ProjectId>,
     pub estimated_tokens: usize,
 }
+
+/// Response returned by `/v1/agent/page` and `/v1/human/page` (§9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageResponse {
+    pub text: String,
+    pub project_id: Option<ProjectId>,
+    pub project_name: Option<String>,
+    pub entry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reviews: Option<usize>,
+    pub estimated_tokens: usize,
+}

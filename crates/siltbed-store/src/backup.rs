@@ -11,7 +11,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 pub use siltbed_core::api::backup::{
     BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport,
 };
-use siltbed_core::api::human::AccessPolicy;
+use siltbed_core::api::human::{AccessPolicy, SourceSetting};
 use siltbed_core::paths::SiltbedPaths;
 use uuid::Uuid;
 
@@ -198,6 +198,22 @@ fn op_remove_dir(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
+struct RestoreInputs {
+    verified: VerifiedStoreMeta,
+    previous_epoch: Option<i64>,
+    new_epoch: i64,
+    merged_policy: AccessPolicy,
+    new_consent_revision: i64,
+    merged_sources: Vec<SourceSetting>,
+}
+
+struct ExistingStoreProbe {
+    epoch: Option<i64>,
+    policy: AccessPolicy,
+    consent_revision: i64,
+    sources: Vec<SourceSetting>,
+}
+
 /// Metadata extracted from a verified database or backup file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedStoreMeta {
@@ -206,6 +222,7 @@ pub(crate) struct VerifiedStoreMeta {
     pub store_epoch: i64,
     pub access_policy: AccessPolicy,
     pub consent_revision: i64,
+    pub source_settings: Vec<SourceSetting>,
 }
 
 /// Internal fault-injection hooks for backup failure-path tests.
@@ -577,15 +594,14 @@ fn restore_backup_inner(
     } else {
         None
     };
-    let (verified, previous_epoch, new_epoch, merged_policy, new_consent_revision) =
-        validate_restore_inputs_and_epoch(paths, backup, now_ms)?;
+    let inputs = validate_restore_inputs_and_epoch(paths, backup, now_ms)?;
 
     let _ = ensure_private_dir(root, "root_dir")?;
 
     // Stage the backup into a 0600 temp file in root, upgrade to current schema version,
-    // bump store_epoch, enforce the stricter access policy, and void remote embedding consent
-    // before moving the existing store aside, so staging errors leave the old store untouched
-    // (§3.5, §3.11, §4.7).
+    // bump store_epoch, enforce the stricter access policy, void remote embedding consent,
+    // and merge source_settings before moving the existing store aside, so staging errors leave
+    // the old store untouched (§3.5, §3.11, §4.7, §8.2).
     let tmp_name = format!(
         "{RESTORE_TEMP_PREFIX}{}{TEMP_SUFFIX}",
         Uuid::now_v7().simple()
@@ -595,9 +611,10 @@ fn restore_backup_inner(
     let purge_cleanup_pending = stage_backup_with_epoch(
         backup,
         &tmp_path,
-        new_epoch,
-        merged_policy,
-        new_consent_revision,
+        inputs.new_epoch,
+        inputs.merged_policy,
+        inputs.new_consent_revision,
+        &inputs.merged_sources,
     )?;
 
     #[cfg(test)]
@@ -649,15 +666,23 @@ fn restore_backup_inner(
     guard.disarm();
     op_fsync_dir(root)?;
 
+    let disabled_sources = inputs
+        .merged_sources
+        .into_iter()
+        .filter(|s| !s.enabled)
+        .map(|s| s.provider)
+        .collect();
+
     Ok(RestoreReport {
         restored_from: backup.to_path_buf(),
         quarantined_dir,
-        store_id: verified.store_id,
-        previous_epoch,
-        backup_epoch: verified.store_epoch,
-        new_epoch,
+        store_id: inputs.verified.store_id,
+        previous_epoch: inputs.previous_epoch,
+        backup_epoch: inputs.verified.store_epoch,
+        new_epoch: inputs.new_epoch,
         index_files_removed,
         purge_cleanup_pending,
+        disabled_sources,
     })
 }
 
@@ -678,7 +703,7 @@ fn validate_restore_inputs_and_epoch(
     paths: &SiltbedPaths,
     backup: &Path,
     now_ms: i64,
-) -> Result<(VerifiedStoreMeta, Option<i64>, i64, AccessPolicy, i64), StoreError> {
+) -> Result<RestoreInputs, StoreError> {
     let backup_meta = fs::symlink_metadata(backup)?;
     if backup_meta.file_type().is_symlink() || !backup_meta.file_type().is_file() {
         return Err(StoreError::UnsafePath {
@@ -735,46 +760,67 @@ fn validate_restore_inputs_and_epoch(
     // Validate the backup completely before touching any existing store files.
     let verified = verify_backup_file(backup, None, None)?;
 
-    let (previous_epoch, current_policy, current_consent_revision) = if root_exists {
+    let current = if root_exists {
         try_read_existing_epoch_and_policy(paths)?
     } else {
-        (None, AccessPolicy::strictest_unknown(), 0)
+        ExistingStoreProbe {
+            epoch: None,
+            policy: AccessPolicy::strictest_unknown(),
+            consent_revision: 0,
+            sources: crate::truth::all_disabled_source_settings(),
+        }
     };
 
-    let base_epoch =
-        previous_epoch.map_or(verified.store_epoch, |old| old.max(verified.store_epoch));
+    let base_epoch = current
+        .epoch
+        .map_or(verified.store_epoch, |old| old.max(verified.store_epoch));
     let new_epoch = base_epoch.checked_add(1).ok_or(StoreError::CorruptData {
         context: "meta.store_epoch",
     })?;
     let merged_policy = verified
         .access_policy
-        .strictest_merge(current_policy, now_ms);
+        .strictest_merge(current.policy, now_ms);
     let new_consent_revision = verified
         .consent_revision
-        .max(current_consent_revision)
+        .max(current.consent_revision)
         .checked_add(1)
         .ok_or(StoreError::CorruptData {
             context: "embedding_consent.revision",
         })?;
+    // Source settings restore merge (§8.2): disabled if either side disabled; directory from current.
+    let merged_sources = verified
+        .source_settings
+        .iter()
+        .zip(&current.sources)
+        .map(|(bak, cur)| SourceSetting {
+            provider: bak.provider.clone(),
+            enabled: bak.enabled && cur.enabled,
+            root_dir: cur.root_dir.clone(),
+            updated_at: now_ms,
+        })
+        .collect();
 
-    Ok((
+    Ok(RestoreInputs {
         verified,
-        previous_epoch,
+        previous_epoch: current.epoch,
         new_epoch,
         merged_policy,
         new_consent_revision,
-    ))
+        merged_sources,
+    })
 }
 
 /// Upgrade the staged backup copy to [`STORE_SCHEMA_VERSION`], bump `store_epoch`, persist the
 /// stricter merged `access_policy`, void remote `embedding_consent` with `new_consent_revision`,
-/// and return any `purge_cleanup_pending` timestamp (§3.5, §3.11, §4.7).
+/// apply merged `source_settings`, and return any `purge_cleanup_pending` timestamp (§3.5, §3.11,
+/// §4.7, §8.2).
 fn stage_backup_with_epoch(
     backup: &Path,
     tmp_path: &Path,
     new_epoch: i64,
     merged_policy: AccessPolicy,
     new_consent_revision: i64,
+    merged_sources: &[SourceSetting],
 ) -> Result<Option<i64>, StoreError> {
     copy_and_edit(backup, tmp_path, |tx| {
         let tx_version: u32 = tx
@@ -806,6 +852,7 @@ fn stage_backup_with_epoch(
         }
         crate::truth::write_access_policy_in_tx(tx, merged_policy)?;
         crate::egress::write_voided_embedding_consent_in_tx(tx, new_consent_revision)?;
+        crate::truth::replace_source_settings_in_tx(tx, merged_sources)?;
         read_purge_cleanup_pending(tx)
     })
 }
@@ -1718,41 +1765,7 @@ pub(crate) fn verify_backup_file(
     }
 
     let mut verified = verify_required_meta(&conn, user_version)?;
-    if user_version >= 3 {
-        verified.access_policy =
-            crate::truth::read_access_policy_in_conn(&conn).map_err(|err| match err {
-                StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. } => {
-                    StoreError::StoreCorrupt {
-                        reason: "missing_or_corrupt_access_policy",
-                    }
-                }
-                StoreError::Sqlite(sql_err) => match map_meta_query_err(sql_err) {
-                    StoreError::StoreCorrupt { .. } => StoreError::StoreCorrupt {
-                        reason: "missing_or_corrupt_access_policy",
-                    },
-                    other => other,
-                },
-                other => other,
-            })?;
-    }
-    if user_version >= 4 {
-        let consent_state =
-            crate::egress::read_embedding_consent_in_conn(&conn).map_err(|err| match err {
-                StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. } => {
-                    StoreError::StoreCorrupt {
-                        reason: "missing_or_corrupt_embedding_consent",
-                    }
-                }
-                StoreError::Sqlite(sql_err) => match map_meta_query_err(sql_err) {
-                    StoreError::StoreCorrupt { .. } => StoreError::StoreCorrupt {
-                        reason: "missing_or_corrupt_embedding_consent",
-                    },
-                    other => other,
-                },
-                other => other,
-            })?;
-        verified.consent_revision = consent_state.revision;
-    }
+    verify_versioned_backup_tables(&conn, user_version, &mut verified)?;
     if let Some(exp_id) = expected_store_id
         && verified.store_id != exp_id
     {
@@ -1763,6 +1776,40 @@ pub(crate) fn verify_backup_file(
     check_purged_content(&conn)?;
 
     Ok(verified)
+}
+
+fn map_table_corrupt(err: StoreError, reason: &'static str) -> StoreError {
+    match err {
+        StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. } => {
+            StoreError::StoreCorrupt { reason }
+        }
+        StoreError::Sqlite(sql_err) => match map_meta_query_err(sql_err) {
+            StoreError::StoreCorrupt { .. } => StoreError::StoreCorrupt { reason },
+            other => other,
+        },
+        other => other,
+    }
+}
+
+fn verify_versioned_backup_tables(
+    conn: &Connection,
+    user_version: u32,
+    verified: &mut VerifiedStoreMeta,
+) -> Result<(), StoreError> {
+    if user_version >= 3 {
+        verified.access_policy = crate::truth::read_access_policy_in_conn(conn)
+            .map_err(|err| map_table_corrupt(err, "missing_or_corrupt_access_policy"))?;
+    }
+    if user_version >= 4 {
+        let consent_state = crate::egress::read_embedding_consent_in_conn(conn)
+            .map_err(|err| map_table_corrupt(err, "missing_or_corrupt_embedding_consent"))?;
+        verified.consent_revision = consent_state.revision;
+    }
+    if user_version >= 5 {
+        verified.source_settings = crate::truth::read_source_settings_in_conn(conn)
+            .map_err(|err| map_table_corrupt(err, "missing_or_corrupt_source_settings"))?;
+    }
+    Ok(())
 }
 
 /// The definitions of all tables, indexes and triggers.
@@ -1826,6 +1873,7 @@ pub(crate) fn verify_required_meta(
         store_epoch,
         access_policy: AccessPolicy::default_full(),
         consent_revision: 0,
+        source_settings: crate::truth::default_source_settings(),
     })
 }
 
@@ -2185,21 +2233,28 @@ fn collect_existing_store_files(paths: &SiltbedPaths) -> Result<Vec<&'static str
     Ok(existing)
 }
 
-/// Read the current store's `store_epoch` and `access_policy` in a single read-only probe before
-/// restore; falls back to [`AccessPolicy::strictest_unknown`] (`human_only` +
-/// `require_terminal = true`) whenever the current store is absent, unreadable, unrecognized, or
-/// contains corrupt schema/values, while propagating genuine I/O or lock errors (§3.5).
+/// Read the current store's `store_epoch`, `access_policy`, `embedding_consent.revision`, and
+/// `source_settings` in a single read-only probe before restore; falls back to
+/// [`AccessPolicy::strictest_unknown`] and all sources disabled whenever the current store is
+/// absent, unreadable, unrecognized, or contains corrupt schema/values, while propagating genuine
+/// I/O or lock errors (§3.5, §4.7, §8.2).
 fn try_read_existing_epoch_and_policy(
     paths: &SiltbedPaths,
-) -> Result<(Option<i64>, AccessPolicy, i64), StoreError> {
+) -> Result<ExistingStoreProbe, StoreError> {
+    let unknown = |epoch: Option<i64>| ExistingStoreProbe {
+        epoch,
+        policy: AccessPolicy::strictest_unknown(),
+        consent_revision: 0,
+        sources: crate::truth::all_disabled_source_settings(),
+    };
     let root = paths.root();
     let store_path = paths.store_db();
     let Some(meta) = validate_regular_file_in_dir(root, &store_path, STORE_DB_NAME, "store_db")?
     else {
-        return Ok((None, AccessPolicy::strictest_unknown(), 0));
+        return Ok(unknown(None));
     };
     if meta.len() == 0 || !has_sqlite_magic_header(&store_path)? {
-        return Ok((None, AccessPolicy::strictest_unknown(), 0));
+        return Ok(unknown(None));
     }
 
     let wal_non_empty =
@@ -2209,7 +2264,7 @@ fn try_read_existing_epoch_and_policy(
     let conn = match open_probe(&store_path, wal_non_empty) {
         Ok(conn) => conn,
         Err(StoreError::StoreCorrupt { .. } | StoreError::UnsupportedSchemaVersion { .. }) => {
-            return Ok((None, AccessPolicy::strictest_unknown(), 0));
+            return Ok(unknown(None));
         }
         Err(err) => return Err(err),
     };
@@ -2230,54 +2285,80 @@ fn try_read_existing_epoch_and_policy(
     let ver_raw: i64 = match conn.pragma_query_value(None, "user_version", |row| row.get(0)) {
         Ok(v) => v,
         Err(err) => match map_meta_query_err(err) {
-            StoreError::StoreCorrupt { .. } => {
-                return Ok((epoch, AccessPolicy::strictest_unknown(), 0));
-            }
+            StoreError::StoreCorrupt { .. } => return Ok(unknown(epoch)),
             other => return Err(other),
         },
     };
     let Ok(ver) = u32::try_from(ver_raw) else {
-        return Ok((epoch, AccessPolicy::strictest_unknown(), 0));
+        return Ok(unknown(epoch));
     };
     if !(1..=STORE_SCHEMA_VERSION).contains(&ver) {
-        return Ok((epoch, AccessPolicy::strictest_unknown(), 0));
+        return Ok(unknown(epoch));
     }
     if ver < 3 {
-        // Confirm an older-schema store is actually readable before treating it as `full`.
-        let policy = match verify_required_meta(&conn, ver) {
-            Ok(_) => AccessPolicy::default_full(),
-            Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => {
-                AccessPolicy::strictest_unknown()
-            }
+        let (policy, sources) = match verify_required_meta(&conn, ver) {
+            Ok(_) => (
+                AccessPolicy::default_full(),
+                crate::truth::default_source_settings(),
+            ),
+            Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => (
+                AccessPolicy::strictest_unknown(),
+                crate::truth::all_disabled_source_settings(),
+            ),
             Err(err) => return Err(err),
         };
-        return Ok((epoch, policy, 0));
+        return Ok(ExistingStoreProbe {
+            epoch,
+            policy,
+            consent_revision: 0,
+            sources,
+        });
     }
-    let policy = match crate::truth::read_access_policy_in_conn(&conn) {
-        Ok(policy) => policy,
-        Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => {
-            AccessPolicy::strictest_unknown()
-        }
-        Err(StoreError::Sqlite(err)) => match map_meta_query_err(err) {
-            StoreError::StoreCorrupt { .. } => AccessPolicy::strictest_unknown(),
-            other => return Err(other),
-        },
-        Err(err) => return Err(err),
-    };
+
+    let policy = probe_or_default(
+        crate::truth::read_access_policy_in_conn(&conn),
+        AccessPolicy::strictest_unknown,
+    )?;
     let consent_revision = if ver >= 4 {
-        match crate::egress::read_embedding_consent_in_conn(&conn) {
-            Ok(state) => state.revision,
-            Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => 0,
-            Err(StoreError::Sqlite(err)) => match map_meta_query_err(err) {
-                StoreError::StoreCorrupt { .. } => 0,
-                other => return Err(other),
-            },
-            Err(err) => return Err(err),
-        }
+        probe_or_default(
+            crate::egress::read_embedding_consent_in_conn(&conn).map(|s| s.revision),
+            || 0,
+        )?
     } else {
         0
     };
-    Ok((epoch, policy, consent_revision))
+    let sources = if ver >= 5 {
+        probe_or_default(
+            crate::truth::read_source_settings_in_conn(&conn),
+            crate::truth::all_disabled_source_settings,
+        )?
+    } else {
+        probe_or_default(
+            verify_required_meta(&conn, ver).map(|_| crate::truth::default_source_settings()),
+            crate::truth::all_disabled_source_settings,
+        )?
+    };
+    Ok(ExistingStoreProbe {
+        epoch,
+        policy,
+        consent_revision,
+        sources,
+    })
+}
+
+fn probe_or_default<T>(
+    res: Result<T, StoreError>,
+    fallback: impl FnOnce() -> T,
+) -> Result<T, StoreError> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(StoreError::StoreCorrupt { .. } | StoreError::CorruptData { .. }) => Ok(fallback()),
+        Err(StoreError::Sqlite(err)) => match map_meta_query_err(err) {
+            StoreError::StoreCorrupt { .. } => Ok(fallback()),
+            other => Err(other),
+        },
+        Err(err) => Err(err),
+    }
 }
 
 /// Copy a backup to `tmp_path`, edit it, and verify full integrity before anything else opens it.

@@ -10,14 +10,14 @@ use axum::Json;
 use axum::extract::State;
 use siltbed_core::api::agent::{
     AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentOpenRequest,
-    AgentRecallRequest, AgentRememberRequest,
+    AgentPageRequest, AgentRecallRequest, AgentRememberRequest,
 };
 use siltbed_core::api::memory::{
     ArchiveOutcome, ArchiveRequest, BootstrapQuery, RememberOutcome, RememberRequest,
     ValidationFailure,
 };
 use siltbed_core::api::rpc::{
-    BootstrapProjectSelector, BootstrapResponse, EmptyRequest, OpenOutcome,
+    BootstrapProjectSelector, BootstrapResponse, EmptyRequest, OpenOutcome, PageResponse,
 };
 use siltbed_core::api::search::RecallOutcome;
 use siltbed_core::bootstrap::render_bootstrap;
@@ -27,6 +27,7 @@ use siltbed_core::model::{
     ValidInterval, is_valid_native_session_id, is_valid_provider, validate_no_nul,
     validate_remember_limits,
 };
+use siltbed_core::page::render_page_agent;
 use siltbed_core::recall::ExcludeSession;
 use siltbed_core::redact::redact;
 use siltbed_core::trust::WriteActor;
@@ -35,8 +36,8 @@ use tracing::warn;
 
 use crate::error::{HttpError, StrictJson, store_error_code};
 use crate::routes::{
-    DaemonRecallInput, RecallProjectSpec, execute_open_target, execute_recall,
-    resolve_bootstrap_budget,
+    DaemonRecallInput, RecallProjectSpec, build_page_target, execute_open_target, execute_recall,
+    resolve_bootstrap_budget, resolve_page_budget,
 };
 use crate::state::{AccessPolicyCell, AppState, ResolvedAgentContext};
 use crate::writer::Priority;
@@ -56,6 +57,50 @@ pub(crate) async fn handle_bootstrap(
 ) -> Result<Json<BootstrapResponse>, HttpError> {
     let resp = run_agent_bootstrap(&state, req, true).await?;
     Ok(Json(resp))
+}
+
+pub(crate) async fn handle_page(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<AgentPageRequest>,
+) -> Result<Json<PageResponse>, HttpError> {
+    let budget = resolve_page_budget(req.token_budget)?;
+    let resolved = state.resolve_agent_context(&req.context).await?;
+    let now_ms = state.now_ms();
+    let selector = req.project.clone();
+    let selector_for_read = selector.clone();
+    let identity_for_read = resolved.identity;
+
+    let snapshot = state
+        .readers
+        .with_truth(move |truth| {
+            let project_id = match selector_for_read {
+                BootstrapProjectSelector::Global => None,
+                BootstrapProjectSelector::Id(pid) => Some(pid),
+                BootstrapProjectSelector::Current => truth.find_project(&identity_for_read)?,
+            };
+            truth.query_page_snapshot(project_id.as_ref(), now_ms, false)
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    let target = build_page_target(
+        &selector,
+        snapshot.project_id.as_ref(),
+        snapshot.project_name.as_deref(),
+    );
+    let rendered = render_page_agent(&snapshot.entries, &target, budget, now_ms);
+
+    #[cfg(test)]
+    state.test_gate.pause_if_armed("agent_page").await;
+
+    Ok(Json(PageResponse {
+        text: rendered.text,
+        project_id: snapshot.project_id,
+        project_name: snapshot.project_name,
+        entry_count: rendered.entry_count,
+        pending_reviews: None,
+        estimated_tokens: rendered.estimated_tokens,
+    }))
 }
 
 /// Shared bootstrap implementation used by both `/v1/agent/bootstrap` (with async Git project

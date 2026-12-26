@@ -26,6 +26,89 @@ pub const BOOTSTRAP_NOTICE_LINE: &str =
 /// Maximum length for sanitized `handoff` git branch names per §3.2.
 pub const MAX_SANITIZED_BRANCH_CHARS: usize = 80;
 
+/// Content rendering authorization for Agent-facing views (`bootstrap` and `page`, §3.2, §9.2).
+///
+/// Decoupled from `is_pinned` and sort priority:
+/// - `Handoff`: sanitized metadata only, never `title` or `body`.
+/// - `HumanVerbatim` (even when `pinned`, M1-01): re-verified verbatim excerpt only, never
+///   `title` or `body`, never truncated; omitted completely if the excerpt is missing or blank.
+/// - `HumanApproved` / `PolicyOverride` durable: `title` and `body` allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentContentAuth<'a> {
+    TitleAndBody,
+    VerbatimOnly(&'a str),
+    HandoffMetadataOnly,
+}
+
+/// Shared active-window check for `bootstrap` and `page` (§3.2, §9.1).
+///
+/// Returns `true` iff the entry is neither archived nor superseded, not expired (`expires_at > now_ms`),
+/// and within `[valid_from, valid_to)` at `now_ms`.
+pub fn is_memory_active_at(
+    archived_at: Option<i64>,
+    superseded_by: Option<&str>,
+    expires_at: Option<i64>,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    if archived_at.is_some() || superseded_by.is_some() {
+        return false;
+    }
+    if expires_at.is_some_and(|exp| exp <= now_ms) {
+        return false;
+    }
+    if valid_to.is_some_and(|vt| vt <= now_ms) {
+        return false;
+    }
+    if valid_from.is_some_and(|vf| vf > now_ms) {
+        return false;
+    }
+    true
+}
+
+/// Shared content authorization decision for Agent-facing views (`bootstrap` and `page`, §3.2, §9.2).
+///
+/// `allow_proposed_handoff` is `true` for `bootstrap` (which lists proposed handoffs as metadata)
+/// and `false` for `page` (which includes only effective memories).
+pub fn authorize_agent_content(
+    lifecycle: Lifecycle,
+    head_state: HeadState,
+    effective_basis: Option<EffectiveBasis>,
+    verified_quote: Option<&str>,
+    allow_proposed_handoff: bool,
+) -> Option<AgentContentAuth<'_>> {
+    match lifecycle {
+        Lifecycle::Handoff => {
+            if let Some(basis) = effective_basis {
+                if basis == EffectiveBasis::HumanVerbatim
+                    && verified_quote.is_none_or(|q| q.trim().is_empty())
+                {
+                    return None;
+                }
+                Some(AgentContentAuth::HandoffMetadataOnly)
+            } else if allow_proposed_handoff && head_state == HeadState::Proposed {
+                Some(AgentContentAuth::HandoffMetadataOnly)
+            } else {
+                None
+            }
+        }
+        Lifecycle::Durable => match effective_basis? {
+            EffectiveBasis::HumanApproved | EffectiveBasis::PolicyOverride => {
+                Some(AgentContentAuth::TitleAndBody)
+            }
+            EffectiveBasis::HumanVerbatim => {
+                let excerpt = verified_quote?.trim();
+                if excerpt.is_empty() {
+                    None
+                } else {
+                    Some(AgentContentAuth::VerbatimOnly(excerpt))
+                }
+            }
+        },
+    }
+}
+
 /// Priority tier used solely for sorting injectable `bootstrap` entries per §3.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BootstrapTier {
@@ -94,19 +177,14 @@ impl BootstrapEntry {
     }
 
     fn is_active_at(&self, now_ms: i64) -> bool {
-        if self.archived_at.is_some() || self.superseded_by.is_some() {
-            return false;
-        }
-        if self.expires_at.is_some_and(|exp| exp <= now_ms) {
-            return false;
-        }
-        if self.valid_to.is_some_and(|vt| vt <= now_ms) {
-            return false;
-        }
-        if self.valid_from.is_some_and(|vf| vf > now_ms) {
-            return false;
-        }
-        true
+        is_memory_active_at(
+            self.archived_at,
+            self.superseded_by.as_deref(),
+            self.expires_at,
+            self.valid_from,
+            self.valid_to,
+            now_ms,
+        )
     }
 }
 
@@ -249,14 +327,25 @@ pub fn render_bootstrap(entries: &[BootstrapEntry], token_budget: usize, now_ms:
         };
         let slot_total_cap = token_budget.min(running_counts.tokens().saturating_add(slot_cap));
 
-        // Content rendering mode is strictly determined by lifecycle & effective_basis,
+        // Content rendering mode is strictly determined by shared authorization,
         // NEVER bypassed by `is_pinned` (M1-01).
-        let maybe_line = if entry.lifecycle == Lifecycle::Handoff {
-            render_handoff_line(entry, base_counts, token_budget)
-        } else if entry.effective_basis == Some(EffectiveBasis::HumanVerbatim) {
-            render_verbatim_line(entry, base_counts, slot_total_cap, token_budget)
-        } else {
-            render_standard_line(entry, tier, base_counts, slot_total_cap, token_budget)
+        let maybe_line = match authorize_agent_content(
+            entry.lifecycle,
+            entry.head_state,
+            entry.effective_basis,
+            entry.verified_quote.as_deref(),
+            true,
+        ) {
+            Some(AgentContentAuth::HandoffMetadataOnly) => {
+                render_handoff_line(entry, base_counts, token_budget)
+            }
+            Some(AgentContentAuth::VerbatimOnly(excerpt)) => {
+                render_verbatim_line(entry, excerpt, base_counts, slot_total_cap, token_budget)
+            }
+            Some(AgentContentAuth::TitleAndBody) => {
+                render_standard_line(entry, tier, base_counts, slot_total_cap, token_budget)
+            }
+            None => None,
         };
 
         if let Some(line) = maybe_line {
@@ -321,15 +410,11 @@ fn render_handoff_line(
 ///   excerpt or degrades to an ID-only line.
 fn render_verbatim_line(
     entry: &BootstrapEntry,
+    raw_excerpt: &str,
     base_counts: TokenCounts,
     slot_total_cap: usize,
     token_budget: usize,
 ) -> Option<String> {
-    let raw_excerpt = entry.verified_quote.as_deref()?.trim();
-    if raw_excerpt.is_empty() {
-        return None;
-    }
-
     let id = escape_siltbed_tags(&fold_newlines(&entry.id));
     let excerpt = escape_siltbed_tags(&fold_newlines(raw_excerpt));
     let tag = if entry.is_pinned {

@@ -17,7 +17,7 @@
 //! - Probes an already-running `memoryd` for up to 300 ms during `initialize` and `tools/list`
 //!   without spawning it, filtering tools/instructions per the active access tier (§3.5);
 //!   spawns/connects lazily on the first tool call.
-//! - Exposes the exact 5 orthogonal tools (`bootstrap`, `recall`, `open`, `remember`, `archive`).
+//! - Exposes the exact 6 orthogonal tools (`bootstrap`, `page`, `recall`, `open`, `remember`, `archive`).
 
 mod params;
 mod render;
@@ -42,8 +42,8 @@ use siltbed_api::scene::{
     MAX_CHILD_REPO_CANDIDATES, collect_from_process, infer_client_name, list_child_git_repos,
 };
 use siltbed_core::api::agent::{
-    AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentRecallRequest,
-    AgentRememberRequest, CallerIdentity,
+    AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentPageRequest,
+    AgentRecallRequest, AgentRememberRequest, CallerIdentity,
 };
 use siltbed_core::api::limits::DEFAULT_RECALL_LIMIT;
 use siltbed_core::api::memory::{ArchiveOutcome, RememberOutcome, ValidationFailure};
@@ -61,13 +61,14 @@ use thiserror::Error;
 use tracing::info;
 
 use crate::params::{
-    ArchiveParams, BootstrapParams, OpenParams, RecallParams, RememberParams, parse_timestamp_ms,
+    ArchiveParams, BootstrapParams, OpenParams, PageParams, RecallParams, RememberParams,
+    parse_timestamp_ms,
 };
 
 /// Hard cap on probing a running daemon during `initialize` and `tools/list` (§3.5).
 const ACCESS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
-const SERVER_INSTRUCTIONS_FULL: &str = "Siltbed stores durable user preferences, project decisions, and past coding conversations locally. Use `recall` when you need prior decisions, preferences, or past sessions not already in view, and `open` to read full details. Use `remember` when the user asks you to save a durable preference, decision, or handoff (include the user's exact sentence in `quote`), and never store passwords or secrets.";
+const SERVER_INSTRUCTIONS_FULL: &str = "Siltbed stores durable user preferences, project decisions, and past coding conversations locally. Use `page` when you want a comprehensive overview of active decisions and rules for a project, `recall` when you need specific prior decisions, preferences, or past sessions not already in view, and `open` to read full details. Use `remember` when the user asks you to save a durable preference, decision, or handoff (include the user's exact sentence in `quote`), and never store passwords or secrets.";
 
 const SERVER_INSTRUCTIONS_WRITE_ONLY: &str = "Siltbed agent read access is disabled by the user (write-only mode). You may use `remember` when the user asks you to save a durable preference, decision, or handoff for human review, and never store passwords or secrets. Do not attempt to read memories or transcripts by other means.";
 
@@ -247,6 +248,32 @@ impl SiltbedMcpServer {
                     tool_success(resp.text)
                 }
             }
+            Err(err) => map_api_error(&err),
+        }
+    }
+
+    #[tool(
+        name = "page",
+        description = "Load a structured, topic-grouped <siltbed_memory> overview page of all active decisions, preferences, workflows, lessons, facts, and approved handoffs for a project. Use `page` when you want a comprehensive overview of what has already been decided for a project; use `recall` when searching for a specific topic, detail, or past conversation.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn page(&self, Parameters(params): Parameters<PageParams>) -> CallToolResult {
+        let (context, project) = match self.resolve_bootstrap_project(params.project.as_deref()) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let req = AgentPageRequest {
+            context,
+            project,
+            token_budget: params.token_budget,
+        };
+        match self.agent_client.page(&req).await {
+            Ok(resp) => tool_success(resp.text),
             Err(err) => map_api_error(&err),
         }
     }
@@ -992,12 +1019,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_info_and_router_expose_exact_five_tools_with_read_only_hints() {
+    fn server_info_and_router_expose_exact_six_tools_with_read_only_hints() {
         let srv = SiltbedMcpServer::new(SiltbedPaths::from_root("/tmp/sb-unit"));
         let info = srv.get_info();
         assert_eq!(info.server_info.name, "siltbed");
         assert!(info.capabilities.tools.is_some());
         let instructions = info.instructions.as_deref().unwrap_or("");
+        assert!(instructions.contains("page"));
         assert!(instructions.contains("recall"));
         assert!(instructions.contains("remember"));
 
@@ -1005,12 +1033,13 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(
             names,
-            vec!["archive", "bootstrap", "open", "recall", "remember"]
+            vec!["archive", "bootstrap", "open", "page", "recall", "remember"]
         );
 
         for tool in &tools {
             let ann = tool.annotations.as_ref().expect("tool annotations");
-            let expected_ro = matches!(tool.name.as_ref(), "bootstrap" | "recall" | "open");
+            let expected_ro =
+                matches!(tool.name.as_ref(), "bootstrap" | "page" | "recall" | "open");
             assert_eq!(
                 ann.read_only_hint,
                 Some(expected_ro),
@@ -1021,6 +1050,10 @@ mod tests {
             assert_ne!(desc, "");
             if tool.name == "bootstrap" {
                 assert!(desc.contains("<siltbed_memory>"));
+            }
+            if tool.name == "page" {
+                assert!(desc.contains("overview"));
+                assert!(desc.contains("recall"));
             }
             if tool.name == "remember" {
                 assert!(desc.contains("quote"));

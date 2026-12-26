@@ -517,6 +517,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         new_epoch: 2,
         index_files_removed: vec!["index.db".to_string()],
         purge_cleanup_pending: None,
+        disabled_sources: Vec::new(),
     });
 
     // Read types

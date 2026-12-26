@@ -48,6 +48,7 @@ pub use ingest::{
 pub use maintenance::{
     CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport, finish_purge,
 };
+pub use open::SourceProviderStats;
 pub use projects::{
     AliasConflict, EncodedProjectIndex, EnsureProjectOutcome, EnsureProjectReport,
     MAX_MERGE_CHAIN_DEPTH, ProjectIdentity,
@@ -58,18 +59,21 @@ pub use purge::{
     PurgePlanOutcome, PurgePlanPreview, PurgeProjectPreview, PurgeReport, PurgeSessionPreview,
     PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
 };
+pub use queries::PageSnapshot;
 pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
     RecallResult, SemanticRecallInput, count_events_sharing_text, recall, recall_with_semantic,
 };
-pub use siltbed_core::api::human::AccessPolicy;
+pub use siltbed_core::api::human::{AccessPolicy, SourceSetting};
 pub use siltbed_core::lexical::INDEX_TOKENIZER_VERSION;
-pub use siltbed_core::model::AgentAccessMode;
+pub use siltbed_core::model::{AgentAccessMode, SourceProvider};
 pub use siltbed_core::recall::{
     ExcludeSession, RecallInvalidReason, RecallLayer, RecallProjectFilter, RecallTrustTier, Snippet,
 };
 pub use t3::{T3Reader, T3Unavailable};
-pub use truth::{StoreIdentity, TruthStore, probe_access_policy, probe_embedding_consent};
+pub use truth::{
+    StoreIdentity, TruthStore, probe_access_policy, probe_embedding_consent, probe_source_settings,
+};
 pub use types::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
     DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
@@ -96,7 +100,7 @@ use thiserror::Error;
 
 /// Minimum required SQLite version (3.51.3 fixes a WAL corruption defect in 3.7.0..=3.51.2).
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
-pub const STORE_SCHEMA_VERSION: u32 = 4;
+pub const STORE_SCHEMA_VERSION: u32 = 5;
 pub const INDEX_RENDER_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]

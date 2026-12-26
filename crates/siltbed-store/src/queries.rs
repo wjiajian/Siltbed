@@ -10,6 +10,7 @@ use siltbed_core::ids::{EventId, MemoryId, ProjectId, ReviewId, VersionId};
 use siltbed_core::model::{
     Category, EffectiveBasis, HeadState, Lifecycle, QuotedSpan, Scope, SourceState, Stance,
 };
+use siltbed_core::page::PageEntry;
 use siltbed_core::quote::{normalize_quote, slice_by_char_span};
 use siltbed_core::trust::PromotionDenialReason;
 
@@ -36,6 +37,15 @@ impl Drop for ReadSnapshotGuard<'_> {
     fn drop(&mut self) {
         let _ = self.0.execute_batch("ROLLBACK");
     }
+}
+
+/// Consistent read snapshot returned by [`TruthStore::query_page_snapshot`] (§9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSnapshot {
+    pub project_id: Option<ProjectId>,
+    pub project_name: Option<String>,
+    pub entries: Vec<PageEntry>,
+    pub pending_reviews: usize,
 }
 
 impl TruthStore {
@@ -147,7 +157,87 @@ impl TruthStore {
         });
         Ok(entries)
     }
+
+    /// Query active effective memories, optional project name, and optional pending review count
+    /// for Project Page rendering inside a single read snapshot using `ix_memories_boot` (§9).
+    ///
+    /// Unlike [`Self::query_bootstrap_candidates`], proposed/unapproved handoffs are excluded
+    /// (`effective_version_id IS NOT NULL`). Every `human_verbatim` entry is live-reverified
+    /// in the same read transaction via [`load_reverified_verbatim_excerpt`].
+    pub fn query_page_snapshot(
+        &self,
+        project_id: Option<&ProjectId>,
+        now_ms: i64,
+        include_pending_reviews: bool,
+    ) -> Result<PageSnapshot, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let project_name = match project_id {
+            Some(pid) => conn
+                .query_row(
+                    "SELECT name FROM projects WHERE id = ?1",
+                    params![pid.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?,
+            None => None,
+        };
+
+        let mut raw_rows = query_page_scope(conn, Scope::Global, "", now_ms)?;
+        if let Some(pid) = project_id
+            && project_name.is_some()
+        {
+            raw_rows.extend(query_page_scope(
+                conn,
+                Scope::Project,
+                pid.as_str(),
+                now_ms,
+            )?);
+        }
+
+        let mut entries = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            if let Some(entry) = hydrate_page_entry(conn, raw)? {
+                entries.push(entry);
+            }
+        }
+
+        let pending_reviews = if include_pending_reviews {
+            let scoped_pid = project_name.as_ref().and(project_id);
+            count_pending_reviews_for_page_in_snapshot(conn, scoped_pid)?
+        } else {
+            0
+        };
+
+        Ok(PageSnapshot {
+            project_id: project_name.as_ref().and(project_id).cloned(),
+            project_name,
+            entries,
+            pending_reviews,
+        })
+    }
 }
+
+/// SQL used by `query_page_scope`; kept `pub(crate)` for `EXPLAIN QUERY PLAN` tests.
+pub(crate) const PAGE_SCOPE_SQL: &str = "
+SELECT
+    m.id, m.scope, m.project_id, m.lifecycle, m.topic_key, m.head_state, m.effective_basis,
+    m.pinned_at, m.archived_at, m.superseded_by, v.expires_at,
+    v.id, v.category, v.stance, v.recorded_at, v.title, v.body,
+    v.valid_from, v.valid_to, v.provider, v.native_session_id, v.origin_project_id, v.git_branch
+FROM memories m
+JOIN memory_versions v ON v.id = m.effective_version_id
+WHERE m.scope = ?1
+  AND ifnull(m.project_id, '') = ?2
+  AND (m.effective_version_id IS NOT NULL OR (m.lifecycle = 'handoff' AND m.head_state = 'proposed'))
+  AND m.effective_version_id IS NOT NULL
+  AND m.archived_at IS NULL
+  AND m.superseded_by IS NULL
+  AND (v.expires_at IS NULL OR v.expires_at > ?3)
+  AND (v.valid_from IS NULL OR v.valid_from <= ?3)
+  AND (v.valid_to IS NULL OR v.valid_to > ?3)
+";
 
 /// SQL used by `query_bootstrap_scope`; kept public to crate tests for `EXPLAIN QUERY PLAN` assertions.
 pub(crate) const BOOTSTRAP_SCOPE_SQL: &str = "
@@ -222,6 +312,29 @@ pub(crate) fn count_pending_reviews_in_snapshot(conn: &Connection) -> Result<usi
     for mid in candidate_ids {
         if load_review_item_if_pending(conn, &mid, &filter)?.is_some() {
             count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Count memories requiring human review that belong to the page's scope (either `global`, or
+/// `project` matching `project_id`), inside an active read snapshot (§9.2).
+fn count_pending_reviews_for_page_in_snapshot(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+) -> Result<usize, StoreError> {
+    let candidate_ids = collect_pending_review_memory_ids(conn)?;
+    let filter = PendingReviewFilter::default();
+    let mut count = 0usize;
+    for mid in candidate_ids {
+        if let Some(item) = load_review_item_if_pending(conn, &mid, &filter)? {
+            let in_scope = match item.scope {
+                Scope::Global => true,
+                Scope::Project => project_id.is_some() && item.project_id.as_ref() == project_id,
+            };
+            if in_scope {
+                count += 1;
+            }
         }
     }
     Ok(count)
@@ -328,6 +441,56 @@ struct RawBootstrapRow {
     native_session_id: Option<String>,
     origin_project_id: Option<String>,
     git_branch: Option<String>,
+}
+
+struct RawPageRow {
+    bootstrap: RawBootstrapRow,
+    topic_key: Option<String>,
+    category: String,
+}
+
+fn query_page_scope(
+    conn: &Connection,
+    scope: Scope,
+    project_key: &str,
+    now_ms: i64,
+) -> Result<Vec<RawPageRow>, StoreError> {
+    let mut stmt = conn.prepare(PAGE_SCOPE_SQL)?;
+    let rows = stmt.query_map(params![scope.as_str(), project_key, now_ms], |r| {
+        Ok(RawPageRow {
+            bootstrap: RawBootstrapRow {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                project_id: r.get(2)?,
+                lifecycle: r.get(3)?,
+                head_state: r.get(5)?,
+                effective_basis: r.get(6)?,
+                pinned_at: r.get(7)?,
+                archived_at: r.get(8)?,
+                superseded_by: r.get(9)?,
+                expires_at: r.get(10)?,
+                version_id: r.get(11)?,
+                stance: r.get(13)?,
+                recorded_at: r.get(14)?,
+                title: r.get(15)?,
+                body: r.get(16)?,
+                valid_from: r.get(17)?,
+                valid_to: r.get(18)?,
+                provider: r.get(19)?,
+                native_session_id: r.get(20)?,
+                origin_project_id: r.get(21)?,
+                git_branch: r.get(22)?,
+            },
+            topic_key: r.get(4)?,
+            category: r.get(12)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn load_raw_review_row(
@@ -654,6 +817,36 @@ fn hydrate_bootstrap_entry(
         verified_quote,
         provider: raw.provider,
         git_branch: raw.git_branch,
+    }))
+}
+
+fn hydrate_page_entry(conn: &Connection, raw: RawPageRow) -> Result<Option<PageEntry>, StoreError> {
+    let scope = parse_stored::<Scope>(&raw.bootstrap.scope, "memories.scope")?;
+    let category = parse_stored::<Category>(&raw.category, "memory_versions.category")?;
+    let Some(entry) = hydrate_bootstrap_entry(conn, raw.bootstrap)? else {
+        return Ok(None);
+    };
+    Ok(Some(PageEntry {
+        id: entry.id,
+        scope,
+        lifecycle: entry.lifecycle,
+        category,
+        stance: entry.stance,
+        head_state: entry.head_state,
+        effective_basis: entry.effective_basis,
+        topic_key: raw.topic_key,
+        is_pinned: entry.is_pinned,
+        archived_at: entry.archived_at,
+        superseded_by: entry.superseded_by,
+        expires_at: entry.expires_at,
+        valid_from: entry.valid_from,
+        valid_to: entry.valid_to,
+        recorded_at: entry.recorded_at,
+        title: entry.title,
+        body: entry.body,
+        verified_quote: entry.verified_quote,
+        provider: entry.provider,
+        git_branch: entry.git_branch,
     }))
 }
 

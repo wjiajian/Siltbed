@@ -157,6 +157,81 @@ pub fn quoted_spans_cover(outer: &[QuotedSpan], inner: &[QuotedSpan]) -> bool {
     merge_quoted_spans(&[outer, inner].concat()) == merge_quoted_spans(outer)
 }
 
+/// Built-in conversation transcript sources registered in Siltbed (§8.1, §8.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProvider {
+    ClaudeCode,
+    Codex,
+    Antigravity,
+}
+
+impl SourceProvider {
+    /// All built-in conversation sources in canonical display order.
+    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Antigravity];
+
+    /// Stable lowercase identifier stored in `store.db` (`claude_code`, `codex`, `antigravity`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// Canonical CLI kebab-case name (`claude-code`, `codex`, `antigravity`).
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// Human-readable display name.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// Default vendor root directory relative to the user's home directory.
+    pub const fn default_rel_dir(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => ".claude",
+            Self::Codex => ".codex",
+            Self::Antigravity => ".gemini",
+        }
+    }
+
+    /// Parse a CLI or wire source name (`claude-code`, `claude_code`, `codex`, `antigravity`).
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s {
+            "claude-code" | "claude_code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+}
+
+impl FromStr for SourceProvider {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "claude_code" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "antigravity" => Ok(Self::Antigravity),
+            _ => Err(ParseEnumError {
+                kind: "source_provider",
+            }),
+        }
+    }
+}
+
 /// Global agent access tier persisted in `store.db` (§3.1, §3.5).
 ///
 /// Ordered strictly from most restrictive to most permissive:

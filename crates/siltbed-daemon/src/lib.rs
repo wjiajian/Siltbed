@@ -1719,6 +1719,44 @@ mod tests {
             .await
             .unwrap();
 
+        // 2b. In-flight `page`: enters in `full`, pauses after rendering page, human switches to
+        // `write_only`, then `page` resumes -> middleware replaces body with 403 `agent_access_disabled`.
+        let (entered, release) = test_gate.arm("agent_page");
+        let agent_for_page = agent.clone();
+        let ctx_for_page = base_ctx.clone();
+        let page_task = tokio::spawn(async move {
+            agent_for_page
+                .page(&siltbed_core::api::agent::AgentPageRequest {
+                    context: ctx_for_page,
+                    project: BootstrapProjectSelector::Global,
+                    token_budget: None,
+                })
+                .await
+        });
+        entered.await.unwrap();
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::WriteOnly),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+        let _ = release.send(());
+        let page_err = page_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(page_err, ApiError::Remote { ref code, .. } if code == routes::error_codes::AGENT_ACCESS_DISABLED),
+            "expected agent_access_disabled for in-flight page, got {page_err:?}"
+        );
+
+        // Reset to `full`.
+        human
+            .access_set(&HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::Full),
+                require_terminal: None,
+            })
+            .await
+            .unwrap();
+
         // 3. In-flight `remember` paused after passing entry middleware in `full`, human switches
         // to `human_only`, `remember` enters writer queue -> writer re-check refuses with zero writes.
         let (entered, release) = test_gate.arm("agent_remember_before_enqueue");

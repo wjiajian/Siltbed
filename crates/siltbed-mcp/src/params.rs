@@ -19,6 +19,18 @@ pub struct BootstrapParams {
     pub token_budget: Option<usize>,
 }
 
+/// Parameters for the `page` MCP tool (§9.3).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageParams {
+    /// Target scope: `current` (default), `global`, a project ID, or an absolute workspace path.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Optional token budget for the rendered `<siltbed_memory>` project page (default 4000, max 12000).
+    #[serde(default)]
+    pub token_budget: Option<usize>,
+}
+
 /// Layer filter for `recall`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -333,8 +345,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_are_rejected_for_all_five_tool_params() {
+    fn unknown_fields_are_rejected_for_all_tool_params() {
         assert!(serde_json::from_str::<BootstrapParams>(r#"{"extra":1}"#).is_err());
+        assert!(serde_json::from_str::<PageParams>(r#"{"extra":1}"#).is_err());
         assert!(serde_json::from_str::<RecallParams>(r#"{"extra":1}"#).is_err());
         assert!(serde_json::from_str::<OpenParams>(r#"{"extra":1}"#).is_err());
         assert!(

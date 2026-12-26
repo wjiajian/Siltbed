@@ -6,7 +6,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::MapAccess;
@@ -27,7 +27,7 @@ use crate::t3::CLIENT_ID_CONFLICT;
 use crate::text::join_blocks;
 use crate::{
     AdapterError, AdapterVersions, DiscoveredSource, Discovery, SessionMeta, SourceState,
-    TranscriptAdapter, TranscriptReader, VendorHomes,
+    TranscriptAdapter, TranscriptReader,
 };
 
 const PROVIDER_ID: &str = "codex";
@@ -47,17 +47,14 @@ impl TranscriptAdapter for CodexAdapter {
         PROVIDER_ID
     }
 
-    fn discover(&self, homes: &VendorHomes) -> Discovery {
+    fn discover(&self, root: &Path) -> Discovery {
         let mut found = Rollouts::default();
         let mut skipped = 0;
-        let Some(home) = homes.codex.as_ref() else {
-            return Discovery::default();
-        };
-        if let Some(dir) = subdir(home, &["sessions"], &mut skipped) {
+        if let Some(dir) = subdir(root, &["sessions"], &mut skipped) {
             let files = files_by_day(dir, &mut skipped);
             found.add(files, false, &mut skipped);
         }
-        if let Some(dir) = subdir(home, &["archived_sessions"], &mut skipped) {
+        if let Some(dir) = subdir(root, &["archived_sessions"], &mut skipped) {
             let files = files_below(dir, &mut skipped);
             found.add(files, true, &mut skipped);
         }
@@ -67,7 +64,7 @@ impl TranscriptAdapter for CodexAdapter {
                 provider: PROVIDER_ID,
                 locator,
                 native_session_id: uuid,
-                root: home.clone(),
+                root: root.to_path_buf(),
                 path,
                 t3_managed: false,
             }

@@ -12,7 +12,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use serde_json::{Value, json};
 use siltbed_adapters::t3::attribute;
 use siltbed_adapters::{
-    AntigravityAdapter, ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter, VendorHomes,
+    AntigravityAdapter, ClaudeAdapter, ParseLimits, SourceState, TranscriptAdapter,
 };
 use siltbed_core::claims::T3_UNMATCHED_BASIS;
 use siltbed_core::ids::{EventId, ProjectId, VersionId};
@@ -188,10 +188,7 @@ fn antigravity_fallback_to_truncated_log_revokes_old_human_and_matches_one_shot(
         fs::write(dir.join(name), &line).unwrap();
     }
     let read = || {
-        let disc = AntigravityAdapter.discover(&VendorHomes {
-            t3: Some(temp.path().into()),
-            ..VendorHomes::default()
-        });
+        let disc = AntigravityAdapter.discover_t3_hosted(temp.path());
         let src = &disc.sources[0];
         let batch = AntigravityAdapter
             .open(src, &SourceState::default())
@@ -305,10 +302,7 @@ fn claude_equal_length_uuid_replacement_revokes_old_human_and_matches_one_shot()
         let ts = raw1[0].occurred_at.unwrap();
         let record = t3_msg("h", "user", "web", PHRASE, ts);
         let src = ClaudeAdapter
-            .discover(&VendorHomes {
-                claude: Some(temp.path().join("claude_home")),
-                ..VendorHomes::default()
-            })
+            .discover(&temp.path().join("claude_home"))
             .sources
             .remove(0);
 

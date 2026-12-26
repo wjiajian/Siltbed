@@ -5,10 +5,12 @@ pub mod approval;
 pub mod embedding;
 pub mod format;
 pub mod ingest;
+pub mod page;
 pub mod preview;
 pub mod purge;
 pub mod read;
 pub mod review;
+pub mod source;
 pub mod status;
 pub mod terminal;
 pub mod undo;
@@ -22,10 +24,12 @@ use self::access::AccessArgs;
 use self::approval::{ApproveArgs, ArchiveArgs, DismissArgs, MemoryActionArgs};
 use self::embedding::EmbeddingArgs;
 use self::ingest::IngestArgs;
+use self::page::PageArgs;
 use self::preview::PreviewArgs;
 use self::purge::PurgeArgs;
 use self::read::{OpenArgs, RecallArgs};
 use self::review::ReviewArgs;
+use self::source::SourceArgs;
 use self::status::BackupArgs;
 use self::undo::UndoSessionArgs;
 
@@ -34,6 +38,8 @@ use self::undo::UndoSessionArgs;
 pub enum HumanCommand {
     /// Show or update the global agent access policy (`full`, `write-only`, `human-only`).
     Access(AccessArgs),
+    /// Manage conversation transcript sources (enable/disable and directory overrides).
+    Source(SourceArgs),
     /// Manage optional local embedding models and background vector computation.
     Embedding(EmbeddingArgs),
     /// Show memoryd, index, truth store, and project status.
@@ -44,6 +50,8 @@ pub enum HumanCommand {
     Recall(RecallArgs),
     /// Inspect a full memory or conversation event window.
     Open(OpenArgs),
+    /// Render a topic-grouped Markdown overview page of active memories for a project.
+    Page(PageArgs),
     /// Print the exact `<siltbed_memory>` block injected for a client at session start.
     Preview(PreviewArgs),
     /// Trigger an immediate transcript collection and verification round.
@@ -82,11 +90,13 @@ pub enum HumanCommand {
 pub async fn run(command: HumanCommand, paths: SiltbedPaths) -> ExitCode {
     match command {
         HumanCommand::Access(args) => access::run_access(&paths, args).await,
+        HumanCommand::Source(args) => source::run_source(&paths, args).await,
         HumanCommand::Embedding(args) => embedding::run_embedding(&paths, args).await,
         HumanCommand::Status => status::run_status(&paths).await,
         HumanCommand::Review(args) => review::run_review(&paths, args).await,
         HumanCommand::Recall(args) => read::run_recall(&paths, args).await,
         HumanCommand::Open(args) => read::run_open(&paths, args).await,
+        HumanCommand::Page(args) => page::run_page(&paths, args).await,
         HumanCommand::Preview(args) => preview::run_preview(&paths, args).await,
         HumanCommand::Scan => status::run_scan(&paths).await,
         HumanCommand::Backup(args) => status::run_backup(&paths, args).await,
@@ -101,6 +111,6 @@ pub async fn run(command: HumanCommand, paths: SiltbedPaths) -> ExitCode {
         HumanCommand::Unpin(args) => approval::run_unpin(&paths, args).await,
         HumanCommand::DismissArchive(args) => approval::run_dismiss_archive(&paths, args).await,
         HumanCommand::Purge(args) => purge::run_purge(&paths, args).await,
-        HumanCommand::Ingest(args) => ingest::run_ingest(args),
+        HumanCommand::Ingest(args) => ingest::run_ingest(&paths, args),
     }
 }

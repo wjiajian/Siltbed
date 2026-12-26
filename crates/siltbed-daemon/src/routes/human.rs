@@ -2,20 +2,25 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
+use siltbed_adapters::{SOURCES, VendorHomes};
+use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest, CallerIdentity};
 use siltbed_core::api::human::{
     AccessPolicy, DaemonStatus, EgressScopeStats, EmbeddingConsent, EmbeddingConsentState,
     EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
     HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
     HumanDismissRequest, HumanDismissSessionRequest, HumanEmbeddingConsentRequest,
     HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanOpenRequest,
-    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
-    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
-    HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ReviewCursor, ScanReport,
+    HumanPageRequest, HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse,
+    HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest,
+    HumanSourcesResponse, HumanUnpinRequest, ReviewCursor, ScanReport, SourceSetAction,
+    SourceSetting, SourceStatusItem,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
@@ -24,7 +29,10 @@ use siltbed_core::api::memory::{
     RevokeOutcome, UnpinOutcome,
 };
 use siltbed_core::api::purge::{PurgeOutcome, PurgePlanOutcome};
-use siltbed_core::api::rpc::{BootstrapResponse, EmptyRequest, OpenOutcome, ShutdownResponse};
+use siltbed_core::api::rpc::{
+    BootstrapProjectSelector, BootstrapResponse, EmptyRequest, OpenOutcome, PageResponse,
+    ShutdownResponse,
+};
 use siltbed_core::api::search::RecallOutcome;
 use siltbed_core::api::undo::{
     HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoSessionOutcome,
@@ -33,11 +41,14 @@ use siltbed_core::api::undo::{
 use siltbed_core::bootstrap::render_bootstrap;
 use siltbed_core::budget::estimate_tokens;
 use siltbed_core::ids::MemoryId;
+use siltbed_core::model::SourceProvider;
+use siltbed_core::page::render_page_human;
+use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::trust::WriteActor;
 use siltbed_rpc::RPC_VERSION;
 use siltbed_store::{
-    ConsentValidationError, ProjectIdentity, compute_egress_scope_stats, count_events_sharing_text,
-    finish_purge, validate_consent_projects,
+    ConsentValidationError, ProjectIdentity, SourceProviderStats, compute_egress_scope_stats,
+    count_events_sharing_text, finish_purge, validate_consent_projects,
 };
 use tracing::warn;
 
@@ -45,8 +56,8 @@ use crate::collect::CollectError;
 use crate::error::{HttpError, StrictJson, store_error_code};
 use crate::maintenance::halt_if_cleanup_saw_corruption;
 use crate::routes::{
-    DaemonRecallInput, RecallProjectSpec, agent, execute_open_target, execute_recall,
-    resolve_bootstrap_budget,
+    DaemonRecallInput, RecallProjectSpec, agent, build_page_target, execute_open_target,
+    execute_recall, resolve_bootstrap_budget,
 };
 use crate::state::AppState;
 use crate::writer::Priority;
@@ -438,6 +449,52 @@ pub(crate) async fn handle_bootstrap(
     }))
 }
 
+pub(crate) async fn handle_page(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanPageRequest>,
+) -> Result<Json<PageResponse>, HttpError> {
+    let caller_raw = CallerIdentity {
+        cwd: req.cwd,
+        git_remote: req.git_remote,
+        git_common_dir: req.git_common_dir,
+    };
+    let identity = state
+        .resolve_caller_identity(Some(&caller_raw))?
+        .unwrap_or_default();
+    let now_ms = state.now_ms();
+    let selector = req.project;
+    let selector_for_read = selector.clone();
+
+    let snapshot = state
+        .readers
+        .with_truth(move |truth| {
+            let project_id = match selector_for_read {
+                BootstrapProjectSelector::Global => None,
+                BootstrapProjectSelector::Id(pid) => Some(pid),
+                BootstrapProjectSelector::Current => truth.find_project(&identity)?,
+            };
+            truth.query_page_snapshot(project_id.as_ref(), now_ms, true)
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    let target = build_page_target(
+        &selector,
+        snapshot.project_id.as_ref(),
+        snapshot.project_name.as_deref(),
+    );
+    let rendered = render_page_human(&snapshot.entries, &target, snapshot.pending_reviews, now_ms);
+
+    Ok(Json(PageResponse {
+        text: rendered.text,
+        project_id: snapshot.project_id,
+        project_name: snapshot.project_name,
+        entry_count: rendered.entry_count,
+        pending_reviews: Some(snapshot.pending_reviews),
+        estimated_tokens: rendered.estimated_tokens,
+    }))
+}
+
 pub(crate) async fn handle_agent_bootstrap(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<AgentBootstrapRequest>,
@@ -661,6 +718,319 @@ fn map_consent_validation_error(err: &ConsentValidationError) -> HttpError {
         ConsentValidationError::ProjectNotEligible { reason, .. } => HttpError::bad_request(reason),
         ConsentValidationError::Store(_) => HttpError::internal(),
     }
+}
+
+pub(crate) async fn handle_sources(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<HumanSourcesResponse>, HttpError> {
+    let (settings, counts_by_provider) = state
+        .readers
+        .with_truth(|truth| Ok((truth.source_settings()?, truth.source_stats()?)))
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    let errors = state.collector.source_errors();
+    let sources = SOURCES
+        .iter()
+        .map(|desc| {
+            let setting = settings
+                .iter()
+                .find(|s| s.provider == desc.provider_id)
+                .cloned()
+                .unwrap_or_else(|| SourceSetting::default_for(desc.provider_id));
+            build_source_status_item(
+                desc.provider_id,
+                desc.display_name,
+                &setting,
+                &state.homes,
+                counts_by_provider.get(desc.provider_id),
+                errors
+                    .iter()
+                    .filter(|e| e.provider == desc.provider_id)
+                    .count(),
+            )
+        })
+        .collect();
+
+    Ok(Json(HumanSourcesResponse { sources }))
+}
+
+pub(crate) async fn handle_source_set(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanSourceSetRequest>,
+) -> Result<Json<SourceStatusItem>, HttpError> {
+    let Some(provider) = SourceProvider::parse_cli(&req.provider) else {
+        return Err(HttpError::bad_request(
+            "unknown conversation source provider",
+        ));
+    };
+    validate_source_set_request(req.action, req.root_dir.as_deref())?;
+
+    let now_ms = state.now_ms();
+    let home = state.home.clone();
+    let homes = state.homes.clone();
+    let paths = state.paths.clone();
+    let action = req.action;
+    let raw_dir = req.root_dir;
+
+    let res = state
+        .writer
+        .run(Priority::High, move |truth| {
+            truth.update_source_setting_atomic(|current| {
+                compute_next_source_setting(
+                    provider,
+                    action,
+                    raw_dir.as_deref(),
+                    now_ms,
+                    home.as_deref(),
+                    &paths,
+                    &homes,
+                    current,
+                )
+            })
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    let (updated, all_settings) = match res {
+        Ok(pair) => pair,
+        Err(msg) => return Err(HttpError::bad_request(msg)),
+    };
+
+    let trigger_round = match action {
+        SourceSetAction::Disable => false,
+        SourceSetAction::Enable => true,
+        SourceSetAction::SetDir | SourceSetAction::ResetDir => updated.enabled,
+    };
+    state
+        .collector
+        .notify_settings_changed(&all_settings, trigger_round);
+
+    let counts_by_provider = state
+        .readers
+        .with_truth(siltbed_store::TruthStore::source_stats)
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+    let errors = state.collector.source_errors();
+    let item = build_source_status_item(
+        provider.as_str(),
+        provider.display_name(),
+        &updated,
+        &state.homes,
+        counts_by_provider.get(provider.as_str()),
+        errors
+            .iter()
+            .filter(|e| e.provider == provider.as_str())
+            .count(),
+    );
+
+    Ok(Json(item))
+}
+
+fn validate_source_set_request(
+    action: SourceSetAction,
+    root_dir: Option<&str>,
+) -> Result<(), HttpError> {
+    match action {
+        SourceSetAction::SetDir if root_dir.is_none() => Err(HttpError::bad_request(
+            "root_dir is required for set_dir action",
+        )),
+        SourceSetAction::Enable | SourceSetAction::Disable | SourceSetAction::ResetDir
+            if root_dir.is_some() =>
+        {
+            Err(HttpError::bad_request(
+                "root_dir is only valid for set_dir action",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_next_source_setting(
+    provider: SourceProvider,
+    action: SourceSetAction,
+    raw_dir: Option<&str>,
+    now_ms: i64,
+    home: Option<&Path>,
+    paths: &SiltbedPaths,
+    homes: &VendorHomes,
+    current: &[SourceSetting],
+) -> Result<SourceSetting, &'static str> {
+    let existing = current
+        .iter()
+        .find(|s| s.provider == provider.as_str())
+        .cloned()
+        .unwrap_or_else(|| SourceSetting::default_for(provider.as_str()));
+    match action {
+        SourceSetAction::Enable => Ok(SourceSetting {
+            enabled: true,
+            updated_at: now_ms,
+            ..existing
+        }),
+        SourceSetAction::Disable => Ok(SourceSetting {
+            enabled: false,
+            updated_at: now_ms,
+            ..existing
+        }),
+        SourceSetAction::SetDir => {
+            let raw = raw_dir.ok_or("root_dir is required for set_dir action")?;
+            let canon = validate_source_root_dir(provider, raw, home, paths, homes, current)?;
+            Ok(SourceSetting {
+                root_dir: Some(canon),
+                updated_at: now_ms,
+                ..existing
+            })
+        }
+        SourceSetAction::ResetDir => {
+            if let Some(default_dir) = homes.root_for(provider.as_str()) {
+                let default_norm = normalize_path_with_existing_prefix(default_dir);
+                check_no_source_overlap(provider, &default_norm, homes, current)?;
+            }
+            Ok(SourceSetting {
+                root_dir: None,
+                updated_at: now_ms,
+                ..existing
+            })
+        }
+    }
+}
+
+fn build_source_status_item(
+    provider: &str,
+    display_name: &str,
+    setting: &SourceSetting,
+    homes: &VendorHomes,
+    stats: Option<&SourceProviderStats>,
+    error_count: usize,
+) -> SourceStatusItem {
+    let is_default_dir = setting.root_dir.is_none();
+    let effective_path = setting
+        .root_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| homes.root_for(provider).map(Path::to_path_buf));
+    let dir_exists = effective_path
+        .as_deref()
+        .is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.is_dir()));
+    let root_dir = effective_path.map(|p| p.display().to_string());
+    let stats = stats.cloned().unwrap_or_default();
+
+    SourceStatusItem {
+        provider: provider.to_owned(),
+        display_name: display_name.to_owned(),
+        enabled: setting.enabled,
+        root_dir,
+        is_default_dir,
+        dir_exists,
+        sessions: stats.sessions,
+        events: stats.events,
+        last_ok_at: stats.last_ok_at,
+        error_count,
+        updated_at: setting.updated_at,
+    }
+}
+
+/// Validate a custom `root_dir` against every §8.4 rejection rule and return its canonical path.
+fn validate_source_root_dir(
+    provider: SourceProvider,
+    raw: &str,
+    home: Option<&Path>,
+    paths: &SiltbedPaths,
+    homes: &VendorHomes,
+    current_settings: &[SourceSetting],
+) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("root_dir must be a non-empty absolute path");
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err("root_dir must be an absolute path");
+    }
+    let canon =
+        fs::canonicalize(path).map_err(|_| "root_dir does not exist or cannot be canonicalized")?;
+    let meta = fs::metadata(&canon).map_err(|_| "root_dir cannot be inspected")?;
+    if !meta.is_dir() {
+        return Err("root_dir must be an existing directory");
+    }
+    fs::read_dir(&canon).map_err(|_| "root_dir must be a readable directory")?;
+
+    let canon_str = canon
+        .to_str()
+        .ok_or("root_dir path must be valid UTF-8")?
+        .to_owned();
+
+    if canon.parent().is_none() {
+        return Err("root_dir cannot be the filesystem root '/'");
+    }
+    if let Some(home_dir) = home {
+        let canon_home = normalize_path_with_existing_prefix(home_dir);
+        if canon == canon_home {
+            return Err("root_dir cannot be the user home directory");
+        }
+    }
+    let canon_siltbed = normalize_path_with_existing_prefix(paths.root());
+    if canon == canon_siltbed
+        || canon.starts_with(&canon_siltbed)
+        || canon_siltbed.starts_with(&canon)
+    {
+        return Err("root_dir cannot be SILTBED_HOME or any ancestor or descendant of it");
+    }
+
+    check_no_source_overlap(provider, &canon, homes, current_settings)?;
+    Ok(canon_str)
+}
+
+fn check_no_source_overlap(
+    target: SourceProvider,
+    candidate: &Path,
+    homes: &VendorHomes,
+    current_settings: &[SourceSetting],
+) -> Result<(), &'static str> {
+    for desc in SOURCES {
+        if desc.provider_id == target.as_str() {
+            continue;
+        }
+        let other_raw = current_settings
+            .iter()
+            .find(|s| s.provider == desc.provider_id)
+            .and_then(|s| s.root_dir.as_deref())
+            .map(PathBuf::from)
+            .or_else(|| homes.root_for(desc.provider_id).map(Path::to_path_buf));
+        let Some(other_raw) = other_raw else {
+            continue;
+        };
+        let other = normalize_path_with_existing_prefix(&other_raw);
+        if candidate == other || candidate.starts_with(&other) || other.starts_with(candidate) {
+            return Err("root_dir cannot match or overlap another source's directory");
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize `path` if it exists, or canonicalize its longest existing ancestor and append the
+/// remaining components so macOS symlinks (e.g. `/tmp` -> `/private/tmp`) compare consistently even
+/// for default directories that have not been created yet.
+fn normalize_path_with_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 pub(crate) async fn handle_purge_plan(

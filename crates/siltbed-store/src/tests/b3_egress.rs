@@ -233,7 +233,7 @@ fn upgrade_from_v1_v2_v3_to_v4_preserves_rows_and_starts_without_consent() {
 
         let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_000).unwrap();
         assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
-        assert_eq!(STORE_SCHEMA_VERSION, 4);
+        assert_eq!(STORE_SCHEMA_VERSION, 5);
         assert_eq!(
             dump_tables(upgraded.connection(), &tables),
             before,

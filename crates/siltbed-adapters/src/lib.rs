@@ -15,10 +15,10 @@ pub mod t3;
 mod testkit;
 mod text;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use siltbed_core::ingest::{IngestIssue, NormalizedEvent, SourceCursor, ToolAction};
-pub use siltbed_core::model::QuotedSpan;
+pub use siltbed_core::model::{QuotedSpan, SourceProvider};
 use thiserror::Error;
 
 /// Root directories of the installed vendors; `None` skips that vendor.
@@ -28,6 +28,76 @@ pub struct VendorHomes {
     pub codex: Option<PathBuf>,
     pub gemini: Option<PathBuf>,
     pub t3: Option<PathBuf>,
+}
+
+impl VendorHomes {
+    /// Resolve default vendor roots beneath `home` from the static source registry plus `.t3`.
+    pub fn from_home(home: &Path) -> Self {
+        let mut homes = Self {
+            t3: Some(home.join(".t3")),
+            ..Self::default()
+        };
+        for src in SOURCES {
+            let dir = home.join(src.default_rel_dir);
+            match src.provider_id {
+                "claude_code" => homes.claude = Some(dir),
+                "codex" => homes.codex = Some(dir),
+                "antigravity" => homes.gemini = Some(dir),
+                _ => {}
+            }
+        }
+        homes
+    }
+
+    /// Return the default root directory for a registered transcript source provider.
+    pub fn root_for(&self, provider_id: &str) -> Option<&Path> {
+        match provider_id {
+            "claude_code" => self.claude.as_deref(),
+            "codex" => self.codex.as_deref(),
+            "antigravity" => self.gemini.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Static registry entry describing one built-in transcript source (§8.1).
+pub struct SourceDescriptor {
+    pub provider_id: &'static str,
+    pub display_name: &'static str,
+    /// Default root directory relative to the user's home directory.
+    pub default_rel_dir: &'static str,
+    pub adapter: &'static dyn TranscriptAdapter,
+}
+
+static CLAUDE_ADAPTER: ClaudeAdapter = ClaudeAdapter;
+static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
+static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
+
+/// Static registry of all built-in conversation transcript sources (§8.1).
+pub static SOURCES: &[SourceDescriptor] = &[
+    SourceDescriptor {
+        provider_id: SourceProvider::ClaudeCode.as_str(),
+        display_name: SourceProvider::ClaudeCode.display_name(),
+        default_rel_dir: SourceProvider::ClaudeCode.default_rel_dir(),
+        adapter: &CLAUDE_ADAPTER,
+    },
+    SourceDescriptor {
+        provider_id: SourceProvider::Codex.as_str(),
+        display_name: SourceProvider::Codex.display_name(),
+        default_rel_dir: SourceProvider::Codex.default_rel_dir(),
+        adapter: &CODEX_ADAPTER,
+    },
+    SourceDescriptor {
+        provider_id: SourceProvider::Antigravity.as_str(),
+        display_name: SourceProvider::Antigravity.display_name(),
+        default_rel_dir: SourceProvider::Antigravity.default_rel_dir(),
+        adapter: &ANTIGRAVITY_ADAPTER,
+    },
+];
+
+/// Look up a registered transcript source by exact `provider_id` (§8.1).
+pub fn find_source(provider_id: &str) -> Option<&'static SourceDescriptor> {
+    SOURCES.iter().find(|s| s.provider_id == provider_id)
 }
 
 /// One transcript file found on disk.
@@ -151,7 +221,14 @@ pub trait TranscriptAdapter: Send + Sync {
     /// Stable lowercase identifier, e.g. `"claude_code"`, `"codex"`, `"antigravity"`.
     fn provider_id(&self) -> &'static str;
 
-    fn discover(&self, homes: &VendorHomes) -> Discovery;
+    fn discover(&self, root: &Path) -> Discovery;
+
+    /// Discover transcripts hosted inside T3 Code's root directory (used only when this source is
+    /// enabled with its default directory, §8.4). Defaults to empty for providers whose
+    /// transcripts always live under their own vendor root.
+    fn discover_t3_hosted(&self, _t3_root: &Path) -> Discovery {
+        Discovery::default()
+    }
 
     /// Current parser and author-rule versions for `source` (§3.13).
     fn versions(&self, source: &DiscoveredSource) -> AdapterVersions;

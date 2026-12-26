@@ -24,7 +24,7 @@ use crate::scan::{entries, is_regular_file, open_regular_file, subdir};
 use crate::text::{join_blocks, tag_blocks};
 use crate::{
     AdapterError, AdapterVersions, DiscoveredSource, Discovery, SessionMeta, SourceState,
-    TranscriptAdapter, TranscriptReader, VendorHomes,
+    TranscriptAdapter, TranscriptReader,
 };
 
 const PROVIDER_ID: &str = "antigravity";
@@ -75,25 +75,27 @@ impl TranscriptAdapter for AntigravityAdapter {
         PROVIDER_ID
     }
 
-    fn discover(&self, homes: &VendorHomes) -> Discovery {
+    fn discover(&self, root: &Path) -> Discovery {
         let mut found = Discovery::default();
-        if let Some(home) = &homes.gemini {
-            add_sessions(&mut found, home, home, &["antigravity", "brain"], false);
-            add_sessions(&mut found, home, home, &["antigravity-cli", "brain"], false);
-        }
-        if let Some(home) = &homes.t3 {
-            let names = ["userdata", "providers", "antigravity"];
-            let instances = subdir(home, &names, &mut found.skipped)
-                .map_or_else(Vec::new, |dir| entries(&dir, &mut found.skipped));
-            for instance in instances.iter().filter(|instance| instance.is_dir) {
-                add_sessions(
-                    &mut found,
-                    home,
-                    &instance.path,
-                    &["antigravity-acp", "brain"],
-                    true,
-                );
-            }
+        add_sessions(&mut found, root, root, &["antigravity", "brain"], false);
+        add_sessions(&mut found, root, root, &["antigravity-cli", "brain"], false);
+        found.sources.sort_by(|a, b| a.locator.cmp(&b.locator));
+        found
+    }
+
+    fn discover_t3_hosted(&self, t3_root: &Path) -> Discovery {
+        let mut found = Discovery::default();
+        let names = ["userdata", "providers", "antigravity"];
+        let instances = subdir(t3_root, &names, &mut found.skipped)
+            .map_or_else(Vec::new, |dir| entries(&dir, &mut found.skipped));
+        for instance in instances.iter().filter(|instance| instance.is_dir) {
+            add_sessions(
+                &mut found,
+                t3_root,
+                &instance.path,
+                &["antigravity-acp", "brain"],
+                true,
+            );
         }
         found.sources.sort_by(|a, b| a.locator.cmp(&b.locator));
         found

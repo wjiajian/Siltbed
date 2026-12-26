@@ -634,3 +634,1028 @@ fn a_panicking_collector_thread_answers_those_who_wait() {
     ));
     assert!(shared.lock_state().stopped);
 }
+
+fn write_synthetic_claude_transcript(claude_home: &Path, uuid: &str, text: &str) -> PathBuf {
+    let dir = claude_home.join("projects/-work-src-test");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{uuid}.jsonl"));
+    let line = json!({
+        "type": "user",
+        "uuid": format!("u-{uuid}"),
+        "timestamp": "2026-12-22T09:00:00.000Z",
+        "cwd": "/work/src-test",
+        "origin": { "kind": "human" },
+        "message": { "role": "user", "content": text }
+    });
+    fs::write(&path, format!("{line}\n")).unwrap();
+    path
+}
+
+fn write_synthetic_codex_transcript(codex_home: &Path, uuid: &str, text: &str) -> PathBuf {
+    let dir = codex_home.join("sessions/2026/12/22");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("rollout-2026-12-22T09-00-00-{uuid}.jsonl"));
+    let head = json!({
+        "type": "session_meta",
+        "timestamp": "2026-12-22T09:00:00.000Z",
+        "payload": {
+            "id": uuid,
+            "cwd": "/work/src-test",
+            "originator": "Codex Desktop",
+            "thread_source": "user"
+        }
+    });
+    let msg = json!({
+        "type": "event_msg",
+        "ordinal": 1,
+        "timestamp": "2026-12-22T09:00:01.000Z",
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "UserMessage",
+                "id": format!("um-{uuid}"),
+                "content": [{ "type": "text", "text": text }]
+            }
+        }
+    });
+    fs::write(&path, format!("{head}\n{msg}\n")).unwrap();
+    path
+}
+
+fn write_synthetic_antigravity_transcript(gemini_home: &Path, sid: &str, text: &str) -> PathBuf {
+    let dir = gemini_home
+        .join("antigravity/brain")
+        .join(sid)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("transcript_full.jsonl");
+    let line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-22T09:00:00.000Z",
+        "content": format!("<USER_REQUEST>{text}</USER_REQUEST>")
+    });
+    fs::write(&path, format!("{line}\n")).unwrap();
+    path
+}
+
+// The blocking waits below must not stall `scan()`, hence a second worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disable_between_file_parse_and_write_blocks_ingest_and_reenable_backfills_without_dupes() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsc1")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let claude_home = tmp.path().join("c");
+    fs::create_dir_all(&claude_home).unwrap();
+
+    // Control check: prove the same transcript format DOES ingest when enabled.
+    let control_uuid = "019488a0-0010-7000-8000-000000000001";
+    write_synthetic_claude_transcript(&claude_home, control_uuid, "Control enabled message.");
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let homes = VendorHomes {
+        claude: Some(claude_home.clone()),
+        ..VendorHomes::default()
+    };
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes,
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    let _ = collector.scan().await.unwrap();
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 1);
+
+    // The control file is older than the race file, so the round reaches it after the disable; a
+    // memory file waits at the end of the same round. Neither may be opened any more (§8.3).
+    let memory_dir = claude_home.join("projects/-synthetic-unknown/memory");
+    fs::create_dir_all(&memory_dir).unwrap();
+    fs::write(memory_dir.join("note.md"), "synthetic").unwrap();
+
+    // Add a second Claude transcript and arm the barrier AFTER file parse, BEFORE writer submit.
+    let race_uuid = "019488a0-0010-7000-8000-000000000002";
+    let race_path =
+        write_synthetic_claude_transcript(&claude_home, race_uuid, "Must not land while disabled.");
+    let (entered_rx, release_tx) = collector
+        .test_hooks()
+        .arm_before_ingest_write("claude_code");
+
+    let collector_for_scan = collector.clone();
+    let scan_task = tokio::spawn(async move { collector_for_scan.scan().await });
+
+    // Wait deterministically until the collector has finished reading the file and paused.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector paused after reading file");
+
+    // Disable `claude_code` on the writer thread before releasing the collector.
+    let settings = writer
+        .run(Priority::High, |truth| {
+            truth.set_source_setting(
+                SourceProvider::ClaudeCode,
+                Some(false),
+                None,
+                1_700_000_001_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&settings, false);
+
+    // Release the collector so it submits the parsed batch to the writer thread.
+    let _ = release_tx.send(());
+    let race_rep = scan_task.await.unwrap().unwrap();
+    assert_eq!(race_rep.batches_ingested, 0);
+    assert_eq!(race_rep.source_errors, []);
+    assert_eq!(race_rep.sources_scanned, 1);
+    assert_eq!(
+        race_rep.memory_imports,
+        siltbed_core::api::human::MemoryImportSummary::default()
+    );
+
+    // Verify NOTHING from the race file landed (no new events, no source cursor row).
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 1);
+    let race_canon = fs::canonicalize(&race_path).unwrap();
+    assert_eq!(
+        ro.source_state("claude_code", race_canon.to_str().unwrap())
+            .unwrap(),
+        None
+    );
+
+    // Re-enable and scan: full backfill with zero duplicates on repeated scan.
+    let enabled_settings = writer
+        .run(Priority::High, |truth| {
+            truth.set_source_setting(
+                SourceProvider::ClaudeCode,
+                Some(true),
+                None,
+                1_700_000_002_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&enabled_settings, false);
+
+    let backfill_rep = collector.scan().await.unwrap();
+    assert_eq!(backfill_rep.batches_ingested, 1);
+    assert_eq!(backfill_rep.sources_scanned, 2);
+    assert_eq!(backfill_rep.memory_imports.files, 1);
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 2);
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].sessions, 2);
+
+    let repeat_rep = collector.scan().await.unwrap();
+    assert_eq!(repeat_rep.batches_ingested, 0);
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 2);
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].sessions, 2);
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}
+
+// The blocking waits below must not stall `scan()`, hence a second worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disable_while_ingest_job_queued_in_writer_blocks_ingest_and_reenable_backfills() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsc2")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let codex_home = tmp.path().join("x");
+    fs::create_dir_all(&codex_home).unwrap();
+
+    // Control check: prove the same Codex transcript format ingests when enabled.
+    let control_uuid = "019488a0-0020-7000-8000-000000000001";
+    write_synthetic_codex_transcript(&codex_home, control_uuid, "Control codex message.");
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let homes = VendorHomes {
+        codex: Some(codex_home.clone()),
+        ..VendorHomes::default()
+    };
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes,
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    let _ = collector.scan().await.unwrap();
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 1);
+
+    // Block the writer thread deterministically with a high-priority barrier job.
+    let (writer_entered_tx, writer_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (writer_release_tx, writer_release_rx) = std::sync::mpsc::channel::<()>();
+    let barrier_rx = writer.enqueue(Priority::High, move |_| {
+        let _ = writer_entered_tx.send(());
+        let _ = writer_release_rx.recv();
+        Ok(())
+    });
+    writer_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer entered barrier job");
+
+    // Add a new Codex transcript, arm `after_ingest_enqueued`, and trigger a scan.
+    let queued_uuid = "019488a0-0020-7000-8000-000000000002";
+    write_synthetic_codex_transcript(&codex_home, queued_uuid, "Queued before disable.");
+    let enqueued_rx = collector.test_hooks().arm_after_ingest_enqueued("codex");
+
+    let collector_for_scan = collector.clone();
+    let scan_task = tokio::spawn(async move { collector_for_scan.scan().await });
+
+    // Wait until the collector's Low-priority ingest job is GUARANTEED to be sitting in queues.low.
+    enqueued_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector enqueued ingest job into writer");
+
+    // Queue `disable` at High priority while the Low-priority ingest job is still queued, then
+    // release the writer barrier so `disable` commits first and the queued ingest job runs after.
+    let disable_rx = writer.enqueue(Priority::High, |truth| {
+        truth.set_source_setting(SourceProvider::Codex, Some(false), None, 1_700_000_001_000)?;
+        truth.source_settings()
+    });
+    let _ = writer_release_tx.send(());
+    barrier_rx.await.unwrap().unwrap();
+    let settings = disable_rx.await.unwrap().unwrap();
+    collector.notify_settings_changed(&settings, false);
+
+    let race_rep = scan_task.await.unwrap().unwrap();
+    assert_eq!(race_rep.batches_ingested, 0);
+    assert_eq!(race_rep.source_errors, []);
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 1);
+    assert_eq!(
+        ro.source_state("codex", &format!("rollout:{queued_uuid}"))
+            .unwrap(),
+        None
+    );
+
+    // Re-enable and scan: full backfill with zero duplicates.
+    let enabled_settings = writer
+        .run(Priority::High, |truth| {
+            truth.set_source_setting(SourceProvider::Codex, Some(true), None, 1_700_000_002_000)?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&enabled_settings, false);
+
+    assert_eq!(collector.scan().await.unwrap().batches_ingested, 1);
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 2);
+    assert_eq!(collector.scan().await.unwrap().batches_ingested, 0);
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 2);
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn disabled_source_dir_is_unwatched_and_corrupt_table_collects_none_of_three() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsc3")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let claude_home = tmp.path().join("c");
+    let codex_home = tmp.path().join("x");
+    let gemini_home = tmp.path().join("g");
+    fs::create_dir_all(&claude_home).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&gemini_home).unwrap();
+
+    // Put one valid transcript in each of the 3 sources.
+    write_synthetic_claude_transcript(
+        &claude_home,
+        "019488a0-0030-7000-8000-000000000001",
+        "Claude initial",
+    );
+    write_synthetic_codex_transcript(
+        &codex_home,
+        "019488a0-0030-7000-8000-000000000002",
+        "Codex initial",
+    );
+    write_synthetic_antigravity_transcript(&gemini_home, "agy-init-1", "Antigravity initial");
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let homes = VendorHomes {
+        claude: Some(claude_home.clone()),
+        codex: Some(codex_home.clone()),
+        gemini: Some(gemini_home.clone()),
+        t3: None,
+    };
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes: homes.clone(),
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    // All three directories are watched initially and all three collect cleanly.
+    let canon_claude = fs::canonicalize(&claude_home).unwrap();
+    let canon_codex = fs::canonicalize(&codex_home).unwrap();
+    let canon_gemini = fs::canonicalize(&gemini_home).unwrap();
+    let initial_watched = collector.watched_dirs();
+    assert!(initial_watched.contains(&canon_claude));
+    assert!(initial_watched.contains(&canon_codex));
+    assert!(initial_watched.contains(&canon_gemini));
+
+    let _ = collector.scan().await.unwrap();
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    let init_stats = ro.source_stats().unwrap();
+    assert_eq!(init_stats["claude_code"].events, 1);
+    assert_eq!(init_stats["codex"].events, 1);
+    assert_eq!(init_stats["antigravity"].events, 1);
+
+    // Disable Claude: its directory is immediately unwatched while the other two stay watched.
+    let settings = writer
+        .run(Priority::High, |truth| {
+            truth.set_source_setting(
+                SourceProvider::ClaudeCode,
+                Some(false),
+                None,
+                1_700_000_001_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&settings, false);
+
+    let after_disable_watched = collector.watched_dirs();
+    assert!(!after_disable_watched.contains(&canon_claude));
+    assert!(after_disable_watched.contains(&canon_codex));
+    assert!(after_disable_watched.contains(&canon_gemini));
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+
+    // Now test corrupt `source_settings` table on a fresh store with the SAME 3 valid files:
+    // none of the three providers may be collected, watches are empty, and scan returns an error.
+    let paths_corrupt = SiltbedPaths::from_root(tmp.path().join("sc"));
+    let truth_c = TruthStore::open_or_init(&paths_corrupt).unwrap();
+    drop(truth_c);
+    {
+        // Drop `source_settings` while user_version remains 5.
+        let status = std::process::Command::new("sqlite3")
+            .arg(paths_corrupt.store_db())
+            .arg("DROP TABLE source_settings;")
+            .status()
+            .expect("run sqlite3");
+        assert!(status.success());
+    }
+    let truth_c = TruthStore::open_or_init(&paths_corrupt).unwrap();
+    let (writer_c, writer_thread_c) = writer::spawn(truth_c).unwrap();
+    let (collector_c, collector_thread_c) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths_corrupt.clone(),
+            home: None,
+            homes,
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer_c,
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    assert!(collector_c.watched_dirs().is_empty());
+    assert!(collector_c.scan().await.is_err());
+    assert!(collector_c.watched_dirs().is_empty());
+    let ro_c = TruthStore::open_read_only(&paths_corrupt.store_db()).unwrap();
+    assert!(ro_c.source_stats().unwrap().is_empty());
+
+    collector_thread_c.shut_down();
+    writer_thread_c.shut_down();
+}
+
+#[test]
+fn unknown_provider_lookup_fails_instead_of_falling_back_to_antigravity() {
+    assert!(siltbed_adapters::find_source("claude_code").is_some());
+    assert!(siltbed_adapters::find_source("codex").is_some());
+    assert!(siltbed_adapters::find_source("antigravity").is_some());
+    assert!(siltbed_adapters::find_source("unknown_vendor").is_none());
+    assert!(siltbed_adapters::find_source("t3").is_none());
+}
+
+// Blocking waits below must not stall `scan()`, hence a second worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn set_dir_and_reset_dir_between_file_parse_and_write_block_old_dir_and_collect_new_dir() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsd1")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let old_claude = tmp.path().join("c_old");
+    let new_claude = tmp.path().join("c_new");
+    fs::create_dir_all(&old_claude).unwrap();
+    fs::create_dir_all(&new_claude).unwrap();
+
+    // Positive control: prove transcript AND settled memory file ingest normally from old_claude.
+    let control_uuid = "019488a0-0110-7000-8000-000000000001";
+    write_synthetic_claude_transcript(&old_claude, control_uuid, "Control old dir message.");
+    let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 10 * 60 * 1_000,
+    ));
+    let clock_ref = Arc::clone(&clock_ms);
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let homes = VendorHomes {
+        claude: Some(old_claude.clone()),
+        ..VendorHomes::default()
+    };
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes,
+            clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::SeqCst)),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    let _ = collector.scan().await.unwrap();
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 1);
+
+    // Put a settled memory file + a new transcript in `old_claude`, and a distinct transcript in `new_claude`.
+    let old_mem_dir = old_claude.join("projects/-work-src-test/memory");
+    fs::create_dir_all(&old_mem_dir).unwrap();
+    fs::write(
+        old_mem_dir.join("old_note.md"),
+        "---\nname: old_note\ndescription: Old dir memory\nmetadata:\n  type: feedback\n---\nFrom old dir.\n",
+    )
+    .unwrap();
+
+    let old_race_uuid = "019488a0-0110-7000-8000-000000000002";
+    let old_race_path =
+        write_synthetic_claude_transcript(&old_claude, old_race_uuid, "Old dir race message.");
+    let new_uuid = "019488a0-0110-7000-8000-000000000003";
+    let new_path = write_synthetic_claude_transcript(&new_claude, new_uuid, "New dir message.");
+
+    let (entered_rx, release_tx) = collector
+        .test_hooks()
+        .arm_before_ingest_write("claude_code");
+
+    let collector_for_scan = collector.clone();
+    let scan_task = tokio::spawn(async move { collector_for_scan.scan().await });
+
+    // Wait until the collector finished reading `old_race_path` and paused before writing.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector paused after reading old dir file");
+
+    // Switch Claude to `new_claude` (`set-dir`) BEFORE releasing the collector.
+    let new_claude_canon = fs::canonicalize(&new_claude).unwrap();
+    let new_dir_str = new_claude_canon.to_str().unwrap().to_owned();
+    let new_dir_for_tx = new_dir_str.clone();
+    let settings = writer
+        .run(Priority::High, move |truth| {
+            truth.set_source_setting(
+                SourceProvider::ClaudeCode,
+                Some(true),
+                Some(Some(&new_dir_for_tx)),
+                1_700_000_001_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&settings, false);
+
+    // Release the collector: the parsed batch AND old memory file MUST be dropped cleanly.
+    let _ = release_tx.send(());
+    let race_rep = scan_task.await.unwrap().unwrap();
+    assert_eq!(race_rep.batches_ingested, 0);
+    assert_eq!(race_rep.source_errors, []);
+    assert_eq!(
+        race_rep.memory_imports,
+        siltbed_core::api::human::MemoryImportSummary::default()
+    );
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 1);
+    let old_race_canon = fs::canonicalize(&old_race_path).unwrap();
+    assert_eq!(
+        ro.source_state("claude_code", old_race_canon.to_str().unwrap())
+            .unwrap(),
+        None
+    );
+
+    // Next round collects `new_claude` normally; `old_race_path` stays absent.
+    let _ = collector.scan().await.unwrap();
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 2);
+    let new_canon = fs::canonicalize(&new_path).unwrap();
+    assert!(
+        ro.source_state("claude_code", new_canon.to_str().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        ro.source_state("claude_code", old_race_canon.to_str().unwrap())
+            .unwrap(),
+        None
+    );
+
+    // Also prove `reset-dir` mid-round stops the custom directory from ingesting further.
+    let custom_race_uuid = "019488a0-0110-7000-8000-000000000004";
+    let custom_race_path = write_synthetic_claude_transcript(
+        &new_claude,
+        custom_race_uuid,
+        "Custom dir race before reset.",
+    );
+    let (entered_rx2, release_tx2) = collector
+        .test_hooks()
+        .arm_before_ingest_write("claude_code");
+    let collector_for_scan2 = collector.clone();
+    let scan_task2 = tokio::spawn(async move { collector_for_scan2.scan().await });
+
+    entered_rx2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector paused before writing custom dir file");
+    let reset_settings = writer
+        .run(Priority::High, |truth| {
+            truth.set_source_setting(
+                SourceProvider::ClaudeCode,
+                Some(true),
+                Some(None),
+                1_700_000_002_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&reset_settings, false);
+
+    let _ = release_tx2.send(());
+    let reset_race_rep = scan_task2.await.unwrap().unwrap();
+    assert_eq!(reset_race_rep.batches_ingested, 0);
+    assert_eq!(reset_race_rep.source_errors, []);
+    let custom_race_canon = fs::canonicalize(&custom_race_path).unwrap();
+    assert_eq!(
+        ro.source_state("claude_code", custom_race_canon.to_str().unwrap())
+            .unwrap(),
+        None
+    );
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 2);
+
+    // Subsequent scan collects the default directory (`old_race_path` + `old_note.md`).
+    let _ = collector.scan().await.unwrap();
+    assert_eq!(ro.source_stats().unwrap()["claude_code"].events, 3);
+    assert_eq!(ro.store_status().unwrap().pending_reviews, 1);
+    assert!(
+        ro.source_state("claude_code", old_race_canon.to_str().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        ro.source_state("claude_code", custom_race_canon.to_str().unwrap())
+            .unwrap(),
+        None
+    );
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}
+
+// Blocking waits below must not stall `scan()`, hence a second worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_dir_while_ingest_job_queued_in_writer_blocks_old_dir_and_collects_new_dir() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsd2")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let old_codex = tmp.path().join("x_old");
+    let new_codex = tmp.path().join("x_new");
+    fs::create_dir_all(&old_codex).unwrap();
+    fs::create_dir_all(&new_codex).unwrap();
+
+    // Positive control: Codex transcript ingests normally from old_codex.
+    let control_uuid = "019488a0-0120-7000-8000-000000000001";
+    write_synthetic_codex_transcript(&old_codex, control_uuid, "Control codex old dir.");
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let homes = VendorHomes {
+        codex: Some(old_codex.clone()),
+        ..VendorHomes::default()
+    };
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes,
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    let _ = collector.scan().await.unwrap();
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 1);
+
+    // Hold the writer thread on a High-priority barrier job.
+    let (writer_entered_tx, writer_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (writer_release_tx, writer_release_rx) = std::sync::mpsc::channel::<()>();
+    let barrier_rx = writer.enqueue(Priority::High, move |_| {
+        let _ = writer_entered_tx.send(());
+        let _ = writer_release_rx.recv();
+        Ok(())
+    });
+    writer_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer entered barrier job");
+
+    // Add one queued old-dir file and one new-dir file.
+    let old_queued_uuid = "019488a0-0120-7000-8000-000000000002";
+    write_synthetic_codex_transcript(
+        &old_codex,
+        old_queued_uuid,
+        "Old dir queued before set-dir.",
+    );
+    let new_dir_uuid = "019488a0-0120-7000-8000-000000000003";
+    write_synthetic_codex_transcript(&new_codex, new_dir_uuid, "New dir codex message.");
+
+    let enqueued_rx = collector.test_hooks().arm_after_ingest_enqueued("codex");
+    let collector_for_scan = collector.clone();
+    let scan_task = tokio::spawn(async move { collector_for_scan.scan().await });
+
+    // Wait until the Low-priority old-dir ingest job is guaranteed queued in writer.
+    enqueued_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector enqueued old-dir ingest job");
+
+    // Queue `set-dir` at High priority while the Low-priority old-dir ingest job is waiting,
+    // then release the barrier so `set-dir` commits before the queued ingest job executes.
+    let new_codex_canon = fs::canonicalize(&new_codex).unwrap();
+    let new_dir_for_tx = new_codex_canon.to_str().unwrap().to_owned();
+    let set_dir_rx = writer.enqueue(Priority::High, move |truth| {
+        truth.set_source_setting(
+            SourceProvider::Codex,
+            Some(true),
+            Some(Some(&new_dir_for_tx)),
+            1_700_000_001_000,
+        )?;
+        truth.source_settings()
+    });
+    let _ = writer_release_tx.send(());
+    barrier_rx.await.unwrap().unwrap();
+    let settings = set_dir_rx.await.unwrap().unwrap();
+    collector.notify_settings_changed(&settings, false);
+
+    let race_rep = scan_task.await.unwrap().unwrap();
+    assert_eq!(race_rep.batches_ingested, 0);
+    assert_eq!(race_rep.source_errors, []);
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 1);
+    assert_eq!(
+        ro.source_state("codex", &format!("rollout:{old_queued_uuid}"))
+            .unwrap(),
+        None
+    );
+
+    // Subsequent scan collects `new_codex`, while `old_queued_uuid` never lands.
+    let _ = collector.scan().await.unwrap();
+    assert_eq!(ro.source_stats().unwrap()["codex"].events, 2);
+    assert_eq!(
+        ro.source_state("codex", &format!("rollout:{old_queued_uuid}"))
+            .unwrap(),
+        None
+    );
+    assert!(
+        ro.source_state("codex", &format!("rollout:{new_dir_uuid}"))
+            .unwrap()
+            .is_some()
+    );
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}
+
+// Blocking waits below must not stall `scan()`, hence a second worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_watches_does_not_reattach_disabled_dir_after_concurrent_notify() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsw1")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let claude_home = tmp.path().join("c");
+    let codex_home = tmp.path().join("x");
+    fs::create_dir_all(&claude_home).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let homes = VendorHomes {
+        claude: Some(claude_home.clone()),
+        codex: Some(codex_home.clone()),
+        ..VendorHomes::default()
+    };
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes,
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    let canon_claude = fs::canonicalize(&claude_home).unwrap();
+    let canon_codex = fs::canonicalize(&codex_home).unwrap();
+    // Drain the initial auto-round so the barrier catches `scan_task` itself with no second round.
+    let _ = collector.scan().await.unwrap();
+    // Positive control: both directories are initially watched.
+    assert!(collector.watched_dirs().contains(&canon_claude));
+    assert!(collector.watched_dirs().contains(&canon_codex));
+
+    // Pause `sync_watches_from_truth` right after reading the old enabled settings.
+    let (entered_rx, release_tx) = collector.test_hooks().arm_after_sync_settings_read();
+    let collector_for_scan = collector.clone();
+    let scan_task = tokio::spawn(async move { collector_for_scan.scan().await });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("collector paused after reading settings in sync_watches_from_truth");
+
+    // Disable Claude Code in store.db and invoke `notify_settings_changed` concurrently.
+    let disabled_settings = writer
+        .run(Priority::High, |truth| {
+            truth.set_source_setting(
+                SourceProvider::ClaudeCode,
+                Some(false),
+                None,
+                1_700_000_001_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+
+    let (notify_done_tx, notify_done_rx) = std::sync::mpsc::channel();
+    let collector_for_notify = collector.clone();
+    let notify_thread = std::thread::spawn(move || {
+        collector_for_notify.notify_settings_changed(&disabled_settings, false);
+        let _ = notify_done_tx.send(());
+    });
+
+    // Without the watcher lock held across read+update, `notify_settings_changed` finishes here
+    // and then the released `sync_watches_from_truth` overwrites it with the stale watches.
+    // With the fix, `notify_settings_changed` blocks on the watcher lock until release, then wins.
+    let notified_early = notify_done_rx
+        .recv_timeout(Duration::from_millis(150))
+        .is_ok();
+
+    let _ = release_tx.send(());
+    if !notified_early {
+        notify_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notify_settings_changed completed after watcher lock released");
+    }
+    notify_thread.join().unwrap();
+    let _ = scan_task.await.unwrap().unwrap();
+
+    let final_watched = collector.watched_dirs();
+    assert!(
+        !final_watched.contains(&canon_claude),
+        "stale settings in sync_watches_from_truth re-attached disabled claude dir: {final_watched:?}"
+    );
+    assert!(final_watched.contains(&canon_codex));
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}
+
+#[tokio::test]
+async fn collector_fails_closed_when_stored_root_dir_is_relative() {
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsrel")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let claude_home = tmp.path().join("c");
+    let codex_home = tmp.path().join("x");
+    let gemini_home = tmp.path().join("g");
+    fs::create_dir_all(&claude_home).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&gemini_home).unwrap();
+
+    write_synthetic_claude_transcript(
+        &claude_home,
+        "019488a0-0150-7000-8000-000000000001",
+        "Claude must not collect on corrupt relative root_dir",
+    );
+    write_synthetic_codex_transcript(
+        &codex_home,
+        "019488a0-0150-7000-8000-000000000002",
+        "Codex must not collect on corrupt relative root_dir",
+    );
+    write_synthetic_antigravity_transcript(
+        &gemini_home,
+        "agy-rel-1",
+        "Agy must not collect on corrupt relative root_dir",
+    );
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    drop(truth);
+    let status = std::process::Command::new("sqlite3")
+        .arg(paths.store_db())
+        .arg(
+            "INSERT INTO source_settings(provider, enabled, root_dir, updated_at)
+             VALUES ('claude_code', 1, 'relative/claude', 10);",
+        )
+        .status()
+        .expect("run sqlite3");
+    assert!(status.success());
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes: VendorHomes {
+                claude: Some(claude_home),
+                codex: Some(codex_home),
+                gemini: Some(gemini_home),
+                t3: None,
+            },
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer,
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    assert!(collector.watched_dirs().is_empty());
+    assert!(collector.scan().await.is_err());
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    assert!(ro.source_stats().unwrap().is_empty());
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}
+
+#[tokio::test]
+async fn collector_antigravity_default_and_custom_dir_do_not_cross_scan_layouts() {
+    use siltbed_core::model::SourceProvider;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbsag")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+    let gemini_home = tmp.path().join("g");
+    let t3_home = tmp.path().join("t3");
+    let custom_agy = tmp.path().join("custom_agy");
+    fs::create_dir_all(&gemini_home).unwrap();
+    fs::create_dir_all(&t3_home).unwrap();
+    fs::create_dir_all(&custom_agy).unwrap();
+
+    let write_agy_at = |logs_dir: PathBuf, text: &str| {
+        fs::create_dir_all(&logs_dir).unwrap();
+        let line = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-22T09:00:00.000Z",
+            "content": format!("<USER_REQUEST>{text}</USER_REQUEST>")
+        });
+        fs::write(logs_dir.join("transcript_full.jsonl"), format!("{line}\n")).unwrap();
+    };
+
+    // Valid default-dir layouts (positive controls).
+    let g_ok = gemini_home.join("antigravity/brain/g-ok/.system_generated/logs");
+    let t3_ok = t3_home.join(
+        "userdata/providers/antigravity/inst1/antigravity-acp/brain/t3-ok/.system_generated/logs",
+    );
+    write_agy_at(g_ok.clone(), "Gemini direct ok");
+    write_agy_at(t3_ok.clone(), "T3 hosted ok");
+
+    // Misplaced cross-layouts that must NEVER be collected.
+    let g_wrong = gemini_home.join(
+        "userdata/providers/antigravity/inst1/antigravity-acp/brain/g-wrong/.system_generated/logs",
+    );
+    let t3_wrong = t3_home.join("antigravity/brain/t3-wrong/.system_generated/logs");
+    write_agy_at(g_wrong.clone(), "Misplaced T3 layout inside gemini");
+    write_agy_at(t3_wrong.clone(), "Misplaced gemini layout inside t3");
+
+    let truth = TruthStore::open_or_init(&paths).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+    let (collector, collector_thread) = spawn_with_limits(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes: VendorHomes {
+                gemini: Some(gemini_home),
+                t3: Some(t3_home.clone()),
+                ..VendorHomes::default()
+            },
+            clock: Arc::new(|| 1_700_000_000_000),
+        },
+        writer.clone(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+
+    let _ = collector.scan().await.unwrap();
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    let state_of = |dir: &Path| {
+        let p = fs::canonicalize(dir.join("transcript_full.jsonl")).unwrap();
+        ro.source_state("antigravity", p.to_str().unwrap()).unwrap()
+    };
+    assert_eq!(ro.source_stats().unwrap()["antigravity"].sessions, 2);
+    assert_eq!(ro.source_stats().unwrap()["antigravity"].events, 2);
+    assert!(state_of(&g_ok).is_some());
+    assert!(state_of(&t3_ok).is_some());
+    assert!(state_of(&g_wrong).is_none());
+    assert!(state_of(&t3_wrong).is_none());
+
+    // Switch Antigravity to custom_agy first, then add custom-ok and a new T3-hosted session:
+    // custom-ok MUST ingest while T3 must NOT be scanned.
+    let custom_str = fs::canonicalize(&custom_agy)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let settings = writer
+        .run(Priority::High, move |truth| {
+            truth.set_source_setting(
+                SourceProvider::Antigravity,
+                Some(true),
+                Some(Some(&custom_str)),
+                1_700_000_001_000,
+            )?;
+            truth.source_settings()
+        })
+        .await
+        .unwrap();
+    collector.notify_settings_changed(&settings, false);
+
+    let custom_ok = custom_agy.join("antigravity/brain/custom-ok/.system_generated/logs");
+    let t3_ignored = t3_home.join(
+        "userdata/providers/antigravity/inst2/antigravity-acp/brain/t3-ignored/.system_generated/logs",
+    );
+    write_agy_at(custom_ok.clone(), "Custom dir ok");
+    write_agy_at(t3_ignored.clone(), "T3 must be ignored when custom dir set");
+
+    let _ = collector.scan().await.unwrap();
+    assert_eq!(ro.source_stats().unwrap()["antigravity"].sessions, 3);
+    assert_eq!(ro.source_stats().unwrap()["antigravity"].events, 3);
+    assert!(state_of(&custom_ok).is_some());
+    assert!(state_of(&t3_ignored).is_none());
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+}

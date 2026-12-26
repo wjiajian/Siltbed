@@ -10,14 +10,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use siltbed_core::api::limits::{
-    DEFAULT_BOOTSTRAP_TOKEN_BUDGET, MAX_BOOTSTRAP_TOKEN_BUDGET, MAX_REQUEST_BODY_BYTES,
+    DEFAULT_BOOTSTRAP_TOKEN_BUDGET, DEFAULT_PAGE_TOKEN_BUDGET, MAX_BOOTSTRAP_TOKEN_BUDGET,
+    MAX_PAGE_TOKEN_BUDGET, MAX_REQUEST_BODY_BYTES,
 };
 use siltbed_core::api::read::OpenEventsRequest;
 use siltbed_core::api::rpc::{
-    OpenOutcome, OpenTarget, ReadProjectSelector, ShutdownRequest, ShutdownResponse,
+    BootstrapProjectSelector, OpenOutcome, OpenTarget, ReadProjectSelector, ShutdownRequest,
+    ShutdownResponse,
 };
 use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::ids::ProjectId;
 use siltbed_core::model::AgentAccessMode;
+use siltbed_core::page::PageTarget;
 use siltbed_core::recall::{
     ExcludeSession, MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, RecallCursorKind,
     RecallLayer, RecallProjectFilter, inspect_recall_cursor,
@@ -65,6 +69,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(routes::HUMAN_RECALL, post(human::handle_recall))
         .route(routes::HUMAN_OPEN, post(human::handle_open))
         .route(routes::HUMAN_BOOTSTRAP, post(human::handle_bootstrap))
+        .route(routes::HUMAN_PAGE, post(human::handle_page))
         .route(
             routes::HUMAN_AGENT_BOOTSTRAP,
             post(human::handle_agent_bootstrap),
@@ -91,6 +96,9 @@ pub(crate) fn build_router(state: AppState) -> Router {
             routes::HUMAN_EMBEDDING_CONSENT_REVOKE,
             post(human::handle_embedding_consent_revoke),
         )
+        // Human conversation source routes
+        .route(routes::HUMAN_SOURCES, post(human::handle_sources))
+        .route(routes::HUMAN_SOURCE_SET, post(human::handle_source_set))
         // Human hard-delete routes
         .route(routes::HUMAN_PURGE_PLAN, post(human::handle_purge_plan))
         .route(routes::HUMAN_PURGE, post(human::handle_purge))
@@ -116,6 +124,7 @@ fn build_agent_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/access", post(agent::handle_access))
         .route("/bootstrap", post(agent::handle_bootstrap))
+        .route("/page", post(agent::handle_page))
         .route("/recall", post(agent::handle_recall))
         .route("/open", post(agent::handle_open))
         .route("/remember", post(agent::handle_remember))
@@ -244,6 +253,44 @@ pub(crate) fn resolve_bootstrap_budget(budget: Option<usize>) -> Result<usize, H
         Some(_) => Err(HttpError::bad_request(
             "token_budget exceeds maximum allowed",
         )),
+    }
+}
+
+pub(crate) fn resolve_page_budget(budget: Option<usize>) -> Result<usize, HttpError> {
+    match budget {
+        None => Ok(DEFAULT_PAGE_TOKEN_BUDGET),
+        Some(n) if n <= MAX_PAGE_TOKEN_BUDGET => Ok(n),
+        Some(_) => Err(HttpError::bad_request(
+            "token_budget exceeds maximum allowed",
+        )),
+    }
+}
+
+pub(crate) fn build_page_target(
+    selector: &BootstrapProjectSelector,
+    resolved_project_id: Option<&ProjectId>,
+    resolved_project_name: Option<&str>,
+) -> PageTarget {
+    match selector {
+        BootstrapProjectSelector::Global => PageTarget::Global,
+        BootstrapProjectSelector::Current => match (resolved_project_id, resolved_project_name) {
+            (Some(pid), Some(name)) => PageTarget::Project {
+                project_id: pid.as_str().to_string(),
+                project_name: name.to_string(),
+            },
+            _ => PageTarget::UnrecognizedCurrent,
+        },
+        BootstrapProjectSelector::Id(requested) => {
+            match (resolved_project_id, resolved_project_name) {
+                (Some(pid), Some(name)) => PageTarget::Project {
+                    project_id: pid.as_str().to_string(),
+                    project_name: name.to_string(),
+                },
+                _ => PageTarget::ProjectNotFound {
+                    requested_project_id: requested.as_str().to_string(),
+                },
+            }
+        }
     }
 }
 

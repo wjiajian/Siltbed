@@ -19,9 +19,7 @@ use crate::testkit::{
     Transcript, assert_interruptions_change_nothing, assert_tags_hide_text_however_split,
     passes_for_words_of_the_user, read_all, read_from, source_in,
 };
-use crate::{
-    IngestIssue, NormalizedEvent, ParseLimits, SourceState, TranscriptAdapter, VendorHomes,
-};
+use crate::{IngestIssue, NormalizedEvent, ParseLimits, SourceState, TranscriptAdapter};
 
 const UUID_NORMAL: &str = "019488b0-0001-7000-8000-000000000001";
 const UUID_FORK_PARENT: &str = "019488b0-0002-7000-8000-000000000002";
@@ -821,21 +819,14 @@ fn interruptions_change_nothing_for_all_fixtures() {
 
 #[test]
 fn discover_handles_missing_home_and_missing_projects_dir() {
-    assert_eq!(
-        ClaudeAdapter.discover(&VendorHomes::default()),
-        Discovery::default()
-    );
-
     let dir = tempfile::tempdir().unwrap();
-    let homes = VendorHomes {
-        claude: Some(dir.path().to_path_buf()),
-        ..VendorHomes::default()
-    };
-    assert_eq!(ClaudeAdapter.discover(&homes), Discovery::default());
+    let missing = dir.path().join("does-not-exist");
+    assert_eq!(ClaudeAdapter.discover(&missing), Discovery::default());
+    assert_eq!(ClaudeAdapter.discover(dir.path()), Discovery::default());
 
     // `projects` as a regular file instead of directory -> empty, skipped 0.
     fs::write(dir.path().join("projects"), "not a dir").unwrap();
-    assert_eq!(ClaudeAdapter.discover(&homes), Discovery::default());
+    assert_eq!(ClaudeAdapter.discover(dir.path()), Discovery::default());
 }
 
 #[test]
@@ -895,11 +886,7 @@ fn discover_finds_main_and_subagent_sources_and_ignores_other_entries() {
     )
     .unwrap();
 
-    let homes = VendorHomes {
-        claude: Some(dir.path().to_path_buf()),
-        ..VendorHomes::default()
-    };
-    let discovery = ClaudeAdapter.discover(&homes);
+    let discovery = ClaudeAdapter.discover(dir.path());
     assert_eq!(discovery.skipped, 0);
 
     let mut expected_paths = vec![f1, f2, f3, f4];
@@ -953,11 +940,7 @@ fn discover_skips_invalid_session_ids_and_counts_them() {
     )
     .unwrap();
 
-    let homes = VendorHomes {
-        claude: Some(dir.path().to_path_buf()),
-        ..VendorHomes::default()
-    };
-    let discovery = ClaudeAdapter.discover(&homes);
+    let discovery = ClaudeAdapter.discover(dir.path());
     assert_eq!(discovery.sources, []);
     assert_eq!(discovery.skipped, 6);
 }
@@ -977,10 +960,7 @@ fn discover_never_follows_symlinks_and_open_rejects_non_regular_files() {
     let home1 = dir.path().join("home1");
     fs::create_dir_all(&home1).unwrap();
     symlink(&outside, home1.join("projects")).unwrap();
-    let d1 = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(home1),
-        ..VendorHomes::default()
-    });
+    let d1 = ClaudeAdapter.discover(&home1);
     assert_eq!(d1.sources, []);
 
     // Case 2: symlinks inside projects/
@@ -998,10 +978,7 @@ fn discover_never_follows_symlinks_and_open_rejects_non_regular_files() {
     symlink(&outside, proj.join(format!("{UUID_COMPACTION}/subagents"))).unwrap();
     symlink(&real_file, sub.join("agent-linked.jsonl")).unwrap();
 
-    let d2 = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(home2.clone()),
-        ..VendorHomes::default()
-    });
+    let d2 = ClaudeAdapter.discover(&home2);
     assert_eq!(d2.sources.len(), 1);
     assert_eq!(d2.sources[0].path, real_main);
 
@@ -1050,10 +1027,7 @@ fn open_rejects_swapped_file_project_dir_and_subagents_dir_symlinks_and_allows_s
     let main_path = home_file.join(format!("projects/-work-a/{UUID_NORMAL}.jsonl"));
     fs::create_dir_all(main_path.parent().unwrap()).unwrap();
     fs::write(&main_path, "{}\n").unwrap();
-    let disc = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(home_file),
-        ..VendorHomes::default()
-    });
+    let disc = ClaudeAdapter.discover(&home_file);
     assert_eq!(disc.sources.len(), 1);
     fs::remove_file(&main_path).unwrap();
     symlink(
@@ -1072,10 +1046,7 @@ fn open_rejects_swapped_file_project_dir_and_subagents_dir_symlinks_and_allows_s
     let proj_file = proj_dir.join(format!("{UUID_NORMAL}.jsonl"));
     fs::create_dir_all(&proj_dir).unwrap();
     fs::write(&proj_file, "{}\n").unwrap();
-    let disc_proj = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(home_proj),
-        ..VendorHomes::default()
-    });
+    let disc_proj = ClaudeAdapter.discover(&home_proj);
     assert_eq!(disc_proj.sources.len(), 1);
     fs::remove_dir_all(&proj_dir).unwrap();
     symlink(&outside_proj, &proj_dir).unwrap();
@@ -1089,10 +1060,7 @@ fn open_rejects_swapped_file_project_dir_and_subagents_dir_symlinks_and_allows_s
     let sub_dir = home_sub.join(format!("projects/-work-a/{UUID_NORMAL}/subagents"));
     fs::create_dir_all(&sub_dir).unwrap();
     fs::write(sub_dir.join("agent-w1.jsonl"), "{}\n").unwrap();
-    let disc_sub = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(home_sub.clone()),
-        ..VendorHomes::default()
-    });
+    let disc_sub = ClaudeAdapter.discover(&home_sub);
     assert_eq!(disc_sub.sources.len(), 1);
     fs::remove_dir_all(&sub_dir).unwrap();
     symlink(&outside_sub, &sub_dir).unwrap();
@@ -1146,10 +1114,7 @@ fn open_allows_symlinked_ancestor_above_root() {
     .unwrap();
     symlink(&real_parent, &link_parent).unwrap();
 
-    let disc_ok = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(link_parent.join("claude_home")),
-        ..VendorHomes::default()
-    });
+    let disc_ok = ClaudeAdapter.discover(&link_parent.join("claude_home"));
     assert_eq!(disc_ok.sources.len(), 1);
     assert_eq!(
         read_all(&ClaudeAdapter, &disc_ok.sources[0]).events.len(),
@@ -1172,10 +1137,7 @@ fn discover_counts_unreadable_directories() {
 
     fs::set_permissions(&proj_bad, fs::Permissions::from_mode(0o000)).unwrap();
     let can_still_read = fs::read_dir(&proj_bad).is_ok();
-    let d = ClaudeAdapter.discover(&VendorHomes {
-        claude: Some(dir.path().to_path_buf()),
-        ..VendorHomes::default()
-    });
+    let d = ClaudeAdapter.discover(dir.path());
     fs::set_permissions(&proj_bad, fs::Permissions::from_mode(0o755)).unwrap();
 
     if !can_still_read {

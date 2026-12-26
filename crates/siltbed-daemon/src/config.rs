@@ -248,15 +248,7 @@ impl DaemonConfig {
     }
 }
 
-/// Resolve the standard Phase 1A vendor directories beneath `home` (§3.14).
+/// Resolve the standard Phase 1A vendor directories beneath `home` (§3.14, §8.1).
 pub fn vendor_homes_from_home(home: Option<&Path>) -> VendorHomes {
-    match home {
-        Some(dir) => VendorHomes {
-            claude: Some(dir.join(".claude")),
-            codex: Some(dir.join(".codex")),
-            gemini: Some(dir.join(".gemini")),
-            t3: Some(dir.join(".t3")),
-        },
-        None => VendorHomes::default(),
-    }
+    home.map(VendorHomes::from_home).unwrap_or_default()
 }

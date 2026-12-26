@@ -5,6 +5,12 @@ use crate::lexical::is_cjk;
 /// Default token budget for `bootstrap` / `SessionStart` injection.
 pub const DEFAULT_BOOTSTRAP_TOKEN_BUDGET: usize = 800;
 
+/// Default token budget for `page` (Agent project overview).
+pub const DEFAULT_PAGE_TOKEN_BUDGET: usize = 4_000;
+
+/// Hard upper bound for `page` token budget over RPC.
+pub const MAX_PAGE_TOKEN_BUDGET: usize = 12_000;
+
 /// Default hard upper bound for `recall` / `open` tool responses.
 pub const DEFAULT_TOOL_RESPONSE_TOKEN_BUDGET: usize = 4_000;
 

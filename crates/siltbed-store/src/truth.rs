@@ -12,8 +12,9 @@ use rusqlite::{
 };
 use siltbed_core::api::human::{
     AccessPolicy, EmbeddingConsent, EmbeddingConsentState, HumanEmbeddingConsentSetRequest,
+    SourceSetting,
 };
-use siltbed_core::model::AgentAccessMode;
+use siltbed_core::model::{AgentAccessMode, SourceProvider};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::redact::{
     RedactError, RedactionResult, RedactorConfig, redact, redact_with_config,
@@ -36,6 +37,7 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_memory_imports.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_access_policy.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_embedding_consent.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_source_settings.sql");
 
 /// Ordered schema migration scripts; index `i` upgrades from schema version `i` to `i + 1`.
 const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] = [
@@ -43,6 +45,7 @@ const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] = [
     MIGRATION_0002,
     MIGRATION_0003,
     MIGRATION_0004,
+    MIGRATION_0005,
 ];
 
 /// Length in bytes of the CSPRNG-generated `tombstone_hmac_key` stored in `meta`.
@@ -599,6 +602,116 @@ impl TruthStore {
         })
     }
 
+    /// Read persisted conversation source settings for all built-in providers (§8.2).
+    ///
+    /// Missing rows return defaults (`enabled = true`, `root_dir = None`). Unreadable or corrupt
+    /// `source_settings` tables on schema v5+ stores always return `Err`, never defaults.
+    /// Read-only connections to un-upgraded v1–v4 stores return defaults without modifying the DB.
+    pub fn source_settings(&self) -> Result<Vec<SourceSetting>, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 5 {
+            return Ok(default_source_settings());
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        read_source_settings_in_conn(&self.conn)
+    }
+
+    /// Check whether `provider` is enabled in `source_settings` (§8.2, §8.3).
+    ///
+    /// Reads the entire `source_settings` table so any corruption fails closed (`Err`), and
+    /// rejects unknown provider names.
+    pub fn is_source_enabled(&self, provider: &str) -> Result<bool, StoreError> {
+        let parsed: SourceProvider = crate::parse_stored(provider, "source_settings.provider")?;
+        let settings = self.source_settings()?;
+        Ok(settings
+            .iter()
+            .find(|s| s.provider == parsed.as_str())
+            .is_some_and(|s| s.enabled))
+    }
+
+    /// Check whether `provider` is enabled and still configured with `expected_root_dir` in
+    /// `source_settings` (§8.3, §8.4).
+    ///
+    /// Reads the entire `source_settings` table so any corruption fails closed (`Err`), and
+    /// rejects unknown provider names.
+    pub fn is_source_active_with_root(
+        &self,
+        provider: &str,
+        expected_root_dir: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let parsed: SourceProvider = crate::parse_stored(provider, "source_settings.provider")?;
+        let settings = self.source_settings()?;
+        Ok(settings
+            .iter()
+            .find(|s| s.provider == parsed.as_str())
+            .is_some_and(|s| s.enabled && s.root_dir.as_deref() == expected_root_dir))
+    }
+
+    /// Update one provider's source setting atomically inside an `IMMEDIATE` transaction (§8.2).
+    ///
+    /// `compute` receives the complete current settings snapshot and returns either the updated
+    /// [`SourceSetting`] to persist or a caller-defined validation error (rolling back cleanly).
+    pub fn update_source_setting_atomic<E, F>(
+        &mut self,
+        compute: F,
+    ) -> Result<Result<(SourceSetting, Vec<SourceSetting>), E>, StoreError>
+    where
+        F: FnOnce(&[SourceSetting]) -> Result<SourceSetting, E>,
+    {
+        let tx = self.write_tx()?;
+        let mut current = read_source_settings_in_conn(&tx)?;
+        let next = match compute(&current) {
+            Ok(next) => next,
+            Err(err) => {
+                tx.rollback().map_err(map_sqlite_err)?;
+                return Ok(Err(err));
+            }
+        };
+        write_source_setting_in_tx(&tx, &next)?;
+        for item in &mut current {
+            if item.provider == next.provider {
+                *item = next.clone();
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(Ok((next, current)))
+    }
+
+    /// Directly set one source's `enabled` and/or `root_dir` in an `IMMEDIATE` transaction.
+    pub fn set_source_setting(
+        &mut self,
+        provider: SourceProvider,
+        enabled: Option<bool>,
+        root_dir: Option<Option<&str>>,
+        now_ms: i64,
+    ) -> Result<SourceSetting, StoreError> {
+        if let Some(Some(dir)) = root_dir
+            && !is_valid_stored_root_dir(dir)
+        {
+            return Err(StoreError::UnsafePath {
+                context: "source_settings.root_dir",
+            });
+        }
+        let tx = self.write_tx()?;
+        let current = read_source_settings_in_conn(&tx)?;
+        let existing = current
+            .into_iter()
+            .find(|s| s.provider == provider.as_str())
+            .unwrap_or_else(|| SourceSetting::default_for(provider.as_str()));
+        let next = SourceSetting {
+            provider: provider.as_str().to_owned(),
+            enabled: enabled.unwrap_or(existing.enabled),
+            root_dir: match root_dir {
+                Some(opt) => opt.map(str::to_owned),
+                None => existing.root_dir,
+            },
+            updated_at: now_ms,
+        };
+        write_source_setting_in_tx(&tx, &next)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(next)
+    }
+
     pub fn device_id(&self) -> Result<String, StoreError> {
         Ok(self
             .conn
@@ -712,6 +825,122 @@ pub(crate) fn write_access_policy_in_tx(
         ],
     )
     .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Default `source_settings` for all built-in providers (`enabled = true`, `root_dir = None`, §8.2).
+pub(crate) fn default_source_settings() -> Vec<SourceSetting> {
+    SourceProvider::ALL
+        .into_iter()
+        .map(|p| SourceSetting::default_for(p.as_str()))
+        .collect()
+}
+
+/// Fail-closed `source_settings` with all three built-in providers disabled (§8.2).
+pub(crate) fn all_disabled_source_settings() -> Vec<SourceSetting> {
+    SourceProvider::ALL
+        .into_iter()
+        .map(|p| SourceSetting::disabled_default_for(p.as_str()))
+        .collect()
+}
+
+fn is_valid_stored_root_dir(dir: &str) -> bool {
+    !dir.is_empty() && !dir.contains('\0') && Path::new(dir).is_absolute()
+}
+
+/// Read all rows from `source_settings` on a schema v5+ connection and merge onto defaults (§8.2).
+///
+/// Any missing table, schema error, invalid provider, invalid `enabled` flag, or invalid `root_dir`
+/// returns `Err`; never falls back to defaults on read errors.
+pub(crate) fn read_source_settings_in_conn(
+    conn: &Connection,
+) -> Result<Vec<SourceSetting>, StoreError> {
+    let mut settings = default_source_settings();
+    let mut stmt = conn
+        .prepare("SELECT provider, enabled, root_dir, updated_at FROM source_settings")
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        let provider_raw: String = row.get(0).map_err(map_sqlite_err)?;
+        let enabled_raw: i64 = row.get(1).map_err(map_sqlite_err)?;
+        let root_dir: Option<String> = row.get(2).map_err(map_sqlite_err)?;
+        let updated_at: i64 = row.get(3).map_err(map_sqlite_err)?;
+
+        let provider: SourceProvider =
+            crate::parse_stored(&provider_raw, "source_settings.provider")?;
+        let enabled = match enabled_raw {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(StoreError::CorruptData {
+                    context: "source_settings.enabled",
+                });
+            }
+        };
+        if let Some(ref dir) = root_dir
+            && !is_valid_stored_root_dir(dir)
+        {
+            return Err(StoreError::CorruptData {
+                context: "source_settings.root_dir",
+            });
+        }
+        if let Some(slot) = settings
+            .iter_mut()
+            .find(|s| s.provider == provider.as_str())
+        {
+            slot.enabled = enabled;
+            slot.root_dir = root_dir;
+            slot.updated_at = updated_at;
+        }
+    }
+    Ok(settings)
+}
+
+/// Upsert one provider row into `source_settings` inside an active transaction (§8.2).
+pub(crate) fn write_source_setting_in_tx(
+    tx: &Transaction<'_>,
+    setting: &SourceSetting,
+) -> Result<(), StoreError> {
+    let provider: SourceProvider =
+        crate::parse_stored(&setting.provider, "source_settings.provider")?;
+    if let Some(ref dir) = setting.root_dir
+        && !is_valid_stored_root_dir(dir)
+    {
+        return Err(StoreError::UnsafePath {
+            context: "source_settings.root_dir",
+        });
+    }
+    tx.execute(
+        "INSERT INTO source_settings(provider, enabled, root_dir, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(provider) DO UPDATE SET
+           enabled = excluded.enabled,
+           root_dir = excluded.root_dir,
+           updated_at = excluded.updated_at",
+        params![
+            provider.as_str(),
+            i64::from(setting.enabled),
+            setting.root_dir.as_deref(),
+            setting.updated_at,
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Replace all rows in `source_settings` during backup restore, storing rows for non-default
+/// settings (`!enabled` or `root_dir.is_some()`) and leaving default providers as absent rows (§8.2).
+pub(crate) fn replace_source_settings_in_tx(
+    tx: &Transaction<'_>,
+    settings: &[SourceSetting],
+) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM source_settings", [])
+        .map_err(map_sqlite_err)?;
+    for setting in settings {
+        if !setting.enabled || setting.root_dir.is_some() {
+            write_source_setting_in_tx(tx, setting)?;
+        }
+    }
     Ok(())
 }
 
@@ -997,6 +1226,63 @@ pub fn probe_embedding_consent(
         }));
     }
     crate::egress::read_embedding_consent_in_conn(&conn).map(Some)
+}
+
+/// Probe persisted `source_settings` of an existing store read-only without creating `store.db`,
+/// triggering migrations, or leaving `-wal`/`-shm` sidecars when no non-empty WAL is present
+/// (§8.2).
+///
+/// Returns `Ok(None)` when `store.db` is absent, empty, or blank (uninitialized). Stores below
+/// schema version 5 return default settings without modifying the database.
+pub fn probe_source_settings(
+    paths: &SiltbedPaths,
+) -> Result<Option<Vec<SourceSetting>>, StoreError> {
+    assert_sqlite_version()?;
+    let root = paths.root();
+    if !validate_existing_dir(root, "root_dir")? {
+        return Ok(None);
+    }
+    let store_path = paths.store_db();
+    let Some(meta) = validate_regular_file_in_dir(root, &store_path, "store.db", "store_db")?
+    else {
+        return Ok(None);
+    };
+    if meta.len() == 0 {
+        return Ok(None);
+    }
+    if !crate::backup::has_sqlite_magic_header(&store_path)? {
+        return Err(StoreError::StoreCorrupt {
+            reason: "sqlite_notadb",
+        });
+    }
+
+    let wal_non_empty = is_wal_non_empty(paths)?;
+    let conn = open_probe(&store_path, wal_non_empty)?;
+    let ver_raw: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sqlite_err)?;
+    let ver = u32::try_from(ver_raw).map_err(|_| StoreError::StoreCorrupt {
+        reason: "invalid_schema_version",
+    })?;
+    if ver > STORE_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion { found: ver });
+    }
+    if ver == 0 {
+        let objects: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(map_sqlite_err)?;
+        if objects == 0 {
+            return Ok(None);
+        }
+        return Err(StoreError::StoreCorrupt {
+            reason: "schema_version_zero",
+        });
+    }
+    if ver < 5 {
+        let _ = verify_required_meta(&conn, ver)?;
+        return Ok(Some(default_source_settings()));
+    }
+    read_source_settings_in_conn(&conn).map(Some)
 }
 
 /// Open a file that nobody is writing to, without creating any other file next to it.

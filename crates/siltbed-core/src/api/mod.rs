@@ -18,7 +18,7 @@ mod tests;
 
 pub use agent::{
     AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentContext,
-    AgentOpenRequest, AgentRecallRequest, AgentRememberRequest, CallerIdentity,
+    AgentOpenRequest, AgentPageRequest, AgentRecallRequest, AgentRememberRequest, CallerIdentity,
 };
 pub use backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 pub use human::{
@@ -27,10 +27,12 @@ pub use human::{
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
-    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, MemoryImportSummary, ScanReport, SourceErrorBrief,
+    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest,
+    MemoryImportSummary, ScanReport, SourceErrorBrief, SourceSetAction, SourceSetting,
+    SourceStatusItem,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{
@@ -49,8 +51,8 @@ pub use purge::{
 };
 pub use rpc::{
     BootstrapProjectSelector, BootstrapResponse, EmptyRequest, ErrorBody, ErrorEnvelope,
-    HelloResponse, OpenOutcome, OpenTarget, RPC_VERSION, ReadProjectSelector, ShutdownRequest,
-    ShutdownResponse,
+    HelloResponse, OpenOutcome, OpenTarget, PageResponse, RPC_VERSION, ReadProjectSelector,
+    ShutdownRequest, ShutdownResponse,
 };
 pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,

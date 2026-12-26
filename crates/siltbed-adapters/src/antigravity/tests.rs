@@ -20,7 +20,7 @@ use crate::testkit::{
     assert_interruptions_change_nothing, assert_tags_hide_text_however_split,
     passes_for_words_of_the_user, read_all, read_from,
 };
-use crate::{DiscoveredSource, ParseLimits, SourceState, TranscriptAdapter, VendorHomes};
+use crate::{DiscoveredSource, ParseLimits, SourceState, TranscriptAdapter};
 
 const FIXTURE_MULTI_TURN: &str =
     include_str!("../../../../fixtures/antigravity/multi_turn_full.jsonl");
@@ -562,11 +562,15 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
     create_file(&gemini.join("antigravity/brain/empty-brain/.system_generated/logs/other.jsonl"));
     create_file(&t3.join("userdata/providers/antigravity/loose.txt"));
 
-    let found = AntigravityAdapter.discover(&VendorHomes {
-        gemini: Some(gemini.clone()),
-        t3: Some(t3.clone()),
-        ..VendorHomes::default()
-    });
+    let found_gemini = AntigravityAdapter.discover(&gemini);
+    let found_t3 = AntigravityAdapter.discover_t3_hosted(&t3);
+    let mut found_sources = found_gemini.sources;
+    found_sources.extend(found_t3.sources);
+    found_sources.sort_by(|a, b| a.locator.cmp(&b.locator));
+    let found = Discovery {
+        sources: found_sources,
+        skipped: found_gemini.skipped + found_t3.skipped,
+    };
 
     let mut expected = vec![
         DiscoveredSource {
@@ -619,16 +623,15 @@ fn discover_covers_all_three_roots_preference_and_same_brain_id() {
 #[test]
 fn discover_handles_missing_roots_symlinks_invalid_ids_non_utf8_and_permissions() {
     // Missing roots -> empty, skipped == 0.
-    let empty = AntigravityAdapter.discover(&VendorHomes::default());
-    assert_eq!(empty, Discovery::default());
-
     let missing_dir = tempfile::tempdir().unwrap();
-    let absent = AntigravityAdapter.discover(&VendorHomes {
-        gemini: Some(missing_dir.path().join("nope-gemini")),
-        t3: Some(missing_dir.path().join("nope-t3")),
-        ..VendorHomes::default()
-    });
-    assert_eq!(absent, Discovery::default());
+    assert_eq!(
+        AntigravityAdapter.discover(&missing_dir.path().join("nope-gemini")),
+        Discovery::default()
+    );
+    assert_eq!(
+        AntigravityAdapter.discover_t3_hosted(&missing_dir.path().join("nope-t3")),
+        Discovery::default()
+    );
 
     // Now construct a tree with every rejection case alongside one valid file.
     let tmp = tempfile::tempdir().unwrap();
@@ -683,11 +686,15 @@ fn discover_handles_missing_roots_symlinks_invalid_ids_non_utf8_and_permissions(
     let non_utf8_created =
         fs::create_dir(gemini.join("antigravity/brain").join(non_utf8_name)).is_ok();
 
-    let found = AntigravityAdapter.discover(&VendorHomes {
-        gemini: Some(gemini.clone()),
-        t3: Some(t3.clone()),
-        ..VendorHomes::default()
-    });
+    let found_gemini = AntigravityAdapter.discover(&gemini);
+    let found_t3 = AntigravityAdapter.discover_t3_hosted(&t3);
+    let mut found_sources = found_gemini.sources;
+    found_sources.extend(found_t3.sources);
+    found_sources.sort_by(|a, b| a.locator.cmp(&b.locator));
+    let found = Discovery {
+        sources: found_sources,
+        skipped: found_gemini.skipped + found_t3.skipped,
+    };
 
     assert_eq!(found.sources.len(), 1);
     assert_eq!(found.sources[0].path, valid_path);
@@ -700,15 +707,81 @@ fn discover_handles_missing_roots_symlinks_invalid_ids_non_utf8_and_permissions(
     fs::create_dir_all(&unreadable_brain).unwrap();
     fs::set_permissions(&unreadable_brain, fs::Permissions::from_mode(0o000)).unwrap();
     let can_still_read = fs::read_dir(&unreadable_brain).is_ok();
-    let perm_found = AntigravityAdapter.discover(&VendorHomes {
-        gemini: Some(perm_dir.path().to_path_buf()),
-        ..VendorHomes::default()
-    });
+    let perm_found = AntigravityAdapter.discover(perm_dir.path());
     fs::set_permissions(&unreadable_brain, fs::Permissions::from_mode(0o755)).unwrap();
     if !can_still_read {
         assert_eq!(perm_found.sources, vec![]);
         assert_eq!(perm_found.skipped, 1);
     }
+}
+
+#[test]
+fn discover_and_discover_t3_hosted_do_not_cross_scan_each_others_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gemini = tmp.path().join("gemini");
+    let t3 = tmp.path().join("t3");
+
+    let create_file = |path: &Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "\n").unwrap();
+    };
+
+    // Valid layouts in their proper homes (positive controls).
+    let gemini_direct =
+        gemini.join("antigravity/brain/direct-ok/.system_generated/logs/transcript_full.jsonl");
+    let gemini_cli =
+        gemini.join("antigravity-cli/brain/cli-ok/.system_generated/logs/transcript_full.jsonl");
+    let t3_acp = t3.join(
+        "userdata/providers/antigravity/inst1/antigravity-acp/brain/t3-ok/.system_generated/logs/transcript_full.jsonl",
+    );
+    create_file(&gemini_direct);
+    create_file(&gemini_cli);
+    create_file(&t3_acp);
+
+    // Cross-placed layouts that must NOT be discovered in the wrong home.
+    let wrong_t3_in_gemini = gemini.join(
+        "userdata/providers/antigravity/inst1/antigravity-acp/brain/wrong-in-gemini/.system_generated/logs/transcript_full.jsonl",
+    );
+    let wrong_direct_in_t3 = t3
+        .join("antigravity/brain/wrong-direct-in-t3/.system_generated/logs/transcript_full.jsonl");
+    let wrong_cli_in_t3 = t3
+        .join("antigravity-cli/brain/wrong-cli-in-t3/.system_generated/logs/transcript_full.jsonl");
+    create_file(&wrong_t3_in_gemini);
+    create_file(&wrong_direct_in_t3);
+    create_file(&wrong_cli_in_t3);
+
+    let from_gemini = AntigravityAdapter.discover(&gemini);
+    let gemini_ids: Vec<&str> = from_gemini
+        .sources
+        .iter()
+        .map(|s| s.native_session_id.as_str())
+        .collect();
+    assert!(gemini_ids.contains(&"direct-ok"));
+    assert!(gemini_ids.contains(&"cli-ok"));
+    assert!(
+        !gemini_ids.contains(&"wrong-in-gemini"),
+        "discover() must not scan T3 ACP paths inside gemini root: {gemini_ids:?}"
+    );
+    assert_eq!(from_gemini.sources.len(), 2);
+
+    let from_t3 = AntigravityAdapter.discover_t3_hosted(&t3);
+    let t3_ids: Vec<&str> = from_t3
+        .sources
+        .iter()
+        .map(|s| s.native_session_id.as_str())
+        .collect();
+    assert_eq!(t3_ids, vec!["t3-ok"]);
+    assert!(from_t3.sources[0].t3_managed);
+
+    // Non-Antigravity adapters default to empty for discover_t3_hosted.
+    assert_eq!(
+        crate::ClaudeAdapter.discover_t3_hosted(&t3),
+        Discovery::default()
+    );
+    assert_eq!(
+        crate::CodexAdapter.discover_t3_hosted(&t3),
+        Discovery::default()
+    );
 }
 
 fn assert_author_cases(cases: &[(&str, bool, &str, AuthorKind, OriginKind, &str)]) {
@@ -1811,10 +1884,7 @@ fn large_lines_unused_payloads_and_open_errors_are_handled() {
     let outside_logs = dir.path().join("outside_logs");
     fs::create_dir_all(&outside_logs).unwrap();
     fs::write(outside_logs.join(FULL_TRANSCRIPT), "\n").unwrap();
-    let disc = AntigravityAdapter.discover(&VendorHomes {
-        gemini: Some(swap_gemini),
-        ..VendorHomes::default()
-    });
+    let disc = AntigravityAdapter.discover(&swap_gemini);
     assert_eq!(disc.sources.len(), 1);
     fs::remove_dir_all(&logs_dir).unwrap();
     symlink(&outside_logs, &logs_dir).unwrap();

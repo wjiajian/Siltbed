@@ -1048,19 +1048,10 @@ fn touch_file(path: &Path, content: &str) {
 
 #[test]
 fn discover_handles_missing_home_and_empty_dirs() {
-    assert_eq!(
-        CodexAdapter.discover(&VendorHomes::default()),
-        Discovery::default()
-    );
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("does-not-exist");
-    assert_eq!(
-        CodexAdapter.discover(&VendorHomes {
-            codex: Some(missing),
-            ..VendorHomes::default()
-        }),
-        Discovery::default()
-    );
+    assert_eq!(CodexAdapter.discover(&missing), Discovery::default());
+    assert_eq!(CodexAdapter.discover(dir.path()), Discovery::default());
 }
 
 fn populate_invalid_discovery_entries(root: &Path) {
@@ -1138,10 +1129,7 @@ fn discover_sessions_three_level_and_archived_depth_six_and_priority() {
     );
     populate_invalid_discovery_entries(root);
 
-    let discovery = CodexAdapter.discover(&VendorHomes {
-        codex: Some(root.to_path_buf()),
-        ..VendorHomes::default()
-    });
+    let discovery = CodexAdapter.discover(root);
 
     assert_eq!(discovery.skipped, 3);
     assert_eq!(
@@ -1216,10 +1204,7 @@ fn discover_does_not_follow_symlinks_and_counts_unreadable_dirs() {
     fs::create_dir_all(&locked).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let discovery = CodexAdapter.discover(&VendorHomes {
-        codex: Some(root.clone()),
-        ..VendorHomes::default()
-    });
+    let discovery = CodexAdapter.discover(&root);
 
     // Restore permissions immediately so tempdir cleanup always succeeds.
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1235,10 +1220,7 @@ fn discover_does_not_follow_symlinks_and_counts_unreadable_dirs() {
     // Root itself as a symlink must not be followed.
     let link_root = dir.path().join("codex_link");
     symlink(&root, &link_root).unwrap();
-    let linked_discovery = CodexAdapter.discover(&VendorHomes {
-        codex: Some(link_root),
-        ..VendorHomes::default()
-    });
+    let linked_discovery = CodexAdapter.discover(&link_root);
     assert_eq!(linked_discovery, Discovery::default());
 }
 
@@ -1284,10 +1266,7 @@ fn open_rejects_symlinks_directories_and_invalid_identifiers() {
         &outside.join(format!("rollout-2026-12-22T09-00-00-{UUID_1}.jsonl")),
         FIXTURE_DESKTOP,
     );
-    let disc = CodexAdapter.discover(&VendorHomes {
-        codex: Some(home),
-        ..VendorHomes::default()
-    });
+    let disc = CodexAdapter.discover(&home);
     assert_eq!(disc.sources.len(), 1);
     fs::remove_dir_all(&day).unwrap();
     symlink(&outside, &day).unwrap();
@@ -1305,17 +1284,13 @@ fn open_rejects_symlinks_directories_and_invalid_identifiers() {
 fn zst_resume_after_moving_to_archived_sessions_matches_full_read() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let homes = VendorHomes {
-        codex: Some(root.to_path_buf()),
-        ..VendorHomes::default()
-    };
 
     // Baseline: read complete TUI fixture once.
     let full_path = root.join(format!(
         "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{UUID_4}.jsonl"
     ));
     touch_file(&full_path, FIXTURE_TUI);
-    let initial_disc = CodexAdapter.discover(&homes);
+    let initial_disc = CodexAdapter.discover(root);
     assert_eq!(initial_disc.sources.len(), 1);
     let whole = read_all(&CodexAdapter, &initial_disc.sources[0]);
     assert_eq!(whole.events.len(), 4);
@@ -1328,7 +1303,7 @@ fn zst_resume_after_moving_to_archived_sessions_matches_full_read() {
     let first_half = &FIXTURE_TUI[..line_start];
 
     fs::write(&full_path, first_half).unwrap();
-    let disc_before = CodexAdapter.discover(&homes);
+    let disc_before = CodexAdapter.discover(root);
     assert_eq!(disc_before.sources.len(), 1);
     let src_before = &disc_before.sources[0];
     assert_eq!(src_before.locator, format!("rollout:{UUID_4}"));
@@ -1343,7 +1318,7 @@ fn zst_resume_after_moving_to_archived_sessions_matches_full_read() {
     fs::create_dir_all(archived_zst.parent().unwrap()).unwrap();
     compress_zst(&archived_zst, FIXTURE_TUI.as_bytes());
 
-    let disc_after = CodexAdapter.discover(&homes);
+    let disc_after = CodexAdapter.discover(root);
     assert_eq!(disc_after.sources.len(), 1);
     let src_after = &disc_after.sources[0];
     assert_eq!(src_after.locator, src_before.locator);

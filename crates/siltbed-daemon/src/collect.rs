@@ -1,4 +1,4 @@
-//! The collector thread: finds transcripts, parses them, and hands them to the writer (§3.13).
+//! The collector thread: finds transcripts, parses them, and hands them to the writer (§3.13, §8).
 
 mod claude_memory;
 mod logic;
@@ -7,6 +7,7 @@ mod round;
 mod tests;
 mod watch;
 
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use siltbed_adapters::{ParseLimits, VendorHomes};
-use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief};
+use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief, SourceSetting};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_store::{StoreError, TruthStore};
 use thiserror::Error;
@@ -24,7 +25,7 @@ use tracing::{error, warn};
 
 use crate::clock::Clock;
 use crate::collect::logic::next_auto_round_deadline;
-use crate::collect::round::CollectorRunner;
+use crate::collect::round::{CollectorRunner, watch_dirs_for_settings};
 use crate::collect::watch::DirWatcher;
 use crate::writer::WriterHandle;
 
@@ -51,6 +52,7 @@ type ScanWaiter = oneshot::Sender<Result<ScanReport, CollectError>>;
 struct LoopState {
     stopping: bool,
     stopped: bool,
+    immediate_round: bool,
     first_dirty: Option<Instant>,
     last_dirty: Option<Instant>,
     pending_scans: Vec<ScanWaiter>,
@@ -102,10 +104,130 @@ impl Drop for StopGuard<'_> {
     }
 }
 
+/// Deterministic test hooks for proving concurrency invariants (§8.6) without sleeps.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CollectorTestHooks {
+    pub(crate) before_ingest_write: Mutex<Option<BeforeWriteBarrier>>,
+    pub(crate) after_ingest_enqueued: Mutex<Option<(&'static str, std::sync::mpsc::Sender<()>)>>,
+    pub(crate) after_sync_settings_read: Mutex<Option<SyncSettingsBarrier>>,
+}
+
+#[cfg(test)]
+pub(crate) struct BeforeWriteBarrier {
+    pub(crate) provider: &'static str,
+    pub(crate) entered: std::sync::mpsc::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+pub(crate) struct SyncSettingsBarrier {
+    pub(crate) entered: std::sync::mpsc::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl CollectorTestHooks {
+    pub(crate) fn arm_after_sync_settings_read(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self
+            .after_sync_settings_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(SyncSettingsBarrier {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn pause_after_sync_settings_read(&self) {
+        let barrier = self
+            .after_sync_settings_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(b) = barrier {
+            let _ = b.entered.send(());
+            let _ = b.release.recv();
+        }
+    }
+
+    pub(crate) fn arm_before_ingest_write(
+        &self,
+        provider: &'static str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self
+            .before_ingest_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(BeforeWriteBarrier {
+            provider,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn pause_before_ingest_write(&self, provider: &str) {
+        let barrier = {
+            let mut guard = self
+                .before_ingest_write
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|b| b.provider == provider) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(b) = barrier {
+            let _ = b.entered.send(());
+            let _ = b.release.recv();
+        }
+    }
+
+    pub(crate) fn arm_after_ingest_enqueued(
+        &self,
+        provider: &'static str,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self
+            .after_ingest_enqueued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((provider, tx));
+        rx
+    }
+
+    pub(crate) fn notify_after_ingest_enqueued(&self, provider: &str) {
+        let tx = {
+            let mut guard = self
+                .after_ingest_enqueued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|(p, _)| *p == provider) {
+                guard.take().map(|(_, tx)| tx)
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// Talks to the collector thread. Cheap to clone.
 #[derive(Clone)]
 pub struct CollectorHandle {
     shared: Arc<Shared>,
+    watcher: Arc<Mutex<DirWatcher>>,
+    default_homes: VendorHomes,
+    #[cfg(test)]
+    test_hooks: Arc<CollectorTestHooks>,
 }
 
 /// Joins the collector thread. Shut it down before the writer.
@@ -138,6 +260,15 @@ pub(crate) fn spawn_with_limits(
         memory_imports: Arc::clone(&memory_imports),
     });
 
+    let dirty_shared = Arc::clone(&shared);
+    let watcher = Arc::new(Mutex::new(DirWatcher::new(Arc::new(move || {
+        dirty_shared.mark_fs_dirty();
+    }))));
+
+    let default_homes = config.homes.clone();
+    #[cfg(test)]
+    let test_hooks = Arc::new(CollectorTestHooks::default());
+
     let mut runner = CollectorRunner::new(
         ro_truth,
         writer,
@@ -148,21 +279,32 @@ pub(crate) fn spawn_with_limits(
         stop_flag,
         source_errors,
         memory_imports,
+        Arc::clone(&watcher),
+        #[cfg(test)]
+        Arc::clone(&test_hooks),
     );
 
-    // Register initial directory watches before returning so edits right after `spawn()` are caught.
-    let dirty_shared = Arc::clone(&shared);
-    let mut watcher = DirWatcher::new(Arc::new(move || dirty_shared.mark_fs_dirty()));
-    watcher.ensure_watches(&runner.resolved_homes());
+    // Register initial directory watches from `store.db` before returning so edits right after
+    // `spawn()` are caught; if `source_settings` is unreadable, watch nothing (fail closed, §8.2).
+    if runner.sync_watches_from_truth().is_err() {
+        warn!(
+            code = "source_settings_unreadable",
+            "failed to read source_settings at collector startup; watching no source directories"
+        );
+    }
 
     let thread_shared = Arc::clone(&shared);
     let thread = thread::Builder::new()
         .name("collector".into())
-        .spawn(move || run_loop(&thread_shared, &mut runner, &mut watcher))
+        .spawn(move || run_loop(&thread_shared, &mut runner))
         .map_err(|err: io::Error| CollectError::Store(StoreError::Io(err)))?;
 
     let handle = CollectorHandle {
         shared: Arc::clone(&shared),
+        watcher,
+        default_homes,
+        #[cfg(test)]
+        test_hooks,
     };
     let collector_thread = CollectorThread { shared, thread };
     Ok((handle, collector_thread))
@@ -183,6 +325,39 @@ impl CollectorHandle {
         rx.await.unwrap_or(Err(CollectError::Stopped))
     }
 
+    /// Rebuild directory watches immediately after `source_settings` changed in `store.db`, drop
+    /// cached errors for disabled providers, and wake the collector thread (§8.3, §8.4).
+    ///
+    /// When `trigger_round` is `true` (enable, set-dir, reset-dir on an enabled source), the
+    /// collector runs a round immediately without waiting for debounce or reconcile intervals.
+    pub fn notify_settings_changed(&self, settings: &[SourceSetting], trigger_round: bool) {
+        let targets = watch_dirs_for_settings(&self.default_homes, settings);
+        {
+            let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+            watcher.ensure_watches(&targets);
+        }
+        {
+            let enabled: HashSet<&str> = settings
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.provider.as_str())
+                .collect();
+            let mut errors = self
+                .shared
+                .source_errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            errors.retain(|e| enabled.contains(e.provider.as_str()));
+        }
+        {
+            let mut state = self.shared.lock_state();
+            if !state.stopping && !state.stopped && trigger_round {
+                state.immediate_round = true;
+            }
+        }
+        self.shared.wake.notify_one();
+    }
+
     /// Sources that failed and are being retried later.
     pub fn source_errors(&self) -> Vec<SourceErrorBrief> {
         self.shared
@@ -199,6 +374,19 @@ impl CollectorHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_dirs(&self) -> HashSet<PathBuf> {
+        self.watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watched_dirs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hooks(&self) -> &Arc<CollectorTestHooks> {
+        &self.test_hooks
     }
 }
 
@@ -235,7 +423,8 @@ fn wait_for_next_round(shared: &Shared, last_round_end: Option<Instant>) -> Wake
         if state.stopping {
             return WakeAction::Stop;
         }
-        if !state.pending_scans.is_empty() {
+        if !state.pending_scans.is_empty() || state.immediate_round {
+            state.immediate_round = false;
             state.first_dirty = None;
             state.last_dirty = None;
             let waiters = std::mem::take(&mut state.pending_scans);
@@ -267,7 +456,7 @@ fn wait_for_next_round(shared: &Shared, last_round_end: Option<Instant>) -> Wake
     }
 }
 
-fn run_loop(shared: &Shared, runner: &mut CollectorRunner, watcher: &mut DirWatcher) {
+fn run_loop(shared: &Shared, runner: &mut CollectorRunner) {
     let _guard = StopGuard(shared);
     let mut last_round_end: Option<Instant> = None;
 
@@ -277,7 +466,6 @@ fn run_loop(shared: &Shared, runner: &mut CollectorRunner, watcher: &mut DirWatc
             WakeAction::Stop => break,
         };
 
-        watcher.ensure_watches(&runner.resolved_homes());
         let outcome = runner.run_round();
         last_round_end = Some(Instant::now());
 

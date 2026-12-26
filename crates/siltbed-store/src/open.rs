@@ -142,6 +142,32 @@ SELECT project_id, kind, value
 FROM project_aliases
 ";
 
+pub(crate) const COUNT_SESSIONS_BY_PROVIDER_SQL: &str = "
+SELECT provider, COUNT(*)
+FROM sessions
+GROUP BY provider
+";
+
+pub(crate) const COUNT_EVENTS_BY_PROVIDER_SQL: &str = "
+SELECT provider, COUNT(*)
+FROM events
+GROUP BY provider
+";
+
+pub(crate) const LAST_OK_BY_PROVIDER_SQL: &str = "
+SELECT provider, MAX(last_ok_at)
+FROM sources
+GROUP BY provider
+";
+
+/// Per-provider persisted counts and last successful read time (`silt source list`, §8.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceProviderStats {
+    pub sessions: usize,
+    pub events: usize,
+    pub last_ok_at: Option<i64>,
+}
+
 impl TruthStore {
     /// Open one memory with the full text of the selected version (defaulting to `effective`,
     /// or `head` when none is effective), its refs and evidence briefs, and metadata for up to
@@ -418,6 +444,49 @@ impl TruthStore {
                 .cmp(&b.name)
                 .then_with(|| a.project_id.cmp(&b.project_id))
         });
+        Ok(out)
+    }
+
+    /// Aggregate persisted sessions, events, and latest `last_ok_at` per provider in a single
+    /// read snapshot (`silt source list`, §8.5).
+    pub fn source_stats(&self) -> Result<HashMap<String, SourceProviderStats>, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let mut out: HashMap<String, SourceProviderStats> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(COUNT_SESSIONS_BY_PROVIDER_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let raw: i64 = row.get(1)?;
+                let count = usize::try_from(raw).map_err(|_| StoreError::CorruptData {
+                    context: "sessions.count",
+                })?;
+                out.entry(provider).or_default().sessions = count;
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(COUNT_EVENTS_BY_PROVIDER_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let raw: i64 = row.get(1)?;
+                let count = usize::try_from(raw).map_err(|_| StoreError::CorruptData {
+                    context: "events.count",
+                })?;
+                out.entry(provider).or_default().events = count;
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(LAST_OK_BY_PROVIDER_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let last_ok_at: Option<i64> = row.get(1)?;
+                out.entry(provider).or_default().last_ok_at = last_ok_at;
+            }
+        }
         Ok(out)
     }
 }

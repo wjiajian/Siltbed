@@ -10,7 +10,8 @@ use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
 
 use crate::cli::embedding;
-use crate::cli::format::{format_ts, human_client, report_api_error};
+use crate::cli::format::{format_ts, human_client, is_route_not_found, report_api_error};
+use crate::cli::source;
 use crate::cli::terminal;
 
 #[derive(Debug, Args)]
@@ -62,6 +63,19 @@ pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
         "embedding: {}",
         embedding::format_status_line(status.embedding.as_ref())
     ));
+    match client.sources().await {
+        Ok(resp) => {
+            if let Some(line) = source::format_status_summary_line(&resp.sources) {
+                terminal::println(&line);
+            }
+        }
+        Err(err) if is_route_not_found(&err) => {}
+        Err(_) => {
+            terminal::println(
+                "sources:  ERROR (failed to read source settings; collection paused)",
+            );
+        }
+    }
 
     let s = &status.store;
     terminal::println(&format!(

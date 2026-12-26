@@ -76,6 +76,17 @@ pub struct AgentBootstrapRequest {
     pub token_budget: Option<usize>,
 }
 
+/// Request payload for `POST /v1/agent/page` (§9.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPageRequest {
+    pub context: AgentContext,
+    #[serde(default)]
+    pub project: BootstrapProjectSelector,
+    #[serde(default)]
+    pub token_budget: Option<usize>,
+}
+
 /// Request payload for `POST /v1/agent/recall`.
 ///
 /// Excludes the current session's transcript by default unless `include_current_session` is true (§3.14).

@@ -10,17 +10,18 @@ use siltbed_core::api::human::{
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
-    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, ScanReport,
+    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, ScanReport,
+    SourceStatusItem,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
     PinOutcome, RestoreOutcome, RevokeOutcome, UnpinOutcome,
 };
 use siltbed_core::api::rpc::{
-    BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome, ShutdownResponse,
+    BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome, PageResponse, ShutdownResponse,
 };
 use siltbed_core::api::search::{RecallOutcome, RecallRequest};
 use siltbed_core::api::undo::{
@@ -166,6 +167,11 @@ impl HumanClient {
         self.connector.post_json(routes::HUMAN_BOOTSTRAP, req).await
     }
 
+    /// Render the human Chinese Markdown Project Page via `POST /v1/human/page` (§9.3).
+    pub async fn page(&self, req: &HumanPageRequest) -> Result<PageResponse, ApiError> {
+        self.connector.post_json(routes::HUMAN_PAGE, req).await
+    }
+
     /// Preview agent bootstrap via `POST /v1/human/agent_bootstrap` (unaffected by agent access
     /// mode and never registers projects, §3.5).
     pub async fn agent_bootstrap(
@@ -239,6 +245,25 @@ impl HumanClient {
     pub async fn embedding_consent_revoke(&self) -> Result<EmbeddingConsentState, ApiError> {
         self.connector
             .post_json(routes::HUMAN_EMBEDDING_CONSENT_REVOKE, &EmptyRequest {})
+            .await
+    }
+
+    /// List registered conversation sources, their settings, and live statistics via
+    /// `POST /v1/human/sources` (§8.5).
+    pub async fn sources(&self) -> Result<HumanSourcesResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_SOURCES, &EmptyRequest {})
+            .await
+    }
+
+    /// Update one conversation source's enabled flag or root directory via
+    /// `POST /v1/human/source_set` (§8.5).
+    pub async fn source_set(
+        &self,
+        req: &HumanSourceSetRequest,
+    ) -> Result<SourceStatusItem, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_SOURCE_SET, req)
             .await
     }
 

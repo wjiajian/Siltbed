@@ -13,6 +13,7 @@ pub mod ids;
 pub mod ingest;
 pub mod lexical;
 pub mod model;
+pub mod page;
 pub mod paths;
 pub mod quote;
 pub mod recall;

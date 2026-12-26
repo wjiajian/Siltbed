@@ -9,7 +9,7 @@ use crate::api::maintenance::PurgeCleanupReport;
 use crate::api::memory::{PendingReviewFilter, PendingReviewItem, SupersedeDecision};
 use crate::api::purge::{PurgeOutcome, PurgePlanOutcome, PurgeTarget};
 use crate::api::read::{ProjectSummary, StoreStatus};
-use crate::api::rpc::OpenTarget;
+use crate::api::rpc::{BootstrapProjectSelector, OpenTarget};
 use crate::api::search::RecallRequest;
 use crate::api::serde_ext;
 use crate::ids::{MemoryId, ProjectId, VersionId};
@@ -243,6 +243,20 @@ pub struct HumanBootstrapRequest {
     pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub token_budget: Option<usize>,
+}
+
+/// Request payload for `POST /v1/human/page` (§9.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanPageRequest {
+    #[serde(default)]
+    pub project: BootstrapProjectSelector,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
+    #[serde(default)]
+    pub git_common_dir: Option<String>,
 }
 
 /// Request payload for `POST /v1/human/purge_plan`.
@@ -583,4 +597,82 @@ pub struct ScanReport {
     pub source_errors: Vec<SourceErrorBrief>,
     #[serde(default)]
     pub memory_imports: MemoryImportSummary,
+}
+
+/// Persisted setting for one conversation source (`store.db` table `source_settings`, §8.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSetting {
+    pub provider: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl SourceSetting {
+    /// Default setting for a source with no row in `source_settings` (§8.2).
+    pub fn default_for(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            enabled: true,
+            root_dir: None,
+            updated_at: 0,
+        }
+    }
+
+    /// Disabled default setting used when current settings cannot be read during backup restore (§8.2).
+    pub fn disabled_default_for(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            enabled: false,
+            root_dir: None,
+            updated_at: 0,
+        }
+    }
+}
+
+/// Live status and statistics for one registered conversation source (`POST /v1/human/sources`, §8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStatusItem {
+    pub provider: String,
+    pub display_name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    pub is_default_dir: bool,
+    pub dir_exists: bool,
+    pub sessions: usize,
+    pub events: usize,
+    #[serde(default)]
+    pub last_ok_at: Option<i64>,
+    pub error_count: usize,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Response payload for `POST /v1/human/sources` (§8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanSourcesResponse {
+    pub sources: Vec<SourceStatusItem>,
+}
+
+/// Operation performed by `POST /v1/human/source_set` (§8.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceSetAction {
+    Enable,
+    Disable,
+    SetDir,
+    ResetDir,
+}
+
+/// Request payload for `POST /v1/human/source_set` (§8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSourceSetRequest {
+    pub provider: String,
+    pub action: SourceSetAction,
+    #[serde(default)]
+    pub root_dir: Option<String>,
 }

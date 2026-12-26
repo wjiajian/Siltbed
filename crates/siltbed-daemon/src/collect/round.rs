@@ -10,11 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use siltbed_adapters::t3::{attribute, enrich};
 use siltbed_adapters::{
-    AdapterError, AdapterVersions, AntigravityAdapter, ClaudeAdapter, CodexAdapter,
-    DiscoveredSource, ParseLimits, SessionMeta, SourceState as AdapterSourceState,
-    TranscriptAdapter, VendorHomes,
+    AdapterError, AdapterVersions, DiscoveredSource, ParseLimits, SOURCES, SessionMeta,
+    SourceState as AdapterSourceState, TranscriptAdapter, VendorHomes, find_source,
 };
-use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief};
+use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief, SourceSetting};
 use siltbed_core::ingest::{MAX_INGEST_BATCH_EVENTS, NormalizedEvent, SourceCursor, is_t3_verdict};
 use siltbed_core::model::TranscriptRole;
 use siltbed_core::t3::{T3Session, T3Sessions};
@@ -26,13 +25,67 @@ use tracing::warn;
 
 use crate::clock::Clock;
 use crate::collect::CollectError;
+#[cfg(test)]
+use crate::collect::CollectorTestHooks;
 use crate::collect::claude_memory::ClaudeMemoryImporter;
 use crate::collect::logic::{
     AttributionCheckInput, AttributionCheckState, FileSig, ReadPlan, SourceOrderKey, T3FileSig,
     backoff_duration_ms, compute_attribution_stamp, plan_source_read, project_identity_from_meta,
     should_check_attribution, should_submit_batch, sort_sources_by_mtime_desc,
 };
+use crate::collect::watch::DirWatcher;
 use crate::writer::{Priority, WriterError, WriterHandle};
+
+/// Outcome of a provider-scoped collector writer job (§8.3).
+pub(crate) enum ProviderJobOutcome<T> {
+    Ran(T),
+    /// The provider was disabled in `store.db` before this job executed; zero writes occurred.
+    SkippedDisabled,
+}
+
+/// Compute the set of existing directories to watch for the given persisted `source_settings`
+/// (§8.1, §8.3, §8.4). Disabled sources are excluded so edits in their directories never wake the
+/// collector; T3's `userdata` directory is watched only while at least one source is enabled.
+pub(crate) fn watch_dirs_for_settings(
+    default_homes: &VendorHomes,
+    settings: &[SourceSetting],
+) -> HashSet<PathBuf> {
+    let resolved_defaults = resolve_vendor_homes(default_homes);
+    let mut out = HashSet::new();
+    let mut any_enabled = false;
+
+    for desc in SOURCES {
+        let setting = settings.iter().find(|s| s.provider == desc.provider_id);
+        let enabled = setting.is_none_or(|s| s.enabled);
+        if !enabled {
+            continue;
+        }
+        any_enabled = true;
+        let dir = match setting.and_then(|s| s.root_dir.as_deref()) {
+            Some(custom) => {
+                let path = PathBuf::from(custom);
+                fs::canonicalize(&path).unwrap_or(path)
+            }
+            None => match resolved_defaults.root_for(desc.provider_id) {
+                Some(default_dir) => default_dir.to_path_buf(),
+                None => continue,
+            },
+        };
+        if fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            out.insert(dir);
+        }
+    }
+
+    if any_enabled && let Some(t3_root) = resolved_defaults.t3 {
+        // T3 also keeps whole worktrees in its home. Builds there would wake the collector all the time.
+        let t3_userdata = t3_root.join("userdata");
+        if fs::metadata(&t3_userdata).is_ok_and(|meta| meta.is_dir()) {
+            out.insert(t3_userdata);
+        }
+    }
+
+    out
+}
 
 /// Maximum memory budget for re-parsing a session's user prompts during T3 attribution (§3.13).
 const MAX_ATTRIBUTION_BYTES: usize = 64 << 20;
@@ -185,10 +238,14 @@ pub(crate) struct CollectorRunner {
     stop_flag: Arc<AtomicBool>,
     shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
     shared_memory_imports: Arc<Mutex<MemoryImportSummary>>,
+    watcher: Arc<Mutex<DirWatcher>>,
     backoff: HashMap<(String, String), BackoffEntry>,
+    root_dir_errors: HashMap<String, &'static str>,
     t3_cache: T3Cache,
     last_checks: HashMap<(String, String), AttributionCheckState>,
     claude_memory: ClaudeMemoryImporter,
+    #[cfg(test)]
+    test_hooks: Arc<CollectorTestHooks>,
 }
 
 impl CollectorRunner {
@@ -203,6 +260,8 @@ impl CollectorRunner {
         stop_flag: Arc<AtomicBool>,
         shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
         shared_memory_imports: Arc<Mutex<MemoryImportSummary>>,
+        watcher: Arc<Mutex<DirWatcher>>,
+        #[cfg(test)] test_hooks: Arc<CollectorTestHooks>,
     ) -> Self {
         Self {
             ro_truth,
@@ -214,10 +273,14 @@ impl CollectorRunner {
             stop_flag,
             shared_errors,
             shared_memory_imports,
+            watcher,
             backoff: HashMap::new(),
+            root_dir_errors: HashMap::new(),
             t3_cache: T3Cache::new(),
             last_checks: HashMap::new(),
             claude_memory: ClaudeMemoryImporter::default(),
+            #[cfg(test)]
+            test_hooks,
         }
     }
 
@@ -225,10 +288,45 @@ impl CollectorRunner {
         resolve_vendor_homes(&self.homes)
     }
 
-    /// Execute one complete collection round (§3.13):
-    /// discover -> ingest batches -> T3 attribution -> `verify_changed_events` until done.
+    /// Re-read `source_settings` from `store.db` and rebuild directory watches while holding the
+    /// watcher lock continuously so concurrent disable/change notifications always win last.
+    /// On read error, clears all watches (fail closed) and returns the error (§8.2, §8.3).
+    pub(crate) fn sync_watches_from_truth(&self) -> Result<Vec<SourceSetting>, CollectError> {
+        let mut watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.ro_truth.source_settings() {
+            Ok(settings) => {
+                #[cfg(test)]
+                self.test_hooks.pause_after_sync_settings_read();
+                let targets = watch_dirs_for_settings(&self.homes, &settings);
+                watcher.ensure_watches(&targets);
+                Ok(settings)
+            }
+            Err(err) => {
+                watcher.ensure_watches(&HashSet::new());
+                Err(CollectError::Store(err))
+            }
+        }
+    }
+
+    /// Execute one complete collection round (§3.13, §8):
+    /// read settings -> update watches -> discover enabled -> ingest -> attribute -> memory import -> verify.
     pub(crate) fn run_round(&mut self) -> Result<ScanReport, CollectError> {
         self.check_can_run()?;
+
+        // Always re-read `source_settings` from `store.db` at the start of every round. If the
+        // table is unreadable/corrupt, collect nothing for any provider and report the error (§8.2).
+        let settings = self.sync_watches_from_truth()?;
+        let enabled_providers: HashSet<String> = settings
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.provider.clone())
+            .collect();
+        let round_root_dirs: HashMap<String, Option<String>> = settings
+            .iter()
+            .map(|s| (s.provider.clone(), s.root_dir.clone()))
+            .collect();
+
+        self.prune_disabled_errors(&enabled_providers);
 
         let resolved_homes = self.resolved_homes();
         let t3_db_path = resolved_homes
@@ -236,23 +334,55 @@ impl CollectorRunner {
             .as_ref()
             .map(|root| root.join("userdata").join("statev2.sqlite"));
 
-        let discovered = discover_all_sources(&resolved_homes);
+        let (discovered, claude_effective_root) =
+            discover_enabled_sources(&resolved_homes, &settings, &mut self.root_dir_errors);
         self.prune_vanished_errors(&discovered);
 
-        self.t3_cache.begin_round(t3_db_path.as_deref());
+        if enabled_providers.is_empty() {
+            self.t3_cache.clear_cache();
+        } else {
+            self.t3_cache.begin_round(t3_db_path.as_deref());
+        }
         let outcome = self.run_round_inner(
             &discovered,
-            resolved_homes.claude.as_deref(),
+            &enabled_providers,
+            &round_root_dirs,
+            claude_effective_root.as_deref(),
             t3_db_path.as_deref(),
         );
         self.t3_cache.end_round();
+        // If any provider was disabled or redirected mid-round, drop stale errors before
+        // publishing (§8.3, §8.4, §8.6).
+        if let Ok(fresh_settings) = self.ro_truth.source_settings() {
+            let fresh_enabled: HashSet<String> = fresh_settings
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.provider.clone())
+                .collect();
+            self.prune_disabled_errors(&fresh_enabled);
+            for fresh in &fresh_settings {
+                if round_root_dirs.get(&fresh.provider) != Some(&fresh.root_dir) {
+                    self.backoff
+                        .retain(|(provider, _), _| provider != &fresh.provider);
+                    self.root_dir_errors.remove(&fresh.provider);
+                }
+            }
+        }
         self.publish_errors();
-        outcome
+        match outcome {
+            Ok(mut report) => {
+                report.source_errors = self.snapshot_errors();
+                Ok(report)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn run_round_inner(
         &mut self,
         discovered: &[DiscoveredWithMeta],
+        enabled_providers: &HashSet<String>,
+        round_root_dirs: &HashMap<String, Option<String>>,
         claude_home: Option<&Path>,
         t3_db_path: Option<&Path>,
     ) -> Result<ScanReport, CollectError> {
@@ -283,14 +413,36 @@ impl CollectorRunner {
                 ));
                 continue;
             }
-            report.sources_scanned += 1;
 
-            let status = contain(|| self.ingest_one_source(&item.source, t3_db_path))?
-                .unwrap_or_else(|code| SourceIngestStatus::Failed { code });
+            // Re-check before opening: once a source is disabled or redirected mid-round, none of
+            // its remaining files from the old setting may be read, not merely not written
+            // (§8.3, §8.4).
+            let expected_root_dir = round_root_dirs
+                .get(item.source.provider)
+                .and_then(Option::as_deref);
+            let status = if self
+                .ro_truth
+                .is_source_active_with_root(item.source.provider, expected_root_dir)?
+            {
+                report.sources_scanned += 1;
+                contain(|| self.ingest_one_source(&item.source, expected_root_dir, t3_db_path))?
+                    .unwrap_or_else(|code| SourceIngestStatus::Failed { code })
+            } else {
+                SourceIngestStatus::Disabled
+            };
             match status {
                 SourceIngestStatus::Done { batches } => {
                     report.batches_ingested += batches;
                     self.backoff.remove(&key);
+                }
+                SourceIngestStatus::Disabled => {
+                    // Disabled or redirected mid-round: drop backoff, do not count as error, skip
+                    // attribution (§8.3, §8.4).
+                    self.backoff.remove(&key);
+                    incomplete_sessions.insert((
+                        item.source.provider.to_owned(),
+                        item.source.native_session_id.clone(),
+                    ));
                 }
                 SourceIngestStatus::Deferred | SourceIngestStatus::ConflictAbandoned => {
                     incomplete_sessions.insert((
@@ -311,12 +463,43 @@ impl CollectorRunner {
         // Step 4: T3 author attribution once all sources of each session reached EOF.
         self.check_can_run()?;
         if self.t3_cache.is_available() {
-            let updated =
-                self.run_attribution_phase(discovered, &incomplete_sessions, t3_db_path)?;
+            let updated = self.run_attribution_phase(
+                discovered,
+                enabled_providers,
+                round_root_dirs,
+                &incomplete_sessions,
+                t3_db_path,
+            )?;
             report.attributions_updated = updated;
         }
 
-        // Step 4.5: Import Claude Code memory files after attribution and before verification (§2.3).
+        // Step 4.5: Import Claude Code memory files after attribution and before verification (§2.3, §8.3).
+        let claude_expected_root_dir = round_root_dirs
+            .get(siltbed_adapters::claude_memory::CLAUDE_MEMORY_PROVIDER)
+            .and_then(Option::as_deref);
+        report.memory_imports =
+            self.run_claude_memory_phase(claude_home, claude_expected_root_dir)?;
+
+        // Step 5: drain `verify_changed_events` at the end of every round (even empty ones, §3.13).
+        // Intentionally NOT gated by any single provider: verifies already-ingested content (§8.3).
+        loop {
+            self.check_can_run()?;
+            let now_ms = (self.clock)();
+            let progress = self.run_writer_job(move |truth| truth.verify_changed_events(now_ms))?;
+            report.verifications_run += progress.report.processed;
+            if !progress.more {
+                break;
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn run_claude_memory_phase(
+        &mut self,
+        claude_home: Option<&Path>,
+        expected_root_dir: Option<&str>,
+    ) -> Result<MemoryImportSummary, CollectError> {
         self.check_can_run()?;
         let stop_flag = &self.stop_flag;
         let writer = &self.writer;
@@ -329,42 +512,36 @@ impl CollectorRunner {
         };
         let memory_imports = self.claude_memory.run(
             claude_home,
+            expected_root_dir,
             &self.ro_truth,
             &self.writer,
             &self.clock,
             &check_can_run,
         )?;
         self.publish_memory_imports(&memory_imports);
-        report.memory_imports = memory_imports;
-
-        // Step 5: drain `verify_changed_events` at the end of every round (even empty ones, §3.13).
-        loop {
-            self.check_can_run()?;
-            let now_ms = (self.clock)();
-            let progress = self.run_writer_job(move |truth| truth.verify_changed_events(now_ms))?;
-            report.verifications_run += progress.report.processed;
-            if !progress.more {
-                break;
-            }
-        }
-
-        report.source_errors = self.snapshot_errors();
-        Ok(report)
+        Ok(memory_imports)
     }
 
     fn ingest_one_source(
         &mut self,
         source: &DiscoveredSource,
+        expected_root_dir: Option<&str>,
         t3_db_path: Option<&Path>,
     ) -> Result<SourceIngestStatus, CollectError> {
-        let adapter = adapter_for_provider(source.provider);
+        let adapter = adapter_for_provider(source.provider)?;
         let current_versions = adapter.versions(source);
 
         let mut retried_conflict = false;
         let mut total_batches = 0usize;
 
         loop {
-            match self.ingest_source_attempt(source, adapter, current_versions, t3_db_path)? {
+            match self.ingest_source_attempt(
+                source,
+                expected_root_dir,
+                adapter,
+                current_versions,
+                t3_db_path,
+            )? {
                 SourceAttempt::Finished(status) => {
                     return Ok(match status {
                         SourceIngestStatus::Done { batches } => SourceIngestStatus::Done {
@@ -387,11 +564,18 @@ impl CollectorRunner {
     fn ingest_source_attempt(
         &mut self,
         source: &DiscoveredSource,
+        expected_root_dir: Option<&str>,
         adapter: &dyn TranscriptAdapter,
         current_versions: AdapterVersions,
         t3_db_path: Option<&Path>,
     ) -> Result<SourceAttempt, CollectError> {
         self.check_can_run()?;
+        if !self
+            .ro_truth
+            .is_source_active_with_root(source.provider, expected_root_dir)?
+        {
+            return Ok(SourceAttempt::Finished(SourceIngestStatus::Disabled));
+        }
 
         // Record file length and mtime BEFORE opening the file (§3.13 step 2).
         let file_before = match stat_regular_file(&source.path) {
@@ -462,6 +646,7 @@ impl CollectorRunner {
         let t3_session = self.find_t3_session(source.provider, &source.native_session_id);
         self.drain_source_batches(
             source,
+            expected_root_dir,
             reader.as_mut(),
             stored.as_ref(),
             file_before,
@@ -475,6 +660,7 @@ impl CollectorRunner {
     fn drain_source_batches(
         &self,
         source: &DiscoveredSource,
+        expected_root_dir: Option<&str>,
         reader: &mut dyn siltbed_adapters::TranscriptReader,
         stored: Option<&siltbed_store::SourceState>,
         file_before: SourceFile,
@@ -508,6 +694,9 @@ impl CollectorRunner {
                 is_first_batch,
                 batch_reread,
             ) {
+                #[cfg(test)]
+                self.test_hooks.pause_before_ingest_write(source.provider);
+
                 let (mut ingest_batch, project_identity) = self.build_ingest_batch(
                     source,
                     &parsed,
@@ -518,28 +707,35 @@ impl CollectorRunner {
                     t3_session,
                 );
                 let now_ms = (self.clock)();
-                let outcome = self.run_writer_job(move |truth| {
-                    resolve_and_attach_project(
-                        truth,
-                        &mut ingest_batch,
-                        project_identity.as_ref(),
-                        now_ms,
-                    )?;
-                    truth.ingest_batch(&ingest_batch, now_ms)
-                })?;
+                let outcome = self.run_provider_ingest_job(
+                    source.provider,
+                    expected_root_dir,
+                    move |truth| {
+                        resolve_and_attach_project(
+                            truth,
+                            &mut ingest_batch,
+                            project_identity.as_ref(),
+                            now_ms,
+                        )?;
+                        truth.ingest_batch(&ingest_batch, now_ms)
+                    },
+                )?;
 
                 match outcome {
-                    IngestOutcome::Applied(rep) => {
+                    ProviderJobOutcome::SkippedDisabled => {
+                        return Ok(SourceAttempt::Finished(SourceIngestStatus::Disabled));
+                    }
+                    ProviderJobOutcome::Ran(IngestOutcome::Applied(rep)) => {
                         batches += 1;
                         if rep.cleanup_needed {
                             self.writer.request_cleanup();
                         }
                         expected_cursor = Some(rep.cursor);
                     }
-                    IngestOutcome::CursorConflict { .. } => {
+                    ProviderJobOutcome::Ran(IngestOutcome::CursorConflict { .. }) => {
                         return Ok(SourceAttempt::Conflict { batches });
                     }
-                    IngestOutcome::InvalidBatch(_) => {
+                    ProviderJobOutcome::Ran(IngestOutcome::InvalidBatch(_)) => {
                         warn!(
                             code = "invalid_ingest_batch",
                             provider = source.provider,
@@ -611,6 +807,8 @@ impl CollectorRunner {
     fn run_attribution_phase(
         &mut self,
         discovered: &[DiscoveredWithMeta],
+        enabled_providers: &HashSet<String>,
+        round_root_dirs: &HashMap<String, Option<String>>,
         incomplete_sessions: &HashSet<(String, String)>,
         t3_db_path: Option<&Path>,
     ) -> Result<usize, CollectError> {
@@ -638,6 +836,7 @@ impl CollectorRunner {
             .ro_truth
             .attribution_candidates()?
             .into_iter()
+            .filter(|cand| enabled_providers.contains(cand.provider.as_str()))
             .map(|cand| {
                 (
                     (cand.provider.clone(), cand.native_session_id.clone()),
@@ -649,7 +848,9 @@ impl CollectorRunner {
         let mut session_keys: BTreeSet<(String, String)> = candidates.keys().cloned().collect();
         if let Some(t3_sessions) = self.t3_cache.sessions() {
             for s in &t3_sessions.sessions {
-                session_keys.insert((s.provider.clone(), s.native_session_id.clone()));
+                if enabled_providers.contains(s.provider.as_str()) {
+                    session_keys.insert((s.provider.clone(), s.native_session_id.clone()));
+                }
             }
         }
 
@@ -657,9 +858,11 @@ impl CollectorRunner {
 
         for key in session_keys {
             self.check_can_run()?;
+            let expected_root_dir = round_root_dirs.get(&key.0).and_then(Option::as_deref);
             let step = contain(|| {
                 self.maybe_attribute_session(
                     &key,
+                    expected_root_dir,
                     candidates.get(&key),
                     &sources_by_session,
                     incomplete_sessions,
@@ -681,9 +884,11 @@ impl CollectorRunner {
         Ok(updated_sessions)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn maybe_attribute_session(
         &mut self,
         key: &(String, String),
+        expected_root_dir: Option<&str>,
         cand: Option<&AttributionCandidate>,
         sources_by_session: &BTreeMap<(String, String), Vec<&DiscoveredSource>>,
         incomplete_sessions: &HashSet<(String, String)>,
@@ -697,22 +902,16 @@ impl CollectorRunner {
         {
             return Ok(SessionAttributionStep::Skipped);
         }
-        let has_t3_session = self
-            .t3_cache
-            .sessions()
-            .is_some_and(|s| lookup_t3_session(s, provider, native_session_id).is_some());
-
-        let is_t3_managed = has_t3_session
-            || cand.is_some_and(|c| c.stamp.is_some())
-            || self
-                .ro_truth
-                .session_has_t3_attribution(provider, native_session_id)?;
-
-        if !is_t3_managed {
+        if !self.is_session_t3_managed(provider, native_session_id, cand)? {
             if cand.is_some_and(|c| c.due) {
                 let p = provider.clone();
                 let sid = native_session_id.clone();
-                let _ = self.run_writer_job(move |truth| truth.skip_attribution(&p, &sid))?;
+                let _ = run_provider_writer_job(
+                    &self.writer,
+                    provider,
+                    expected_root_dir,
+                    move |truth| truth.skip_attribution(&p, &sid),
+                )?;
             }
             return Ok(SessionAttributionStep::Skipped);
         }
@@ -764,7 +963,14 @@ impl CollectorRunner {
         };
 
         // Sync any T3-supplemented parent link to T3's current mapping before attribution (§3.13).
-        self.sync_t3_parent(provider, native_session_id, live.t3_session.as_ref())?;
+        if !self.sync_t3_parent(
+            provider,
+            expected_root_dir,
+            native_session_id,
+            live.t3_session.as_ref(),
+        )? {
+            return Ok(SessionAttributionStep::Skipped);
+        }
 
         let stamp = compute_attribution_stamp(
             &readable_locators,
@@ -787,6 +993,7 @@ impl CollectorRunner {
 
         let attributed = self.attribute_one_session(
             provider,
+            expected_root_dir,
             native_session_id,
             session_sources,
             live.t3_session.as_ref(),
@@ -801,19 +1008,39 @@ impl CollectorRunner {
         }
     }
 
-    fn sync_t3_parent(
+    fn is_session_t3_managed(
         &self,
         provider: &str,
         native_session_id: &str,
+        cand: Option<&AttributionCandidate>,
+    ) -> Result<bool, StoreError> {
+        let has_t3_session = self
+            .t3_cache
+            .sessions()
+            .is_some_and(|s| lookup_t3_session(s, provider, native_session_id).is_some());
+        Ok(has_t3_session
+            || cand.is_some_and(|c| c.stamp.is_some())
+            || self
+                .ro_truth
+                .session_has_t3_attribution(provider, native_session_id)?)
+    }
+
+    fn sync_t3_parent(
+        &self,
+        provider: &str,
+        expected_root_dir: Option<&str>,
+        native_session_id: &str,
         t3_session: Option<&T3Session>,
-    ) -> Result<(), CollectError> {
+    ) -> Result<bool, CollectError> {
         let p = provider.to_owned();
         let sid = native_session_id.to_owned();
         let t3_parent = t3_session.and_then(|s| s.parent_native_session_id.clone());
-        let _ = self.run_writer_job(move |truth| {
+        match run_provider_writer_job(&self.writer, provider, expected_root_dir, move |truth| {
             truth.sync_t3_parent_session(&p, &sid, t3_parent.as_deref())
-        })?;
-        Ok(())
+        })? {
+            ProviderJobOutcome::Ran(_) => Ok(true),
+            ProviderJobOutcome::SkippedDisabled => Ok(false),
+        }
     }
 
     fn session_thread_ids(
@@ -872,16 +1099,20 @@ impl CollectorRunner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attribute_one_session(
         &mut self,
         provider: &str,
+        expected_root_dir: Option<&str>,
         native_session_id: &str,
         session_sources: &[&DiscoveredSource],
         t3_session: Option<&T3Session>,
         messages: &[siltbed_core::t3::T3Message],
         stamp: &[u8; 32],
     ) -> Result<bool, CollectError> {
-        let Some(reparsed) = self.reparse_session_user_events(session_sources)? else {
+        let Some(reparsed) =
+            self.reparse_session_user_events(session_sources, expected_root_dir)?
+        else {
             return Ok(false);
         };
         let mut judged = HashSet::new();
@@ -898,6 +1129,7 @@ impl CollectorRunner {
             }
 
             if !self.commit_attributed_events(
+                expected_root_dir,
                 native_session_id,
                 session_sources,
                 &reparsed.source_metas,
@@ -909,13 +1141,22 @@ impl CollectorRunner {
             }
         }
 
-        self.finalize_session_attribution(provider, native_session_id, judged, stamp)?;
+        if !self.finalize_session_attribution(
+            provider,
+            expected_root_dir,
+            native_session_id,
+            judged,
+            stamp,
+        )? {
+            return Ok(false);
+        }
         Ok(true)
     }
 
     fn reparse_session_user_events(
         &self,
         session_sources: &[&DiscoveredSource],
+        expected_root_dir: Option<&str>,
     ) -> Result<Option<ReparsedSession>, CollectError> {
         let mut events = Vec::new();
         let mut source_indices = Vec::new();
@@ -924,7 +1165,15 @@ impl CollectorRunner {
 
         for (src_idx, source) in session_sources.iter().enumerate() {
             self.check_can_run()?;
-            let adapter = adapter_for_provider(source.provider);
+            // Disabled or redirected mid-round: leave the session untouched without re-reading it
+            // (§8.3, §8.4).
+            if !self
+                .ro_truth
+                .is_source_active_with_root(source.provider, expected_root_dir)?
+            {
+                return Ok(None);
+            }
+            let adapter = adapter_for_provider(source.provider)?;
             let Ok(mut reader) = adapter.open(source, &AdapterSourceState::default()) else {
                 return Ok(None);
             };
@@ -970,8 +1219,10 @@ impl CollectorRunner {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_attributed_events(
         &self,
+        expected_root_dir: Option<&str>,
         native_session_id: &str,
         session_sources: &[&DiscoveredSource],
         source_metas: &[Option<SessionMeta>],
@@ -1024,23 +1275,31 @@ impl CollectorRunner {
                 };
                 let identity_for_job = project_identity.clone();
                 let now_ms = (self.clock)();
-                let outcome = self.run_writer_job(move |truth| {
-                    resolve_and_attach_project(
-                        truth,
-                        &mut batch,
-                        identity_for_job.as_ref(),
-                        now_ms,
-                    )?;
-                    truth.ingest_batch(&batch, now_ms)
-                })?;
+                let outcome = run_provider_writer_job(
+                    &self.writer,
+                    source.provider,
+                    expected_root_dir,
+                    move |truth| {
+                        resolve_and_attach_project(
+                            truth,
+                            &mut batch,
+                            identity_for_job.as_ref(),
+                            now_ms,
+                        )?;
+                        truth.ingest_batch(&batch, now_ms)
+                    },
+                )?;
                 match outcome {
-                    IngestOutcome::Applied(rep) => {
+                    ProviderJobOutcome::Ran(IngestOutcome::Applied(rep)) => {
                         if rep.cleanup_needed {
                             self.writer.request_cleanup();
                         }
                         judged.extend(rep.judged_keys);
                     }
-                    IngestOutcome::CursorConflict { .. } | IngestOutcome::InvalidBatch(_) => {
+                    ProviderJobOutcome::SkippedDisabled
+                    | ProviderJobOutcome::Ran(
+                        IngestOutcome::CursorConflict { .. } | IngestOutcome::InvalidBatch(_),
+                    ) => {
                         return Ok(false);
                     }
                 }
@@ -1052,36 +1311,41 @@ impl CollectorRunner {
     fn finalize_session_attribution(
         &self,
         provider: &str,
+        expected_root_dir: Option<&str>,
         native_session_id: &str,
         judged: HashSet<String>,
         stamp: &[u8; 32],
-    ) -> Result<(), CollectError> {
+    ) -> Result<bool, CollectError> {
         let judged = Arc::new(judged);
         let mut after: Option<String> = None;
         loop {
             self.check_can_run()?;
-            let provider = provider.to_owned();
+            let provider_owned = provider.to_owned();
             let sid = native_session_id.to_owned();
             let judged_ref = Arc::clone(&judged);
             let stamp_copy = *stamp;
             let after_page = after.clone();
             let now_ms = (self.clock)();
-            let rep = self.run_writer_job(move |truth| {
-                truth.finish_attribution(
-                    &provider,
-                    &sid,
-                    &judged_ref,
-                    &stamp_copy,
-                    after_page.as_deref(),
-                    now_ms,
-                )
-            })?;
+            let outcome =
+                run_provider_writer_job(&self.writer, provider, expected_root_dir, move |truth| {
+                    truth.finish_attribution(
+                        &provider_owned,
+                        &sid,
+                        &judged_ref,
+                        &stamp_copy,
+                        after_page.as_deref(),
+                        now_ms,
+                    )
+                })?;
+            let ProviderJobOutcome::Ran(rep) = outcome else {
+                return Ok(false);
+            };
             match rep.next {
                 Some(next) => after = Some(next),
                 None => break,
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Collect all same-provider ancestor native session IDs from transcript-declared
@@ -1164,6 +1428,13 @@ impl CollectorRunner {
         );
     }
 
+    fn prune_disabled_errors(&mut self, enabled_providers: &HashSet<String>) {
+        self.backoff
+            .retain(|(provider, _), _| enabled_providers.contains(provider.as_str()));
+        self.root_dir_errors
+            .retain(|provider, _| enabled_providers.contains(provider.as_str()));
+    }
+
     fn prune_vanished_errors(&mut self, discovered: &[DiscoveredWithMeta]) {
         let live: HashSet<(&str, &str)> = discovered
             .iter()
@@ -1183,6 +1454,13 @@ impl CollectorRunner {
                 backoff_until_ms: Some(entry.backoff_until_ms),
             })
             .collect();
+        for (provider, error_code) in &self.root_dir_errors {
+            out.push(SourceErrorBrief {
+                provider: provider.clone(),
+                error_code: (*error_code).to_owned(),
+                backoff_until_ms: None,
+            });
+        }
         out.sort_by(|a, b| {
             a.provider
                 .cmp(&b.provider)
@@ -1221,20 +1499,78 @@ impl CollectorRunner {
         T: Send + 'static,
         F: FnOnce(&mut TruthStore) -> Result<T, StoreError> + Send + 'static,
     {
-        match self.writer.run_blocking(Priority::Low, job) {
-            Ok(val) => Ok(val),
-            Err(WriterError::ShuttingDown | WriterError::Halted) => Err(CollectError::Stopped),
-            Err(WriterError::Store(err)) => {
-                if err.corruption().is_some() {
-                    Err(CollectError::Stopped)
-                } else {
-                    Err(CollectError::Store(err))
-                }
+        run_writer_job_raw(&self.writer, job)
+    }
+
+    fn run_provider_ingest_job<T, F>(
+        &self,
+        provider: &str,
+        expected_root_dir: Option<&str>,
+        job: F,
+    ) -> Result<ProviderJobOutcome<T>, CollectError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut TruthStore) -> Result<T, StoreError> + Send + 'static,
+    {
+        let provider_owned = provider.to_owned();
+        let expected_root_owned = expected_root_dir.map(str::to_owned);
+        let rx = self.writer.enqueue(Priority::Low, move |truth| {
+            if !truth.is_source_active_with_root(&provider_owned, expected_root_owned.as_deref())? {
+                return Ok(ProviderJobOutcome::SkippedDisabled);
             }
-            Err(WriterError::JobPanicked) => Err(CollectError::Store(StoreError::CorruptData {
-                context: "writer_job_panicked",
-            })),
+            Ok(ProviderJobOutcome::Ran(job(truth)?))
+        });
+        #[cfg(test)]
+        self.test_hooks.notify_after_ingest_enqueued(provider);
+        map_writer_result(rx.blocking_recv().unwrap_or(Err(WriterError::JobPanicked)))
+    }
+}
+
+/// Run a collector writer job for `provider` only if `source_settings` is readable, `provider`
+/// is still enabled, and its `root_dir` still matches `expected_root_dir` when the job executes on
+/// the writer thread (§8.3, §8.4).
+pub(crate) fn run_provider_writer_job<T, F>(
+    writer: &WriterHandle,
+    provider: &str,
+    expected_root_dir: Option<&str>,
+    job: F,
+) -> Result<ProviderJobOutcome<T>, CollectError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut TruthStore) -> Result<T, StoreError> + Send + 'static,
+{
+    let provider_owned = provider.to_owned();
+    let expected_root_owned = expected_root_dir.map(str::to_owned);
+    run_writer_job_raw(writer, move |truth| {
+        if !truth.is_source_active_with_root(&provider_owned, expected_root_owned.as_deref())? {
+            return Ok(ProviderJobOutcome::SkippedDisabled);
         }
+        Ok(ProviderJobOutcome::Ran(job(truth)?))
+    })
+}
+
+fn run_writer_job_raw<T, F>(writer: &WriterHandle, job: F) -> Result<T, CollectError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut TruthStore) -> Result<T, StoreError> + Send + 'static,
+{
+    map_writer_result(writer.run_blocking(Priority::Low, job))
+}
+
+fn map_writer_result<T>(res: Result<T, WriterError>) -> Result<T, CollectError> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(WriterError::ShuttingDown | WriterError::Halted) => Err(CollectError::Stopped),
+        Err(WriterError::Store(err)) => {
+            if err.corruption().is_some() {
+                Err(CollectError::Stopped)
+            } else {
+                Err(CollectError::Store(err))
+            }
+        }
+        Err(WriterError::JobPanicked) => Err(CollectError::Store(StoreError::CorruptData {
+            context: "writer_job_panicked",
+        })),
     }
 }
 
@@ -1256,6 +1592,7 @@ pub(crate) fn contain<T>(
 
 enum SourceIngestStatus {
     Done { batches: usize },
+    Disabled,
     Deferred,
     ConflictAbandoned,
     Failed { code: &'static str },
@@ -1292,31 +1629,100 @@ struct DiscoveredWithMeta {
     mtime_ns: Option<i64>,
 }
 
-fn discover_all_sources(homes: &VendorHomes) -> Vec<DiscoveredWithMeta> {
-    let adapters: [&dyn TranscriptAdapter; 3] =
-        [&ClaudeAdapter, &CodexAdapter, &AntigravityAdapter];
+fn check_custom_root_dir(dir: &Path) -> Result<PathBuf, &'static str> {
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("root_dir_not_a_dir"),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err("root_dir_missing"),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err("root_dir_unreadable");
+        }
+        Err(_) => return Err("root_dir_io_error"),
+    }
+    match fs::read_dir(dir) {
+        Ok(_) => Ok(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => Err("root_dir_unreadable"),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err("root_dir_missing"),
+        Err(_) => Err("root_dir_io_error"),
+    }
+}
+
+fn discover_enabled_sources(
+    resolved_homes: &VendorHomes,
+    settings: &[SourceSetting],
+    root_dir_errors: &mut HashMap<String, &'static str>,
+) -> (Vec<DiscoveredWithMeta>, Option<PathBuf>) {
     let mut items = Vec::new();
-    for adapter in adapters {
-        let discovery = adapter.discover(homes);
-        for source in discovery.sources {
-            let mtime_ns = stat_regular_file(&source.path).ok().map(|f| f.mtime_ns);
-            items.push(DiscoveredWithMeta { source, mtime_ns });
+    let mut seen_locators: HashSet<(String, String)> = HashSet::new();
+    let mut claude_effective_root: Option<PathBuf> = None;
+
+    for desc in SOURCES {
+        let setting = settings.iter().find(|s| s.provider == desc.provider_id);
+        let enabled = setting.is_none_or(|s| s.enabled);
+        if !enabled {
+            root_dir_errors.remove(desc.provider_id);
+            continue;
+        }
+
+        let custom_root = setting.and_then(|s| s.root_dir.as_deref());
+        let mut discoveries = Vec::new();
+        if let Some(custom) = custom_root {
+            match check_custom_root_dir(Path::new(custom)) {
+                Ok(dir) => {
+                    root_dir_errors.remove(desc.provider_id);
+                    if desc.provider_id == "claude_code" {
+                        claude_effective_root = Some(dir.clone());
+                    }
+                    discoveries.push(desc.adapter.discover(&dir));
+                }
+                Err(code) => {
+                    warn!(
+                        code,
+                        provider = desc.provider_id,
+                        "configured custom source root directory is unavailable; not falling back to default"
+                    );
+                    root_dir_errors.insert(desc.provider_id.to_owned(), code);
+                    continue;
+                }
+            }
+        } else {
+            root_dir_errors.remove(desc.provider_id);
+            if let Some(default_dir) = resolved_homes.root_for(desc.provider_id) {
+                if desc.provider_id == "claude_code" {
+                    claude_effective_root = Some(default_dir.to_path_buf());
+                }
+                discoveries.push(desc.adapter.discover(default_dir));
+            }
+            if let Some(t3_dir) = resolved_homes.t3.as_deref() {
+                discoveries.push(desc.adapter.discover_t3_hosted(t3_dir));
+            }
+        }
+
+        for discovery in discoveries {
+            for source in discovery.sources {
+                if !seen_locators.insert((source.provider.to_owned(), source.locator.clone())) {
+                    continue;
+                }
+                let mtime_ns = stat_regular_file(&source.path).ok().map(|f| f.mtime_ns);
+                items.push(DiscoveredWithMeta { source, mtime_ns });
+            }
         }
     }
+
     sort_sources_by_mtime_desc(&mut items, |item| SourceOrderKey {
         provider: item.source.provider,
         locator: &item.source.locator,
         mtime_ns: item.mtime_ns,
     });
-    items
+    (items, claude_effective_root)
 }
 
-fn adapter_for_provider(provider: &str) -> &'static dyn TranscriptAdapter {
-    match provider {
-        "claude_code" => &ClaudeAdapter,
-        "codex" => &CodexAdapter,
-        _ => &AntigravityAdapter,
-    }
+fn adapter_for_provider(provider: &str) -> Result<&'static dyn TranscriptAdapter, CollectError> {
+    find_source(provider)
+        .map(|desc| desc.adapter)
+        .ok_or(CollectError::Store(StoreError::CorruptData {
+            context: "unknown_source_provider",
+        }))
 }
 
 fn lookup_t3_session<'a>(

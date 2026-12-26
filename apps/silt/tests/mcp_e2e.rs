@@ -261,21 +261,21 @@ async fn mcp_initialize_and_tools_list_without_daemon_then_full_tool_lifecycle()
         "initialize must not start memoryd"
     );
 
-    // 2. tools/list succeeds without starting memoryd and exposes exactly 5 tools.
+    // 2. tools/list succeeds without starting memoryd and exposes exactly 6 tools.
     let list = mcp.request("tools/list", &json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools array");
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     assert_eq!(
         names,
-        vec!["archive", "bootstrap", "open", "recall", "remember"]
+        vec!["archive", "bootstrap", "open", "page", "recall", "remember"]
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         let ro = tool["annotations"]["readOnlyHint"].as_bool();
         assert_eq!(
             ro,
-            Some(matches!(name, "bootstrap" | "recall" | "open")),
+            Some(matches!(name, "bootstrap" | "page" | "recall" | "open")),
             "unexpected readOnlyHint for {name}"
         );
     }

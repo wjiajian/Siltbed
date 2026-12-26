@@ -22,7 +22,7 @@ use crate::scan::{entries, is_uuid, open_regular_file, subdir};
 use crate::text::{join_blocks, tag_blocks};
 use crate::{
     AdapterError, AdapterVersions, DiscoveredSource, Discovery, SessionMeta, SourceState,
-    ToolAction, TranscriptAdapter, TranscriptReader, VendorHomes,
+    ToolAction, TranscriptAdapter, TranscriptReader,
 };
 
 const PROVIDER_ID: &str = "claude_code";
@@ -85,23 +85,20 @@ impl TranscriptAdapter for ClaudeAdapter {
         PROVIDER_ID
     }
 
-    fn discover(&self, homes: &VendorHomes) -> Discovery {
+    fn discover(&self, root: &Path) -> Discovery {
         let mut found = Discovery::default();
-        let Some(home) = homes.claude.as_deref() else {
-            return found;
-        };
-        let projects = subdir(home, &["projects"], &mut found.skipped)
+        let projects = subdir(root, &["projects"], &mut found.skipped)
             .map_or_else(Vec::new, |dir| entries(&dir, &mut found.skipped));
         for project in projects.iter().filter(|project| project.is_dir) {
             for entry in entries(&project.path, &mut found.skipped) {
                 if !entry.is_dir {
-                    add_transcript(&mut found, home, &entry.path);
+                    add_transcript(&mut found, root, &entry.path);
                 } else if is_uuid(&entry.name)
                     && let Some(dir) = subdir(&entry.path, &["subagents"], &mut found.skipped)
                 {
                     for agent in entries(&dir, &mut found.skipped) {
                         if !agent.is_dir && agent.name.starts_with("agent-") {
-                            add_transcript(&mut found, home, &agent.path);
+                            add_transcript(&mut found, root, &agent.path);
                         }
                     }
                 }

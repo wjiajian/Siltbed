@@ -1,15 +1,14 @@
-//! Local read-only dry-run transcript counter (`silt ingest --dry-run`, §3.15).
+//! Local read-only dry-run transcript counter (`silt ingest --dry-run`, §3.15, §8.1).
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
-use siltbed_adapters::{
-    AntigravityAdapter, ClaudeAdapter, CodexAdapter, ParseLimits, SourceState, TranscriptAdapter,
-    VendorHomes,
-};
+use siltbed_adapters::{ParseLimits, SOURCES, SourceDescriptor, SourceState};
+use siltbed_core::paths::SiltbedPaths;
+use siltbed_store::probe_source_settings;
 
 use crate::cli::terminal;
 
@@ -30,7 +29,7 @@ struct ProviderCounts {
     read_errors: usize,
 }
 
-pub fn run_ingest(args: IngestArgs) -> ExitCode {
+pub fn run_ingest(paths: &SiltbedPaths, args: IngestArgs) -> ExitCode {
     if !args.dry_run {
         terminal::eprintln(
             "error: ingestion runs automatically in memoryd; use `silt scan` to trigger an immediate scan, or `silt ingest --dry-run` to inspect local transcripts without writing",
@@ -38,17 +37,33 @@ pub fn run_ingest(args: IngestArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let homes = resolve_vendor_homes_from_env();
-    let adapters: [&dyn TranscriptAdapter; 3] =
-        [&ClaudeAdapter, &CodexAdapter, &AntigravityAdapter];
+    let settings = match probe_source_settings(paths) {
+        Ok(settings) => settings,
+        Err(err) => {
+            terminal::eprintln(&format!(
+                "error: failed to read source settings from store.db: {err}"
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut total = ProviderCounts::default();
 
-    for adapter in adapters {
-        let counts = count_provider(adapter, &homes);
+    for desc in SOURCES {
+        let setting = settings
+            .as_deref()
+            .and_then(|list| list.iter().find(|s| s.provider == desc.provider_id));
+        if setting.is_some_and(|s| !s.enabled) {
+            terminal::println(&format!("{}: disabled", desc.provider_id));
+            continue;
+        }
+
+        let custom_root = setting.and_then(|s| s.root_dir.as_deref()).map(Path::new);
+        let counts = count_provider(desc, home.as_deref(), custom_root);
         terminal::println(&format!(
             "{}: sources={} sessions={} events={} issues={} skipped={} read_errors={}",
-            adapter.provider_id(),
+            desc.provider_id,
             counts.sources,
             counts.sessions,
             counts.events,
@@ -72,18 +87,47 @@ pub fn run_ingest(args: IngestArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn count_provider(adapter: &dyn TranscriptAdapter, homes: &VendorHomes) -> ProviderCounts {
-    let discovery = adapter.discover(homes);
+fn count_provider(
+    desc: &SourceDescriptor,
+    home: Option<&Path>,
+    custom_root: Option<&Path>,
+) -> ProviderCounts {
+    let mut discoveries = Vec::new();
+    if let Some(custom) = custom_root {
+        let dir = resolve_dir(custom);
+        discoveries.push(desc.adapter.discover(&dir));
+    } else {
+        let Some(home) = home else {
+            return ProviderCounts::default();
+        };
+        let default_root = resolve_dir(&home.join(desc.default_rel_dir));
+        discoveries.push(desc.adapter.discover(&default_root));
+        let t3_root = resolve_dir(&home.join(".t3"));
+        discoveries.push(desc.adapter.discover_t3_hosted(&t3_root));
+    }
+
+    let mut discovered = Vec::new();
+    let mut seen_locators = HashSet::new();
+    let mut skipped = 0usize;
+    for discovery in discoveries {
+        skipped += discovery.skipped;
+        for source in discovery.sources {
+            if seen_locators.insert(source.locator.clone()) {
+                discovered.push(source);
+            }
+        }
+    }
+
     let mut counts = ProviderCounts {
-        sources: discovery.sources.len(),
-        skipped: discovery.skipped,
+        sources: discovered.len(),
+        skipped,
         ..ProviderCounts::default()
     };
     let mut sessions: HashSet<String> = HashSet::new();
     let limits = ParseLimits::default();
 
-    for source in &discovery.sources {
-        let Ok(mut reader) = adapter.open(source, &SourceState::default()) else {
+    for source in &discovered {
+        let Ok(mut reader) = desc.adapter.open(source, &SourceState::default()) else {
             counts.read_errors += 1;
             continue;
         };
@@ -121,18 +165,6 @@ fn count_provider(adapter: &dyn TranscriptAdapter, homes: &VendorHomes) -> Provi
     counts
 }
 
-fn resolve_vendor_homes_from_env() -> VendorHomes {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return VendorHomes::default();
-    };
-    let resolve = |name: &str| -> Option<PathBuf> {
-        let path = home.join(name);
-        Some(fs::canonicalize(&path).unwrap_or(path))
-    };
-    VendorHomes {
-        claude: resolve(".claude"),
-        codex: resolve(".codex"),
-        gemini: resolve(".gemini"),
-        t3: resolve(".t3"),
-    }
+fn resolve_dir(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

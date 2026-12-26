@@ -519,7 +519,7 @@ fn mcp_daemon_absent_and_hung_fall_back_within_timeout_without_spawning() {
     );
     assert_eq!(
         tools,
-        vec!["archive", "bootstrap", "open", "recall", "remember"]
+        vec!["archive", "bootstrap", "open", "page", "recall", "remember"]
     );
     let instr = init["result"]["instructions"].as_str().unwrap_or("");
     assert!(instr.contains("recall") && instr.contains("remember"));
@@ -565,7 +565,7 @@ fn mcp_daemon_absent_and_hung_fall_back_within_timeout_without_spawning() {
     );
     assert_eq!(
         tools_hung,
-        vec!["archive", "bootstrap", "open", "recall", "remember"]
+        vec!["archive", "bootstrap", "open", "page", "recall", "remember"]
     );
     assert!(
         init_hung["result"]["instructions"]
@@ -619,7 +619,7 @@ async fn mcp_and_hook_reflect_all_three_access_modes() {
         assert!(instr_full.contains("recall") && instr_full.contains("remember"));
         assert_eq!(
             mcp.list_tools(),
-            vec!["archive", "bootstrap", "open", "recall", "remember"]
+            vec!["archive", "bootstrap", "open", "page", "recall", "remember"]
         );
         let hook_out = run_hook();
         assert!(hook_out.status.success());

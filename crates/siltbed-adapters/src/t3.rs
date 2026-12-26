@@ -444,7 +444,7 @@ mod tests {
 
     use super::*;
     use crate::testkit::{read_all, source_at};
-    use crate::{AntigravityAdapter, ClaudeAdapter, TranscriptAdapter, VendorHomes};
+    use crate::{AntigravityAdapter, ClaudeAdapter, TranscriptAdapter};
 
     fn user_event(dedupe_key: &str, text: &str, occurred_at: Option<i64>) -> NormalizedEvent {
         NormalizedEvent {
@@ -1154,10 +1154,7 @@ mod tests {
             });
             std::fs::write(logs.join("transcript_full.jsonl"), format!("{line}\n")).unwrap();
         }
-        let disc = AntigravityAdapter.discover(&VendorHomes {
-            t3: Some(root),
-            ..VendorHomes::default()
-        });
+        let disc = AntigravityAdapter.discover_t3_hosted(&root);
         assert_eq!(disc.sources.len(), 2);
 
         let mut all = Vec::new();

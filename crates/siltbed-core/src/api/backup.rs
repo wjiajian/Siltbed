@@ -40,4 +40,7 @@ pub struct RestoreReport {
     pub index_files_removed: Vec<String>,
     /// Set if the backup was made between a hard delete and the end of its cleanup.
     pub purge_cleanup_pending: Option<i64>,
+    /// Conversation sources that are disabled after restore (§8.2). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_sources: Vec<String>,
 }

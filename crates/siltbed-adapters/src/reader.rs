@@ -1365,7 +1365,7 @@ mod tests {
     use super::*;
     use crate::scan::open_regular_file;
     use crate::testkit::{assert_interruptions_change_nothing, read_all, read_from, source_at};
-    use crate::{Discovery, TranscriptAdapter, VendorHomes};
+    use crate::{Discovery, TranscriptAdapter};
 
     /// A made-up format: one key per line says what the line is.
     struct Toy {
@@ -1477,7 +1477,7 @@ mod tests {
             "toy"
         }
 
-        fn discover(&self, _homes: &VendorHomes) -> Discovery {
+        fn discover(&self, _root: &Path) -> Discovery {
             Discovery::default()
         }
 

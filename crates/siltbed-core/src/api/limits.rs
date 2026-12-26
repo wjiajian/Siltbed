@@ -41,6 +41,12 @@ pub const DEFAULT_BOOTSTRAP_TOKEN_BUDGET: usize = 800;
 /// Upper bound on `bootstrap` token budget accepted over RPC.
 pub const MAX_BOOTSTRAP_TOKEN_BUDGET: usize = 32_000;
 
+/// Default token budget for Agent `page` rendering (§9.2).
+pub const DEFAULT_PAGE_TOKEN_BUDGET: usize = 4_000;
+
+/// Upper bound on Agent `page` token budget accepted over RPC (§9.2).
+pub const MAX_PAGE_TOKEN_BUDGET: usize = 12_000;
+
 /// Upper bound on items returned by `/v1/human/review` in one response.
 pub const MAX_PENDING_REVIEWS_LIMIT: usize = 500;
 

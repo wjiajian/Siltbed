@@ -3,9 +3,10 @@
 pub const HELLO: &str = "/v1/hello";
 pub const SHUTDOWN: &str = "/v1/shutdown";
 
-// Agent routes (5 orthogonal tools + access policy query)
+// Agent routes (6 orthogonal tools + access policy query)
 pub const AGENT_ACCESS: &str = "/v1/agent/access";
 pub const AGENT_BOOTSTRAP: &str = "/v1/agent/bootstrap";
+pub const AGENT_PAGE: &str = "/v1/agent/page";
 pub const AGENT_RECALL: &str = "/v1/agent/recall";
 pub const AGENT_OPEN: &str = "/v1/agent/open";
 pub const AGENT_REMEMBER: &str = "/v1/agent/remember";
@@ -29,6 +30,7 @@ pub const HUMAN_DISMISS_ARCHIVE: &str = "/v1/human/dismiss_archive";
 pub const HUMAN_RECALL: &str = "/v1/human/recall";
 pub const HUMAN_OPEN: &str = "/v1/human/open";
 pub const HUMAN_BOOTSTRAP: &str = "/v1/human/bootstrap";
+pub const HUMAN_PAGE: &str = "/v1/human/page";
 pub const HUMAN_AGENT_BOOTSTRAP: &str = "/v1/human/agent_bootstrap";
 pub const HUMAN_AGENT_RECALL: &str = "/v1/human/agent_recall";
 
@@ -42,6 +44,10 @@ pub const HUMAN_EMBEDDING_RELOAD: &str = "/v1/human/embedding_reload";
 pub const HUMAN_EMBEDDING_CONSENT: &str = "/v1/human/embedding_consent";
 pub const HUMAN_EMBEDDING_CONSENT_SET: &str = "/v1/human/embedding_consent_set";
 pub const HUMAN_EMBEDDING_CONSENT_REVOKE: &str = "/v1/human/embedding_consent_revoke";
+
+// Human conversation source routes
+pub const HUMAN_SOURCES: &str = "/v1/human/sources";
+pub const HUMAN_SOURCE_SET: &str = "/v1/human/source_set";
 
 // Human hard-delete routes
 pub const HUMAN_PURGE_PLAN: &str = "/v1/human/purge_plan";

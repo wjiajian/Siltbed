@@ -44,10 +44,12 @@ use std::time::Duration;
 
 use siltbed_core::api::agent::{
     AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentOpenRequest,
-    AgentRecallRequest, AgentRememberRequest,
+    AgentPageRequest, AgentRecallRequest, AgentRememberRequest,
 };
 use siltbed_core::api::memory::{ArchiveOutcome, RememberOutcome};
-use siltbed_core::api::rpc::{BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome};
+use siltbed_core::api::rpc::{
+    BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome, PageResponse,
+};
 use siltbed_core::api::search::RecallOutcome;
 use siltbed_core::model::AgentAccessMode;
 use siltbed_core::paths::SiltbedPaths;
@@ -121,6 +123,11 @@ impl AgentClient {
         req: &AgentBootstrapRequest,
     ) -> Result<BootstrapResponse, ApiError> {
         self.connector.post_json(routes::AGENT_BOOTSTRAP, req).await
+    }
+
+    /// Request rendered `<siltbed_memory>` Project Page overview via `POST /v1/agent/page` (§9.3).
+    pub async fn page(&self, req: &AgentPageRequest) -> Result<PageResponse, ApiError> {
+        self.connector.post_json(routes::AGENT_PAGE, req).await
     }
 
     /// Search memories and transcripts via `POST /v1/agent/recall`.
