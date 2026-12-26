@@ -317,6 +317,7 @@ async fn access_mode_matrix_all_five_routes_unlisted_default_and_known_id_open()
             include_current_session: false,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap();
@@ -407,6 +408,7 @@ async fn access_mode_matrix_all_five_routes_unlisted_default_and_known_id_open()
                 include_current_session: false,
                 limit: 10,
                 cursor: None,
+                caller: None,
             })
             .await
             .unwrap_err(),
@@ -517,6 +519,7 @@ async fn access_mode_matrix_all_five_routes_unlisted_default_and_known_id_open()
                 include_current_session: false,
                 limit: 10,
                 cursor: None,
+                caller: None,
             })
             .await
             .unwrap_err(),
@@ -620,6 +623,7 @@ async fn access_mode_matrix_all_five_routes_unlisted_default_and_known_id_open()
             include_current_session: false,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap();

@@ -235,7 +235,9 @@ fn b1_schema_migration_v1_to_v2_preserves_rows_creates_backup_and_restores_v1() 
     // current schema version, and preserves every single v1 table row-for-row.
     let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_123).unwrap();
     assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
-    assert_eq!(STORE_SCHEMA_VERSION, 3);
+    const {
+        assert!(STORE_SCHEMA_VERSION >= 3);
+    }
     assert_eq!(dump_all_v1_tables(upgraded.connection()), v1_snapshot);
     assert_eq!(
         upgraded.access_policy().unwrap(),

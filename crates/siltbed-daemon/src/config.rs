@@ -66,6 +66,9 @@ pub const DEFAULT_VECTOR_QUERY_RETRY_INITIAL: Duration = Duration::from_mins(1);
 /// Default maximum backoff after repeated query-side embedding errors (1 hour, §4.6).
 pub const DEFAULT_VECTOR_QUERY_RETRY_MAX: Duration = Duration::from_hours(1);
 
+/// Default rest between remote HTTP embedding requests (200 ms, §4.7).
+pub const DEFAULT_VECTOR_REMOTE_REST: Duration = Duration::from_millis(200);
+
 /// Factory constructing an [`Embedder`] for an enabled built-in model.
 pub type EmbedderFactory =
     Arc<dyn Fn(&Path, &'static BuiltinModel) -> Arc<dyn Embedder> + Send + Sync>;
@@ -98,6 +101,7 @@ pub struct DaemonConfig {
     pub vector_retry_max: Duration,
     pub vector_batch_token_budget: usize,
     pub vector_batch_deadline: Duration,
+    pub vector_remote_rest: Duration,
     pub vector_query_timeout: Duration,
     pub vector_query_idle_unload: Duration,
     pub vector_query_retry_initial: Duration,
@@ -129,6 +133,7 @@ impl DaemonConfig {
             vector_retry_max: DEFAULT_VECTOR_RETRY_MAX,
             vector_batch_token_budget: DEFAULT_VECTOR_BATCH_TOKEN_BUDGET,
             vector_batch_deadline: DEFAULT_VECTOR_BATCH_DEADLINE,
+            vector_remote_rest: DEFAULT_VECTOR_REMOTE_REST,
             vector_query_timeout: DEFAULT_VECTOR_QUERY_TIMEOUT,
             vector_query_idle_unload: DEFAULT_VECTOR_QUERY_IDLE_UNLOAD,
             vector_query_retry_initial: DEFAULT_VECTOR_QUERY_RETRY_INITIAL,
@@ -210,6 +215,12 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_vector_batch_deadline(mut self, deadline: Duration) -> Self {
         self.vector_batch_deadline = deadline;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vector_remote_rest(mut self, rest: Duration) -> Self {
+        self.vector_remote_rest = rest;
         self
     }
 

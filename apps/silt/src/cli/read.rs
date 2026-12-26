@@ -3,7 +3,9 @@
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand, ValueEnum};
-use siltbed_core::api::human::HumanOpenRequest;
+use siltbed_api::scene;
+use siltbed_core::api::agent::CallerIdentity;
+use siltbed_core::api::human::{HumanOpenRequest, HumanRecallRequest};
 use siltbed_core::api::limits::DEFAULT_RECALL_LIMIT;
 use siltbed_core::api::read::{EventWindow, MemoryDetail, OpenEventsOutcome};
 use siltbed_core::api::rpc::{OpenOutcome, OpenTarget};
@@ -167,24 +169,35 @@ pub async fn run_recall(paths: &SiltbedPaths, args: RecallArgs) -> ExitCode {
         pid => RecallProjectFilter::Only(ProjectId::from_raw(pid)),
     };
 
-    let req = RecallRequest {
-        queries: args.queries,
-        layer: args.layer.into(),
-        projects,
-        after,
-        before,
-        as_of,
-        include_human_only_states: args.all,
-        exclude_session: None,
-        limit: args.limit,
-        cursor: args.cursor,
+    let cwd = std::env::current_dir().ok();
+    let ctx = scene::collect(cwd.as_deref(), "silt", &|_| None);
+    let caller = CallerIdentity {
+        cwd: ctx.cwd,
+        git_remote: ctx.git_remote,
+        git_common_dir: ctx.git_common_dir,
     };
+
+    let req = HumanRecallRequest::from_recall(
+        RecallRequest {
+            queries: args.queries,
+            layer: args.layer.into(),
+            projects,
+            after,
+            before,
+            as_of,
+            include_human_only_states: args.all,
+            exclude_session: None,
+            limit: args.limit,
+            cursor: args.cursor,
+        },
+        Some(caller),
+    );
 
     let client = human_client(paths);
     if enforce_read_terminal_policy(&client).await.is_err() {
         return ExitCode::FAILURE;
     }
-    let outcome = match client.recall(&req).await {
+    let outcome = match client.recall_with_caller(&req).await {
         Ok(o) => o,
         Err(err) => return report_api_error(&err),
     };

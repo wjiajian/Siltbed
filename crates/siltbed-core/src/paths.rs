@@ -102,6 +102,16 @@ impl SiltbedPaths {
         self.root.join("models")
     }
 
+    /// Private API key files referenced by `config.toml` (`api_key = "file:<name>"`, §4.7).
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
+    /// Path to one named secret file under `<root>/secrets/<name>` (§4.7).
+    pub fn secret_file(&self, name: &str) -> PathBuf {
+        self.secrets_dir().join(name)
+    }
+
     pub fn store_db(&self) -> PathBuf {
         self.root.join("store.db")
     }

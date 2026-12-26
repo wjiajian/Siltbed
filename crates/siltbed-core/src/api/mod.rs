@@ -18,17 +18,19 @@ mod tests;
 
 pub use agent::{
     AgentAccessResponse, AgentArchiveRequest, AgentBootstrapRequest, AgentContext,
-    AgentOpenRequest, AgentRecallRequest, AgentRememberRequest,
+    AgentOpenRequest, AgentRecallRequest, AgentRememberRequest, CallerIdentity,
 };
 pub use backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 pub use human::{
-    AccessPolicy, DaemonStatus, EmbeddingQueryState, EmbeddingState, EmbeddingStatus,
+    AccessPolicy, DaemonStatus, EgressScopeStats, EmbeddingConsent, EmbeddingConsentState,
+    EmbeddingQueryState, EmbeddingRemoteStatus, EmbeddingState, EmbeddingStatus,
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
-    MemoryImportSummary, ScanReport, SourceErrorBrief,
+    HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
+    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, MemoryImportSummary, ScanReport, SourceErrorBrief,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{

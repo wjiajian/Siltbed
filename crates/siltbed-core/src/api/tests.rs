@@ -12,10 +12,12 @@ use crate::api::agent::{
 };
 use crate::api::backup::{BackupInfo, BackupOutcome, RestoreReport, RotateBackupsReport};
 use crate::api::human::{
-    AccessPolicy, DaemonStatus, EmbeddingQueryState, EmbeddingState, EmbeddingStatus,
+    AccessPolicy, DaemonStatus, EgressScopeStats, EmbeddingConsent, EmbeddingConsentState,
+    EmbeddingQueryState, EmbeddingRemoteStatus, EmbeddingState, EmbeddingStatus,
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
+    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
     HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
     HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
     MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
@@ -597,7 +599,41 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         include_current_session: false,
         limit: 20,
         cursor: None,
+        caller: None,
     });
+    assert_roundtrip(&AgentRecallRequest {
+        context: ctx.clone(),
+        queries: vec!["wal".to_string()],
+        layer: RecallLayer::All,
+        project: ReadProjectSelector::Current,
+        after: None,
+        before: None,
+        as_of: None,
+        include_current_session: false,
+        limit: 20,
+        cursor: None,
+        caller: Some(crate::api::CallerIdentity {
+            cwd: Some("/work/real".to_string()),
+            git_remote: Some("git@github.com:org/repo.git".to_string()),
+            git_common_dir: Some("/work/real/.git".to_string()),
+        }),
+    });
+    let plain_recall = RecallRequest {
+        queries: vec!["wal".to_string()],
+        ..RecallRequest::default()
+    };
+    let plain_json = serde_json::to_string(&plain_recall).unwrap();
+    let decoded_human: crate::api::HumanRecallRequest = serde_json::from_str(&plain_json).unwrap();
+    assert_eq!(decoded_human.caller, None);
+    assert_eq!(decoded_human.queries, vec!["wal".to_string()]);
+    assert_roundtrip(&crate::api::HumanRecallRequest::from_recall(
+        plain_recall,
+        Some(crate::api::CallerIdentity {
+            cwd: Some("/work/cli".to_string()),
+            git_remote: None,
+            git_common_dir: None,
+        }),
+    ));
     assert_roundtrip(&AgentOpenRequest {
         context: ctx.clone(),
         target: OpenTarget::Memory {
@@ -748,9 +784,66 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
             reason: "runtime_error".to_string(),
             retry_at_ms: Some(180_000),
         }),
+        remote: None,
     };
     assert_roundtrip(&EmbeddingStatus::off());
     assert_roundtrip(&EmbeddingStatus::config_invalid("unknown_model"));
+    assert_roundtrip(&EmbeddingStatus {
+        state: EmbeddingState::AwaitingConsent,
+        query_state: None,
+        remote: Some(EmbeddingRemoteStatus {
+            host: "api.example.com".to_string(),
+            consented: false,
+            allowed_projects: 0,
+            include_events: false,
+            withheld_unapproved: 3,
+            withheld_secret: 1,
+            requests_sent: 0,
+            chars_sent: 0,
+        }),
+        ..embedding_status.clone()
+    });
+    let consent = EmbeddingConsent {
+        spec_id: "a".repeat(64),
+        endpoint: "https://api.example.com/v1".to_string(),
+        model: "embed-v1".to_string(),
+        include_events: false,
+        revision: 2,
+        granted_at: 1_700_000_000_000,
+        allowed_projects: vec![ProjectId::from_raw("proj-1")],
+    };
+    assert_roundtrip(&consent);
+    assert_roundtrip(&EmbeddingConsentState {
+        active: Some(consent.clone()),
+        revision: 2,
+    });
+    assert_roundtrip(&HumanEmbeddingConsentRequest {
+        project_ids: Some(vec![ProjectId::from_raw("proj-1")]),
+        cwd: None,
+        git_remote: None,
+        git_common_dir: None,
+        include_events: true,
+    });
+    assert_roundtrip(&HumanEmbeddingConsentResponse {
+        consent: Some(consent),
+        revision: 2,
+        resolved_projects: vec![project_summary.clone()],
+        stats: EgressScopeStats {
+            memories: 5,
+            memory_chars: 420,
+            events: 0,
+            event_chars: 0,
+            withheld_unapproved: 2,
+            withheld_secret: 1,
+        },
+    });
+    assert_roundtrip(&HumanEmbeddingConsentSetRequest {
+        spec_id: "a".repeat(64),
+        endpoint: "https://api.example.com/v1".to_string(),
+        model: "embed-v1".to_string(),
+        project_ids: vec![ProjectId::from_raw("proj-1")],
+        include_events: false,
+    });
     assert_roundtrip(&EmbeddingStatus {
         state: EmbeddingState::Idle,
         query_state: Some(EmbeddingQueryState::Ready),
@@ -1259,9 +1352,10 @@ fn recall_result_and_embedding_status_preserve_wire_backward_compatibility() {
     let parsed_recall: RecallResult = serde_json::from_value(legacy_recall).unwrap();
     assert_eq!(parsed_recall.semantic, None);
 
-    // `EmbeddingStatus::off()` omits `query_state`, and legacy JSON without it still parses.
+    // `EmbeddingStatus::off()` omits `query_state` and `remote`, and legacy JSON without them still parses.
     let off_json = serde_json::to_value(EmbeddingStatus::off()).unwrap();
     assert!(off_json.get("query_state").is_none());
+    assert!(off_json.get("remote").is_none());
     let legacy_emb = serde_json::json!({
         "state": {"state": "idle"},
         "model": "multilingual-e5-small",
@@ -1275,4 +1369,5 @@ fn recall_result_and_embedding_status_preserve_wire_backward_compatibility() {
     });
     let parsed_emb: EmbeddingStatus = serde_json::from_value(legacy_emb).unwrap();
     assert_eq!(parsed_emb.query_state, None);
+    assert_eq!(parsed_emb.remote, None);
 }

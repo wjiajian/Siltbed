@@ -486,6 +486,7 @@ async fn gate_credentials_never_enter_store_responses_or_daemon_logs() {
                 include_current_session: true,
                 limit: 10,
                 cursor: None,
+                caller: None,
             })
             .await;
         record_result(&mut response_dump, &ag_rec_res);

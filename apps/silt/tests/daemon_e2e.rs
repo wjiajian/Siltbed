@@ -182,6 +182,7 @@ async fn full_lifecycle_remember_approve_read_and_purge_leaves_zero_bytes() {
             include_current_session: true,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap()
@@ -205,6 +206,7 @@ async fn full_lifecycle_remember_approve_read_and_purge_leaves_zero_bytes() {
             include_current_session: true,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap()
@@ -626,6 +628,7 @@ async fn index_not_ready_affects_only_recall_and_reader_pool_reopens_after_rebui
             include_current_session: true,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap_err();
@@ -890,6 +893,7 @@ async fn halted_writer_rejects_writes_with_store_corrupt_while_reads_and_status_
             include_current_session: true,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap()
@@ -1175,6 +1179,7 @@ async fn daemon_logs_never_contain_memory_body_title_quote_query_or_bad_request_
             include_current_session: true,
             limit: 10,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap();

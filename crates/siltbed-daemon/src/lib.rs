@@ -26,8 +26,8 @@ pub use config::{
     DEFAULT_INDEX_RETRY_INITIAL, DEFAULT_INDEX_RETRY_MAX, DEFAULT_SHUTDOWN_GRACE,
     DEFAULT_SWEEP_INTERVAL, DEFAULT_VECTOR_BATCH_DEADLINE, DEFAULT_VECTOR_BATCH_TOKEN_BUDGET,
     DEFAULT_VECTOR_IDLE_UNLOAD, DEFAULT_VECTOR_MAX_WAIT, DEFAULT_VECTOR_MIN_PENDING,
-    DEFAULT_VECTOR_RETRY_INITIAL, DEFAULT_VECTOR_RETRY_MAX, DaemonConfig, EmbedderFactory,
-    default_embedder_factory, vendor_homes_from_home,
+    DEFAULT_VECTOR_REMOTE_REST, DEFAULT_VECTOR_RETRY_INITIAL, DEFAULT_VECTOR_RETRY_MAX,
+    DaemonConfig, EmbedderFactory, default_embedder_factory, vendor_homes_from_home,
 };
 pub use error::DaemonError;
 
@@ -1650,6 +1650,7 @@ mod tests {
                     include_current_session: false,
                     limit: 10,
                     cursor: None,
+                    caller: None,
                 })
                 .await
         });

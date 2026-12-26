@@ -3,6 +3,7 @@
 //! This is the **only** crate in the workspace that depends on `rusqlite`.
 
 mod backup;
+mod egress;
 mod evidence;
 mod imports;
 mod index;
@@ -28,6 +29,12 @@ mod wal_check;
 pub use backup::{
     BackupInfo, BackupOutcome, DEFAULT_BACKUP_KEEP, MAX_BACKUP_TIMESTAMP_MS, RestoreReport,
     RotateBackupsReport, create_backup, list_backups, restore_backup, rotate_backups,
+};
+pub use egress::{
+    AuthorizedDocumentGroup, AuthorizedQueryBatch, ConsentValidationError, DocumentGroupItem,
+    EgressDecision, EgressGrant, EgressGroupAbort, QueryProjectCheck, WithholdReason,
+    authorize_document_group, authorize_query_batch, check_entity_egress_in_truth,
+    compute_egress_scope_stats, is_egress_text_secret_free, validate_consent_projects,
 };
 pub use imports::{ImportOutcome, ImportRequest};
 pub use index::{
@@ -62,7 +69,7 @@ pub use siltbed_core::recall::{
     ExcludeSession, RecallInvalidReason, RecallLayer, RecallProjectFilter, RecallTrustTier, Snippet,
 };
 pub use t3::{T3Reader, T3Unavailable};
-pub use truth::{StoreIdentity, TruthStore, probe_access_policy};
+pub use truth::{StoreIdentity, TruthStore, probe_access_policy, probe_embedding_consent};
 pub use types::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
     DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
@@ -89,7 +96,7 @@ use thiserror::Error;
 
 /// Minimum required SQLite version (3.51.3 fixes a WAL corruption defect in 3.7.0..=3.51.2).
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
-pub const STORE_SCHEMA_VERSION: u32 = 3;
+pub const STORE_SCHEMA_VERSION: u32 = 4;
 pub const INDEX_RENDER_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]

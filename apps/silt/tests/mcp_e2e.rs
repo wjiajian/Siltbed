@@ -1267,6 +1267,7 @@ async fn mcp_recall_reports_project_id_and_notes_unrecognized_current_project() 
                     include_current_session: true,
                     limit: 10,
                     cursor: None,
+                    caller: None,
                 })
                 .await
                 .unwrap()

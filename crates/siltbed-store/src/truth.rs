@@ -10,7 +10,9 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, ffi,
     params,
 };
-use siltbed_core::api::human::AccessPolicy;
+use siltbed_core::api::human::{
+    AccessPolicy, EmbeddingConsent, EmbeddingConsentState, HumanEmbeddingConsentSetRequest,
+};
 use siltbed_core::model::AgentAccessMode;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::redact::{
@@ -33,10 +35,15 @@ use crate::{STORE_SCHEMA_VERSION, StoreError, assert_sqlite_version};
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_memory_imports.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_access_policy.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_embedding_consent.sql");
 
 /// Ordered schema migration scripts; index `i` upgrades from schema version `i` to `i + 1`.
-const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] =
-    [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003];
+const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] = [
+    MIGRATION_0001,
+    MIGRATION_0002,
+    MIGRATION_0003,
+    MIGRATION_0004,
+];
 
 /// Length in bytes of the CSPRNG-generated `tombstone_hmac_key` stored in `meta`.
 pub(crate) const TOMBSTONE_HMAC_KEY_BYTES: usize = 32;
@@ -536,6 +543,62 @@ impl TruthStore {
         Ok(next)
     }
 
+    /// Read the persisted remote embedding egress consent state (§4.7).
+    ///
+    /// Read-only connections to un-upgraded v1–v3 stores report no active consent (`revision = 0`).
+    pub fn embedding_consent(&self) -> Result<EmbeddingConsentState, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 4 {
+            return Ok(EmbeddingConsentState {
+                active: None,
+                revision: 0,
+            });
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::egress::read_embedding_consent_in_conn(&self.conn)
+    }
+
+    /// Grant or atomically replace remote embedding egress consent (§4.7).
+    pub fn set_embedding_consent(
+        &mut self,
+        req: &HumanEmbeddingConsentSetRequest,
+        now_ms: i64,
+    ) -> Result<EmbeddingConsent, crate::egress::ConsentValidationError> {
+        let tx = self
+            .write_tx()
+            .map_err(|err| crate::egress::ConsentValidationError::Store(err.to_string()))?;
+        let consent = crate::egress::set_embedding_consent_in_tx(&tx, req, now_ms)?;
+        tx.commit()
+            .map_err(|err| crate::egress::ConsentValidationError::Store(err.to_string()))?;
+        Ok(consent)
+    }
+
+    /// Revoke any active remote embedding egress consent and increment `revision` (§4.7).
+    pub fn revoke_embedding_consent(
+        &mut self,
+        _now_ms: i64,
+    ) -> Result<EmbeddingConsentState, StoreError> {
+        let tx = self.write_tx()?;
+        let current_rev: i64 = tx
+            .query_row(
+                "SELECT revision FROM embedding_consent WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .unwrap_or(0);
+        let next_rev = current_rev.checked_add(1).ok_or(StoreError::CorruptData {
+            context: "embedding_consent.revision",
+        })?;
+        crate::egress::write_voided_embedding_consent_in_tx(&tx, next_rev)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(EmbeddingConsentState {
+            active: None,
+            revision: next_rev,
+        })
+    }
+
     pub fn device_id(&self) -> Result<String, StoreError> {
         Ok(self
             .conn
@@ -878,6 +941,62 @@ pub fn probe_access_policy(paths: &SiltbedPaths) -> Result<Option<AccessPolicy>,
         return Ok(Some(AccessPolicy::default_full()));
     }
     read_access_policy_in_conn(&conn).map(Some)
+}
+
+/// Probe the persisted `embedding_consent` of an existing store read-only without creating
+/// `-wal`/`-shm` sidecars when no non-empty WAL is present (§4.7).
+pub fn probe_embedding_consent(
+    paths: &SiltbedPaths,
+) -> Result<Option<EmbeddingConsentState>, StoreError> {
+    assert_sqlite_version()?;
+    let root = paths.root();
+    if !validate_existing_dir(root, "root_dir")? {
+        return Ok(None);
+    }
+    let store_path = paths.store_db();
+    let Some(meta) = validate_regular_file_in_dir(root, &store_path, "store.db", "store_db")?
+    else {
+        return Ok(None);
+    };
+    if meta.len() == 0 {
+        return Ok(None);
+    }
+    if !crate::backup::has_sqlite_magic_header(&store_path)? {
+        return Err(StoreError::StoreCorrupt {
+            reason: "sqlite_notadb",
+        });
+    }
+
+    let wal_non_empty = is_wal_non_empty(paths)?;
+    let conn = open_probe(&store_path, wal_non_empty)?;
+    let ver_raw: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sqlite_err)?;
+    let ver = u32::try_from(ver_raw).map_err(|_| StoreError::StoreCorrupt {
+        reason: "invalid_schema_version",
+    })?;
+    if ver > STORE_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion { found: ver });
+    }
+    if ver == 0 {
+        let objects: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(map_sqlite_err)?;
+        if objects == 0 {
+            return Ok(None);
+        }
+        return Err(StoreError::StoreCorrupt {
+            reason: "schema_version_zero",
+        });
+    }
+    if ver < 4 {
+        let _ = verify_required_meta(&conn, ver)?;
+        return Ok(Some(EmbeddingConsentState {
+            active: None,
+            revision: 0,
+        }));
+    }
+    crate::egress::read_embedding_consent_in_conn(&conn).map(Some)
 }
 
 /// Open a file that nobody is writing to, without creating any other file next to it.

@@ -418,6 +418,7 @@ async fn cli_shows_query_state_recall_fallback_notice_and_eval_semantic_report()
                         skipped_entities: 0,
                         file_bytes: 4096,
                         query_state: qs,
+                        remote: None,
                     })
                 }
             }),
@@ -461,6 +462,7 @@ async fn cli_shows_query_state_recall_fallback_notice_and_eval_semantic_report()
                             skipped_entities: 0,
                             file_bytes: 4096,
                             query_state: qs,
+                            remote: None,
                         }),
                     })
                 }
@@ -639,4 +641,775 @@ async fn cli_shows_query_state_recall_fallback_notice_and_eval_semantic_report()
 
     let _ = tx.send(());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use tokio::net::UnixListener;
+
+    let env = CliEnv::new("sbclirem");
+    let demo_key = ["sk-", "demo-key-", "clie2etest1234567890"].concat();
+
+    // 1. `silt embedding key set` via piped stdin writes a 0600 file and never echoes the key.
+    let mut child = Command::new(silt_bin())
+        .args(["embedding", "key", "set", "my-api"])
+        .env_clear()
+        .env(SILTBED_HOME_ENV, env.paths.root())
+        .env("HOME", &env.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{demo_key}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let key_stdout = String::from_utf8_lossy(&out.stdout);
+    let key_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!key_stdout.contains(&demo_key));
+    assert!(!key_stderr.contains(&demo_key));
+
+    let key_path = env.paths.secret_file("my-api");
+    assert_eq!(mode_bits(&key_path), 0o600);
+
+    // 2. Start a local 127.0.0.1 fake embeddings server for `silt embedding test`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let fake_srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = None;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    header_end = Some(pos + 4);
+                                    for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                                if let Some(h) = header_end
+                                    && buf.len() >= h + content_len.unwrap_or(0)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let body_slice = header_end.map_or(&[][..], |h| &buf[h..]);
+                    let inputs: Vec<String> =
+                        serde_json::from_slice::<serde_json::Value>(body_slice)
+                            .ok()
+                            .and_then(|v| v.get("input")?.as_array().cloned())
+                            .map(|a| {
+                                a.into_iter()
+                                    .filter_map(|x| x.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    let data: Vec<serde_json::Value> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let vec = if s.to_ascii_lowercase().contains("wal")
+                                || s.to_ascii_lowercase().contains("sqlite")
+                            {
+                                [1.0, 0.0, 0.0, 0.0]
+                            } else {
+                                [0.0, 1.0, 0.0, 0.0]
+                            };
+                            serde_json::json!({ "index": i, "embedding": vec })
+                        })
+                        .collect();
+                    let resp_body = serde_json::json!({ "data": data }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Write config.toml with an online profile (initially inactive).
+    let cfg_text = format!(
+        "# preserve comment\nversion = 1\n\n[embedding.my-api]\nkind = \"openai-compatible\"\nbase_url = \"http://{addr}/v1\"\nmodel = \"demo-embed\"\ndimensions = 4\nmin_similarity = 0.5\napi_key = \"file:my-api\"\n"
+    );
+    fs::write(env.paths.config_file(), &cfg_text).unwrap();
+
+    // 3. `silt embedding list` includes online profile.
+    let list_out = env.run(&["embedding", "list"]);
+    assert!(list_out.status.success());
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_str.contains("my-api") && list_str.contains("127.0.0.1"),
+        "{list_str}"
+    );
+
+    // 4. `silt embedding test my-api` announces host and succeeds without consent.
+    let test_out = env.run(&["embedding", "test", "my-api"]);
+    assert!(test_out.status.success(), "{test_out:?}");
+    let test_str = String::from_utf8_lossy(&test_out.stdout);
+    assert!(
+        test_str.contains("127.0.0.1") && test_str.contains("测试通过"),
+        "{test_str}"
+    );
+    assert!(!test_str.contains(&demo_key));
+
+    // 5. `silt embedding allow` refuses without an interactive terminal.
+    let allow_out = env.run(&["embedding", "allow", "my-api"]);
+    assert!(!allow_out.status.success());
+    let allow_err = String::from_utf8_lossy(&allow_out.stderr);
+    assert!(
+        allow_err.contains("interactive_terminal_required"),
+        "{allow_err}"
+    );
+
+    // 6. Start a mock daemon to test `use`, `revoke`, `status`, and `doctor`.
+    let spec_id = match siltbed_embed::config::parse_profile(&cfg_text, "my-api")
+        .unwrap()
+        .unwrap()
+    {
+        siltbed_embed::config::ConfiguredProfile::OpenAiCompatible(c) => c.spec().id(),
+        _ => panic!("expected remote profile"),
+    };
+    let consented = Arc::new(Mutex::new(false));
+    let c_get = Arc::clone(&consented);
+    let c_rev = Arc::clone(&consented);
+    let spec_for_get = spec_id.clone();
+    let base_for_get = format!("http://{addr}/v1");
+
+    let run_dir = env.paths.run_dir();
+    fs::create_dir_all(&run_dir).unwrap();
+    let sock_path = env.paths.daemon_socket();
+    let uds_listener = UnixListener::bind(&sock_path).unwrap();
+    let app = Router::new()
+        .route(
+            "/v1/hello",
+            get(|| async {
+                Json(HelloResponse {
+                    service: "siltbed-memoryd".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    rpc_version: RPC_VERSION,
+                    store_schema_version: 4,
+                    sqlite_version: "3.55.0".into(),
+                    pid: std::process::id(),
+                })
+            }),
+        )
+        .route(
+            "/v1/human/embedding_consent",
+            post(move || {
+                let is_ok = *c_get.lock().unwrap();
+                let sp = spec_for_get.clone();
+                let ep = base_for_get.clone();
+                async move {
+                    Json(siltbed_core::api::human::HumanEmbeddingConsentResponse {
+                        consent: is_ok.then(|| siltbed_core::api::human::EmbeddingConsent {
+                            spec_id: sp,
+                            endpoint: ep,
+                            model: "demo-embed".into(),
+                            include_events: false,
+                            revision: 1,
+                            granted_at: 1_000,
+                            allowed_projects: vec![],
+                        }),
+                        revision: i64::from(is_ok),
+                        resolved_projects: vec![],
+                        stats: siltbed_core::api::human::EgressScopeStats::default(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/v1/human/embedding_consent_revoke",
+            post(move || {
+                *c_rev.lock().unwrap() = false;
+                async move {
+                    Json(siltbed_core::api::human::EmbeddingConsentState {
+                        active: None,
+                        revision: 2,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/v1/human/embedding_reload",
+            post(|| async {
+                Json(EmbeddingStatus {
+                    state: EmbeddingState::Idle,
+                    model: Some("demo-embed".into()),
+                    dimensions: Some(4),
+                    vectors_stored: 0,
+                    entities_stored: 0,
+                    pending_memories: 0,
+                    pending_events: 0,
+                    skipped_entities: 0,
+                    file_bytes: 0,
+                    query_state: Some(EmbeddingQueryState::Ready),
+                    remote: Some(siltbed_core::api::human::EmbeddingRemoteStatus {
+                        host: "127.0.0.1".into(),
+                        consented: true,
+                        allowed_projects: 1,
+                        include_events: false,
+                        withheld_unapproved: 0,
+                        withheld_secret: 0,
+                        requests_sent: 0,
+                        chars_sent: 0,
+                    }),
+                })
+            }),
+        )
+        .route(
+            "/v1/human/embedding",
+            post(|| async {
+                Json(EmbeddingStatus {
+                    state: EmbeddingState::Idle,
+                    model: Some("demo-embed".into()),
+                    dimensions: Some(4),
+                    vectors_stored: 0,
+                    entities_stored: 0,
+                    pending_memories: 0,
+                    pending_events: 0,
+                    skipped_entities: 0,
+                    file_bytes: 0,
+                    query_state: Some(EmbeddingQueryState::Ready),
+                    remote: Some(siltbed_core::api::human::EmbeddingRemoteStatus {
+                        host: "127.0.0.1".into(),
+                        consented: true,
+                        allowed_projects: 1,
+                        include_events: false,
+                        withheld_unapproved: 0,
+                        withheld_secret: 0,
+                        requests_sent: 0,
+                        chars_sent: 0,
+                    }),
+                })
+            }),
+        )
+        .route(
+            "/v1/human/status",
+            post(|| async {
+                Json(DaemonStatus {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    rpc_version: RPC_VERSION,
+                    pid: std::process::id(),
+                    store: StoreStatus {
+                        sources: 0,
+                        sessions: 0,
+                        events: 0,
+                        active_memories: 0,
+                        pending_reviews: 0,
+                        latest_seq: 0,
+                        verified_seq: 0,
+                        purge_cleanup_pending: false,
+                        issues: vec![],
+                    },
+                    index_ready: true,
+                    index_applied_seq: Some(0),
+                    index_lag: Some(0),
+                    writes_halted_reason: None,
+                    source_errors: vec![],
+                    projects: vec![],
+                    memory_imports: MemoryImportSummary::default(),
+                    access_policy: Some(AccessPolicy::default_full()),
+                    embedding: Some(EmbeddingStatus {
+                        state: EmbeddingState::Idle,
+                        model: Some("demo-embed".into()),
+                        dimensions: Some(4),
+                        vectors_stored: 0,
+                        entities_stored: 0,
+                        pending_memories: 0,
+                        pending_events: 0,
+                        skipped_entities: 0,
+                        file_bytes: 0,
+                        query_state: Some(EmbeddingQueryState::Ready),
+                        remote: Some(siltbed_core::api::human::EmbeddingRemoteStatus {
+                            host: "127.0.0.1".into(),
+                            consented: true,
+                            allowed_projects: 1,
+                            include_events: false,
+                            withheld_unapproved: 0,
+                            withheld_secret: 0,
+                            requests_sent: 0,
+                            chars_sent: 0,
+                        }),
+                    }),
+                })
+            }),
+        );
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(uds_listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let sb_root = env.paths.root().to_path_buf();
+    let h_dir = env.home.clone();
+    let run_silt = move |args: Vec<String>| {
+        let sb = sb_root.clone();
+        let h = h_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(silt_bin())
+                .args(&args)
+                .env_clear()
+                .env(SILTBED_HOME_ENV, &sb)
+                .env("HOME", &h)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run silt")
+        })
+    };
+
+    // 6a. `silt embedding use my-api` MUST refuse before consent is granted.
+    let use_denied = run_silt(vec!["embedding".into(), "use".into(), "my-api".into()])
+        .await
+        .unwrap();
+    assert!(!use_denied.status.success());
+    let use_denied_err = String::from_utf8_lossy(&use_denied.stderr);
+    assert!(use_denied_err.contains("allow"), "{use_denied_err}");
+
+    // 6b. Grant consent -> `silt embedding use my-api` succeeds and preserves comments!
+    *consented.lock().unwrap() = true;
+    let use_ok = run_silt(vec!["embedding".into(), "use".into(), "my-api".into()])
+        .await
+        .unwrap();
+    assert!(use_ok.status.success(), "{use_ok:?}");
+    let updated_cfg = fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(updated_cfg.contains("# preserve comment"));
+    assert!(updated_cfg.contains("embedding = \"my-api\""));
+
+    // 6c. `silt status` and `silt doctor` explicitly mention `"内容会发到 127.0.0.1"` and never leak the key!
+    let status_out = run_silt(vec!["status".into()]).await.unwrap();
+    assert!(status_out.status.success());
+    let status_str = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_str.contains("内容会发到 127.0.0.1"), "{status_str}");
+    assert!(!status_str.contains(&demo_key));
+
+    let doctor_out = run_silt(vec!["doctor".into()]).await.unwrap();
+    let doctor_str = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(doctor_str.contains("内容会发到 127.0.0.1"), "{doctor_str}");
+    assert!(!doctor_str.contains(&demo_key));
+
+    // 6d. `silt embedding revoke` works without a terminal!
+    let rev_out = run_silt(vec!["embedding".into(), "revoke".into()])
+        .await
+        .unwrap();
+    assert!(rev_out.status.success(), "{rev_out:?}");
+    assert!(!*consented.lock().unwrap());
+
+    // 7. `silt embedding key rm my-api` deletes the file.
+    let rm_out = run_silt(vec![
+        "embedding".into(),
+        "key".into(),
+        "rm".into(),
+        "my-api".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(rm_out.status.success());
+    assert!(!key_path.exists());
+
+    let _ = tx.send(());
+    srv_task.await.unwrap();
+    stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    fake_srv.join().unwrap();
+}
+
+#[test]
+fn cli_secret_in_prefix_reports_chinese_message_without_leaking_secret() {
+    let env = CliEnv::new("sbe7px");
+    fs::create_dir_all(env.paths.root()).unwrap();
+    let fabricated = ["sk-", "demo-key-", "Z9x8C7v6B5n4M3q2W1e0R9t8Y7u6"].concat();
+    let cfg = format!(
+        "version = 1\n[retrieval]\nembedding = \"r\"\n[embedding.r]\nkind = \"openai-compatible\"\nbase_url = \"https://api.example.com/v1\"\nmodel = \"m\"\ndimensions = 8\nmin_similarity = 0.5\nquery_prefix = \"prefix {fabricated} \"\n"
+    );
+    fs::write(env.paths.config_file(), &cfg).unwrap();
+
+    let list = env.run(&["embedding", "list"]);
+    assert!(list.status.success());
+    let list_err = String::from_utf8_lossy(&list.stderr);
+    assert!(
+        list_err.contains("query_prefix 或 document_prefix 包含疑似密钥"),
+        "expected Chinese secret_in_prefix message in stderr: {list_err}"
+    );
+    assert!(!list_err.contains(&fabricated));
+
+    let doc = env.run(&["doctor"]);
+    assert!(!doc.status.success());
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains("query_prefix 或 document_prefix 包含疑似密钥"),
+        "expected Chinese secret_in_prefix message in doctor stdout: {doc_out}"
+    );
+    assert!(!doc_out.contains(&fabricated));
+}
+
+#[tokio::test]
+async fn cli_silt_recall_and_mcp_recall_enforce_real_caller_cwd_for_remote_egress() {
+    use siltbed_core::api::human::HumanEmbeddingConsentSetRequest;
+    use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+    use siltbed_core::trust::WriteActor;
+    use siltbed_daemon::{BoundDaemon, DaemonConfig};
+    use siltbed_embed::config::{self, EmbeddingChoice};
+    use siltbed_store::{EnsureProjectOutcome, ProjectIdentity, RememberRequest, TruthStore};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let env = CliEnv::new("sbe12m");
+    let dir_a = env.home.join("proj-a");
+    let dir_b = env.home.join("proj-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let dir_a = fs::canonicalize(&dir_a).unwrap();
+    let dir_b = fs::canonicalize(&dir_b).unwrap();
+
+    // Start local 127.0.0.1 fake embeddings server counting every TCP connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let conns_c = Arc::clone(&conns);
+    let stop_c = Arc::clone(&stop);
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    conns_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut hend = None;
+                    let mut cl = None;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if hend.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    hend = Some(pos + 4);
+                                    for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.eq_ignore_ascii_case("content-length")
+                                        {
+                                            cl = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                                if let Some(h) = hend
+                                    && buf.len() >= h + cl.unwrap_or(0)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let body = hend.map_or(&[][..], |h| &buf[h..]);
+                    let n_inputs = serde_json::from_slice::<serde_json::Value>(body)
+                        .ok()
+                        .and_then(|v| v.get("input")?.as_array().map(Vec::len))
+                        .unwrap_or(1);
+                    let data: Vec<serde_json::Value> = (0..n_inputs)
+                        .map(|i| serde_json::json!({"index": i, "embedding": [1.0, 0.0, 0.0, 0.0]}))
+                        .collect();
+                    let resp_body = serde_json::json!({"data": data}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Seed projects A (allowed) and B (unapproved) + a memory in A.
+    let base_url = format!("http://{addr}/v1");
+    let cfg_text = format!(
+        "version = 1\n[retrieval]\nembedding = \"r\"\n[embedding.r]\nkind = \"openai-compatible\"\nbase_url = \"{base_url}\"\nmodel = \"m-cli\"\ndimensions = 4\nmin_similarity = 0.5\n"
+    );
+    fs::create_dir_all(env.paths.root()).unwrap();
+    fs::write(env.paths.config_file(), &cfg_text).unwrap();
+    fs::set_permissions(env.paths.config_file(), fs::Permissions::from_mode(0o600)).unwrap();
+    let spec_id = match config::parse(&cfg_text) {
+        EmbeddingChoice::OpenAiCompatible(c) => c.spec().id(),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let p_a = {
+        let mut truth = TruthStore::open_or_init_at(&env.paths, 1_000).unwrap();
+        let EnsureProjectOutcome::Resolved(ra) = truth
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some(dir_a.display().to_string()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap()
+        else {
+            panic!("proj a");
+        };
+        let EnsureProjectOutcome::Resolved(_rb) = truth
+            .ensure_project(
+                &ProjectIdentity {
+                    cwd: Some(dir_b.display().to_string()),
+                    ..ProjectIdentity::default()
+                },
+                1_000,
+            )
+            .unwrap()
+        else {
+            panic!("proj b");
+        };
+        let _ = truth
+            .remember(
+                &RememberRequest {
+                    actor: WriteActor::Human,
+                    scope: Scope::Project,
+                    project_id: Some(ra.project_id.clone()),
+                    origin_project_id: Some(ra.project_id.clone()),
+                    lifecycle: Lifecycle::Durable,
+                    topic_key: None,
+                    memory_id: None,
+                    expected_version: None,
+                    supersedes_memory_id: None,
+                    supersede_decision: None,
+                    category: Category::Fact,
+                    stance: Stance::Affirmed,
+                    title: "Alpha WAL".into(),
+                    body: "ALPHA_CLI_MCP_MARKER sqlite wal".into(),
+                    reason: "test".into(),
+                    quote: None,
+                    unverified_quote: None,
+                    refs: vec![],
+                    provider: Some("cli".into()),
+                    native_session_id: None,
+                    git_branch: None,
+                    confidence: 1.0,
+                    valid_from: None,
+                    valid_to: None,
+                    expires_at: None,
+                    idempotency_key: None,
+                    allow_global_policy_override: false,
+                },
+                2_000,
+            )
+            .unwrap();
+        ra.project_id
+    };
+
+    // Start real daemon and grant consent for project A.
+    let dcfg = DaemonConfig::new(env.paths.clone())
+        .with_vector_min_pending(1)
+        .with_vector_max_wait(Duration::from_millis(20))
+        .with_vector_remote_rest(Duration::from_millis(5));
+    let bound = BoundDaemon::bind_with_config(dcfg).unwrap();
+    let (stop_d_tx, stop_d_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(async move {
+        let _ = bound
+            .serve_until(async {
+                let _ = stop_d_rx.await;
+            })
+            .await;
+    });
+    let human = HumanClient::new(env.paths.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(st) = human.status().await
+            && st.index_ready
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    human
+        .embedding_consent_set(&HumanEmbeddingConsentSetRequest {
+            spec_id,
+            endpoint: base_url,
+            model: "m-cli".into(),
+            project_ids: vec![p_a.clone()],
+            include_events: false,
+        })
+        .await
+        .unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2 {
+        let st = human.embedding().await.unwrap();
+        if st.state == EmbeddingState::Idle && st.entities_stored == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 1. CLI `silt recall` from allowed `dir_a` -> connects to remote server!
+    let before_cli_a = conns.load(Ordering::SeqCst);
+    let sb_root = env.paths.root().to_path_buf();
+    let home_dir = env.home.clone();
+    let allowed_cwd = dir_a.clone();
+    let out_a = tokio::task::spawn_blocking(move || {
+        Command::new(silt_bin())
+            .args(["recall", "sqlite"])
+            .current_dir(&allowed_cwd)
+            .env_clear()
+            .env(SILTBED_HOME_ENV, &sb_root)
+            .env("HOME", &home_dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out_a.status.success(), "{out_a:?}");
+    assert_eq!(conns.load(Ordering::SeqCst), before_cli_a + 1);
+    assert!(!String::from_utf8_lossy(&out_a.stderr).contains("仅使用了关键词检索"));
+
+    // 2. CLI `silt recall --project <p_a>` from denied `dir_b` -> ZERO new connections!
+    let before_cli_b = conns.load(Ordering::SeqCst);
+    let sb_root = env.paths.root().to_path_buf();
+    let home_dir = env.home.clone();
+    let denied_cwd = dir_b.clone();
+    let pa_str = p_a.as_str().to_owned();
+    let out_b = tokio::task::spawn_blocking(move || {
+        Command::new(silt_bin())
+            .args(["recall", "--project", &pa_str, "sqlite"])
+            .current_dir(&denied_cwd)
+            .env_clear()
+            .env(SILTBED_HOME_ENV, &sb_root)
+            .env("HOME", &home_dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out_b.status.success(), "{out_b:?}");
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        before_cli_b,
+        "CLI recall from disallowed dir B with --project A must make zero TCP connections"
+    );
+    assert!(String::from_utf8_lossy(&out_b.stderr).contains("仅使用了关键词检索"));
+
+    // Helper to invoke `silt mcp` stdio `recall` tool from a given working directory.
+    let run_mcp_recall = |cwd: PathBuf, project_arg: Option<String>| {
+        let sb_root = env.paths.root().to_path_buf();
+        let home_dir = env.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(silt_bin())
+                .arg("mcp")
+                .current_dir(&cwd)
+                .env_clear()
+                .env(SILTBED_HOME_ENV, &sb_root)
+                .env("HOME", &home_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+            let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+            writeln!(stdin, "{init}").unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+
+            let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+            writeln!(stdin, "{initialized}").unwrap();
+
+            let mut args = serde_json::json!({ "queries": ["sqlite"] });
+            if let Some(p) = project_arg {
+                args["project"] = serde_json::Value::String(p);
+            }
+            let call = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "recall", "arguments": args }
+            });
+            writeln!(stdin, "{call}").unwrap();
+            stdin.flush().unwrap();
+
+            let mut resp_line = String::new();
+            reader.read_line(&mut resp_line).unwrap();
+            drop(stdin);
+            let _ = child.wait();
+            resp_line
+        })
+    };
+
+    // 3. MCP `recall` from allowed `dir_a` -> connects to remote server!
+    let before_mcp_a = conns.load(Ordering::SeqCst);
+    let mcp_resp_a = run_mcp_recall(dir_a.clone(), None).await.unwrap();
+    assert!(mcp_resp_a.contains("ALPHA_CLI_MCP_MARKER"), "{mcp_resp_a}");
+    assert_eq!(conns.load(Ordering::SeqCst), before_mcp_a + 1);
+
+    // 4. MCP `recall(project = "<abs path of dir_a>")` from denied `dir_b` -> ZERO new connections,
+    //    while search scope still returns keyword hit from `dir_a`!
+    let before_mcp_b = conns.load(Ordering::SeqCst);
+    let mcp_resp_b = run_mcp_recall(dir_b, Some(dir_a.display().to_string()))
+        .await
+        .unwrap();
+    assert!(mcp_resp_b.contains("ALPHA_CLI_MCP_MARKER"), "{mcp_resp_b}");
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        before_mcp_b,
+        "MCP recall from disallowed dir B targeting dir A by absolute path must make zero TCP connections"
+    );
+
+    let _ = stop_d_tx.send(());
+    let _ = daemon_task.await;
+    stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
 }

@@ -170,7 +170,9 @@ fn upgrade_from_v2_to_v3_keeps_full_and_preserves_every_row() {
     // Opening read-write creates a verified v2 pre-upgrade backup and migrates to v3.
     let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_100).unwrap();
     assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
-    assert_eq!(STORE_SCHEMA_VERSION, 3);
+    const {
+        assert!(STORE_SCHEMA_VERSION >= 3);
+    }
     assert_eq!(dump_v2_tables(upgraded.connection()), v2_snapshot);
     assert_eq!(
         upgraded.access_policy().unwrap(),
@@ -211,7 +213,7 @@ fn v2_to_v3_migration_rollback_leaves_v2_cleanly_upgradable() {
     );
 
     let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_200).unwrap();
-    assert_eq!(upgraded.schema_version().unwrap(), 3);
+    assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     assert_eq!(dump_v2_tables(upgraded.connection()), v2_snapshot);
     assert_eq!(
         upgraded.access_policy().unwrap(),
@@ -224,29 +226,30 @@ fn older_schema_version_check_rejects_v3_and_current_rejects_future_v4() {
     let (_tmp, paths) = make_temp_paths("sbb3ver");
     let store = TruthStore::open_or_init_at(&paths, 1_000).unwrap();
     let on_disk_version = store.schema_version().unwrap();
-    assert_eq!(on_disk_version, 3);
+    assert_eq!(on_disk_version, STORE_SCHEMA_VERSION);
     // An older binary compiled with STORE_SCHEMA_VERSION == 2 rejects any database with
     // `user_version > 2` (see `TruthStore::open`, `open_read_only`, `open_existing_strict`).
     assert!(on_disk_version > 2);
     drop(store);
 
-    // Verify the exact rejection path against `STORE_SCHEMA_VERSION + 1` (v4).
+    // Verify the exact rejection path against `STORE_SCHEMA_VERSION + 1`.
+    let future_version = STORE_SCHEMA_VERSION + 1;
     {
         let conn = open_connection(paths.store_db(), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-        conn.pragma_update(None, "user_version", STORE_SCHEMA_VERSION + 1)
+        conn.pragma_update(None, "user_version", future_version)
             .unwrap();
     }
     assert!(matches!(
         TruthStore::open_or_init_at(&paths, 2_000),
-        Err(StoreError::UnsupportedSchemaVersion { found: 4 })
+        Err(StoreError::UnsupportedSchemaVersion { found }) if found == future_version
     ));
     assert!(matches!(
         TruthStore::open_read_only(&paths.store_db()),
-        Err(StoreError::UnsupportedSchemaVersion { found: 4 })
+        Err(StoreError::UnsupportedSchemaVersion { found }) if found == future_version
     ));
     assert!(matches!(
         TruthStore::open(&paths.store_db()),
-        Err(StoreError::UnsupportedSchemaVersion { found: 4 })
+        Err(StoreError::UnsupportedSchemaVersion { found }) if found == future_version
     ));
 }
 

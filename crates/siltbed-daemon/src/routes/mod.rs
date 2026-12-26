@@ -24,7 +24,8 @@ use siltbed_core::recall::{
 };
 use siltbed_rpc::{HelloResponse, RPC_VERSION, routes};
 use siltbed_store::{
-    ProjectIdentity, SemanticRecallInput, StoreError, TruthStore, recall_with_semantic,
+    ProjectIdentity, QueryProjectCheck, SemanticRecallInput, StoreError, TruthStore,
+    recall_with_semantic,
 };
 
 use crate::error::{HttpError, StrictJson};
@@ -77,6 +78,18 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             routes::HUMAN_EMBEDDING_RELOAD,
             post(human::handle_embedding_reload),
+        )
+        .route(
+            routes::HUMAN_EMBEDDING_CONSENT,
+            post(human::handle_embedding_consent),
+        )
+        .route(
+            routes::HUMAN_EMBEDDING_CONSENT_SET,
+            post(human::handle_embedding_consent_set),
+        )
+        .route(
+            routes::HUMAN_EMBEDDING_CONSENT_REVOKE,
+            post(human::handle_embedding_consent_revoke),
         )
         // Human hard-delete routes
         .route(routes::HUMAN_PURGE_PLAN, post(human::handle_purge_plan))
@@ -235,10 +248,14 @@ pub(crate) fn resolve_bootstrap_budget(budget: Option<usize>) -> Result<usize, H
 }
 
 pub(crate) enum RecallProjectSpec {
-    Filter(RecallProjectFilter),
+    Filter {
+        filter: RecallProjectFilter,
+        caller: Option<ProjectIdentity>,
+    },
     Agent {
         selector: ReadProjectSelector,
         identity: ProjectIdentity,
+        caller: Option<ProjectIdentity>,
     },
 }
 
@@ -261,6 +278,7 @@ pub(crate) struct DaemonRecallInput {
 /// Computes query vectors and scans the active vector store BEFORE borrowing a read-only SQLite
 /// connection from the reader pool. Queryless enumeration and unconfigured embeddings never touch
 /// the embedder or vector store.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn execute_recall(
     state: &AppState,
     input: DaemonRecallInput,
@@ -285,7 +303,36 @@ pub(crate) async fn execute_recall(
     let prepared = if bounds_ok {
         match input.cursor.as_deref().map(inspect_recall_cursor) {
             None | Some(RecallCursorKind::Semantic) => {
-                state.vectors.prepare_semantic_recall(&input.queries).await
+                if state.vectors.remote_spec_id().is_some() {
+                    // Online provider: check early before queueing and re-verify live consent,
+                    // project eligibility, and redaction AFTER acquiring the permit & model right
+                    // before `http.embed`, all within the shared 1.5s deadline (§4.7).
+                    let project_check = match &input.project {
+                        RecallProjectSpec::Filter { filter, caller } => QueryProjectCheck::Human {
+                            filter: filter.clone(),
+                            caller: caller.clone(),
+                        },
+                        RecallProjectSpec::Agent {
+                            selector,
+                            identity,
+                            caller,
+                        } => QueryProjectCheck::Agent {
+                            selector: selector.clone(),
+                            target_identity: identity.clone(),
+                            caller: caller.clone(),
+                        },
+                    };
+                    state
+                        .vectors
+                        .prepare_remote_semantic_recall(
+                            &state.readers,
+                            project_check,
+                            &input.queries,
+                        )
+                        .await
+                } else {
+                    state.vectors.prepare_semantic_recall(&input.queries).await
+                }
             }
             Some(RecallCursorKind::KeywordOnly) => {
                 // Keyword-only pagination cursor stays keyword-only without waiting on the model (§4.6).
@@ -306,8 +353,10 @@ pub(crate) async fn execute_recall(
         .readers
         .with_truth_and_index(progress.generation, move |truth, index| {
             let (projects, agent_project_id) = match input.project {
-                RecallProjectSpec::Filter(filter) => (filter, None),
-                RecallProjectSpec::Agent { selector, identity } => match selector {
+                RecallProjectSpec::Filter { filter, .. } => (filter, None),
+                RecallProjectSpec::Agent {
+                    selector, identity, ..
+                } => match selector {
                     ReadProjectSelector::Global => (RecallProjectFilter::GlobalOnly, None),
                     ReadProjectSelector::All => (RecallProjectFilter::All, None),
                     ReadProjectSelector::Id(pid) => {

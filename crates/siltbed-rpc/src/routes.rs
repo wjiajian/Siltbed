@@ -39,6 +39,9 @@ pub const HUMAN_ACCESS_SET: &str = "/v1/human/access_set";
 // Human embedding routes
 pub const HUMAN_EMBEDDING: &str = "/v1/human/embedding";
 pub const HUMAN_EMBEDDING_RELOAD: &str = "/v1/human/embedding_reload";
+pub const HUMAN_EMBEDDING_CONSENT: &str = "/v1/human/embedding_consent";
+pub const HUMAN_EMBEDDING_CONSENT_SET: &str = "/v1/human/embedding_consent_set";
+pub const HUMAN_EMBEDDING_CONSENT_REVOKE: &str = "/v1/human/embedding_consent_revoke";
 
 // Human hard-delete routes
 pub const HUMAN_PURGE_PLAN: &str = "/v1/human/purge_plan";

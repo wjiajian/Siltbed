@@ -484,6 +484,7 @@ async fn unconfigured_recall_is_byte_for_byte_identical_across_all_three_routes(
         include_current_session: true,
         limit: 10,
         cursor: None,
+        caller: None,
     };
     let human_req = RecallRequest {
         queries: vec!["WAL".into()],
@@ -565,6 +566,7 @@ async fn all_three_recall_routes_share_one_embedder_merge_vectors_and_skip_query
         include_current_session: true,
         limit: 10,
         cursor: None,
+        caller: None,
     };
     let human_req = RecallRequest {
         queries: vec!["wal".into()],

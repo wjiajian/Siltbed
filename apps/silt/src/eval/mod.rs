@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use siltbed_api::ApiError;
 use siltbed_api::scene;
-use siltbed_core::api::agent::AgentRecallRequest;
+use siltbed_core::api::agent::{AgentRecallRequest, CallerIdentity};
 use siltbed_core::api::human::{EmbeddingQueryState, EmbeddingState};
 use siltbed_core::api::rpc::ReadProjectSelector;
 use siltbed_core::api::search::{RecallOutcome, RecallResult};
@@ -180,9 +180,12 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
         Err(err) => return report_api_error(&err),
     };
 
+    let process_cwd = std::env::current_dir().ok();
+
     // Detect whether an embedding model is enabled and wait up to 60 s for semantic search to warm
     // up before timing cases (§4.6).
-    let embedding_model = detect_and_warmup_embedding(&client, !selected.is_empty()).await;
+    let embedding_model =
+        detect_and_warmup_embedding(&client, !selected.is_empty(), process_cwd.as_deref()).await;
 
     // Open `store.db` read-only solely to inspect project merge groups and corpus counts
     // (not exposed on `AgentClient`). Zero writes occur.
@@ -193,8 +196,6 @@ async fn run_eval(args: &EvalRunArgs, paths: &SiltbedPaths) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    let process_cwd = std::env::current_dir().ok();
 
     let mut scored_cases = Vec::with_capacity(selected.len());
     let mut case_reports = Vec::with_capacity(selected.len());
@@ -449,12 +450,17 @@ enum WarmupOutcome {
     TimedOut,
 }
 
-async fn detect_and_warmup_embedding(client: &HumanClient, has_cases: bool) -> Option<String> {
+async fn detect_and_warmup_embedding(
+    client: &HumanClient,
+    has_cases: bool,
+    process_cwd: Option<&Path>,
+) -> Option<String> {
     detect_and_warmup_embedding_with(
         client,
         has_cases,
         EVAL_SEMANTIC_WARMUP_TIMEOUT,
         EVAL_SEMANTIC_WARMUP_POLL,
+        process_cwd,
     )
     .await
 }
@@ -464,6 +470,7 @@ async fn detect_and_warmup_embedding_with(
     has_cases: bool,
     timeout: Duration,
     poll_interval: Duration,
+    process_cwd: Option<&Path>,
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let Ok(Ok(status)) = tokio::time::timeout_at(deadline, client.embedding()).await else {
@@ -482,7 +489,14 @@ async fn detect_and_warmup_embedding_with(
 
     let outcome = tokio::time::timeout_at(
         deadline,
-        warmup_until_semantic_ready(client, &model, status.query_state, deadline, poll_interval),
+        warmup_until_semantic_ready(
+            client,
+            &model,
+            status.query_state,
+            deadline,
+            poll_interval,
+            process_cwd,
+        ),
     )
     .await;
     match outcome {
@@ -503,9 +517,11 @@ async fn warmup_until_semantic_ready(
     mut query_state: Option<EmbeddingQueryState>,
     deadline: tokio::time::Instant,
     poll_interval: Duration,
+    process_cwd: Option<&Path>,
 ) -> WarmupOutcome {
     // Repeatedly issue a read-only global probe query until `semantic == Some(true)` or the
     // overall warmup deadline elapses so cold model loading never skews measured runs (§4.6).
+    let caller_ctx = scene::collect(process_cwd, EVAL_PROVIDER_NAME, &|_| None);
     let probe_req = AgentRecallRequest {
         context: scene::collect(None, EVAL_PROVIDER_NAME, &|_| None),
         queries: vec!["siltbed warmup".to_string()],
@@ -517,6 +533,11 @@ async fn warmup_until_semantic_ready(
         include_current_session: false,
         limit: 1,
         cursor: None,
+        caller: Some(CallerIdentity {
+            cwd: caller_ctx.cwd,
+            git_remote: caller_ctx.git_remote,
+            git_common_dir: caller_ctx.git_common_dir,
+        }),
     };
 
     loop {
@@ -617,6 +638,7 @@ async fn run_single_case(
 
     // Empty env closure keeps session IDs unset so `include_current_session` is never affected.
     let context = scene::collect(resolved_cwd.as_deref(), EVAL_PROVIDER_NAME, &|_| None);
+    let caller_ctx = scene::collect(process_cwd, EVAL_PROVIDER_NAME, &|_| None);
 
     let project_selector = if case.cwd.is_some() {
         ReadProjectSelector::Current
@@ -635,6 +657,11 @@ async fn run_single_case(
         include_current_session: false,
         limit: EVAL_TOP_K,
         cursor: None,
+        caller: Some(CallerIdentity {
+            cwd: caller_ctx.cwd,
+            git_remote: caller_ctx.git_remote,
+            git_common_dir: caller_ctx.git_common_dir,
+        }),
     };
 
     // 1 warmup run (unmeasured) followed by 5 timed runs (§3.16).
@@ -894,6 +921,7 @@ mod tests {
                         skipped_entities: 0,
                         file_bytes: 4096,
                         query_state: Some(EmbeddingQueryState::Ready),
+                        remote: None,
                     })
                 }),
             )
@@ -941,6 +969,7 @@ mod tests {
                 true,
                 Duration::from_millis(180),
                 Duration::from_millis(30),
+                None,
             ),
         )
         .await
@@ -1043,6 +1072,7 @@ mod tests {
                             skipped_entities: 0,
                             file_bytes: 4096,
                             query_state: qs,
+                            remote: None,
                         })
                     }
                 }),
@@ -1088,6 +1118,7 @@ mod tests {
             true,
             Duration::from_secs(2),
             Duration::from_millis(25),
+            None,
         )
         .await;
         assert_eq!(m1.as_deref(), Some("multilingual-e5-small"));
@@ -1109,6 +1140,7 @@ mod tests {
             true,
             Duration::from_millis(500),
             Duration::from_millis(25),
+            None,
         )
         .await;
         assert_eq!(m2.as_deref(), Some("multilingual-e5-small"));
@@ -1123,6 +1155,7 @@ mod tests {
             true,
             Duration::from_secs(2),
             Duration::from_millis(25),
+            None,
         )
         .await;
         assert_eq!(m3.as_deref(), Some("multilingual-e5-small"));

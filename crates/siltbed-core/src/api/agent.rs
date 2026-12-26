@@ -52,6 +52,19 @@ pub struct AgentContext {
     pub git_branch: Option<String>,
 }
 
+/// Real caller workspace identity carried separately from any target `project` selector so remote
+/// embedding egress checks verify the caller's actual workspace (§4.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_common_dir: Option<String>,
+}
+
 /// Request payload for `POST /v1/agent/bootstrap`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +101,8 @@ pub struct AgentRecallRequest {
     pub limit: usize,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerIdentity>,
 }
 
 /// Request payload for `POST /v1/agent/open`.

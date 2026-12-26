@@ -420,6 +420,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
                 include_current_session: false,
                 limit: 10,
                 cursor: None,
+                caller: None,
             })
             .await
             .unwrap(),

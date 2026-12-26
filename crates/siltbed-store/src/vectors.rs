@@ -23,6 +23,7 @@ use crate::backup::{
     INDEX_FILE_NAMES, STORE_FILE_NAMES, create_private_empty_file, ensure_private_dir,
     op_fsync_dir, op_remove_file, same_file_identity, set_file_mode_0600, validate_existing_dir,
 };
+use crate::egress::WithholdReason;
 use crate::index::CATCH_UP_BATCH_SIZE;
 use crate::index_render::{
     IndexEntity, active_memory_version_ids, entity_exists, render_entity_texts,
@@ -44,8 +45,18 @@ pub const MAX_VECTOR_FAILURES: u32 = 3;
 
 const DOMAIN_VECTOR_ENTITY_TEXTS: &str = "siltbed:vector_entity_texts:v1";
 const META_KEY_RESYNC_PENDING: &str = "resync_pending";
+const META_KEY_CONSENT_REVISION: &str = "consent_revision";
 const VECTOR_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const SEARCH_DEADLINE_CHECK_BATCH: usize = 256;
+
+const VECTOR_WITHHELD_DDL: &str = r"
+CREATE TABLE IF NOT EXISTS withheld (
+    entity TEXT NOT NULL CHECK (entity IN ('event', 'memory')),
+    entity_id TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('unapproved', 'secret')),
+    PRIMARY KEY (entity, entity_id)
+) STRICT, WITHOUT ROWID;
+";
 
 const VECTOR_INIT_SQL: &str = r"
 CREATE TABLE meta (
@@ -79,6 +90,13 @@ CREATE TABLE pending (
 CREATE INDEX ix_pending_order
 ON pending(entity, sort_time DESC, entity_id ASC)
 WHERE failures < 3;
+
+CREATE TABLE IF NOT EXISTS withheld (
+    entity TEXT NOT NULL CHECK (entity IN ('event', 'memory')),
+    entity_id TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('unapproved', 'secret')),
+    PRIMARY KEY (entity, entity_id)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// Entity tracked by a [`VectorStore`].
@@ -151,6 +169,8 @@ pub struct VectorProgress {
     pub pending_memories: usize,
     pub pending_events: usize,
     pub skipped_entities: usize,
+    pub withheld_unapproved: usize,
+    pub withheld_secret: usize,
     pub oldest_enqueued_at: Option<i64>,
     pub file_bytes: u64,
 }
@@ -205,6 +225,10 @@ impl VectorStore {
                     ensure_wal_mode(&conn)?;
                     conn.pragma_update(None, "synchronous", "NORMAL")
                         .map_err(map_vector_sqlite_err)?;
+                    // Add `withheld` in place for pre-existing v1 vector DBs without discarding
+                    // any already-computed local vectors (§4.7).
+                    conn.execute_batch(VECTOR_WITHHELD_DDL)
+                        .map_err(map_vector_sqlite_err)?;
                     set_file_mode_0600(&db_path)?;
                     return Ok(Self {
                         conn,
@@ -252,6 +276,18 @@ impl VectorStore {
     /// `truth` and re-enqueues all surviving entities in one transaction while preserving
     /// existing vectors for reuse.
     pub fn catch_up(&mut self, truth: &TruthStore, now_ms: i64) -> Result<(), StoreError> {
+        self.catch_up_with_revision(truth, now_ms, None)
+    }
+
+    /// Synchronize `pending`, `withheld`, and deleted rows with `truth`'s `change_log`,
+    /// additionally triggering a vector-preserving resync whenever `expected_consent_revision`
+    /// differs from the last processed revision stored in `meta` (§4.7).
+    pub fn catch_up_with_revision(
+        &mut self,
+        truth: &TruthStore,
+        now_ms: i64,
+        expected_consent_revision: Option<i64>,
+    ) -> Result<(), StoreError> {
         if now_ms < 0 {
             return Err(StoreError::InvalidTimestamp {
                 context: "vector_catch_up_timestamp",
@@ -263,33 +299,40 @@ impl VectorStore {
             .map_err(map_vector_sqlite_err)?
             .is_some();
         let db_epoch = read_meta_i64(&self.conn, "store_epoch").map_err(map_vector_sqlite_err)?;
+        let db_consent_rev =
+            read_meta_i64(&self.conn, META_KEY_CONSENT_REVISION).map_err(map_vector_sqlite_err)?;
         let positions = read_positions(&self.conn).map_err(map_vector_sqlite_err)?;
+
+        let consent_rev_mismatch =
+            expected_consent_revision.is_some_and(|expected| db_consent_rev != Some(expected));
 
         let (target_seq, needs_resync) = {
             let _snap = ReadSnapshotGuard::begin(truth.connection())?;
             let truth_epoch = truth.store_epoch()?;
             let target_seq = truth.max_change_seq()?;
-            let needs_resync = if resync_pending || db_epoch != Some(truth_epoch) {
-                true
-            } else if let Some((ref applied, ref seen)) = positions {
-                !change_positions_match_truth(truth.connection(), applied, seen)?
-            } else {
-                true
-            };
+            let needs_resync =
+                if resync_pending || db_epoch != Some(truth_epoch) || consent_rev_mismatch {
+                    true
+                } else if let Some((ref applied, ref seen)) = positions {
+                    !change_positions_match_truth(truth.connection(), applied, seen)?
+                } else {
+                    true
+                };
             (target_seq, needs_resync)
         };
 
         if needs_resync {
-            return self.resync_from_truth(truth, now_ms);
+            return self.resync_from_truth(truth, now_ms, expected_consent_revision);
         }
 
         let Some((mut current_applied, mut current_seen)) = positions else {
-            return self.resync_from_truth(truth, now_ms);
+            return self.resync_from_truth(truth, now_ms, expected_consent_revision);
         };
         let Some(expected_epoch) = db_epoch else {
-            return self.resync_from_truth(truth, now_ms);
+            return self.resync_from_truth(truth, now_ms, expected_consent_revision);
         };
 
+        let mut saw_event_changes = false;
         while current_applied.0 < target_seq {
             let Some(batch) = read_change_batch(
                 truth,
@@ -299,10 +342,18 @@ impl VectorStore {
                 target_seq,
             )?
             else {
-                return self.resync_from_truth(truth, now_ms);
+                return self.resync_from_truth(truth, now_ms, expected_consent_revision);
             };
             if batch.rows_read == 0 {
-                return self.resync_from_truth(truth, now_ms);
+                return self.resync_from_truth(truth, now_ms, expected_consent_revision);
+            }
+
+            if batch
+                .actions
+                .iter()
+                .any(|(entity, _, _)| *entity == IndexEntity::Event)
+            {
+                saw_event_changes = true;
             }
 
             let tx = self.write_tx()?;
@@ -312,6 +363,7 @@ impl VectorStore {
                         delete_entity_rows(&tx, *entity, entity_id)?;
                     }
                     EntitySyncAction::Enqueue { sort_time } => {
+                        delete_entity_withheld(&tx, *entity, entity_id)?;
                         upsert_pending(&tx, *entity, entity_id, *sort_time, now_ms)?;
                     }
                 }
@@ -321,6 +373,13 @@ impl VectorStore {
 
             current_applied = batch.applied;
             current_seen = batch.seen;
+        }
+
+        // Sessions often arrive after memories written from them: whenever new event changes are
+        // processed for an online provider, re-enqueue memories previously withheld as `unapproved`
+        // once so they can be re-evaluated against newly ingested sessions without spinning (§4.7).
+        if saw_event_changes && expected_consent_revision.is_some() {
+            self.requeue_unapproved_memories(truth, now_ms)?;
         }
         Ok(())
     }
@@ -460,6 +519,7 @@ impl VectorStore {
                     delete_entity_vectors(&tx, entity, &entity_id)?;
                     insert_part_vectors(&tx, entity, &entity_id, &parts)?;
                     delete_entity_pending(&tx, entity, &entity_id)?;
+                    delete_entity_withheld(&tx, entity, &entity_id)?;
                 }
             }
         }
@@ -495,6 +555,36 @@ impl VectorStore {
         Ok(())
     }
 
+    /// Immediately mark entities as skipped (`failures = MAX_VECTOR_FAILURES`) so an entity that
+    /// was individually rejected by a remote provider while sibling entities succeeded is not
+    /// re-sent alone and falsely treated as a global provider outage (§4.7).
+    pub fn mark_skipped(&mut self, entities: &[VectorEntity]) -> Result<(), StoreError> {
+        if entities.is_empty() {
+            return Ok(());
+        }
+        let max_failures = i64::from(MAX_VECTOR_FAILURES);
+        let unique: BTreeSet<&VectorEntity> = entities.iter().collect();
+        let tx = self.write_tx()?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE pending SET failures = max(failures, ?3)
+                     WHERE entity = ?1 AND entity_id = ?2",
+                )
+                .map_err(map_vector_sqlite_err)?;
+            for entity in unique {
+                stmt.execute(params![
+                    entity.index_entity().as_str(),
+                    entity.entity_id(),
+                    max_failures,
+                ])
+                .map_err(map_vector_sqlite_err)?;
+            }
+        }
+        tx.commit().map_err(map_vector_sqlite_err)?;
+        Ok(())
+    }
+
     /// Reset all failure counts so previously skipped entities can be retried.
     pub fn reset_failures(&mut self) -> Result<(), StoreError> {
         let tx = self.write_tx()?;
@@ -504,8 +594,138 @@ impl VectorStore {
         Ok(())
     }
 
-    /// Return stored vector counts, pending counts, skipped count, oldest pending enqueue time,
-    /// and total on-disk bytes for this vector database (including its SQLite sidecars).
+    /// Move disallowed/secret entities out of `pending`, delete any previously stored vectors for
+    /// them, and record their ID and reason in `withheld` (§4.7). Entities that have already
+    /// vanished from `truth` are removed completely without writing a `withheld` entry.
+    pub fn mark_withheld(
+        &mut self,
+        truth: &TruthStore,
+        items: &[(VectorEntity, WithholdReason)],
+    ) -> Result<(), StoreError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.verify_truth_store_id(truth)?;
+
+        let mut actions: Vec<(IndexEntity, String, Option<WithholdReason>)> =
+            Vec::with_capacity(items.len());
+        {
+            let _snap = ReadSnapshotGuard::begin(truth.connection())?;
+            let mut seen = HashSet::with_capacity(items.len());
+            for (entity, reason) in items {
+                if !seen.insert(entity) {
+                    continue;
+                }
+                let kind = entity.index_entity();
+                let eid = entity.entity_id();
+                let alive = pending_entity_alive_in_truth(truth.connection(), kind, eid)?;
+                actions.push((kind, eid.to_owned(), alive.then_some(*reason)));
+            }
+        }
+
+        let tx = self.write_tx()?;
+        for (entity, entity_id, reason_opt) in actions {
+            delete_entity_vectors(&tx, entity, &entity_id)?;
+            delete_entity_pending(&tx, entity, &entity_id)?;
+            if let Some(reason) = reason_opt {
+                tx.prepare_cached(
+                    "INSERT INTO withheld(entity, entity_id, reason)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(entity, entity_id) DO UPDATE SET reason = excluded.reason",
+                )
+                .map_err(map_vector_sqlite_err)?
+                .execute(params![entity.as_str(), entity_id, reason.as_str()])
+                .map_err(map_vector_sqlite_err)?;
+            } else {
+                delete_entity_withheld(&tx, entity, &entity_id)?;
+            }
+        }
+        tx.commit().map_err(map_vector_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Re-enqueue surviving memories previously withheld as `unapproved` (called after new event
+    /// changes arrive for an online provider, since sessions may be ingested after memories, §4.7).
+    fn requeue_unapproved_memories(
+        &mut self,
+        truth: &TruthStore,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT entity_id FROM withheld WHERE entity = 'memory' AND reason = 'unapproved'",
+            )
+            .map_err(map_vector_sqlite_err)?;
+        let memory_ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_vector_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_vector_sqlite_err)?;
+        drop(stmt);
+        if memory_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut to_enqueue = Vec::with_capacity(memory_ids.len());
+        {
+            let _snap = ReadSnapshotGuard::begin(truth.connection())?;
+            for mid in &memory_ids {
+                if let EntitySyncAction::Enqueue { sort_time } =
+                    inspect_entity_sync_action(truth.connection(), IndexEntity::Memory, mid)?
+                {
+                    to_enqueue.push((mid.clone(), sort_time));
+                }
+            }
+        }
+
+        let tx = self.write_tx()?;
+        tx.execute(
+            "DELETE FROM withheld WHERE entity = 'memory' AND reason = 'unapproved'",
+            [],
+        )
+        .map_err(map_vector_sqlite_err)?;
+        for (mid, sort_time) in to_enqueue {
+            upsert_pending(&tx, IndexEntity::Memory, &mid, sort_time, now_ms)?;
+        }
+        tx.commit().map_err(map_vector_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Re-enqueue surviving `withheld` entities into `pending` (called on config reload so
+    /// entities that became eligible after project `no_egress`/merge changes are retried, §4.7).
+    pub fn requeue_withheld(&mut self, truth: &TruthStore, now_ms: i64) -> Result<(), StoreError> {
+        self.verify_truth_store_id(truth)?;
+        let existing = load_distinct_withheld_entities(&self.conn)?;
+        if existing.is_empty() {
+            return Ok(());
+        }
+
+        let mut to_enqueue = Vec::new();
+        {
+            let _snap = ReadSnapshotGuard::begin(truth.connection())?;
+            for (entity, entity_id) in existing {
+                match inspect_entity_sync_action(truth.connection(), entity, &entity_id)? {
+                    EntitySyncAction::Enqueue { sort_time } => {
+                        to_enqueue.push((entity, entity_id, sort_time));
+                    }
+                    EntitySyncAction::Delete => {}
+                }
+            }
+        }
+
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM withheld", [])
+            .map_err(map_vector_sqlite_err)?;
+        for (entity, entity_id, sort_time) in to_enqueue {
+            upsert_pending(&tx, entity, &entity_id, sort_time, now_ms)?;
+        }
+        tx.commit().map_err(map_vector_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Return stored vector counts, pending counts, skipped count, withheld counts, oldest pending
+    /// enqueue time, and total on-disk bytes for this vector database (including its SQLite sidecars).
     pub fn progress(&self) -> Result<VectorProgress, StoreError> {
         let max_failures = i64::from(MAX_VECTOR_FAILURES);
         let (
@@ -514,6 +734,8 @@ impl VectorStore {
             pending_memories,
             pending_events,
             skipped_entities,
+            withheld_unapproved,
+            withheld_secret,
             oldest_enqueued_at,
         ) = {
             let _snap = ReadSnapshotGuard::begin(&self.conn).map_err(map_vector_store_err)?;
@@ -537,6 +759,20 @@ impl VectorStore {
                 "SELECT COUNT(*) FROM pending WHERE failures >= ?1",
                 max_failures,
             )?;
+            let (withheld_unapproved, withheld_secret) = if has_withheld_table(&self.conn)? {
+                (
+                    query_vector_count(
+                        &self.conn,
+                        "SELECT COUNT(*) FROM withheld WHERE reason = 'unapproved'",
+                    )?,
+                    query_vector_count(
+                        &self.conn,
+                        "SELECT COUNT(*) FROM withheld WHERE reason = 'secret'",
+                    )?,
+                )
+            } else {
+                (0, 0)
+            };
             let oldest_enqueued_at: Option<i64> = self
                 .conn
                 .prepare_cached("SELECT MIN(enqueued_at) FROM pending WHERE failures < ?1")
@@ -549,6 +785,8 @@ impl VectorStore {
                 pending_memories,
                 pending_events,
                 skipped_entities,
+                withheld_unapproved,
+                withheld_secret,
                 oldest_enqueued_at,
             )
         };
@@ -560,6 +798,8 @@ impl VectorStore {
             pending_memories,
             pending_events,
             skipped_entities,
+            withheld_unapproved,
+            withheld_secret,
             oldest_enqueued_at,
             file_bytes,
         })
@@ -736,8 +976,14 @@ impl VectorStore {
             load_distinct_vector_versions(&self.conn).map_err(|_| VectorCleanError::Vector)?;
         let existing_pending =
             load_distinct_pending_entities(&self.conn).map_err(|_| VectorCleanError::Vector)?;
+        let has_withheld = has_withheld_table(&self.conn).map_err(|_| VectorCleanError::Vector)?;
+        let existing_withheld = if has_withheld {
+            load_distinct_withheld_entities(&self.conn).map_err(|_| VectorCleanError::Vector)?
+        } else {
+            Vec::new()
+        };
 
-        let (stale_vectors, stale_pending) = {
+        let (stale_vectors, stale_pending, stale_withheld) = {
             let _snap =
                 ReadSnapshotGuard::begin(truth.connection()).map_err(VectorCleanError::Truth)?;
             let mut stale_vectors = Vec::new();
@@ -761,7 +1007,15 @@ impl VectorStore {
                     stale_pending.push((entity, entity_id));
                 }
             }
-            (stale_vectors, stale_pending)
+            let mut stale_withheld = Vec::new();
+            for (entity, entity_id) in existing_withheld {
+                let alive = pending_entity_alive_in_truth(truth.connection(), entity, &entity_id)
+                    .map_err(VectorCleanError::Truth)?;
+                if !alive {
+                    stale_withheld.push((entity, entity_id));
+                }
+            }
+            (stale_vectors, stale_pending, stale_withheld)
         };
 
         let tx = self.write_tx().map_err(|_| VectorCleanError::Vector)?;
@@ -784,6 +1038,17 @@ impl VectorStore {
                 del_pend
                     .execute(params![entity.as_str(), entity_id])
                     .map_err(|_| VectorCleanError::Vector)?;
+            }
+
+            if has_withheld && !stale_withheld.is_empty() {
+                let mut del_withheld = tx
+                    .prepare_cached("DELETE FROM withheld WHERE entity = ?1 AND entity_id = ?2")
+                    .map_err(|_| VectorCleanError::Vector)?;
+                for (entity, entity_id) in &stale_withheld {
+                    del_withheld
+                        .execute(params![entity.as_str(), entity_id])
+                        .map_err(|_| VectorCleanError::Vector)?;
+                }
             }
         }
         tx.commit().map_err(|_| VectorCleanError::Vector)?;
@@ -884,7 +1149,12 @@ impl VectorStore {
             .map_err(map_vector_sqlite_err)
     }
 
-    fn resync_from_truth(&mut self, truth: &TruthStore, now_ms: i64) -> Result<(), StoreError> {
+    fn resync_from_truth(
+        &mut self,
+        truth: &TruthStore,
+        now_ms: i64,
+        consent_revision: Option<i64>,
+    ) -> Result<(), StoreError> {
         let snap = load_truth_resync_snapshot(truth)?;
         let existing_vectors = load_distinct_vector_versions(&self.conn)?;
         let existing_pending = load_distinct_pending_entities(&self.conn)?;
@@ -928,6 +1198,11 @@ impl VectorStore {
             }
         }
 
+        // Clear `withheld` because all surviving entities are re-enqueued and will be re-checked
+        // under the current truth state / consent revision (§4.7).
+        tx.execute("DELETE FROM withheld", [])
+            .map_err(map_vector_sqlite_err)?;
+
         for (event_id, sort_time) in &snap.events {
             upsert_pending(&tx, IndexEntity::Event, event_id, *sort_time, now_ms)?;
         }
@@ -940,6 +1215,13 @@ impl VectorStore {
             params![snap.truth_epoch],
         )
         .map_err(map_vector_sqlite_err)?;
+        if let Some(rev) = consent_revision {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![META_KEY_CONSENT_REVISION, rev],
+            )
+            .map_err(map_vector_sqlite_err)?;
+        }
         tx.execute(
             "DELETE FROM meta WHERE key = ?1",
             params![META_KEY_RESYNC_PENDING],
@@ -1347,6 +1629,34 @@ fn load_distinct_pending_entities(
     Ok(out)
 }
 
+fn has_withheld_table(conn: &Connection) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'withheld')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(map_vector_sqlite_err)
+}
+
+fn load_distinct_withheld_entities(
+    conn: &Connection,
+) -> Result<Vec<(IndexEntity, String)>, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT entity, entity_id FROM withheld")
+        .map_err(map_vector_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_vector_sqlite_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_vector_sqlite_err)? {
+        let entity_raw: String = row.get(0).map_err(map_vector_sqlite_err)?;
+        let entity_id: String = row.get(1).map_err(map_vector_sqlite_err)?;
+        let entity = IndexEntity::from_db(&entity_raw).map_err(|_| StoreError::VectorStore {
+            reason: "corrupt_withheld_entity",
+        })?;
+        out.push((entity, entity_id));
+    }
+    Ok(out)
+}
+
 fn upsert_pending(
     tx: &Transaction<'_>,
     entity: IndexEntity,
@@ -1395,6 +1705,18 @@ fn delete_entity_pending(
     Ok(())
 }
 
+fn delete_entity_withheld(
+    tx: &Transaction<'_>,
+    entity: IndexEntity,
+    entity_id: &str,
+) -> Result<(), StoreError> {
+    tx.prepare_cached("DELETE FROM withheld WHERE entity = ?1 AND entity_id = ?2")
+        .map_err(map_vector_sqlite_err)?
+        .execute(params![entity.as_str(), entity_id])
+        .map_err(map_vector_sqlite_err)?;
+    Ok(())
+}
+
 fn delete_entity_rows(
     tx: &Transaction<'_>,
     entity: IndexEntity,
@@ -1402,6 +1724,7 @@ fn delete_entity_rows(
 ) -> Result<(), StoreError> {
     delete_entity_vectors(tx, entity, entity_id)?;
     delete_entity_pending(tx, entity, entity_id)?;
+    delete_entity_withheld(tx, entity, entity_id)?;
     Ok(())
 }
 
@@ -1501,7 +1824,7 @@ fn validate_parts_match_chunks(
     Ok(())
 }
 
-fn compute_entity_texts_hash(entity: IndexEntity, chunks: &[ChunkText]) -> [u8; 32] {
+pub(crate) fn compute_entity_texts_hash(entity: IndexEntity, chunks: &[ChunkText]) -> [u8; 32] {
     let mut h = CanonicalHasher::new(DOMAIN_VECTOR_ENTITY_TEXTS);
     h.update_str(entity.as_str());
     h.update_list_len(chunks.len());

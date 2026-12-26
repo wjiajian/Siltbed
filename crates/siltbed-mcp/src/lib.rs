@@ -43,7 +43,7 @@ use siltbed_api::scene::{
 };
 use siltbed_core::api::agent::{
     AgentArchiveRequest, AgentBootstrapRequest, AgentContext, AgentOpenRequest, AgentRecallRequest,
-    AgentRememberRequest,
+    AgentRememberRequest, CallerIdentity,
 };
 use siltbed_core::api::limits::DEFAULT_RECALL_LIMIT;
 use siltbed_core::api::memory::{ArchiveOutcome, RememberOutcome, ValidationFailure};
@@ -262,6 +262,14 @@ impl SiltbedMcpServer {
         )
     )]
     async fn recall(&self, Parameters(params): Parameters<RecallParams>) -> CallToolResult {
+        // Always capture the real caller workspace separately so an absolute `project` path
+        // cannot spoof the caller's own project during remote embedding egress checks (§4.7).
+        let caller_ctx = self.collect_context(None);
+        let caller = Some(CallerIdentity {
+            cwd: caller_ctx.cwd,
+            git_remote: caller_ctx.git_remote,
+            git_common_dir: caller_ctx.git_common_dir,
+        });
         let (context, project) = match self.resolve_read_project(params.project.as_deref()) {
             Ok(v) => v,
             Err(err) => return err,
@@ -291,6 +299,7 @@ impl SiltbedMcpServer {
             include_current_session: params.include_current_session,
             limit: params.limit.unwrap_or(DEFAULT_RECALL_LIMIT),
             cursor: params.cursor,
+            caller,
         };
 
         match self.agent_client.recall(&req).await {

@@ -92,6 +92,9 @@ struct ProjectLookup {
     matched_by_prefix: bool,
     matched_by_borrow: bool,
     alias_matches: Vec<(ProjectAliasKind, String, AliasMatch)>,
+    /// All raw and canonical project IDs matched by exact, borrowed, or ancestor-prefix lookup
+    /// across every alias in the identity (used by remote egress authorization, §4.7).
+    matched_egress_ids: BTreeSet<String>,
 }
 
 impl TruthStore {
@@ -101,15 +104,38 @@ impl TruthStore {
         &self,
         identity: &ProjectIdentity,
     ) -> Result<Option<ProjectId>, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+        self.find_project_in_snapshot(identity)
+    }
+
+    /// Read-only project lookup inside an already-open read snapshot.
+    pub(crate) fn find_project_in_snapshot(
+        &self,
+        identity: &ProjectIdentity,
+    ) -> Result<Option<ProjectId>, StoreError> {
         let normalized_aliases = self.normalize_and_filter_aliases(identity)?;
         if normalized_aliases.is_empty() {
             return Ok(None);
         }
         let has_git_info = has_git_alias(&normalized_aliases);
-        let conn = self.connection();
-        let _snap = ReadSnapshotGuard::begin(conn)?;
-        let lookup = lookup_project(conn, normalized_aliases, has_git_info)?;
+        let lookup = lookup_project(self.connection(), normalized_aliases, has_git_info)?;
         Ok(lookup.chosen_project_id.map(ProjectId::from_raw))
+    }
+
+    /// Read-only project lookup returning every raw and canonical project ID matched by `identity`
+    /// (exact, borrowed, and ancestor-prefix matches) inside an already-open read snapshot (§4.7).
+    pub(crate) fn find_project_egress_ids_in_snapshot(
+        &self,
+        identity: &ProjectIdentity,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let normalized_aliases = self.normalize_and_filter_aliases(identity)?;
+        if normalized_aliases.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let has_git_info = has_git_alias(&normalized_aliases);
+        let lookup = lookup_project(self.connection(), normalized_aliases, has_git_info)?;
+        Ok(lookup.matched_egress_ids)
     }
 
     /// Resolve or create a logical project from `identity`, backfill missing non-conflicting
@@ -519,6 +545,11 @@ pub(crate) fn collect_project_merge_group(
     Ok(group)
 }
 
+struct PathPrefixMatches {
+    chosen: String,
+    hits: Vec<(String, String)>,
+}
+
 /// Exact path match (`repo` or `dir`) or longest segment-aligned ancestor prefix match (`repo`
 /// only) over `project_aliases(kind IN ('t3_workspace', 'cwd'))` using O(depth) primary-key
 /// lookups with O(1) extra memory (zero table scans, §3.8 / §3.13 / M2A-11).
@@ -526,11 +557,24 @@ pub(crate) fn resolve_project_by_normalized_path(
     conn: &Connection,
     normalized_path: &str,
 ) -> Result<Option<ProjectId>, StoreError> {
+    Ok(
+        resolve_project_matches_by_normalized_path(conn, normalized_path)?
+            .map(|m| ProjectId::from_raw(m.chosen)),
+    )
+}
+
+/// Like [`resolve_project_by_normalized_path`], also returning every `(raw_project_id, canonical_id)`
+/// matched at the winning prefix depth across both `t3_workspace` and `cwd` (§4.7).
+fn resolve_project_matches_by_normalized_path(
+    conn: &Connection,
+    normalized_path: &str,
+) -> Result<Option<PathPrefixMatches>, StoreError> {
     if normalized_path == "/" {
         return Ok(None);
     }
     for (depth, prefix) in iter_path_ancestor_prefixes(normalized_path).enumerate() {
         let is_exact = depth == 0;
+        let mut hits: Vec<(String, String)> = Vec::new();
         // Tie-break equal-length prefix by priority: `t3_workspace` before `cwd`.
         for kind in [ProjectAliasKind::T3Workspace, ProjectAliasKind::Cwd] {
             let raw_pid: Option<String> = conn
@@ -542,9 +586,13 @@ pub(crate) fn resolve_project_by_normalized_path(
             if let Some(pid) = raw_pid {
                 let canonical = resolve_merged_project(conn, &pid)?;
                 if is_exact || load_project_kind(conn, &canonical)? == ProjectKind::Repo {
-                    return Ok(Some(ProjectId::from_raw(canonical)));
+                    hits.push((pid, canonical));
                 }
             }
+        }
+        if !hits.is_empty() {
+            let chosen = hits[0].1.clone();
+            return Ok(Some(PathPrefixMatches { chosen, hits }));
         }
     }
     Ok(None)
@@ -674,6 +722,7 @@ fn borrow_blocked_by_git_remote(
 
 /// Shared read-only project lookup used by both [`TruthStore::find_project`] and
 /// [`TruthStore::ensure_project`] (§3.13).
+#[allow(clippy::too_many_lines)]
 fn lookup_project(
     conn: &Connection,
     normalized_aliases: Vec<(ProjectAliasKind, String)>,
@@ -686,6 +735,7 @@ fn lookup_project(
         Vec::with_capacity(normalized_aliases.len());
     let mut chosen_exact: Option<String> = None;
     let mut chosen_borrowed: Option<String> = None;
+    let mut matched_egress_ids: BTreeSet<String> = BTreeSet::new();
 
     let mut stmt = conn
         .prepare_cached("SELECT project_id FROM project_aliases WHERE kind = ?1 AND value = ?2")?;
@@ -697,6 +747,28 @@ fn lookup_project(
             let resolved = resolve_merged_project(conn, &pid)?;
             if chosen_exact.is_none() {
                 chosen_exact = Some(resolved.clone());
+            }
+            matched_egress_ids.insert(pid.clone());
+            matched_egress_ids.insert(resolved.clone());
+            // If the alternate path alias kind also exists at this exact path (e.g. a merged
+            // project still owning `t3_workspace` while the canonical project owns `cwd`),
+            // include its raw and canonical IDs for egress checking too (§4.7).
+            if let Some(other_kind) = alternate_path_alias_kind(kind)
+                && let Some(other_pid) = stmt
+                    .query_row(params![other_kind.as_str(), value], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+            {
+                let other_resolved = resolve_merged_project(conn, &other_pid)?;
+                if !borrow_blocked_by_git_remote(
+                    conn,
+                    identity_git_remote.as_deref(),
+                    &other_resolved,
+                )? {
+                    matched_egress_ids.insert(other_pid);
+                    matched_egress_ids.insert(other_resolved);
+                }
             }
             AliasMatch::Exact(resolved)
         } else if let Some(other_kind) = alternate_path_alias_kind(kind)
@@ -715,6 +787,8 @@ fn lookup_project(
                 if chosen_borrowed.is_none() {
                     chosen_borrowed = Some(resolved.clone());
                 }
+                matched_egress_ids.insert(pid);
+                matched_egress_ids.insert(resolved.clone());
                 AliasMatch::Borrowed(resolved)
             }
         } else {
@@ -725,28 +799,52 @@ fn lookup_project(
 
     let matched_by_borrow = chosen_exact.is_none() && chosen_borrowed.is_some();
     let chosen_project_id = chosen_exact.or(chosen_borrowed);
-    if chosen_project_id.is_some() || has_git_info {
+    if has_git_info {
         return Ok(ProjectLookup {
             chosen_project_id,
             matched_by_prefix: false,
             matched_by_borrow,
             alias_matches,
+            matched_egress_ids,
         });
     }
 
-    // No exact alias matched and identity has no Git info: try ancestor `repo` prefix match
-    // in alias priority order (`t3_workspace` before `cwd`, §3.13).
-    for (kind, value, _) in &alias_matches {
+    // Without Git info, check ancestor `repo` prefix matches for any unmatched path alias in
+    // priority order (`t3_workspace` before `cwd`, §3.13, §4.7).
+    let mut prefix_chosen: Option<String> = None;
+    for (kind, value, alias_match) in &alias_matches {
         if is_path_alias(*kind)
-            && let Some(pid) = resolve_project_by_normalized_path(conn, value)?
+            && matches!(alias_match, AliasMatch::None)
+            && let Some(matches) = resolve_project_matches_by_normalized_path(conn, value)?
         {
-            return Ok(ProjectLookup {
-                chosen_project_id: Some(pid.as_str().to_string()),
-                matched_by_prefix: true,
-                matched_by_borrow: false,
-                alias_matches,
-            });
+            if prefix_chosen.is_none() {
+                prefix_chosen = Some(matches.chosen);
+            }
+            for (raw, canonical) in matches.hits {
+                matched_egress_ids.insert(raw);
+                matched_egress_ids.insert(canonical);
+            }
         }
+    }
+
+    if chosen_project_id.is_some() {
+        return Ok(ProjectLookup {
+            chosen_project_id,
+            matched_by_prefix: false,
+            matched_by_borrow,
+            alias_matches,
+            matched_egress_ids,
+        });
+    }
+
+    if let Some(pid) = prefix_chosen {
+        return Ok(ProjectLookup {
+            chosen_project_id: Some(pid),
+            matched_by_prefix: true,
+            matched_by_borrow: false,
+            alias_matches,
+            matched_egress_ids,
+        });
     }
 
     Ok(ProjectLookup {
@@ -754,6 +852,7 @@ fn lookup_project(
         matched_by_prefix: false,
         matched_by_borrow: false,
         alias_matches,
+        matched_egress_ids,
     })
 }
 

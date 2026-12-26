@@ -1,14 +1,18 @@
-//! Optional local embedding models, verified downloads, and config helpers for Siltbed.
+//! Optional local and HTTP embedding models, verified model file downloads, private secrets,
+//! and config helpers for Siltbed.
 
 pub mod catalog;
 pub mod config;
 pub mod files;
+pub mod http;
 mod local;
+pub mod secrets;
 
 use std::time::Instant;
 
+pub use http::{HttpEmbedError, HttpEmbedder};
 pub use local::LocalEmbedder;
-pub use siltbed_core::embedding::{EmbedKind, EmbedSpec, Pooling};
+pub use siltbed_core::embedding::{EmbedKind, EmbedSpec, Pooling, VerifiedEgressTexts};
 use thiserror::Error;
 
 /// Embedding provider interface implemented by local runtimes (and future HTTP providers).

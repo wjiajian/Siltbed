@@ -2,15 +2,31 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::agent::CallerIdentity;
 use crate::api::backup::{BackupOutcome, RotateBackupsReport};
+use crate::api::limits::DEFAULT_RECALL_LIMIT;
 use crate::api::maintenance::PurgeCleanupReport;
 use crate::api::memory::{PendingReviewFilter, PendingReviewItem, SupersedeDecision};
 use crate::api::purge::{PurgeOutcome, PurgePlanOutcome, PurgeTarget};
 use crate::api::read::{ProjectSummary, StoreStatus};
 use crate::api::rpc::OpenTarget;
+use crate::api::search::RecallRequest;
 use crate::api::serde_ext;
 use crate::ids::{MemoryId, ProjectId, VersionId};
 use crate::model::AgentAccessMode;
+use crate::recall::{ExcludeSession, RecallLayer, RecallProjectFilter};
+
+const fn default_human_recall_layer() -> RecallLayer {
+    RecallLayer::All
+}
+
+const fn default_human_recall_projects() -> RecallProjectFilter {
+    RecallProjectFilter::All
+}
+
+const fn default_human_recall_limit() -> usize {
+    DEFAULT_RECALL_LIMIT
+}
 
 /// Request payload for `POST /v1/human/review`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +151,79 @@ pub struct HumanDismissArchiveRequest {
     pub memory_id: MemoryId,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// Request payload for `POST /v1/human/recall` (§3.14, §4.7).
+///
+/// Wire-compatible with [`RecallRequest`] (all fields match and `caller` is optional) while
+/// carrying the CLI's real workspace identity for remote embedding egress checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanRecallRequest {
+    #[serde(default)]
+    pub queries: Vec<String>,
+    #[serde(default = "default_human_recall_layer")]
+    pub layer: RecallLayer,
+    #[serde(default = "default_human_recall_projects")]
+    pub projects: RecallProjectFilter,
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub as_of: Option<i64>,
+    #[serde(default)]
+    pub include_human_only_states: bool,
+    #[serde(default)]
+    pub exclude_session: Option<ExcludeSession>,
+    #[serde(default = "default_human_recall_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerIdentity>,
+}
+
+impl Default for HumanRecallRequest {
+    fn default() -> Self {
+        Self::from_recall(RecallRequest::default(), None)
+    }
+}
+
+impl HumanRecallRequest {
+    pub fn from_recall(req: RecallRequest, caller: Option<CallerIdentity>) -> Self {
+        Self {
+            queries: req.queries,
+            layer: req.layer,
+            projects: req.projects,
+            after: req.after,
+            before: req.before,
+            as_of: req.as_of,
+            include_human_only_states: req.include_human_only_states,
+            exclude_session: req.exclude_session,
+            limit: req.limit,
+            cursor: req.cursor,
+            caller,
+        }
+    }
+
+    pub fn into_recall_and_caller(self) -> (RecallRequest, Option<CallerIdentity>) {
+        (
+            RecallRequest {
+                queries: self.queries,
+                layer: self.layer,
+                projects: self.projects,
+                after: self.after,
+                before: self.before,
+                as_of: self.as_of,
+                include_human_only_states: self.include_human_only_states,
+                exclude_session: self.exclude_session,
+                limit: self.limit,
+                cursor: self.cursor,
+            },
+            self.caller,
+        )
+    }
 }
 
 /// Request payload for `POST /v1/human/open`.
@@ -269,7 +358,7 @@ pub struct HumanAccessSetRequest {
     pub require_terminal: Option<bool>,
 }
 
-/// High-level state of the optional background embedding worker (§4.5).
+/// High-level state of the optional background embedding worker (§4.5, §4.7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum EmbeddingState {
@@ -277,6 +366,7 @@ pub enum EmbeddingState {
     ConfigInvalid {
         reason: String,
     },
+    AwaitingConsent,
     Idle,
     Computing,
     Waiting,
@@ -300,7 +390,21 @@ pub enum EmbeddingQueryState {
     },
 }
 
-/// Snapshot of the daemon's optional local embedding subsystem (`POST /v1/human/embedding`, §4.5, §4.6).
+/// Remote provider status details reported inside [`EmbeddingStatus`] only when an online
+/// embedding provider is active (§4.7). Omitted for built-in local models and when disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingRemoteStatus {
+    pub host: String,
+    pub consented: bool,
+    pub allowed_projects: usize,
+    pub include_events: bool,
+    pub withheld_unapproved: usize,
+    pub withheld_secret: usize,
+    pub requests_sent: u64,
+    pub chars_sent: u64,
+}
+
+/// Snapshot of the daemon's optional embedding subsystem (`POST /v1/human/embedding`, §4.5–§4.7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingStatus {
     pub state: EmbeddingState,
@@ -322,6 +426,8 @@ pub struct EmbeddingStatus {
     pub file_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_state: Option<EmbeddingQueryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<EmbeddingRemoteStatus>,
 }
 
 impl EmbeddingStatus {
@@ -338,6 +444,7 @@ impl EmbeddingStatus {
             skipped_entities: 0,
             file_bytes: 0,
             query_state: None,
+            remote: None,
         }
     }
 
@@ -356,8 +463,78 @@ impl EmbeddingStatus {
             skipped_entities: 0,
             file_bytes: 0,
             query_state: None,
+            remote: None,
         }
     }
+}
+
+/// Active remote embedding egress consent persisted in `store.db` (§4.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingConsent {
+    pub spec_id: String,
+    pub endpoint: String,
+    pub model: String,
+    pub include_events: bool,
+    pub revision: i64,
+    pub granted_at: i64,
+    pub allowed_projects: Vec<ProjectId>,
+}
+
+/// Full consent row state, including monotonic `revision` even when no consent is active (§4.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingConsentState {
+    pub active: Option<EmbeddingConsent>,
+    pub revision: i64,
+}
+
+/// Count of eligible and withheld entities under a consent scope (§4.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressScopeStats {
+    pub memories: usize,
+    pub memory_chars: usize,
+    pub events: usize,
+    pub event_chars: usize,
+    pub withheld_unapproved: usize,
+    pub withheld_secret: usize,
+}
+
+/// Request payload for `POST /v1/human/embedding_consent` (§4.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanEmbeddingConsentRequest {
+    #[serde(default)]
+    pub project_ids: Option<Vec<ProjectId>>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
+    #[serde(default)]
+    pub git_common_dir: Option<String>,
+    #[serde(default)]
+    pub include_events: bool,
+}
+
+/// Response payload for `POST /v1/human/embedding_consent` (§4.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanEmbeddingConsentResponse {
+    pub consent: Option<EmbeddingConsent>,
+    pub revision: i64,
+    #[serde(default)]
+    pub resolved_projects: Vec<ProjectSummary>,
+    #[serde(default)]
+    pub stats: EgressScopeStats,
+}
+
+/// Request payload for `POST /v1/human/embedding_consent_set` (§4.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanEmbeddingConsentSetRequest {
+    pub spec_id: String,
+    pub endpoint: String,
+    pub model: String,
+    pub project_ids: Vec<ProjectId>,
+    #[serde(default)]
+    pub include_events: bool,
 }
 
 /// Response payload for `POST /v1/human/status`.

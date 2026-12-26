@@ -74,6 +74,69 @@ impl EmbedSpec {
     }
 }
 
+/// Immutable batch of texts that passed `siltbed-store`'s live egress check against `store.db`
+/// (`embedding_consent`, project allowlist, `no_egress`, and latest-rule redaction, §4.7).
+///
+/// The HTTP embedding client only accepts this type for user data so unverified text cannot be
+/// passed directly to a remote endpoint.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedEgressTexts {
+    spec_id: String,
+    consent_revision: i64,
+    kind: EmbedKind,
+    texts: Vec<String>,
+}
+
+impl std::fmt::Debug for VerifiedEgressTexts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedEgressTexts")
+            .field("spec_id", &self.spec_id)
+            .field("consent_revision", &self.consent_revision)
+            .field("kind", &self.kind)
+            .field("count", &self.texts.len())
+            .finish()
+    }
+}
+
+impl VerifiedEgressTexts {
+    /// Construct a verified egress batch. Only `siltbed-store::egress` should call this after
+    /// verifying consent, project eligibility, and latest-rule redaction in a live read snapshot.
+    #[doc(hidden)]
+    pub fn from_store_egress_check(
+        spec_id: String,
+        consent_revision: i64,
+        kind: EmbedKind,
+        texts: Vec<String>,
+    ) -> Self {
+        Self {
+            spec_id,
+            consent_revision,
+            kind,
+            texts,
+        }
+    }
+
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    pub const fn consent_revision(&self) -> i64 {
+        self.consent_revision
+    }
+
+    pub const fn kind(&self) -> EmbedKind {
+        self.kind
+    }
+
+    pub fn texts(&self) -> &[String] {
+        &self.texts
+    }
+
+    pub fn total_chars(&self) -> usize {
+        self.texts.iter().map(|t| t.chars().count()).sum()
+    }
+}
+
 /// Why a provider's output cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum BadVectors {

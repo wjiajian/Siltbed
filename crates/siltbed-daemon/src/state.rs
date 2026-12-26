@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use siltbed_adapters::VendorHomes;
-use siltbed_core::api::agent::AgentContext;
+use siltbed_core::api::agent::{AgentContext, CallerIdentity};
 use siltbed_core::api::human::AccessPolicy;
 use siltbed_core::api::limits::MAX_CONTEXT_FIELD_BYTES;
 use siltbed_core::model::AgentAccessMode;
@@ -228,6 +228,32 @@ impl AppState {
         })
     }
 
+    /// Validate an optional [`CallerIdentity`] and filter home-directory `cwd` hints identically
+    /// to [`Self::resolve_agent_context`] (§4.7).
+    pub(crate) fn resolve_caller_identity(
+        &self,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<Option<ProjectIdentity>, HttpError> {
+        let Some(caller) = caller else {
+            return Ok(None);
+        };
+        validate_caller_fields(caller)?;
+        let canonical_home = self
+            .home
+            .as_deref()
+            .and_then(|h| std::fs::canonicalize(h).ok());
+        let cwd = project_cwd(caller.cwd.as_deref(), self.home.as_deref())
+            .and_then(|c| project_cwd(Some(c), canonical_home.as_deref()))
+            .map(str::to_owned);
+        Ok(Some(ProjectIdentity {
+            name: None,
+            git_remote: caller.git_remote.clone(),
+            git_common_dir: caller.git_common_dir.clone(),
+            t3_workspace: None,
+            cwd,
+        }))
+    }
+
     async fn lookup_t3_session(
         &self,
         provider: &str,
@@ -272,6 +298,22 @@ impl AppState {
         .await
         .unwrap_or((None, None))
     }
+}
+
+fn validate_caller_fields(caller: &CallerIdentity) -> Result<(), HttpError> {
+    for field in [
+        caller.cwd.as_deref(),
+        caller.git_remote.as_deref(),
+        caller.git_common_dir.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if field.len() > MAX_CONTEXT_FIELD_BYTES || field.contains('\0') {
+            return Err(HttpError::bad_request("invalid caller field"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_context_fields(ctx: &AgentContext) -> Result<(), HttpError> {

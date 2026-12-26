@@ -147,6 +147,7 @@ pub(crate) async fn run_agent_recall(
     req: AgentRecallRequest,
 ) -> Result<RecallOutcome, HttpError> {
     let resolved = state.resolve_agent_context(&req.context).await?;
+    let caller = state.resolve_caller_identity(req.caller.as_ref())?;
 
     let exclude_session = if req.include_current_session {
         None
@@ -167,6 +168,7 @@ pub(crate) async fn run_agent_recall(
             project: RecallProjectSpec::Agent {
                 selector: req.project,
                 identity: resolved.identity,
+                caller,
             },
             after: req.after,
             before: req.before,

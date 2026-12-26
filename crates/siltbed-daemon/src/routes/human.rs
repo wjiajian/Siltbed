@@ -1,18 +1,21 @@
 //! Human administrative RPC handlers (`/v1/human/*`, §3.14).
 
 use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
 use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
 use siltbed_core::api::human::{
-    AccessPolicy, DaemonStatus, EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest,
-    HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest,
-    HumanDismissArchiveRequest, HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest,
+    AccessPolicy, DaemonStatus, EgressScopeStats, EmbeddingConsent, EmbeddingConsentState,
+    EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
+    HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanEmbeddingConsentRequest,
+    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanOpenRequest,
     HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
-    HumanPurgeResponse, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanUnpinRequest, ReviewCursor, ScanReport,
+    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
+    HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, ReviewCursor, ScanReport,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
@@ -22,7 +25,7 @@ use siltbed_core::api::memory::{
 };
 use siltbed_core::api::purge::{PurgeOutcome, PurgePlanOutcome};
 use siltbed_core::api::rpc::{BootstrapResponse, EmptyRequest, OpenOutcome, ShutdownResponse};
-use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::api::search::RecallOutcome;
 use siltbed_core::api::undo::{
     HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoSessionOutcome,
     UndoSessionPlanOutcome,
@@ -32,7 +35,10 @@ use siltbed_core::budget::estimate_tokens;
 use siltbed_core::ids::MemoryId;
 use siltbed_core::trust::WriteActor;
 use siltbed_rpc::RPC_VERSION;
-use siltbed_store::{count_events_sharing_text, finish_purge};
+use siltbed_store::{
+    ConsentValidationError, ProjectIdentity, compute_egress_scope_stats, count_events_sharing_text,
+    finish_purge, validate_consent_projects,
+};
 use tracing::warn;
 
 use crate::collect::CollectError;
@@ -357,21 +363,26 @@ pub(crate) async fn handle_dismiss_archive(
 
 pub(crate) async fn handle_recall(
     State(state): State<AppState>,
-    StrictJson(req): StrictJson<RecallRequest>,
+    StrictJson(req): StrictJson<HumanRecallRequest>,
 ) -> Result<Json<RecallOutcome>, HttpError> {
+    let (recall_req, caller_raw) = req.into_recall_and_caller();
+    let caller = state.resolve_caller_identity(caller_raw.as_ref())?;
     let outcome = execute_recall(
         &state,
         DaemonRecallInput {
-            queries: req.queries,
-            layer: req.layer,
-            project: RecallProjectSpec::Filter(req.projects),
-            after: req.after,
-            before: req.before,
-            as_of: req.as_of,
-            include_human_only_states: req.include_human_only_states,
-            exclude_session: req.exclude_session,
-            limit: req.limit,
-            cursor: req.cursor,
+            queries: recall_req.queries,
+            layer: recall_req.layer,
+            project: RecallProjectSpec::Filter {
+                filter: recall_req.projects,
+                caller,
+            },
+            after: recall_req.after,
+            before: recall_req.before,
+            as_of: recall_req.as_of,
+            include_human_only_states: recall_req.include_human_only_states,
+            exclude_session: recall_req.exclude_session,
+            limit: recall_req.limit,
+            cursor: recall_req.cursor,
         },
     )
     .await?;
@@ -486,6 +497,170 @@ pub(crate) async fn handle_embedding_reload(
     StrictJson(_req): StrictJson<EmptyRequest>,
 ) -> Json<EmbeddingStatus> {
     Json(state.vectors.reload().await)
+}
+
+pub(crate) async fn handle_embedding_consent(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanEmbeddingConsentRequest>,
+) -> Result<Json<HumanEmbeddingConsentResponse>, HttpError> {
+    let outcome = state
+        .readers
+        .with_truth(move |truth| {
+            let consent_state = truth.embedding_consent()?;
+            let mut validation_err: Option<ConsentValidationError> = None;
+
+            let (resolved_projects, allowed_set, include_events) = if let Some(ref project_ids) =
+                req.project_ids
+            {
+                match validate_consent_projects(truth, project_ids) {
+                    Ok(summaries) => {
+                        let set: BTreeSet<String> = summaries
+                            .iter()
+                            .map(|p| p.project_id.as_str().to_owned())
+                            .collect();
+                        (summaries, set, req.include_events)
+                    }
+                    Err(err) => {
+                        validation_err = Some(err);
+                        (Vec::new(), BTreeSet::new(), false)
+                    }
+                }
+            } else if req.cwd.is_some() || req.git_remote.is_some() || req.git_common_dir.is_some()
+            {
+                let identity = ProjectIdentity {
+                    name: None,
+                    git_remote: req.git_remote.clone(),
+                    git_common_dir: req.git_common_dir.clone(),
+                    t3_workspace: None,
+                    cwd: req.cwd.clone(),
+                };
+                if let Some(pid) = truth.find_project(&identity)? {
+                    match validate_consent_projects(truth, &[pid]) {
+                        Ok(summaries) => {
+                            let set: BTreeSet<String> = summaries
+                                .iter()
+                                .map(|p| p.project_id.as_str().to_owned())
+                                .collect();
+                            (summaries, set, req.include_events)
+                        }
+                        Err(err) => {
+                            validation_err = Some(err);
+                            (Vec::new(), BTreeSet::new(), false)
+                        }
+                    }
+                } else {
+                    (Vec::new(), BTreeSet::new(), req.include_events)
+                }
+            } else if let Some(ref active) = consent_state.active {
+                let all_projects = truth.list_projects()?;
+                let by_id: HashMap<String, _> = all_projects
+                    .into_iter()
+                    .map(|p| (p.project_id.as_str().to_owned(), p))
+                    .collect();
+                let summaries: Vec<_> = active
+                    .allowed_projects
+                    .iter()
+                    .filter_map(|pid| by_id.get(pid.as_str()).cloned())
+                    .collect();
+                let set: BTreeSet<String> = active
+                    .allowed_projects
+                    .iter()
+                    .map(|p| p.as_str().to_owned())
+                    .collect();
+                (summaries, set, active.include_events)
+            } else {
+                (Vec::new(), BTreeSet::new(), false)
+            };
+
+            if let Some(err) = validation_err {
+                return Ok(Err(err));
+            }
+
+            let scope_stats = if allowed_set.is_empty() {
+                EgressScopeStats::default()
+            } else {
+                compute_egress_scope_stats(truth, &allowed_set, include_events)?
+            };
+
+            Ok(Ok(HumanEmbeddingConsentResponse {
+                consent: consent_state.active,
+                revision: consent_state.revision,
+                resolved_projects,
+                stats: scope_stats,
+            }))
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    match outcome {
+        Ok(resp) => Ok(Json(resp)),
+        Err(err) => Err(map_consent_validation_error(&err)),
+    }
+}
+
+pub(crate) async fn handle_embedding_consent_set(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanEmbeddingConsentSetRequest>,
+) -> Result<Json<EmbeddingConsent>, HttpError> {
+    let now_ms = state.now_ms();
+    let vectors = state.vectors.clone();
+    let res = state
+        .writer
+        .run(Priority::High, move |truth| {
+            match truth.set_embedding_consent(&req, now_ms) {
+                Ok(consent) => {
+                    vectors.notify_consent_updated(consent.revision);
+                    Ok(Ok(consent))
+                }
+                Err(err) => Ok(Err(err)),
+            }
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    match res {
+        Ok(consent) => {
+            state.vectors.sync_consent_applied().await;
+            Ok(Json(consent))
+        }
+        Err(err) => Err(map_consent_validation_error(&err)),
+    }
+}
+
+pub(crate) async fn handle_embedding_consent_revoke(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<EmbeddingConsentState>, HttpError> {
+    let now_ms = state.now_ms();
+    let vectors = state.vectors.clone();
+    let revoked = state
+        .writer
+        .run(Priority::High, move |truth| {
+            let next = truth.revoke_embedding_consent(now_ms)?;
+            vectors.notify_consent_revoked(next.revision);
+            Ok(next)
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    state.vectors.sync_consent_applied().await;
+    Ok(Json(revoked))
+}
+
+fn map_consent_validation_error(err: &ConsentValidationError) -> HttpError {
+    match err {
+        ConsentValidationError::InvalidSpecId => HttpError::bad_request("invalid spec_id"),
+        ConsentValidationError::InvalidEndpoint => HttpError::bad_request("invalid endpoint"),
+        ConsentValidationError::InvalidModel => HttpError::bad_request("invalid model"),
+        ConsentValidationError::NoProjects => {
+            HttpError::bad_request("at least one eligible project must be specified")
+        }
+        ConsentValidationError::ProjectNotFound(_) => {
+            HttpError::bad_request("referenced project does not exist")
+        }
+        ConsentValidationError::ProjectNotEligible { reason, .. } => HttpError::bad_request(reason),
+        ConsentValidationError::Store(_) => HttpError::internal(),
+    }
 }
 
 pub(crate) async fn handle_purge_plan(

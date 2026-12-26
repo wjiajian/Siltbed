@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest};
 use siltbed_core::api::human::{
-    AccessPolicy, DaemonStatus, EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest,
-    HumanArchiveRequest, HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest,
-    HumanDismissArchiveRequest, HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest,
-    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
-    HumanPurgeResponse, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanUnpinRequest, ScanReport,
+    AccessPolicy, DaemonStatus, EmbeddingConsent, EmbeddingConsentState, EmbeddingStatus,
+    HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
+    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, ScanReport,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
@@ -144,6 +146,15 @@ impl HumanClient {
         self.connector.post_json(routes::HUMAN_RECALL, req).await
     }
 
+    /// Execute a human recall carrying the caller's workspace identity for remote embedding
+    /// egress checks via `POST /v1/human/recall` (§4.7).
+    pub async fn recall_with_caller(
+        &self,
+        req: &HumanRecallRequest,
+    ) -> Result<RecallOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_RECALL, req).await
+    }
+
     pub async fn open(&self, req: &HumanOpenRequest) -> Result<OpenOutcome, ApiError> {
         self.connector.post_json(routes::HUMAN_OPEN, req).await
     }
@@ -200,6 +211,34 @@ impl HumanClient {
     pub async fn embedding_reload(&self) -> Result<EmbeddingStatus, ApiError> {
         self.connector
             .post_json(routes::HUMAN_EMBEDDING_RELOAD, &EmptyRequest {})
+            .await
+    }
+
+    /// Read current remote embedding consent and preview sendable scope statistics via
+    /// `POST /v1/human/embedding_consent` (§4.7).
+    pub async fn embedding_consent(
+        &self,
+        req: &HumanEmbeddingConsentRequest,
+    ) -> Result<HumanEmbeddingConsentResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_EMBEDDING_CONSENT, req)
+            .await
+    }
+
+    /// Grant/replace remote embedding consent via `POST /v1/human/embedding_consent_set` (§4.7).
+    pub async fn embedding_consent_set(
+        &self,
+        req: &HumanEmbeddingConsentSetRequest,
+    ) -> Result<EmbeddingConsent, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_EMBEDDING_CONSENT_SET, req)
+            .await
+    }
+
+    /// Revoke active remote embedding consent via `POST /v1/human/embedding_consent_revoke` (§4.7).
+    pub async fn embedding_consent_revoke(&self) -> Result<EmbeddingConsentState, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_EMBEDDING_CONSENT_REVOKE, &EmptyRequest {})
             .await
     }
 

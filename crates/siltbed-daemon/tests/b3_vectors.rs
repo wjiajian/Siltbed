@@ -536,6 +536,7 @@ async fn enabled_backfill_completes_without_changing_recall_and_unloads_after_id
         include_current_session: true,
         limit: 10,
         cursor: None,
+        caller: None,
     };
 
     let before_bytes = serde_json::to_vec(&agent.recall(&recall_req).await.unwrap()).unwrap();
@@ -949,6 +950,7 @@ async fn model_missing_error_and_panic_do_not_break_daemon_and_recover_on_reload
             include_current_session: true,
             limit: 5,
             cursor: None,
+            caller: None,
         })
         .await
         .unwrap();

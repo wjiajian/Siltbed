@@ -366,8 +366,12 @@ impl TruthStore {
 
     /// List all known projects with their aliases in a single read snapshot (§3.14).
     pub fn list_projects(&self) -> Result<Vec<ProjectSummary>, StoreError> {
+        let _snap = ReadSnapshotGuard::begin(self.connection())?;
+        self.list_projects_in_snapshot()
+    }
+
+    pub(crate) fn list_projects_in_snapshot(&self) -> Result<Vec<ProjectSummary>, StoreError> {
         let conn = self.connection();
-        let _snap = ReadSnapshotGuard::begin(conn)?;
 
         let mut aliases_by_project: HashMap<String, Vec<ProjectPathAlias>> = HashMap::new();
         {

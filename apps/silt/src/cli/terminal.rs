@@ -115,6 +115,81 @@ pub fn confirm_word(prompt: &str, expected: &str) -> io::Result<bool> {
     Ok(answer == expected)
 }
 
+/// Read one secret line without echoing characters when stdin is a terminal, or read one line
+/// directly when stdin is redirected/piped (§4.7).
+pub fn prompt_secret_line(prompt: &str) -> io::Result<Option<String>> {
+    if io::stdin().is_terminal() {
+        let mut err = io::stderr().lock();
+        let clean = sanitize_for_terminal(prompt);
+        err.write_all(clean.as_bytes())?;
+        err.flush()?;
+        drop(err);
+
+        let echo_guard = disable_stdin_echo()?;
+        let mut line = String::new();
+        let read = io::stdin().lock().read_line(&mut line)?;
+        drop(echo_guard);
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(b"\n");
+        let _ = err.flush();
+        if read == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
+    } else {
+        let mut line = String::new();
+        let read = io::stdin().lock().read_line(&mut line)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+}
+
+#[cfg(unix)]
+struct EchoGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &raw const self.original);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn disable_stdin_echo() -> io::Result<EchoGuard> {
+    use std::os::fd::AsRawFd;
+
+    let fd = io::stdin().as_raw_fd();
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(unsafe_code)]
+    let original = unsafe { termios.assume_init() };
+    let mut no_echo = original;
+    no_echo.c_lflag &= !libc::ECHO;
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw const no_echo) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(EchoGuard { fd, original })
+}
+
+#[cfg(not(unix))]
+fn disable_stdin_echo() -> io::Result<()> {
+    Ok(())
+}
+
 /// Prompt separately for approving with supersede vs approving only (declining supersede).
 pub fn prompt_supersede_decision(target: &SupersedeTargetSnapshot) -> io::Result<SupersedeChoice> {
     if let Some(winner) = target.superseded_by.as_ref() {
