@@ -7,9 +7,10 @@
 pub use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
     DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
-    MemoryRefInput, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem, PinOutcome,
-    RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
-    SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
+    ExpectedMemoryState, ExpectedSupersedeTarget, MemoryRefInput, PendingArchiveProposal,
+    PendingReviewFilter, PendingReviewItem, PinOutcome, RememberOutcome, RememberRequest,
+    RememberVersionState, RestoreOutcome, RevokeOutcome, SupersedeDecision,
+    SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
 };
 
 #[cfg(test)]

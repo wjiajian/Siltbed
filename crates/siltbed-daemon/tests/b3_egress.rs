@@ -1331,6 +1331,7 @@ async fn interleaved_revoke_archive_purge_and_no_egress_abort_subsequent_request
                         memory_id: mem_id.clone(),
                         expected_version: None,
                         reason: "interleave archive".into(),
+                        expected_state: None,
                     })
                     .await
                     .unwrap();

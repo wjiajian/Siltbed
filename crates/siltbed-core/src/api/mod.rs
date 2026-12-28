@@ -26,21 +26,25 @@ pub use human::{
     EmbeddingQueryState, EmbeddingRemoteStatus, EmbeddingState, EmbeddingStatus,
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
-    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest,
-    MemoryImportSummary, ScanReport, SourceErrorBrief, SourceSetAction, SourceSetting,
-    SourceStatusItem,
+    HumanDismissSessionRequest, HumanEditRequest, HumanEmbeddingConsentRequest,
+    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanMemoriesRequest,
+    HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
+    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
+    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
+    HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse,
+    HumanUnpinRequest, MemoryHistory, MemoryHistoryAnchor, MemoryHistoryOutcome,
+    MemoryImportSummary, MemoryListCursor, MemoryListItem, MemoryListState, MemoryProjectFilter,
+    MemoryReviewAction, MemoryReviewActionItem, MemoryReviewActor, MemoryVersionProvenance,
+    ScanReport, SourceErrorBrief, SourceSetAction, SourceSetting, SourceStatusItem,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
     DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
-    MemoryRefInput, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem, PinOutcome,
-    RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
-    SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
+    ExpectedMemoryState, ExpectedSupersedeTarget, MemoryRefInput, PendingArchiveProposal,
+    PendingReviewFilter, PendingReviewItem, PinOutcome, RememberOutcome, RememberRequest,
+    RememberVersionState, RestoreOutcome, RevokeOutcome, SupersedeDecision,
+    SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
 };
 pub use purge::{
     DeletedMemoryNotice, DeletedMemoryReason, MAX_PURGE_PREVIEW_EXCERPT_CHARS,
@@ -58,6 +62,7 @@ pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
     RecallResult,
 };
+pub use serde_ext::{decode_hex32, encode_hex32};
 pub use undo::{
     HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoAction, UndoMemoryPlan,
     UndoMemoryResult, UndoPlan, UndoSessionOutcome, UndoSessionPlanOutcome, UndoSessionReport,

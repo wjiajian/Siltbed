@@ -1005,6 +1005,7 @@ mod tests {
                     content_hash: rev.items[0].head_content_hash,
                     supersede_decision: None,
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1015,6 +1016,7 @@ mod tests {
                 .pin(&HumanPinRequest {
                     memory_id: m1.memory_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1025,6 +1027,7 @@ mod tests {
                 .unpin(&HumanUnpinRequest {
                     memory_id: m1.memory_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1047,6 +1050,7 @@ mod tests {
                 .dismiss_archive(&HumanDismissArchiveRequest {
                     memory_id: m1.memory_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1057,6 +1061,7 @@ mod tests {
                 .revoke(&HumanRevokeRequest {
                     memory_id: m1.memory_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1068,6 +1073,7 @@ mod tests {
                     memory_id: m1.memory_id.clone(),
                     expected_version: None,
                     reason: "human archive".to_string(),
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1078,6 +1084,7 @@ mod tests {
                 .restore(&HumanRestoreRequest {
                     memory_id: m1.memory_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),
@@ -1089,6 +1096,7 @@ mod tests {
                     memory_id: m1.memory_id.clone(),
                     version_id: m1.version_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap(),

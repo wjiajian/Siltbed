@@ -378,6 +378,7 @@ fn reason_of(error: StoreError) -> &'static str {
         StoreError::StoreAlreadyExists => "store_already_exists",
         StoreError::UnsafePath { .. } => "unsafe_path",
         StoreError::InvalidTimestamp { .. } => "invalid_timestamp",
+        StoreError::MemoryChanged => "memory_changed",
         StoreError::Io(_) => "io_error",
         StoreError::Sqlite(ref error) if is_busy_or_locked(error) => "sqlite_busy",
         StoreError::Sqlite(_) => "sqlite_error",

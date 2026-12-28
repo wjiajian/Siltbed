@@ -244,6 +244,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                                     content_hash: item.head_content_hash,
                                     supersede_decision: None,
                                     reason: None,
+                                    expected_state: None,
                                 })
                                 .await
                                 .unwrap(),
@@ -258,6 +259,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                                 memory_id: item.memory_id.clone(),
                                 version_id: item.head_version_id.clone(),
                                 reason: None,
+                                expected_state: None,
                             })
                             .await
                             .unwrap();
@@ -274,6 +276,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                             .restore(&HumanRestoreRequest {
                                 memory_id: m.id.clone(),
                                 reason: None,
+                                expected_state: None,
                             })
                             .await
                             .unwrap(),
@@ -287,6 +290,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                             .unpin(&HumanUnpinRequest {
                                 memory_id: m.id.clone(),
                                 reason: None,
+                                expected_state: None,
                             })
                             .await
                             .unwrap(),
@@ -300,6 +304,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                             .pin(&HumanPinRequest {
                                 memory_id: m.id.clone(),
                                 reason: None,
+                                expected_state: None,
                             })
                             .await
                             .unwrap(),
@@ -312,6 +317,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                         .revoke(&HumanRevokeRequest {
                             memory_id: m.id.clone(),
                             reason: None,
+                            expected_state: None,
                         })
                         .await
                         .unwrap();
@@ -323,6 +329,7 @@ async fn run_gate5(seed: u64, steps: usize) {
                             memory_id: m.id.clone(),
                             expected_version: Some(m.head_version.clone()),
                             reason: "randomized archive".to_string(),
+                            expected_state: None,
                         })
                         .await
                         .unwrap(),

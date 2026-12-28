@@ -84,6 +84,7 @@ pub(crate) fn store_error_code(err: &StoreError) -> &'static str {
         StoreError::StoreAlreadyExists => "store_already_exists",
         StoreError::UnsafePath { .. } => "unsafe_path",
         StoreError::InvalidTimestamp { .. } => "invalid_timestamp",
+        StoreError::MemoryChanged => error_codes::MEMORY_CHANGED,
         StoreError::Io(_) => "io_error",
         StoreError::Sqlite(_) => "sqlite_error",
     }
@@ -174,6 +175,14 @@ impl HttpError {
         )
     }
 
+    pub(crate) fn memory_changed() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            error_codes::MEMORY_CHANGED,
+            "memory state changed since caller observed it",
+        )
+    }
+
     pub(crate) fn index_not_ready() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -211,6 +220,7 @@ impl HttpError {
             return Self::store_corrupt();
         }
         match err {
+            StoreError::MemoryChanged => Self::memory_changed(),
             StoreError::IndexMismatch { .. } | StoreError::InvalidIndexPath { .. } => {
                 Self::index_not_ready()
             }

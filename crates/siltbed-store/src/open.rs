@@ -7,6 +7,11 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use siltbed_core::api::human::{
+    MemoryHistory, MemoryHistoryAnchor, MemoryHistoryOutcome, MemoryReviewAction,
+    MemoryReviewActionItem, MemoryReviewActor, MemoryVersionProvenance,
+};
+use siltbed_core::api::limits::{MAX_MEMORY_HISTORY_ACTIONS, MAX_MEMORY_HISTORY_VERSIONS};
 use siltbed_core::api::read::{
     EventText, EventWindow, EvidenceBrief, IssueCount, MAX_NEIGHBOR_CHARS, MAX_NEIGHBOR_EVENTS,
     MAX_OPEN_EVENT_CHARS, MAX_OTHER_VERSIONS, MemoryDetail, MemoryRef, OpenEventsOutcome,
@@ -22,8 +27,10 @@ use siltbed_core::model::{
 
 use crate::evidence::QuoteOrigin;
 use crate::maintenance::read_purge_cleanup_pending;
-use crate::memory::blob_to_hash32;
-use crate::queries::{count_pending_reviews_in_snapshot, load_reverified_verbatim_excerpt};
+use crate::memory::{blob_to_hash32, load_active_pending_supersede, load_memory};
+use crate::queries::{
+    count_pending_reviews_in_snapshot, load_open_archive_proposal, load_reverified_verbatim_excerpt,
+};
 use crate::truth::{ReadSnapshotGuard, TruthStore};
 use crate::verify::read_verified_position;
 use crate::{StoreError, parse_stored};
@@ -158,6 +165,35 @@ pub(crate) const LAST_OK_BY_PROVIDER_SQL: &str = "
 SELECT provider, MAX(last_ok_at)
 FROM sources
 GROUP BY provider
+";
+
+pub(crate) const MEMORY_HISTORY_VERSIONS_SQL: &str = "
+SELECT mv.id, mv.author_kind, mv.provider, mv.native_session_id, s.id, mv.recorded_at
+FROM memory_versions mv
+LEFT JOIN sessions s
+  ON s.provider = mv.provider AND s.native_session_id = mv.native_session_id
+WHERE mv.memory_id = ?1
+ORDER BY mv.recorded_at DESC, mv.id DESC
+LIMIT ?2
+";
+
+pub(crate) const MEMORY_HISTORY_ACTIONS_SQL: &str = "
+SELECT action, actor, version_id, reason, recorded_at
+FROM memory_reviews
+WHERE memory_id = ?1
+ORDER BY seq DESC
+LIMIT ?2
+";
+
+pub(crate) const MEMORY_HISTORY_ANCHOR_EVENT_SQL: &str = "
+SELECT e.id
+FROM session_events se
+JOIN events e ON e.id = se.event_id
+WHERE se.session_id = ?1
+  AND e.occurred_at IS NOT NULL
+  AND e.occurred_at <= ?2
+ORDER BY se.ordinal DESC, se.event_id DESC
+LIMIT 1
 ";
 
 /// Per-provider persisted counts and last successful read time (`silt source list`, §8.5).
@@ -488,6 +524,84 @@ impl TruthStore {
             }
         }
         Ok(out)
+    }
+
+    /// Return version provenance, audit review actions, and the nearest preceding session anchor
+    /// message for a memory inside a single read snapshot (§11.1).
+    pub fn memory_history(&self, memory_id: &MemoryId) -> Result<MemoryHistoryOutcome, StoreError> {
+        self.memory_history_for_version(memory_id, None)
+    }
+
+    /// Return version provenance, audit review actions, current pending archive/supersede state,
+    /// and the nearest preceding session anchor for `version_id` (defaulting to `head_version_id`)
+    /// inside a single read snapshot (§11.1, §11.4, §12.4).
+    pub fn memory_history_for_version(
+        &self,
+        memory_id: &MemoryId,
+        version_id: Option<&VersionId>,
+    ) -> Result<MemoryHistoryOutcome, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let Some(mem) = load_memory(conn, memory_id.as_str())? else {
+            return Ok(MemoryHistoryOutcome::NotFound);
+        };
+
+        let raw_versions_total: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM memory_versions WHERE memory_id = ?1")?
+            .query_row(params![memory_id.as_str()], |r| r.get(0))?;
+        let versions_total =
+            usize::try_from(raw_versions_total).map_err(|_| StoreError::CorruptData {
+                context: "memory_versions.count",
+            })?;
+
+        let versions = load_history_versions(conn, memory_id.as_str())?;
+
+        let raw_actions_total: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM memory_reviews WHERE memory_id = ?1")?
+            .query_row(params![memory_id.as_str()], |r| r.get(0))?;
+        let actions_total =
+            usize::try_from(raw_actions_total).map_err(|_| StoreError::CorruptData {
+                context: "memory_reviews.count",
+            })?;
+
+        let actions = load_history_actions(conn, memory_id.as_str())?;
+
+        let (anchor, anchor_version_id) = if let Some(vid) = version_id {
+            let exists: Option<i64> = conn
+                .prepare_cached("SELECT 1 FROM memory_versions WHERE memory_id = ?1 AND id = ?2")?
+                .query_row(params![memory_id.as_str(), vid.as_str()], |r| r.get(0))
+                .optional()?;
+            if exists.is_some() {
+                let anc = load_history_anchor(conn, memory_id.as_str(), vid.as_str())?;
+                (anc, Some(vid.clone()))
+            } else {
+                (None, None)
+            }
+        } else {
+            let anc = load_history_anchor(conn, memory_id.as_str(), &mem.head_version_id)?;
+            (anc, Some(VersionId::from_raw(mem.head_version_id.clone())))
+        };
+
+        let pending_archive_proposal = if mem.archived_at.is_some() {
+            None
+        } else {
+            load_open_archive_proposal(conn, &mem.id)?
+        };
+        let pending_supersede = load_active_pending_supersede(conn, &mem)?;
+
+        Ok(MemoryHistoryOutcome::Found(MemoryHistory {
+            memory_id: memory_id.clone(),
+            head_version_id: VersionId::from_raw(mem.head_version_id),
+            versions,
+            versions_total,
+            actions,
+            actions_total,
+            anchor,
+            anchor_version_id,
+            pending_archive_proposal,
+            pending_supersede,
+        }))
     }
 }
 
@@ -868,4 +982,93 @@ fn slice_event_text(text: &str, text_from: usize, max_chars: usize) -> (String, 
 fn query_count(conn: &Connection, sql: &str, context: &'static str) -> Result<usize, StoreError> {
     let raw: i64 = conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?;
     usize::try_from(raw).map_err(|_| StoreError::CorruptData { context })
+}
+
+fn load_history_versions(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Vec<MemoryVersionProvenance>, StoreError> {
+    let limit = i64::try_from(MAX_MEMORY_HISTORY_VERSIONS).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(MEMORY_HISTORY_VERSIONS_SQL)?;
+    let mut rows = stmt.query(params![memory_id, limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let vid: String = row.get(0)?;
+        let author_s: String = row.get(1)?;
+        let provider: Option<String> = row.get(2)?;
+        let native_session_id: Option<String> = row.get(3)?;
+        let session_id: Option<String> = row.get(4)?;
+        let recorded_at: i64 = row.get(5)?;
+        out.push(MemoryVersionProvenance {
+            version_id: VersionId::from_raw(vid),
+            author_kind: parse_stored::<AuthorKind>(&author_s, "memory_versions.author_kind")?,
+            provider,
+            native_session_id,
+            session_id: session_id.map(SessionId::from_raw),
+            recorded_at,
+        });
+    }
+    Ok(out)
+}
+
+fn load_history_actions(
+    conn: &Connection,
+    memory_id: &str,
+) -> Result<Vec<MemoryReviewActionItem>, StoreError> {
+    let limit = i64::try_from(MAX_MEMORY_HISTORY_ACTIONS).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(MEMORY_HISTORY_ACTIONS_SQL)?;
+    let mut rows = stmt.query(params![memory_id, limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let action_s: String = row.get(0)?;
+        let actor_s: String = row.get(1)?;
+        let version_id: String = row.get(2)?;
+        let reason: Option<String> = row.get(3)?;
+        let recorded_at: i64 = row.get(4)?;
+        out.push(MemoryReviewActionItem {
+            action: parse_stored::<MemoryReviewAction>(&action_s, "memory_reviews.action")?,
+            actor: parse_stored::<MemoryReviewActor>(&actor_s, "memory_reviews.actor")?,
+            version_id: VersionId::from_raw(version_id),
+            reason,
+            recorded_at,
+        });
+    }
+    Ok(out)
+}
+
+fn load_history_anchor(
+    conn: &Connection,
+    memory_id: &str,
+    head_version_id: &str,
+) -> Result<Option<MemoryHistoryAnchor>, StoreError> {
+    let head_row: Option<(Option<String>, Option<String>, i64)> = conn
+        .prepare_cached(
+            "SELECT provider, native_session_id, recorded_at
+             FROM memory_versions
+             WHERE memory_id = ?1 AND id = ?2",
+        )?
+        .query_row(params![memory_id, head_version_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some((Some(provider), Some(native_session_id), recorded_at)) = head_row else {
+        return Ok(None);
+    };
+
+    let session_id: Option<String> = conn
+        .prepare_cached("SELECT id FROM sessions WHERE provider = ?1 AND native_session_id = ?2")?
+        .query_row(params![provider, native_session_id], |r| r.get(0))
+        .optional()?;
+    let Some(session_id) = session_id else {
+        return Ok(None);
+    };
+
+    let event_id: Option<String> = conn
+        .prepare_cached(MEMORY_HISTORY_ANCHOR_EVENT_SQL)?
+        .query_row(params![session_id, recorded_at], |r| r.get(0))
+        .optional()?;
+    Ok(event_id.map(|eid| MemoryHistoryAnchor {
+        session_id: SessionId::from_raw(session_id),
+        event_id: EventId::from_raw(eid),
+    }))
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-detail"
+description = "Enables the memory_detail command without any pre-configured scope."
+commands.allow = ["memory_detail"]
+
+[[permission]]
+identifier = "deny-memory-detail"
+description = "Denies the memory_detail command without any pre-configured scope."
+commands.deny = ["memory_detail"]

@@ -88,6 +88,7 @@ async fn gate4_cross_agent_sharing_across_all_three_vendors() {
                 content_hash: item.head_content_hash,
                 supersede_decision: None,
                 reason: Some("cross-agent gate approval".to_string()),
+                expected_state: None,
             })
             .await
             .unwrap();

@@ -427,6 +427,7 @@ async fn remember_and_approve(
             content_hash: item.head_content_hash,
             supersede_decision: None,
             reason: Some("approved for test".into()),
+            expected_state: None,
         })
         .await
         .expect("approve");
@@ -632,6 +633,7 @@ async fn tracks_add_edit_archive_delete_and_resumes_after_restart_without_recomp
             memory_id: m2.clone(),
             expected_version: None,
             reason: "no longer needed".into(),
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -699,6 +701,7 @@ async fn tracks_add_edit_archive_delete_and_resumes_after_restart_without_recomp
                 content_hash: item.head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),

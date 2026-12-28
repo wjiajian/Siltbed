@@ -77,9 +77,10 @@ pub use truth::{
 pub use types::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
     DismissArchiveOutcome, DismissOutcome, EffectiveVersionReviewInfo, EvidenceSummary,
-    MemoryRefInput, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem, PinOutcome,
-    RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
-    SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
+    ExpectedMemoryState, ExpectedSupersedeTarget, MemoryRefInput, PendingArchiveProposal,
+    PendingReviewFilter, PendingReviewItem, PinOutcome, RememberOutcome, RememberRequest,
+    RememberVersionState, RestoreOutcome, RevokeOutcome, SupersedeDecision,
+    SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
 };
 pub use undo::{
     UNDO_SESSION_REASON_PREFIX, UndoAction, UndoMemoryPlan, UndoMemoryResult, UndoPlan,
@@ -135,6 +136,8 @@ pub enum StoreError {
     UnsafePath { context: &'static str },
     #[error("invalid timestamp for {context}")]
     InvalidTimestamp { context: &'static str },
+    #[error("memory state changed since caller observed it")]
+    MemoryChanged,
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
@@ -159,9 +162,10 @@ impl StoreError {
     /// A full disk, for example, fails everything.
     pub fn concerns_only_the_data(&self) -> bool {
         match self {
-            Self::CorruptData { .. } | Self::RedactionFailed(_) | Self::InvalidTimestamp { .. } => {
-                true
-            }
+            Self::CorruptData { .. }
+            | Self::RedactionFailed(_)
+            | Self::InvalidTimestamp { .. }
+            | Self::MemoryChanged => true,
             Self::Sqlite(err) => matches!(
                 err.sqlite_error_code(),
                 Some(

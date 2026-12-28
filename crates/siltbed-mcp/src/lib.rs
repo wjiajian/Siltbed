@@ -946,6 +946,13 @@ fn map_api_error(err: &ApiError) -> CallToolResult {
             ),
             "Upgrade `silt` so client and daemon versions match.",
         ),
+        ApiError::DaemonOutdated { client, daemon } => tool_error(
+            "daemon_outdated",
+            &format!(
+                "The running daemon (rpc v{daemon}) is older than this client (rpc v{client})."
+            ),
+            "Upgrade `silt` via `silt setup` and restart the daemon.",
+        ),
         ApiError::SpawnFailed { .. } => tool_error(
             "spawn_failed",
             "Failed to launch the background `silt daemon` process.",

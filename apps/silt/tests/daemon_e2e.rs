@@ -152,6 +152,7 @@ async fn full_lifecycle_remember_approve_read_and_purge_leaves_zero_bytes() {
             content_hash: item.head_content_hash,
             supersede_decision: None,
             reason: Some("looks good".to_string()),
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -383,6 +384,7 @@ async fn purge_plan_token_is_rejected_with_zero_writes_when_target_changes() {
                 content_hash: item.head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -409,6 +411,7 @@ async fn purge_plan_token_is_rejected_with_zero_writes_when_target_changes() {
             .pin(&HumanPinRequest {
                 memory_id: mem.memory_id.clone(),
                 reason: Some("lock it".to_string()),
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -587,6 +590,7 @@ async fn index_not_ready_affects_only_recall_and_reader_pool_reopens_after_rebui
                 content_hash: review.items[0].head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -663,6 +667,7 @@ async fn index_not_ready_affects_only_recall_and_reader_pool_reopens_after_rebui
         .pin(&HumanPinRequest {
             memory_id: m1.memory_id.clone(),
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -770,6 +775,7 @@ async fn halted_writer_rejects_writes_with_store_corrupt_while_reads_and_status_
                 content_hash: rev.items[0].head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -846,6 +852,7 @@ async fn halted_writer_rejects_writes_with_store_corrupt_while_reads_and_status_
         .pin(&HumanPinRequest {
             memory_id: good.memory_id.clone(),
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap_err();
@@ -941,6 +948,7 @@ async fn concurrent_backup_and_purge_leave_no_deleted_bytes_in_any_backup() {
                 content_hash: rev.items[0].head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -1023,6 +1031,7 @@ async fn sigterm_releases_socket_and_lock_and_sigkill_preserves_data_on_restart(
                 content_hash: rev1.items[0].head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -1068,6 +1077,7 @@ async fn sigterm_releases_socket_and_lock_and_sigkill_preserves_data_on_restart(
                 content_hash: rev2.items[0].head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -1154,6 +1164,7 @@ async fn daemon_logs_never_contain_memory_body_title_quote_query_or_bad_request_
             content_hash: rev.items[0].head_content_hash,
             supersede_decision: None,
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -1458,6 +1469,7 @@ async fn the_review_queue_can_be_read_to_its_end() {
                     memory_id: last.memory_id.clone(),
                     version_id: last.head_version_id.clone(),
                     reason: None,
+                    expected_state: None,
                 })
                 .await
                 .unwrap();

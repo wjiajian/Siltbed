@@ -227,6 +227,7 @@ async fn hook_session_start_outputs_bootstrap_json_and_handles_empty_context() {
             content_hash: pending.items[0].head_content_hash,
             reason: None,
             supersede_decision: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -538,6 +539,7 @@ async fn hook_full_stdout_pipe_times_out_near_1500ms_and_exits_zero_silently() {
             content_hash: pending.items[0].head_content_hash,
             reason: None,
             supersede_decision: None,
+            expected_state: None,
         })
         .await
         .unwrap();

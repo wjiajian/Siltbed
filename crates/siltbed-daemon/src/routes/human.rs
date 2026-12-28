@@ -14,19 +14,20 @@ use siltbed_core::api::human::{
     AccessPolicy, DaemonStatus, EgressScopeStats, EmbeddingConsent, EmbeddingConsentState,
     EmbeddingStatus, HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest,
     HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
-    HumanDismissRequest, HumanDismissSessionRequest, HumanEmbeddingConsentRequest,
-    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanOpenRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
+    HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest,
+    HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
     HumanPageRequest, HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse,
     HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest,
     HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest,
-    HumanSourcesResponse, HumanUnpinRequest, ReviewCursor, ScanReport, SourceSetAction,
-    SourceSetting, SourceStatusItem,
+    HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome, ReviewCursor, ScanReport,
+    SourceSetAction, SourceSetting, SourceStatusItem,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
-    DismissArchiveOutcome, DismissOutcome, PendingReviewItem, PinOutcome, RestoreOutcome,
-    RevokeOutcome, UnpinOutcome,
+    DismissArchiveOutcome, DismissOutcome, PendingReviewItem, PinOutcome, RememberOutcome,
+    RestoreOutcome, RevokeOutcome, UnpinOutcome,
 };
 use siltbed_core::api::purge::{PurgeOutcome, PurgePlanOutcome};
 use siltbed_core::api::rpc::{
@@ -86,6 +87,52 @@ pub(crate) async fn handle_review(
     )))
 }
 
+pub(crate) async fn handle_memories(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanMemoriesRequest>,
+) -> Result<Json<HumanMemoriesResponse>, HttpError> {
+    let now_ms = state.now_ms();
+    let resp = state
+        .readers
+        .with_truth(move |truth| truth.list_memories(&req, now_ms))
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(resp))
+}
+
+pub(crate) async fn handle_memory_history(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanMemoryHistoryRequest>,
+) -> Result<Json<MemoryHistoryOutcome>, HttpError> {
+    let outcome = state
+        .readers
+        .with_truth(move |truth| {
+            truth.memory_history_for_version(&req.memory_id, req.version_id.as_ref())
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_edit(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanEditRequest>,
+) -> Result<Json<RememberOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .writer
+        .run(Priority::High, move |truth| truth.edit_memory(&req, now_ms))
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let RememberOutcome::Written { commit_seq, .. } = &outcome {
+        state.record_api_write_seq(*commit_seq);
+    }
+    Ok(Json(outcome))
+}
+
 /// Cut one page out of the whole queue, which is sorted newest first and then by ID.
 fn review_page(
     mut items: Vec<PendingReviewItem>,
@@ -134,12 +181,13 @@ pub(crate) async fn handle_approve(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.approve(
+            truth.approve_with_expected_state(
                 &req.memory_id,
                 &req.version_id,
                 &req.content_hash,
                 req.supersede_decision.as_ref(),
                 req.reason.as_deref(),
+                req.expected_state.as_ref(),
                 now_ms,
             )
         })
@@ -160,10 +208,11 @@ pub(crate) async fn handle_dismiss(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.dismiss(
+            truth.dismiss_with_expected_state(
                 &req.memory_id,
                 &req.version_id,
                 req.reason.as_deref(),
+                req.expected_state.as_ref(),
                 now_ms,
             )
         })
@@ -255,7 +304,12 @@ pub(crate) async fn handle_revoke(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.revoke(&req.memory_id, req.reason.as_deref(), now_ms)
+            truth.revoke_with_expected_state(
+                &req.memory_id,
+                req.reason.as_deref(),
+                req.expected_state.as_ref(),
+                now_ms,
+            )
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
@@ -277,11 +331,12 @@ pub(crate) async fn handle_archive(
         expected_version: req.expected_version,
         reason: req.reason,
     };
+    let expected_state = req.expected_state;
 
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.archive(&store_req, now_ms)
+            truth.archive_with_expected_state(&store_req, expected_state.as_ref(), now_ms)
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
@@ -304,7 +359,12 @@ pub(crate) async fn handle_restore(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.restore(&req.memory_id, req.reason.as_deref(), now_ms)
+            truth.restore_with_expected_state(
+                &req.memory_id,
+                req.reason.as_deref(),
+                req.expected_state.as_ref(),
+                now_ms,
+            )
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
@@ -323,7 +383,12 @@ pub(crate) async fn handle_pin(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.pin(&req.memory_id, req.reason.as_deref(), now_ms)
+            truth.pin_with_expected_state(
+                &req.memory_id,
+                req.reason.as_deref(),
+                req.expected_state.as_ref(),
+                now_ms,
+            )
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
@@ -342,7 +407,12 @@ pub(crate) async fn handle_unpin(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.unpin(&req.memory_id, req.reason.as_deref(), now_ms)
+            truth.unpin_with_expected_state(
+                &req.memory_id,
+                req.reason.as_deref(),
+                req.expected_state.as_ref(),
+                now_ms,
+            )
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
@@ -361,7 +431,12 @@ pub(crate) async fn handle_dismiss_archive(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
-            truth.dismiss_archive(&req.memory_id, req.reason.as_deref(), now_ms)
+            truth.dismiss_archive_with_expected_state(
+                &req.memory_id,
+                req.reason.as_deref(),
+                req.expected_state.as_ref(),
+                now_ms,
+            )
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;

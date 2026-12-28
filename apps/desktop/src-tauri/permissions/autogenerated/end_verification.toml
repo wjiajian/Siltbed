@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-end-verification"
+description = "Enables the end_verification command without any pre-configured scope."
+commands.allow = ["end_verification"]
+
+[[permission]]
+identifier = "deny-end-verification"
+description = "Denies the end_verification command without any pre-configured scope."
+commands.deny = ["end_verification"]

@@ -8,6 +8,7 @@ mod b3_egress;
 mod b3_semantic_recall;
 mod b3_source_settings;
 mod b3_vectors;
+mod d1_human_apis;
 mod m2a_boundaries;
 mod m2a_claims;
 mod m2a_evidence;

@@ -1,4 +1,6 @@
-//! Human administrative RPC request and response types (§3.14).
+//! Human administrative RPC request and response types (§3.14, §11.1).
+
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -6,14 +8,20 @@ use crate::api::agent::CallerIdentity;
 use crate::api::backup::{BackupOutcome, RotateBackupsReport};
 use crate::api::limits::DEFAULT_RECALL_LIMIT;
 use crate::api::maintenance::PurgeCleanupReport;
-use crate::api::memory::{PendingReviewFilter, PendingReviewItem, SupersedeDecision};
+use crate::api::memory::{
+    ExpectedMemoryState, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem,
+    SupersedeDecision, SupersedeTargetSnapshot,
+};
 use crate::api::purge::{PurgeOutcome, PurgePlanOutcome, PurgeTarget};
 use crate::api::read::{ProjectSummary, StoreStatus};
 use crate::api::rpc::{BootstrapProjectSelector, OpenTarget};
 use crate::api::search::RecallRequest;
 use crate::api::serde_ext;
-use crate::ids::{MemoryId, ProjectId, VersionId};
-use crate::model::AgentAccessMode;
+use crate::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
+use crate::model::{
+    AgentAccessMode, AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, ParseEnumError,
+    Scope, Stance,
+};
 use crate::recall::{ExcludeSession, RecallLayer, RecallProjectFilter};
 
 const fn default_human_recall_layer() -> RecallLayer {
@@ -76,6 +84,8 @@ pub struct HumanApproveRequest {
     pub supersede_decision: Option<SupersedeDecision>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/dismiss`.
@@ -86,6 +96,8 @@ pub struct HumanDismissRequest {
     pub version_id: VersionId,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/dismiss_session`.
@@ -105,6 +117,8 @@ pub struct HumanRevokeRequest {
     pub memory_id: MemoryId,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/archive`.
@@ -115,6 +129,8 @@ pub struct HumanArchiveRequest {
     #[serde(default)]
     pub expected_version: Option<VersionId>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/restore`.
@@ -124,6 +140,8 @@ pub struct HumanRestoreRequest {
     pub memory_id: MemoryId,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/pin`.
@@ -133,6 +151,8 @@ pub struct HumanPinRequest {
     pub memory_id: MemoryId,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/unpin`.
@@ -142,6 +162,8 @@ pub struct HumanUnpinRequest {
     pub memory_id: MemoryId,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/dismiss_archive`.
@@ -151,6 +173,8 @@ pub struct HumanDismissArchiveRequest {
     pub memory_id: MemoryId,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }
 
 /// Request payload for `POST /v1/human/recall` (§3.14, §4.7).
@@ -675,4 +699,286 @@ pub struct HumanSourceSetRequest {
     pub action: SourceSetAction,
     #[serde(default)]
     pub root_dir: Option<String>,
+}
+
+/// Memory state bucket for `POST /v1/human/memories` (§11.1).
+///
+/// Classification priority: `archived` first, then `superseded`, then active/proposed/dismissed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryListState {
+    Effective,
+    Proposed,
+    Dismissed,
+    Archived,
+    Superseded,
+}
+
+impl MemoryListState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Effective => "effective",
+            Self::Proposed => "proposed",
+            Self::Dismissed => "dismissed",
+            Self::Archived => "archived",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// Project scope filter for `POST /v1/human/memories` (§11.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    content = "detail",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum MemoryProjectFilter {
+    #[default]
+    All,
+    Global,
+    Id(ProjectId),
+}
+
+/// Keyset pagination cursor for `POST /v1/human/memories` (§11.1).
+///
+/// Matches ordering `(recorded_at DESC, memory_id ASC)` on the listed version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryListCursor {
+    pub recorded_at: i64,
+    pub memory_id: MemoryId,
+}
+
+/// Request payload for `POST /v1/human/memories` (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanMemoriesRequest {
+    pub state: MemoryListState,
+    #[serde(default)]
+    pub project: MemoryProjectFilter,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<MemoryListCursor>,
+}
+
+/// Single summary row returned by `POST /v1/human/memories` (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryListItem {
+    pub memory_id: MemoryId,
+    pub version_id: VersionId,
+    pub scope: Scope,
+    pub project_id: Option<ProjectId>,
+    pub lifecycle: Lifecycle,
+    pub topic_key: Option<String>,
+    pub category: Category,
+    pub stance: Stance,
+    pub title: String,
+    pub body_excerpt: String,
+    pub body_chars: usize,
+    pub head_state: HeadState,
+    pub effective_basis: Option<EffectiveBasis>,
+    pub has_pending_update: bool,
+    pub pinned: bool,
+    pub archived_at: Option<i64>,
+    pub superseded_by: Option<MemoryId>,
+    pub valid_from: Option<i64>,
+    pub valid_to: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub active_now: bool,
+    pub recorded_at: i64,
+    pub approved_at: Option<i64>,
+    pub provider: Option<String>,
+}
+
+/// Response payload for `POST /v1/human/memories` (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanMemoriesResponse {
+    pub items: Vec<MemoryListItem>,
+    pub total: usize,
+    #[serde(default)]
+    pub next_cursor: Option<MemoryListCursor>,
+}
+
+/// Request payload for `POST /v1/human/memory_history` (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanMemoryHistoryRequest {
+    pub memory_id: MemoryId,
+    /// Optional specific version whose preceding session anchor should be resolved (§12.4).
+    /// Defaults to `head_version_id` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<VersionId>,
+}
+
+/// Audit action recorded in `memory_reviews` (§11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryReviewAction {
+    Approve,
+    Dismiss,
+    AutoVerify,
+    Revoke,
+    Pin,
+    Unpin,
+    Archive,
+    ProposeArchive,
+    DismissArchive,
+    ApplySupersede,
+    DeclineSupersede,
+    Restore,
+}
+
+impl MemoryReviewAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Dismiss => "dismiss",
+            Self::AutoVerify => "auto_verify",
+            Self::Revoke => "revoke",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Archive => "archive",
+            Self::ProposeArchive => "propose_archive",
+            Self::DismissArchive => "dismiss_archive",
+            Self::ApplySupersede => "apply_supersede",
+            Self::DeclineSupersede => "decline_supersede",
+            Self::Restore => "restore",
+        }
+    }
+}
+
+impl FromStr for MemoryReviewAction {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "approve" => Ok(Self::Approve),
+            "dismiss" => Ok(Self::Dismiss),
+            "auto_verify" => Ok(Self::AutoVerify),
+            "revoke" => Ok(Self::Revoke),
+            "pin" => Ok(Self::Pin),
+            "unpin" => Ok(Self::Unpin),
+            "archive" => Ok(Self::Archive),
+            "propose_archive" => Ok(Self::ProposeArchive),
+            "dismiss_archive" => Ok(Self::DismissArchive),
+            "apply_supersede" => Ok(Self::ApplySupersede),
+            "decline_supersede" => Ok(Self::DeclineSupersede),
+            "restore" => Ok(Self::Restore),
+            _ => Err(ParseEnumError {
+                kind: "memory_review_action",
+            }),
+        }
+    }
+}
+
+/// Actor recorded in `memory_reviews` (§11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryReviewActor {
+    Human,
+    Agent,
+    Daemon,
+}
+
+impl MemoryReviewActor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::Daemon => "daemon",
+        }
+    }
+}
+
+impl FromStr for MemoryReviewActor {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "human" => Ok(Self::Human),
+            "agent" => Ok(Self::Agent),
+            "daemon" => Ok(Self::Daemon),
+            _ => Err(ParseEnumError {
+                kind: "memory_review_actor",
+            }),
+        }
+    }
+}
+
+/// Per-version provenance entry returned by `POST /v1/human/memory_history` (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryVersionProvenance {
+    pub version_id: VersionId,
+    pub author_kind: AuthorKind,
+    pub provider: Option<String>,
+    pub native_session_id: Option<String>,
+    pub session_id: Option<SessionId>,
+    pub recorded_at: i64,
+}
+
+/// Single audit record from `memory_reviews` returned by `POST /v1/human/memory_history` (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReviewActionItem {
+    pub action: MemoryReviewAction,
+    pub actor: MemoryReviewActor,
+    pub version_id: VersionId,
+    pub reason: Option<String>,
+    pub recorded_at: i64,
+}
+
+/// Anchor message in the head version's session right before the head version was recorded (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHistoryAnchor {
+    pub session_id: SessionId,
+    pub event_id: EventId,
+}
+
+/// Full history payload returned when `POST /v1/human/memory_history` finds the memory (§11.1, §11.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryHistory {
+    pub memory_id: MemoryId,
+    pub head_version_id: VersionId,
+    pub versions: Vec<MemoryVersionProvenance>,
+    pub versions_total: usize,
+    pub actions: Vec<MemoryReviewActionItem>,
+    pub actions_total: usize,
+    pub anchor: Option<MemoryHistoryAnchor>,
+    /// Version for which `anchor` was computed (optional for compatibility with older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_version_id: Option<VersionId>,
+    /// Current open archive proposal, if any (needed to build `ExpectedMemoryState`, §11.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_archive_proposal: Option<PendingArchiveProposal>,
+    /// Current undecided supersede target on a `proposed` head, if any (§11.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_supersede: Option<SupersedeTargetSnapshot>,
+}
+
+/// Response payload for `POST /v1/human/memory_history` (§11.1).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "detail", rename_all = "snake_case")]
+pub enum MemoryHistoryOutcome {
+    Found(MemoryHistory),
+    NotFound,
+}
+
+/// Request payload for `POST /v1/human/edit` (§11.1, §11.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanEditRequest {
+    pub memory_id: MemoryId,
+    pub expected_version: VersionId,
+    pub category: Category,
+    pub stance: Stance,
+    pub title: String,
+    pub body: String,
+    pub reason: String,
+    #[serde(default)]
+    pub supersede_decision: Option<SupersedeDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_state: Option<ExpectedMemoryState>,
 }

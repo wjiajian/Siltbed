@@ -92,6 +92,7 @@ async fn approve_memory(human: &HumanClient, memory_id: &MemoryId) {
             content_hash: item.head_content_hash,
             supersede_decision: None,
             reason: Some("approved in test".into()),
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -257,6 +258,7 @@ async fn page_routes_enforce_auth_determinism_access_tiers_readonly_and_purge() 
             .pin(&HumanPinRequest {
                 memory_id: m_dec_rej.clone(),
                 reason: Some("core rule".into()),
+                expected_state: None,
             })
             .await
             .unwrap(),

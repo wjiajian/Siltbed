@@ -3,6 +3,16 @@ Cargo.lock.bak
 **/*.rs.bk
 .DS_Store
 
+# Desktop frontend & Tauri build outputs
+node_modules/
+apps/desktop/target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/ui/dist/
+apps/desktop/ui/.vite/
+apps/desktop/ui/coverage/
+*.tsbuildinfo
+
 # Never commit local runtime data, backups, or real evaluation logs
 .siltbed/
 *.db

@@ -1,0 +1,61 @@
+//! Desktop application logic for Siltbed (Tauri-free, §3, §11.3).
+//!
+//! Architectural and security invariants:
+//! - Depends only on `siltbed-core`, `siltbed-human-api`, `siltbed-rpc`, and standard utilities.
+//!   Never depends on Tauri, `siltbed-store`, `siltbed-daemon` (dev-dependency only),
+//!   `siltbed-embed`, or `siltbed-adapters`.
+//! - Presence gate permits cannot be forged outside `siltbed-app::gate`:
+//!
+//! ```compile_fail,E0451
+//! use siltbed_app::gate::MutatePermit;
+//! let _forged = MutatePermit { _private: () };
+//! ```
+//!
+//! ```compile_fail,E0451
+//! use siltbed_app::gate::CriticalPermit;
+//! let _forged = CriticalPermit { _private: () };
+//! ```
+//!
+//! ```compile_fail,E0451
+//! use siltbed_app::gate::ContentReadPermit;
+//! let _forged = ContentReadPermit { require_terminal: false, _private: () };
+//! ```
+
+mod app;
+mod error;
+pub mod gate;
+mod sanitize;
+mod transport;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use app::{AppConfig, SiltbedApp};
+pub use error::{AppError, AppErrorKind};
+pub use gate::{
+    ActionTier, BatchMutatePermit, ContentReadPermit, CriticalPermit, MAX_BATCH_APPROVE_ITEMS,
+    MutatePermit, PRESENCE_WINDOW_MS, PresenceCheck, PresenceFuture, PresenceGate, PresenceOutcome,
+    PresenceStatusView, PromptAction, SystemWallClock, TightenPermit, WallClock,
+};
+pub use types::{
+    AccessPolicyView, AgentAccessModeView, AnchorView, ApproveInput, ApproveOutcomeView,
+    ArchiveInput, ArchiveOutcomeView, AuthorKindView, BatchApproveInput, BatchApproveItemInput,
+    BatchApproveItemResult, BatchApproveItemStatus, BatchApproveResultView, BatchApproveSkipReason,
+    BatchDismissOutcomeView, ConnectionState, ConnectionStatusView, DaemonStatusView,
+    DenialReasonView, DismissArchiveOutcomeView, DismissInput, DismissOutcomeView,
+    DismissSessionInput, EditAndApproveInput, EditAndApproveOutcomeView, EffectiveBasisView,
+    EffectiveVersionReviewView, EventContextInput, EventContextOutcomeView, EventTextView,
+    EventWindowView, EvidenceBriefView, EvidenceSummaryView, ExpectedMemoryStateInput,
+    ExpectedSupersedeTargetInput, HeadStateView, IssueCountView, ListMemoriesInput,
+    MemoriesPageView, MemoryCategoryView, MemoryDetailInput, MemoryDetailOutcomeView,
+    MemoryDetailView, MemoryIdReasonInput, MemoryLifecycleView, MemoryListCursorView,
+    MemoryListItemView, MemoryListStateInput, MemoryProjectFilterInput, MemoryRefView,
+    MemoryScopeView, MemoryStanceView, OpenedVersionView, PendingArchiveProposalView,
+    PendingReviewItemView, PendingReviewsPageView, PinOutcomeView, ProjectAliasKindView,
+    ProjectAliasView, ProjectKindView, ProjectSummaryView, QuotedSpanView, RefKindView,
+    RememberVersionStateView, RestoreOutcomeView, ReviewActionItemView, ReviewActionKindView,
+    ReviewActorView, ReviewCursorView, ReviewFilterInput, RevokeOutcomeView, SourceErrorView,
+    SourceStateView, SupersedeDecisionInput, SupersedeTargetView, TranscriptRoleView,
+    UnpinOutcomeView, VersionHistoryItemView,
+};

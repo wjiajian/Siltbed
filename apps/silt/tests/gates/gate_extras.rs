@@ -457,6 +457,7 @@ async fn gate_credentials_never_enter_store_responses_or_daemon_logs() {
                 content_hash: item.head_content_hash,
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await;
         record_result(&mut response_dump, &approve_res);
@@ -658,6 +659,7 @@ async fn gate_permissions_are_strictly_private_even_under_umask_000() {
             content_hash: rev.items[0].head_content_hash,
             supersede_decision: None,
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap();

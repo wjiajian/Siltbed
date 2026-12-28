@@ -286,6 +286,7 @@ async fn access_mode_matrix_all_five_routes_unlisted_default_and_known_id_open()
             content_hash: review.items[0].head_content_hash,
             supersede_decision: None,
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap()

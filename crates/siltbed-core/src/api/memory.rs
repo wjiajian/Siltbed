@@ -250,6 +250,35 @@ pub enum RevokeOutcome {
     ValidationFailed(ValidationFailure),
 }
 
+/// Expected state of an undecided supersede target observed by a human reviewer (§11.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedSupersedeTarget {
+    pub memory_id: MemoryId,
+    pub head_version_id: VersionId,
+    #[serde(default)]
+    pub effective_version_id: Option<VersionId>,
+}
+
+/// Snapshot of a memory's state observed by a human reviewer, verified atomically inside the
+/// write transaction before any mutation runs (§11.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedMemoryState {
+    pub head_version_id: VersionId,
+    pub head_state: HeadState,
+    #[serde(default)]
+    pub effective_version_id: Option<VersionId>,
+    #[serde(default)]
+    pub archive_proposal_review_id: Option<ReviewId>,
+    pub pinned: bool,
+    pub archived: bool,
+    #[serde(default)]
+    pub superseded_by: Option<MemoryId>,
+    #[serde(default)]
+    pub supersede_target: Option<ExpectedSupersedeTarget>,
+}
+
 /// Request payload for `TruthStore::archive` (both Agent and Human).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveRequest {
@@ -425,6 +454,10 @@ pub struct PendingReviewItem {
     pub head_valid_to: Option<i64>,
     pub head_expires_at: Option<i64>,
     pub head_supersedes_memory_id: Option<MemoryId>,
+    #[serde(default)]
+    pub head_provider: Option<String>,
+    #[serde(default)]
+    pub head_native_session_id: Option<String>,
     pub effective_version_id: Option<VersionId>,
     pub effective_basis: Option<EffectiveBasis>,
     pub effective_detail: Option<EffectiveVersionReviewInfo>,

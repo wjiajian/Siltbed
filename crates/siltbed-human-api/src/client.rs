@@ -9,16 +9,17 @@ use siltbed_core::api::human::{
     AccessPolicy, DaemonStatus, EmbeddingConsent, EmbeddingConsentState, EmbeddingStatus,
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
-    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, ScanReport,
-    SourceStatusItem,
+    HumanDismissSessionRequest, HumanEditRequest, HumanEmbeddingConsentRequest,
+    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanMemoriesRequest,
+    HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
+    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
+    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
+    HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse,
+    HumanUnpinRequest, MemoryHistoryOutcome, ScanReport, SourceStatusItem,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
-    PinOutcome, RestoreOutcome, RevokeOutcome, UnpinOutcome,
+    PinOutcome, RememberOutcome, RestoreOutcome, RevokeOutcome, UnpinOutcome,
 };
 use siltbed_core::api::rpc::{
     BootstrapResponse, EmptyRequest, HelloResponse, OpenOutcome, PageResponse, ShutdownResponse,
@@ -51,6 +52,27 @@ impl HumanClient {
         }
     }
 
+    /// Spawn `executable` (`silt daemon --detached`) only when no daemon is running; never shut
+    /// down an older running daemon (returns [`ApiError::DaemonOutdated`], §11.2).
+    #[must_use]
+    pub fn with_daemon_executable_if_absent(self, executable: impl Into<PathBuf>) -> Self {
+        Self {
+            connector: Arc::new(
+                self.connector
+                    .with_daemon_executable_if_absent(executable.into()),
+            ),
+        }
+    }
+
+    /// Connect only to an already-running daemon without spawning and without replacing an older
+    /// daemon (returns [`ApiError::DaemonOutdated`] if the daemon is older, §11.2).
+    #[must_use]
+    pub fn with_no_replace(self) -> Self {
+        Self {
+            connector: Arc::new(self.connector.with_no_replace()),
+        }
+    }
+
     /// Override the per-request timeout for bounded RPCs (default 10 s; `purge`, `backup`, `scan` stay unlimited).
     #[must_use]
     pub fn with_request_timeout(self, timeout: Duration) -> Self {
@@ -75,8 +97,34 @@ impl HumanClient {
         self.connector.hello().await
     }
 
+    /// Ensure the daemon is reachable and `rpc_version` is verified without re-running `/v1/hello`
+    /// when already verified.
+    pub async fn ensure_ready(&self) -> Result<(), ApiError> {
+        self.connector.ensure_ready().await
+    }
+
     pub async fn review(&self, req: &HumanReviewRequest) -> Result<HumanReviewResponse, ApiError> {
         self.connector.post_json(routes::HUMAN_REVIEW, req).await
+    }
+
+    pub async fn memories(
+        &self,
+        req: &HumanMemoriesRequest,
+    ) -> Result<HumanMemoriesResponse, ApiError> {
+        self.connector.post_json(routes::HUMAN_MEMORIES, req).await
+    }
+
+    pub async fn memory_history(
+        &self,
+        req: &HumanMemoryHistoryRequest,
+    ) -> Result<MemoryHistoryOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_MEMORY_HISTORY, req)
+            .await
+    }
+
+    pub async fn edit(&self, req: &HumanEditRequest) -> Result<RememberOutcome, ApiError> {
+        self.connector.post_json(routes::HUMAN_EDIT, req).await
     }
 
     pub async fn approve(&self, req: &HumanApproveRequest) -> Result<ApproveOutcome, ApiError> {

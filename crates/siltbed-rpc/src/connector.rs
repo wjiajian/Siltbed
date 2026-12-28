@@ -48,10 +48,48 @@ const ENV_ALLOWLIST: &[&str] = &[
 /// Name of the daemon log file under `<root>/run/`.
 pub const DAEMON_LOG_FILENAME: &str = "memoryd.log";
 
+#[derive(Debug, Clone)]
+enum SpawnPolicy {
+    /// Never spawn a daemon, and never shut down an older running daemon (legacy `Connector::new`
+    /// behavior: returns `DaemonUnavailable` if running daemon is older).
+    Never,
+    /// Spawn the executable when absent, and shut down + replace an older running daemon.
+    SpawnOrReplace(PathBuf),
+    /// Never shut down an older running daemon (returns [`ApiError::DaemonOutdated`], §4, §11.2).
+    /// When `Some(path)`, spawns `path` only if no daemon is running; when `None`, never spawns.
+    NoReplace(Option<PathBuf>),
+}
+
+impl SpawnPolicy {
+    fn executable(&self) -> Option<&Path> {
+        match self {
+            Self::Never | Self::NoReplace(None) => None,
+            Self::SpawnOrReplace(p) | Self::NoReplace(Some(p)) => Some(p.as_path()),
+        }
+    }
+
+    const fn can_spawn(&self) -> bool {
+        matches!(self, Self::SpawnOrReplace(_) | Self::NoReplace(Some(_)))
+    }
+
+    /// Whether this connector uses strict desktop (`NoReplace`) semantics instead of legacy CLI/MCP
+    /// behavior:
+    /// 1. Never auto-resends a `POST` after structured `shutting_down` (desktop mutations must not
+    ///    silently replay once transmitted; `GET /v1/hello` still waits/respawns as usual).
+    /// 2. Re-verifies `rpc_version` on every subsequent `GET /v1/hello` so a long-lived desktop
+    ///    session notices an externally replaced daemon immediately without shutting it down.
+    /// 3. Preserves mid-body `hyper::Error` disconnects as `ApiError::Hyper` so `siltbed-app`
+    ///    classifies them as `OutcomeUnknown`, while legacy `Never`/`SpawnOrReplace` keep
+    ///    `ApiError::DaemonUnavailable` (which `silt stop` and MCP error mapping rely on).
+    const fn strict_no_replace_semantics(&self) -> bool {
+        matches!(self, Self::NoReplace(_))
+    }
+}
+
 #[derive(Debug)]
 pub struct Connector {
     paths: SiltbedPaths,
-    daemon_executable: Option<PathBuf>,
+    spawn_policy: SpawnPolicy,
     request_timeout: Duration,
     spawn_timeout: Duration,
     handshake: Mutex<bool>,
@@ -69,7 +107,7 @@ impl Connector {
     pub fn new(paths: SiltbedPaths) -> Self {
         Self {
             paths,
-            daemon_executable: None,
+            spawn_policy: SpawnPolicy::Never,
             request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
             spawn_timeout: Duration::from_millis(DEFAULT_SPAWN_TIMEOUT_MS),
             handshake: Mutex::new(false),
@@ -80,7 +118,33 @@ impl Connector {
     pub fn with_daemon_executable(&self, path: PathBuf) -> Self {
         Self {
             paths: self.paths.clone(),
-            daemon_executable: Some(path),
+            spawn_policy: SpawnPolicy::SpawnOrReplace(path),
+            request_timeout: self.request_timeout,
+            spawn_timeout: self.spawn_timeout,
+            handshake: Mutex::new(false),
+        }
+    }
+
+    /// Spawn `path` (`silt daemon --detached`) only when no daemon is running; never send
+    /// `/v1/shutdown` to an older running daemon (returns [`ApiError::DaemonOutdated`], §11.2).
+    #[must_use]
+    pub fn with_daemon_executable_if_absent(&self, path: PathBuf) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            spawn_policy: SpawnPolicy::NoReplace(Some(path)),
+            request_timeout: self.request_timeout,
+            spawn_timeout: self.spawn_timeout,
+            handshake: Mutex::new(false),
+        }
+    }
+
+    /// Connect to an already-running daemon without spawning and without shutting down an older
+    /// daemon (returns [`ApiError::DaemonOutdated`] if the daemon is older, §11.2).
+    #[must_use]
+    pub fn with_no_replace(&self) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            spawn_policy: SpawnPolicy::NoReplace(None),
             request_timeout: self.request_timeout,
             spawn_timeout: self.spawn_timeout,
             handshake: Mutex::new(false),
@@ -91,7 +155,7 @@ impl Connector {
     pub fn with_request_timeout(&self, timeout: Duration) -> Self {
         Self {
             paths: self.paths.clone(),
-            daemon_executable: self.daemon_executable.clone(),
+            spawn_policy: self.spawn_policy.clone(),
             request_timeout: timeout,
             spawn_timeout: self.spawn_timeout,
             handshake: Mutex::new(false),
@@ -102,11 +166,19 @@ impl Connector {
     pub fn with_spawn_timeout(&self, timeout: Duration) -> Self {
         Self {
             paths: self.paths.clone(),
-            daemon_executable: self.daemon_executable.clone(),
+            spawn_policy: self.spawn_policy.clone(),
             request_timeout: self.request_timeout,
             spawn_timeout: timeout,
             handshake: Mutex::new(false),
         }
+    }
+
+    /// Ensure the daemon is reachable and `rpc_version` has been verified on this connector
+    /// without issuing a redundant `/v1/hello` if already verified.
+    pub async fn ensure_ready(&self) -> Result<(), ApiError> {
+        let sock = self.paths.validated_daemon_socket()?;
+        let _ = self.ensure_ready_returning_hello(&sock).await?;
+        Ok(())
     }
 
     pub fn paths(&self) -> &SiltbedPaths {
@@ -126,15 +198,15 @@ impl Connector {
         // Already verified on an earlier call; execute a fresh GET /v1/hello.
         let timeout = Some(self.request_timeout);
         match self.raw_get_json(&sock, routes::HELLO, timeout).await {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => self.validate_subsequent_hello(resp).await,
             Err(RawCallError::ConnectUnavailable) => {
                 self.reset_handshake().await;
-                if self.daemon_executable.is_some() {
+                if self.spawn_policy.can_spawn() {
                     if let Some(hello) = self.ensure_ready_returning_hello(&sock).await? {
                         return Ok(hello);
                     }
                     match self.raw_get_json(&sock, routes::HELLO, timeout).await {
-                        Ok(resp) => return Ok(resp),
+                        Ok(resp) => return self.validate_subsequent_hello(resp).await,
                         Err(err) => {
                             if should_reset_handshake(&err) {
                                 self.reset_handshake().await;
@@ -151,6 +223,27 @@ impl Connector {
                 }
                 Err(self.finish_raw_err(err))
             }
+        }
+    }
+
+    async fn validate_subsequent_hello(
+        &self,
+        resp: HelloResponse,
+    ) -> Result<HelloResponse, ApiError> {
+        if !self.spawn_policy.strict_no_replace_semantics() || resp.rpc_version == RPC_VERSION {
+            return Ok(resp);
+        }
+        self.reset_handshake().await;
+        if resp.rpc_version > RPC_VERSION {
+            Err(ApiError::ClientOutdated {
+                client: RPC_VERSION,
+                daemon: resp.rpc_version,
+            })
+        } else {
+            Err(ApiError::DaemonOutdated {
+                client: RPC_VERSION,
+                daemon: resp.rpc_version,
+            })
         }
     }
 
@@ -231,7 +324,7 @@ impl Connector {
             // handshake so the next connection re-verifies `rpc_version`; respawn once if configured.
             Err(RawCallError::ConnectUnavailable) => {
                 self.reset_handshake().await;
-                if self.daemon_executable.is_some() {
+                if self.spawn_policy.can_spawn() {
                     let _ = self.ensure_ready_returning_hello(&sock).await?;
                     return match self
                         .raw_post_bytes(&sock, uri_path, Bytes::from(payload), timeout)
@@ -291,7 +384,7 @@ impl Connector {
             Ok(hello) => Ok(hello),
             Err(RawCallError::SandboxBlocked(path)) => Err(ApiError::SandboxBlocked { path }),
             Err(RawCallError::ConnectUnavailable) => {
-                if self.daemon_executable.is_some() {
+                if self.spawn_policy.can_spawn() {
                     self.spawn_and_wait_hello(sock, deadline).await
                 } else {
                     Err(ApiError::DaemonUnavailable {
@@ -319,12 +412,23 @@ impl Connector {
             });
         }
 
-        // Daemon is older than this client: without a configured daemon executable we cannot
-        // launch a replacement, so refuse to shut down the running daemon.
-        if self.daemon_executable.is_none() {
-            return Err(ApiError::DaemonUnavailable {
-                log: self.daemon_log_path(),
-            });
+        // Daemon is older than this client:
+        // - `Never`: refuse to shut down and preserve existing `DaemonUnavailable` behavior.
+        // - `NoReplace`: never shut down; return `DaemonOutdated` (§4, §11.2).
+        // - `SpawnOrReplace`: request shutdown, wait for socket disappearance, then respawn (§3.14).
+        match &self.spawn_policy {
+            SpawnPolicy::Never => {
+                return Err(ApiError::DaemonUnavailable {
+                    log: self.daemon_log_path(),
+                });
+            }
+            SpawnPolicy::NoReplace(_) => {
+                return Err(ApiError::DaemonOutdated {
+                    client: RPC_VERSION,
+                    daemon: hello.rpc_version,
+                });
+            }
+            SpawnPolicy::SpawnOrReplace(_) => {}
         }
 
         // Request shutdown, wait for socket disappearance, then spawn a fresh daemon (§3.14).
@@ -400,7 +504,7 @@ impl Connector {
         sock: &Path,
         deadline: Instant,
     ) -> Result<HelloResponse, ApiError> {
-        let Some(exe) = self.daemon_executable.as_deref() else {
+        let Some(exe) = self.spawn_policy.executable() else {
             return Err(ApiError::DaemonUnavailable {
                 log: self.daemon_log_path(),
             });
@@ -595,6 +699,7 @@ impl Connector {
                 let _ = conn.await;
             });
 
+            let is_post = req.method() == Method::POST;
             let resp = sender
                 .send_request(req)
                 .await
@@ -607,6 +712,10 @@ impl Connector {
                     RawCallError::Api(ApiError::ResponseTooLarge {
                         limit: MAX_RESPONSE_BODY_BYTES,
                     })
+                } else if self.spawn_policy.strict_no_replace_semantics()
+                    && let Ok(hyper_err) = err.downcast::<hyper::Error>()
+                {
+                    RawCallError::Api(ApiError::Hyper(*hyper_err))
                 } else {
                     RawCallError::Api(ApiError::DaemonUnavailable {
                         log: self.daemon_log_path(),
@@ -617,8 +726,11 @@ impl Connector {
 
             if !status.is_success() {
                 let err = parse_remote_error(status, &bytes);
-                // It did nothing with the request, so its successor can get it.
+                // Legacy modes treat `shutting_down` as absent so its successor can receive the
+                // request; strict `NoReplace` does this only for `GET /v1/hello` and returns the
+                // structured error without resending a `POST`.
                 if matches!(&err, ApiError::Remote { code, .. } if code == error_codes::SHUTTING_DOWN)
+                    && (!is_post || !self.spawn_policy.strict_no_replace_semantics())
                 {
                     return Err(RawCallError::ConnectUnavailable);
                 }
@@ -672,6 +784,9 @@ fn should_reset_handshake(err: &RawCallError) -> bool {
             | RawCallError::Api(
                 ApiError::DaemonUnavailable { .. } | ApiError::Hyper(_) | ApiError::Timeout { .. },
             )
+    ) || matches!(
+        err,
+        RawCallError::Api(ApiError::Remote { code, .. }) if code == error_codes::SHUTTING_DOWN
     )
 }
 
@@ -685,7 +800,7 @@ fn parse_remote_error(status: StatusCode, body: &[u8]) -> ApiError {
     }
     ApiError::Remote {
         status,
-        code: "http_error".to_string(),
+        code: error_codes::HTTP_ERROR.to_string(),
         message: status
             .canonical_reason()
             .unwrap_or("unexpected status")
@@ -819,7 +934,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -947,5 +1062,328 @@ mod tests {
             !shutdown_called.load(Ordering::SeqCst),
             "connector without daemon executable must never request shutdown of an older daemon"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_if_absent_and_no_replace_return_daemon_outdated_without_shutdown() {
+        let tmp = ShortTempDir::new("outdated");
+        let paths = SiltbedPaths::from_root(tmp.0.join("s"));
+        std::fs::create_dir_all(paths.run_dir()).expect("create run dir");
+        let sock = paths.validated_daemon_socket().expect("valid UDS path");
+        let listener = UnixListener::bind(&sock).expect("bind fake old daemon socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let shutdown_bg = Arc::clone(&shutdown_called);
+
+        let server = std::thread::spawn(move || {
+            let hello_body = serde_json::to_string(&HelloResponse {
+                service: "old-memoryd".to_string(),
+                version: "0.0.1".to_string(),
+                rpc_version: RPC_VERSION - 1,
+                store_schema_version: 1,
+                sqlite_version: "3.51.3".to_string(),
+                pid: std::process::id(),
+            })
+            .expect("serialize hello");
+
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf);
+                        if req.starts_with("POST /v1/shutdown") {
+                            shutdown_bg.store(true, Ordering::SeqCst);
+                            let body = r#"{"accepted":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hello_body}",
+                                hello_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fake_exe = tmp.0.join("fake-silt");
+        let conn_spawn_if_absent = Connector::new(paths.clone())
+            .with_daemon_executable_if_absent(fake_exe)
+            .with_spawn_timeout(Duration::from_secs(1));
+        let err1 = conn_spawn_if_absent.hello().await.unwrap_err();
+        assert!(
+            matches!(
+                err1,
+                ApiError::DaemonOutdated {
+                    client: RPC_VERSION,
+                    daemon,
+                } if daemon == RPC_VERSION - 1
+            ),
+            "expected DaemonOutdated, got {err1:?}"
+        );
+
+        let conn_no_replace = Connector::new(paths)
+            .with_no_replace()
+            .with_spawn_timeout(Duration::from_secs(1));
+        let err2 = conn_no_replace.hello().await.unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                ApiError::DaemonOutdated {
+                    client: RPC_VERSION,
+                    daemon,
+                } if daemon == RPC_VERSION - 1
+            ),
+            "expected DaemonOutdated for with_no_replace, got {err2:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join fake old daemon thread");
+
+        assert!(
+            !shutdown_called.load(Ordering::SeqCst),
+            "spawn-if-absent / no-replace must NEVER send /v1/shutdown to an older daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_modes_map_truncated_body_to_daemon_unavailable_while_no_replace_maps_to_hyper()
+    {
+        let tmp = ShortTempDir::new("trunc");
+        let paths = SiltbedPaths::from_root(tmp.0.join("s"));
+        std::fs::create_dir_all(paths.run_dir()).expect("create run dir");
+        let sock = paths.validated_daemon_socket().expect("valid UDS path");
+        let listener = UnixListener::bind(&sock).expect("bind fake truncating server");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let hello_body = serde_json::to_string(&HelloResponse {
+                service: "trunc-memoryd".to_string(),
+                version: "0.1.0".to_string(),
+                rpc_version: RPC_VERSION,
+                store_schema_version: 5,
+                sqlite_version: "3.51.3".to_string(),
+                pid: std::process::id(),
+            })
+            .expect("serialize hello");
+
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf);
+                        if req.starts_with("GET /v1/hello") {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hello_body}",
+                                hello_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{",
+                            );
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fake_exe = tmp.0.join("fake-silt");
+
+        // 1. Legacy `Never` -> DaemonUnavailable (`silt stop` & MCP depend on this).
+        let err_never: ApiError = Connector::new(paths.clone())
+            .post_json::<_, serde_json::Value>(routes::HUMAN_SHUTDOWN, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_never, ApiError::DaemonUnavailable { .. }),
+            "legacy Never must map truncated body to DaemonUnavailable, got {err_never:?}"
+        );
+
+        // 2. Legacy `SpawnOrReplace` -> DaemonUnavailable.
+        let err_replace: ApiError = Connector::new(paths.clone())
+            .with_daemon_executable(fake_exe.clone())
+            .post_json::<_, serde_json::Value>(routes::HUMAN_SHUTDOWN, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_replace, ApiError::DaemonUnavailable { .. }),
+            "legacy SpawnOrReplace must map truncated body to DaemonUnavailable, got {err_replace:?}"
+        );
+
+        // 3. Desktop `NoReplace` -> Hyper (so `siltbed-app` maps mid-body disconnect to OutcomeUnknown).
+        let err_no_replace: ApiError = Connector::new(paths)
+            .with_daemon_executable_if_absent(fake_exe)
+            .post_json::<_, serde_json::Value>(routes::HUMAN_SHUTDOWN, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_no_replace, ApiError::Hyper(_)),
+            "desktop NoReplace must map truncated body to Hyper, got {err_no_replace:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join fake truncating server");
+    }
+
+    #[tokio::test]
+    async fn no_replace_hello_shutting_down_still_recovers_while_post_never_resends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = ShortTempDir::new("sdrec");
+        let paths = SiltbedPaths::from_root(tmp.0.join("s"));
+        std::fs::create_dir_all(paths.run_dir()).expect("create run dir");
+        let exe = tmp.0.join("noop-silt.sh");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").expect("write fake exe");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake exe");
+
+        let sock = paths.validated_daemon_socket().expect("valid UDS path");
+        let listener = UnixListener::bind(&sock).expect("bind fake server");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let hello_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let h_bg = Arc::clone(&hello_hits);
+        let p_bg = Arc::clone(&post_hits);
+
+        let server = std::thread::spawn(move || {
+            let hello_body = serde_json::to_string(&HelloResponse {
+                service: "sd-memoryd".to_string(),
+                version: "0.1.0".to_string(),
+                rpc_version: RPC_VERSION,
+                store_schema_version: 5,
+                sqlite_version: "3.51.3".to_string(),
+                pid: std::process::id(),
+            })
+            .expect("serialize hello");
+            let shutting_down_json =
+                r#"{"error":{"code":"shutting_down","message":"daemon restarting"}}"#;
+
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf);
+                        if req.starts_with("GET /v1/hello") {
+                            let n = h_bg.fetch_add(1, Ordering::SeqCst);
+                            // 1st GET /v1/hello returns 503 shutting_down; subsequent return 200 OK.
+                            let resp = if n == 0 {
+                                format!(
+                                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{shutting_down_json}",
+                                    shutting_down_json.len()
+                                )
+                            } else {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hello_body}",
+                                    hello_body.len()
+                                )
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            p_bg.fetch_add(1, Ordering::SeqCst);
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{shutting_down_json}",
+                                shutting_down_json.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let conn = Connector::new(paths)
+            .with_daemon_executable_if_absent(exe)
+            .with_spawn_timeout(Duration::from_secs(2));
+
+        // 1. GET /v1/hello receiving `shutting_down` still treats it as absent and recovers!
+        let hello = conn
+            .hello()
+            .await
+            .expect("GET /v1/hello should recover after shutting_down");
+        assert_eq!(hello.rpc_version, RPC_VERSION);
+        assert!(hello_hits.load(Ordering::SeqCst) >= 2);
+
+        // 2. POST receiving `shutting_down` returns Remote { code: "shutting_down" } with 1 hit!
+        let err = conn
+            .post_json::<_, serde_json::Value>(routes::HUMAN_PIN, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::Remote { ref code, .. } if code == error_codes::SHUTTING_DOWN
+            ),
+            "expected structured shutting_down, got {err:?}"
+        );
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join fake server");
     }
 }

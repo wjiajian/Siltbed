@@ -615,6 +615,7 @@ async fn pty_approve_dismiss_lifecycle_and_supersede_flows() {
         .pin(&HumanPinRequest {
             memory_id: mem_a.memory_id.clone(),
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -970,6 +971,7 @@ async fn pty_purge_cancel_plan_changed_and_complete() {
         .pin(&HumanPinRequest {
             memory_id: mem.memory_id.clone(),
             reason: Some("trigger plan change".to_string()),
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -2015,6 +2017,7 @@ async fn purge_preview_cli_lists_all_memories_beyond_20_including_last_pinned() 
         .pin(&HumanPinRequest {
             memory_id: last_id.clone(),
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -2288,6 +2291,56 @@ async fn b2_review_list_prints_interactive_hint_when_nonempty_including_limit() 
     let zero_stdout = String::from_utf8_lossy(&zero_out.stdout);
     assert!(zero_stdout.contains("No pending reviews."));
     assert!(!zero_stdout.contains("silt review -i"));
+
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn d1_review_cli_output_is_byte_for_byte_unchanged_with_head_provider_and_session() {
+    let env = TestEnv::new("d1rev");
+    let cwd = env.home.join("repo-d1rev").to_str().unwrap().to_string();
+    let mut daemon = env.spawn_daemon();
+    let agent = env.agent();
+    let human = env.human();
+    wait_daemon_ready(&human).await;
+    wait_index_ready(&human).await;
+
+    let RememberOutcome::Written { state, .. } = agent
+        .remember(&remember_req(
+            &cwd,
+            "sess-d1rev-exact",
+            Scope::Project,
+            "Exact Review Title",
+            "Exact Review Body",
+            Some("d1rev/exact"),
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Written");
+    };
+
+    // Confirm the wire payload carries the new optional fields...
+    let wire = human.review(&HumanReviewRequest::default()).await.unwrap();
+    assert_eq!(wire.items.len(), 1);
+    let item = &wire.items[0];
+    assert_eq!(item.head_provider.as_deref(), Some("claude_code"));
+    assert_eq!(
+        item.head_native_session_id.as_deref(),
+        Some("sess-d1rev-exact")
+    );
+
+    // ...while `silt review` CLI stdout matches the exact pre-D1 format byte-for-byte.
+    let out = env.run_piped(&["review"]);
+    assert!(out.status.success());
+    let pid = item.project_id.as_ref().unwrap();
+    let recorded = siltbed_core::time::format_utc_ms(item.head_recorded_at);
+    let expected = format!(
+        "Pending reviews: 1\n\n[1] {} (head {}) [needs_approval] scope=project:{pid} workflow/affirmed recorded={recorded}\n    title: Exact Review Title\n    validity: valid_from=none valid_to=none expires_at=none\n\nRun `silt review -i` to review items one by one.\n",
+        state.memory_id, state.version_id,
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 
     daemon.stop();
 }

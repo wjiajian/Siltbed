@@ -410,6 +410,7 @@ async fn remember_and_approve(
             content_hash: item.head_content_hash,
             supersede_decision: None,
             reason: Some("approved".into()),
+            expected_state: None,
         })
         .await
         .expect("approve");

@@ -309,6 +309,7 @@ async fn cli_and_mcp_page_end_to_end_acceptance() {
                 content_hash: item.head_content_hash,
                 supersede_decision: None,
                 reason: Some("approve".into()),
+                expected_state: None,
             })
             .await
             .unwrap();

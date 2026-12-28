@@ -53,5 +53,23 @@ pub const MAX_PENDING_REVIEWS_LIMIT: usize = 500;
 /// Size at which a page of `/v1/human/review` ends, well below [`MAX_RESPONSE_BODY_BYTES`].
 pub const REVIEW_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Default page size for `/v1/human/memories` (§11.1).
+pub const DEFAULT_MEMORIES_LIMIT: usize = 100;
+
+/// Upper bound on items returned by `/v1/human/memories` in one response (§11.1).
+pub const MAX_MEMORIES_LIMIT: usize = 500;
+
+/// Soft JSON response size limit (1 MiB) for one page of `/v1/human/memories` (§5, §11.1).
+pub const MEMORIES_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum Unicode scalar count for `body_excerpt` in `/v1/human/memories` (§11.1).
+pub const MAX_MEMORY_EXCERPT_CHARS: usize = 200;
+
+/// Maximum versions returned by `/v1/human/memory_history` (§11.1).
+pub const MAX_MEMORY_HISTORY_VERSIONS: usize = 50;
+
+/// Maximum review actions returned by `/v1/human/memory_history` (§11.1).
+pub const MAX_MEMORY_HISTORY_ACTIONS: usize = 100;
+
 /// Upper bound on a single context metadata string (`cwd`, `git_remote`, `git_common_dir`, etc.).
 pub const MAX_CONTEXT_FIELD_BYTES: usize = 4 * 1024;

@@ -23,6 +23,10 @@ pub enum ApiError {
         "client rpc_version ({client}) is older than running daemon rpc_version ({daemon}); upgrade silt"
     )]
     ClientOutdated { client: u32, daemon: u32 },
+    #[error(
+        "running daemon rpc_version ({daemon}) is older than client rpc_version ({client}); upgrade silt"
+    )]
+    DaemonOutdated { client: u32, daemon: u32 },
     #[error("failed to launch daemon executable {}: {source}", executable.display())]
     SpawnFailed {
         executable: PathBuf,

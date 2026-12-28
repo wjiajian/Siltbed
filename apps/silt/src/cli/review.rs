@@ -320,6 +320,7 @@ async fn execute_review_action(
                 memory_id: item.memory_id.clone(),
                 version_id: item.head_version_id.clone(),
                 reason: None,
+                expected_state: None,
             })
             .await
         {
@@ -340,6 +341,7 @@ async fn execute_review_action(
                     memory_id: item.memory_id.clone(),
                     expected_version: Some(item.head_version_id.clone()),
                     reason,
+                    expected_state: None,
                 })
                 .await
             {
@@ -354,6 +356,7 @@ async fn execute_review_action(
             .dismiss_archive(&HumanDismissArchiveRequest {
                 memory_id: item.memory_id.clone(),
                 reason: None,
+                expected_state: None,
             })
             .await
         {
@@ -367,6 +370,7 @@ async fn execute_review_action(
             .revoke(&HumanRevokeRequest {
                 memory_id: item.memory_id.clone(),
                 reason: None,
+                expected_state: None,
             })
             .await
         {
@@ -470,6 +474,7 @@ async fn approve_displayed_head(client: &HumanClient, item: &PendingReviewItem) 
             content_hash: item.head_content_hash,
             supersede_decision,
             reason: None,
+            expected_state: None,
         })
         .await
     {
@@ -492,6 +497,7 @@ async fn reconfirm_displayed_effective(client: &HumanClient, item: &PendingRevie
             content_hash: eff.content_hash,
             supersede_decision: None,
             reason: None,
+            expected_state: None,
         })
         .await
     {

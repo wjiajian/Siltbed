@@ -416,6 +416,7 @@ async fn mcp_initialize_and_tools_list_without_daemon_then_full_tool_lifecycle()
             content_hash: item.head_content_hash,
             reason: Some("looks good".to_string()),
             supersede_decision: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -425,6 +426,7 @@ async fn mcp_initialize_and_tools_list_without_daemon_then_full_tool_lifecycle()
         .pin(&HumanPinRequest {
             memory_id: item.memory_id.clone(),
             reason: Some("lock rule".to_string()),
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -498,6 +500,7 @@ async fn mcp_initialize_and_tools_list_without_daemon_then_full_tool_lifecycle()
         .unpin(&HumanUnpinRequest {
             memory_id: item.memory_id.clone(),
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -778,6 +781,7 @@ async fn clients_configured_by_setup_share_an_approved_memory() {
             content_hash: item.head_content_hash,
             reason: None,
             supersede_decision: None,
+            expected_state: None,
         })
         .await
         .unwrap();
@@ -895,6 +899,7 @@ async fn symlink_cwd_and_unresolvable_project_do_not_leak_other_repo_memories() 
                 content_hash: item.head_content_hash,
                 reason: None,
                 supersede_decision: None,
+                expected_state: None,
             })
             .await
             .unwrap();
@@ -1448,6 +1453,7 @@ async fn mcp_open_dismissed_version_returns_distinct_error_without_content() {
             memory_id: MemoryId::from_raw(memory_id.clone()),
             version_id: VersionId::from_raw(version_id.clone()),
             reason: Some("rejected by user".to_string()),
+            expected_state: None,
         })
         .await
         .unwrap();

@@ -506,6 +506,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
                 content_hash: [0u8; 32],
                 supersede_decision: None,
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -517,6 +518,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
                 memory_id: MemoryId::from_raw("m-1"),
                 version_id: VersionId::from_raw("v-1"),
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -563,6 +565,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             .revoke(&HumanRevokeRequest {
                 memory_id: MemoryId::from_raw("m-1"),
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -574,6 +577,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
                 memory_id: MemoryId::from_raw("m-1"),
                 expected_version: None,
                 reason: "done".to_string(),
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -584,6 +588,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             .restore(&HumanRestoreRequest {
                 memory_id: MemoryId::from_raw("m-1"),
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -594,6 +599,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             .pin(&HumanPinRequest {
                 memory_id: MemoryId::from_raw("m-1"),
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -604,6 +610,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             .unpin(&HumanUnpinRequest {
                 memory_id: MemoryId::from_raw("m-1"),
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -614,6 +621,7 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
             .dismiss_archive(&HumanDismissArchiveRequest {
                 memory_id: MemoryId::from_raw("m-1"),
                 reason: None,
+                expected_state: None,
             })
             .await
             .unwrap(),
@@ -1051,4 +1059,115 @@ async fn spawn_retries_every_200ms_past_two_exits_until_deadline() {
 
     let _ = tx.send(());
     binder.await.unwrap();
+}
+
+#[tokio::test]
+async fn human_client_spawn_if_absent_launches_when_absent_and_never_replaces_old_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Daemon absent -> `with_daemon_executable_if_absent` spawns executable and connects.
+    let (tmp, paths) = short_temp_paths();
+    let count_file = tmp.path().join("spawns.txt");
+    let script_path = tmp.path().join("fake-silt.sh");
+    std::fs::write(
+        &script_path,
+        format!("#!/bin/sh\necho x >> '{}'\nexit 0\n", count_file.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sock = paths.validated_daemon_socket().unwrap();
+    let watch_file = count_file.clone();
+    let (tx, rx) = oneshot::channel::<()>();
+    let binder = tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if watch_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let app = Router::new().route(
+            routes::HELLO,
+            get(|| async {
+                Json(HelloResponse {
+                    service: "siltbed-memoryd".to_string(),
+                    version: "0.1.0".to_string(),
+                    rpc_version: RPC_VERSION,
+                    store_schema_version: 5,
+                    sqlite_version: "3.51.3".to_string(),
+                    pid: 4004,
+                })
+            }),
+        );
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let human = HumanClient::new(paths.clone())
+        .with_daemon_executable_if_absent(script_path.clone())
+        .with_spawn_timeout(Duration::from_secs(3));
+    let hello = human.hello().await.unwrap();
+    assert_eq!(hello.pid, 4004);
+    assert!(count_file.exists());
+    let _ = tx.send(());
+    binder.await.unwrap();
+
+    // 2. Running older daemon -> returns `DaemonOutdated`, sends ZERO `/v1/shutdown` requests!
+    let (_tmp2, paths2) = short_temp_paths();
+    let shutdown_hits = Arc::new(AtomicUsize::new(0));
+    let (tx2, server2) = start_fake_server(
+        &paths2,
+        FakeState {
+            rpc_version: RPC_VERSION - 1,
+            hello_hits: Arc::new(AtomicUsize::new(0)),
+            shutdown_hits: Arc::clone(&shutdown_hits),
+            slow_delay: Duration::ZERO,
+        },
+    );
+    let human_old = HumanClient::new(paths2)
+        .with_daemon_executable_if_absent(script_path.clone())
+        .with_spawn_timeout(Duration::from_secs(1));
+    let err = human_old.hello().await.unwrap_err();
+    assert!(matches!(
+        err,
+        ApiError::DaemonOutdated {
+            client: RPC_VERSION,
+            daemon,
+        } if daemon == RPC_VERSION - 1
+    ));
+    assert_eq!(shutdown_hits.load(Ordering::SeqCst), 0);
+    let _ = tx2.send(());
+    server2.await.unwrap();
+
+    // 3. Running newer daemon -> still returns `ClientOutdated`, sends ZERO `/v1/shutdown` requests!
+    let (_tmp3, paths3) = short_temp_paths();
+    let shutdown_hits3 = Arc::new(AtomicUsize::new(0));
+    let (tx3, server3) = start_fake_server(
+        &paths3,
+        FakeState {
+            rpc_version: RPC_VERSION + 1,
+            hello_hits: Arc::new(AtomicUsize::new(0)),
+            shutdown_hits: Arc::clone(&shutdown_hits3),
+            slow_delay: Duration::ZERO,
+        },
+    );
+    let human_new = HumanClient::new(paths3)
+        .with_daemon_executable_if_absent(script_path)
+        .with_spawn_timeout(Duration::from_secs(1));
+    let err3 = human_new.hello().await.unwrap_err();
+    assert!(matches!(
+        err3,
+        ApiError::ClientOutdated {
+            client: RPC_VERSION,
+            daemon,
+        } if daemon == RPC_VERSION + 1
+    ));
+    assert_eq!(shutdown_hits3.load(Ordering::SeqCst), 0);
+    let _ = tx3.send(());
+    server3.await.unwrap();
 }

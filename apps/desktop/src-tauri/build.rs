@@ -1,0 +1,30 @@
+fn main() {
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "connection_status",
+            "presence_status",
+            "end_verification",
+            "verify_presence",
+            "access_policy",
+            "daemon_status",
+            "list_pending_reviews",
+            "list_memories",
+            "memory_detail",
+            "event_context",
+            "approve",
+            "batch_approve",
+            "edit_and_approve",
+            "dismiss",
+            "dismiss_session",
+            "archive",
+            "dismiss_archive",
+            "revoke",
+            "restore",
+            "pin",
+            "unpin",
+            "get_theme_preference",
+            "set_theme_preference",
+        ]),
+    ))
+    .expect("failed to run tauri-build");
+}

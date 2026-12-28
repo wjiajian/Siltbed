@@ -766,6 +766,7 @@ async fn gate2_hard_delete_all_targets_with_sigkill_leaves_zero_residue() {
                 content_hash: rev.items[0].head_content_hash,
                 supersede_decision: None,
                 reason: Some("approve before purge".to_string()),
+                expected_state: None,
             })
             .await
             .unwrap(),

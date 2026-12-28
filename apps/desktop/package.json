@@ -1,0 +1,18 @@
+{
+  "name": "siltbed-desktop-workspace",
+  "private": true,
+  "version": "0.1.0-alpha.0",
+  "scripts": {
+    "dev": "pnpm --filter @siltbed/desktop-ui dev",
+    "dev:mock": "pnpm --filter @siltbed/desktop-ui dev:mock",
+    "build": "pnpm --filter @siltbed/desktop-ui build",
+    "typecheck": "pnpm --filter @siltbed/desktop-ui typecheck",
+    "lint": "pnpm --filter @siltbed/desktop-ui lint",
+    "test": "pnpm --filter @siltbed/desktop-ui test",
+    "generate:icons": "pnpm --filter @siltbed/desktop-ui generate:icons",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

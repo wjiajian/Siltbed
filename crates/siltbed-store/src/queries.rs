@@ -5,7 +5,14 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use siltbed_core::bootstrap::BootstrapEntry;
+use siltbed_core::api::human::{
+    HumanMemoriesRequest, HumanMemoriesResponse, MemoryListCursor, MemoryListItem, MemoryListState,
+    MemoryProjectFilter,
+};
+use siltbed_core::api::limits::{
+    DEFAULT_MEMORIES_LIMIT, MAX_MEMORIES_LIMIT, MAX_MEMORY_EXCERPT_CHARS, MEMORIES_PAGE_BYTES,
+};
+use siltbed_core::bootstrap::{BootstrapEntry, is_memory_active_at};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, ReviewId, VersionId};
 use siltbed_core::model::{
     Category, EffectiveBasis, HeadState, Lifecycle, QuotedSpan, Scope, SourceState, Stance,
@@ -215,6 +222,170 @@ impl TruthStore {
             project_name,
             entries,
             pending_reviews,
+        })
+    }
+
+    /// Paginated human memory browser filtered by state and project scope inside a single
+    /// read snapshot (§11.1).
+    pub fn list_memories(
+        &self,
+        req: &HumanMemoriesRequest,
+        now_ms: i64,
+    ) -> Result<HumanMemoriesResponse, StoreError> {
+        self.list_memories_with_page_bytes(req, now_ms, MEMORIES_PAGE_BYTES)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn list_memories_with_page_bytes(
+        &self,
+        req: &HumanMemoriesRequest,
+        now_ms: i64,
+        max_page_bytes: usize,
+    ) -> Result<HumanMemoriesResponse, StoreError> {
+        let conn = self.connection();
+        let _snap = ReadSnapshotGuard::begin(conn)?;
+
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_MEMORIES_LIMIT)
+            .clamp(1, MAX_MEMORIES_LIMIT);
+
+        let (state_where, version_join) = match req.state {
+            MemoryListState::Archived => (
+                "m.archived_at IS NOT NULL",
+                "COALESCE(m.effective_version_id, m.head_version_id)",
+            ),
+            MemoryListState::Superseded => (
+                "m.archived_at IS NULL AND m.superseded_by IS NOT NULL",
+                "COALESCE(m.effective_version_id, m.head_version_id)",
+            ),
+            MemoryListState::Effective => (
+                "m.archived_at IS NULL AND m.superseded_by IS NULL AND m.effective_version_id IS NOT NULL",
+                "m.effective_version_id",
+            ),
+            MemoryListState::Proposed => (
+                "m.archived_at IS NULL AND m.superseded_by IS NULL AND m.head_state = 'proposed'",
+                "m.head_version_id",
+            ),
+            MemoryListState::Dismissed => (
+                "m.archived_at IS NULL AND m.superseded_by IS NULL AND m.head_state = 'dismissed' AND m.effective_version_id IS NULL",
+                "m.head_version_id",
+            ),
+        };
+
+        let mut total_sql = format!("SELECT COUNT(*) FROM memories m WHERE {state_where}");
+        let mut total_params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        let project_id_param: Option<&str> = match &req.project {
+            MemoryProjectFilter::All => None,
+            MemoryProjectFilter::Global => {
+                total_sql.push_str(" AND m.scope = 'global'");
+                None
+            }
+            MemoryProjectFilter::Id(pid) => {
+                total_sql.push_str(" AND m.scope = 'project' AND m.project_id = ?1");
+                Some(pid.as_str())
+            }
+        };
+        if let Some(pid) = project_id_param.as_ref() {
+            total_params.push(pid);
+        }
+
+        let raw_total: i64 = conn.query_row(&total_sql, total_params.as_slice(), |r| r.get(0))?;
+        let total = usize::try_from(raw_total).map_err(|_| StoreError::CorruptData {
+            context: "memories.count",
+        })?;
+
+        if total == 0 {
+            return Ok(HumanMemoriesResponse {
+                items: Vec::new(),
+                total: 0,
+                next_cursor: None,
+            });
+        }
+
+        let mut query_sql = format!(
+            "SELECT
+                m.id, v.id, m.scope, m.project_id, m.lifecycle, m.topic_key,
+                v.category, v.stance, v.title, v.body,
+                m.head_state, m.effective_version_id, m.effective_basis,
+                m.pinned_at, m.archived_at, m.superseded_by,
+                v.valid_from, v.valid_to, v.expires_at, v.recorded_at, v.provider
+             FROM memories m
+             JOIN memory_versions v ON v.id = {version_join}
+             WHERE {state_where}"
+        );
+        let mut query_params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        if let Some(pid) = project_id_param.as_ref() {
+            query_sql.push_str(" AND m.scope = 'project' AND m.project_id = ?");
+            query_params.push(pid);
+        } else if matches!(req.project, MemoryProjectFilter::Global) {
+            query_sql.push_str(" AND m.scope = 'global'");
+        }
+
+        let cursor_ts: i64;
+        let cursor_id: &str;
+        if let Some(cursor) = req.cursor.as_ref() {
+            cursor_ts = cursor.recorded_at;
+            cursor_id = cursor.memory_id.as_str();
+            query_sql.push_str(" AND (v.recorded_at < ? OR (v.recorded_at = ? AND m.id > ?))");
+            query_params.push(&cursor_ts);
+            query_params.push(&cursor_ts);
+            query_params.push(&cursor_id);
+        }
+
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        query_sql.push_str(" ORDER BY v.recorded_at DESC, m.id ASC LIMIT ?");
+        query_params.push(&fetch_limit);
+
+        let raw_rows = load_raw_memory_list_rows(conn, &query_sql, query_params.as_slice())?;
+        let mut items = Vec::with_capacity(raw_rows.len().min(limit));
+        let mut items_bytes = 0usize;
+        let mut stopped_early = false;
+
+        for (idx, raw) in raw_rows.iter().take(limit).enumerate() {
+            let item = hydrate_memory_list_item(conn, raw, now_ms)?;
+            let item_len = serde_json::to_vec(&item).map_or(0, |v| v.len());
+            let has_more_after_this = idx + 1 < raw_rows.len();
+            let probe = HumanMemoriesResponse {
+                items: Vec::new(),
+                total,
+                next_cursor: if has_more_after_this {
+                    Some(MemoryListCursor {
+                        recorded_at: item.recorded_at,
+                        memory_id: item.memory_id.clone(),
+                    })
+                } else {
+                    None
+                },
+            };
+            let envelope_len = serde_json::to_vec(&probe).map_or(0, |v| v.len());
+            let sep = usize::from(!items.is_empty());
+            let projected = items_bytes
+                .saturating_add(sep)
+                .saturating_add(item_len)
+                .saturating_add(envelope_len);
+            if !items.is_empty() && projected > max_page_bytes {
+                stopped_early = true;
+                break;
+            }
+            items_bytes = items_bytes.saturating_add(sep).saturating_add(item_len);
+            items.push(item);
+        }
+
+        let has_more = stopped_early || raw_rows.len() > items.len();
+        let next_cursor = if has_more {
+            items.last().map(|it| MemoryListCursor {
+                recorded_at: it.recorded_at,
+                memory_id: it.memory_id.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(HumanMemoriesResponse {
+            items,
+            total,
+            next_cursor,
         })
     }
 }
@@ -691,6 +862,8 @@ fn load_review_item_if_pending(
         head_valid_to: raw.head_valid_to,
         head_expires_at: raw.head_expires_at,
         head_supersedes_memory_id: raw.head_supersedes_memory_id.map(MemoryId::from_raw),
+        head_provider: raw.head_provider,
+        head_native_session_id: raw.head_native_session_id,
         effective_version_id: raw.effective_version_id.map(VersionId::from_raw),
         effective_basis,
         effective_detail,
@@ -850,7 +1023,7 @@ fn hydrate_page_entry(conn: &Connection, raw: RawPageRow) -> Result<Option<PageE
     }))
 }
 
-fn load_open_archive_proposal(
+pub(crate) fn load_open_archive_proposal(
     conn: &Connection,
     memory_id: &str,
 ) -> Result<Option<PendingArchiveProposal>, StoreError> {
@@ -1059,4 +1232,159 @@ pub(crate) fn load_reverified_verbatim_excerpt(
     }
 
     Ok(Some(slice.to_string()))
+}
+
+struct RawMemoryListRow {
+    memory_id: String,
+    version_id: String,
+    scope: String,
+    project_id: Option<String>,
+    lifecycle: String,
+    topic_key: Option<String>,
+    category: String,
+    stance: String,
+    title: String,
+    body: String,
+    head_state: String,
+    effective_version_id: Option<String>,
+    effective_basis: Option<String>,
+    pinned_at: Option<i64>,
+    archived_at: Option<i64>,
+    superseded_by: Option<String>,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    expires_at: Option<i64>,
+    recorded_at: i64,
+    provider: Option<String>,
+}
+
+fn load_raw_memory_list_rows(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<RawMemoryListRow>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| {
+        Ok(RawMemoryListRow {
+            memory_id: r.get(0)?,
+            version_id: r.get(1)?,
+            scope: r.get(2)?,
+            project_id: r.get(3)?,
+            lifecycle: r.get(4)?,
+            topic_key: r.get(5)?,
+            category: r.get(6)?,
+            stance: r.get(7)?,
+            title: r.get(8)?,
+            body: r.get(9)?,
+            head_state: r.get(10)?,
+            effective_version_id: r.get(11)?,
+            effective_basis: r.get(12)?,
+            pinned_at: r.get(13)?,
+            archived_at: r.get(14)?,
+            superseded_by: r.get(15)?,
+            valid_from: r.get(16)?,
+            valid_to: r.get(17)?,
+            expires_at: r.get(18)?,
+            recorded_at: r.get(19)?,
+            provider: r.get(20)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn hydrate_memory_list_item(
+    conn: &Connection,
+    raw: &RawMemoryListRow,
+    now_ms: i64,
+) -> Result<MemoryListItem, StoreError> {
+    let scope = parse_stored::<Scope>(&raw.scope, "memories.scope")?;
+    let lifecycle = parse_stored::<Lifecycle>(&raw.lifecycle, "memories.lifecycle")?;
+    let category = parse_stored::<Category>(&raw.category, "memory_versions.category")?;
+    let stance = parse_stored::<Stance>(&raw.stance, "memory_versions.stance")?;
+    let head_state = parse_stored::<HeadState>(&raw.head_state, "memories.head_state")?;
+    let effective_basis = raw
+        .effective_basis
+        .as_deref()
+        .map(|s| parse_stored::<EffectiveBasis>(s, "memories.effective_basis"))
+        .transpose()?;
+
+    let (body_excerpt, body_chars) = excerpt_chars(&raw.body, MAX_MEMORY_EXCERPT_CHARS);
+    let has_pending_update =
+        raw.effective_version_id.is_some() && head_state == HeadState::Proposed;
+    let active_now = is_memory_active_at(
+        raw.archived_at,
+        raw.superseded_by.as_deref(),
+        raw.expires_at,
+        raw.valid_from,
+        raw.valid_to,
+        now_ms,
+    );
+    let approved_at = load_version_last_approved_at(conn, &raw.memory_id, &raw.version_id)?;
+
+    Ok(MemoryListItem {
+        memory_id: MemoryId::from_raw(raw.memory_id.clone()),
+        version_id: VersionId::from_raw(raw.version_id.clone()),
+        scope,
+        project_id: raw.project_id.clone().map(ProjectId::from_raw),
+        lifecycle,
+        topic_key: raw.topic_key.clone(),
+        category,
+        stance,
+        title: raw.title.clone(),
+        body_excerpt,
+        body_chars,
+        head_state,
+        effective_basis,
+        has_pending_update,
+        pinned: raw.pinned_at.is_some(),
+        archived_at: raw.archived_at,
+        superseded_by: raw.superseded_by.clone().map(MemoryId::from_raw),
+        valid_from: raw.valid_from,
+        valid_to: raw.valid_to,
+        expires_at: raw.expires_at,
+        active_now,
+        recorded_at: raw.recorded_at,
+        approved_at,
+        provider: raw.provider.clone(),
+    })
+}
+
+fn load_version_last_approved_at(
+    conn: &Connection,
+    memory_id: &str,
+    version_id: &str,
+) -> Result<Option<i64>, StoreError> {
+    conn.prepare_cached(
+        "SELECT recorded_at
+         FROM memory_reviews
+         WHERE memory_id = ?1
+           AND version_id = ?2
+           AND action = 'approve'
+           AND actor = 'human'
+         ORDER BY seq DESC
+         LIMIT 1",
+    )?
+    .query_row(params![memory_id, version_id], |r| r.get(0))
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn excerpt_chars(text: &str, max_chars: usize) -> (String, usize) {
+    let mut total = 0usize;
+    let mut cut_byte = None;
+    for (byte_idx, _) in text.char_indices() {
+        if total == max_chars {
+            cut_byte = Some(byte_idx);
+        }
+        total += 1;
+    }
+    let excerpt = match cut_byte {
+        Some(end) => text.get(..end).unwrap_or("").to_string(),
+        None => text.to_string(),
+    };
+    (excerpt, total)
 }

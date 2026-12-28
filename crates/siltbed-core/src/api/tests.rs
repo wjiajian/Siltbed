@@ -16,11 +16,15 @@ use crate::api::human::{
     EmbeddingQueryState, EmbeddingRemoteStatus, EmbeddingState, EmbeddingStatus,
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
-    HumanDismissSessionRequest, HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse,
-    HumanEmbeddingConsentSetRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest,
-    MemoryImportSummary, ReviewCursor, ScanReport, SourceErrorBrief,
+    HumanDismissSessionRequest, HumanEditRequest, HumanEmbeddingConsentRequest,
+    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanMemoriesRequest,
+    HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
+    HumanUnpinRequest, MemoryHistory, MemoryHistoryAnchor, MemoryHistoryOutcome,
+    MemoryImportSummary, MemoryListCursor, MemoryListItem, MemoryListState, MemoryProjectFilter,
+    MemoryReviewAction, MemoryReviewActionItem, MemoryReviewActor, MemoryVersionProvenance,
+    ReviewCursor, ScanReport, SourceErrorBrief,
 };
 use crate::api::maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 use crate::api::memory::{
@@ -386,6 +390,8 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         head_valid_to: Some(1_000),
         head_expires_at: Some(950),
         head_supersedes_memory_id: None,
+        head_provider: Some("claude_code".to_string()),
+        head_native_session_id: Some("sess-1".to_string()),
         effective_version_id: Some(VersionId::from_raw("v-0")),
         effective_basis: Some(EffectiveBasis::HumanApproved),
         effective_detail: Some(eff_info),
@@ -693,8 +699,16 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
             expected_target_effective_version: Some(VersionId::from_raw("v-0")),
         }),
         reason: Some("looks good".to_string()),
+        expected_state: None,
     };
     assert_roundtrip(&approve_req);
+    assert!(
+        serde_json::to_value(&approve_req)
+            .unwrap()
+            .get("expected_state")
+            .is_none(),
+        "expected_state=None must not be serialized"
+    );
     assert_eq!(
         serde_json::to_value(&approve_req).unwrap()["content_hash"],
         json!(SAMPLE_HASH_HEX)
@@ -703,6 +717,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         memory_id: MemoryId::from_raw("m-1"),
         version_id: VersionId::from_raw("v-1"),
         reason: None,
+        expected_state: None,
     });
     assert_roundtrip(&HumanDismissSessionRequest {
         provider: "claude_code".to_string(),
@@ -712,27 +727,33 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
     assert_roundtrip(&HumanRevokeRequest {
         memory_id: MemoryId::from_raw("m-1"),
         reason: None,
+        expected_state: None,
     });
     assert_roundtrip(&HumanArchiveRequest {
         memory_id: MemoryId::from_raw("m-1"),
         expected_version: None,
         reason: "done".to_string(),
+        expected_state: None,
     });
     assert_roundtrip(&HumanRestoreRequest {
         memory_id: MemoryId::from_raw("m-1"),
         reason: None,
+        expected_state: None,
     });
     assert_roundtrip(&HumanPinRequest {
         memory_id: MemoryId::from_raw("m-1"),
         reason: None,
+        expected_state: None,
     });
     assert_roundtrip(&HumanUnpinRequest {
         memory_id: MemoryId::from_raw("m-1"),
         reason: None,
+        expected_state: None,
     });
     assert_roundtrip(&HumanDismissArchiveRequest {
         memory_id: MemoryId::from_raw("m-1"),
         reason: None,
+        expected_state: None,
     });
     assert_roundtrip(&HumanOpenRequest {
         target: OpenTarget::Events {
@@ -1371,4 +1392,172 @@ fn recall_result_and_embedding_status_preserve_wire_backward_compatibility() {
     let parsed_emb: EmbeddingStatus = serde_json::from_value(legacy_emb).unwrap();
     assert_eq!(parsed_emb.query_state, None);
     assert_eq!(parsed_emb.remote, None);
+}
+
+#[test]
+fn d1_human_api_types_roundtrip_reject_unknown_fields_and_preserve_review_compat() {
+    let mem_cursor = MemoryListCursor {
+        recorded_at: 1_700_000_000_000,
+        memory_id: MemoryId::from_raw("m-1"),
+    };
+    let mem_req = HumanMemoriesRequest {
+        state: MemoryListState::Effective,
+        project: MemoryProjectFilter::Id(ProjectId::from_raw("p-1")),
+        limit: Some(50),
+        cursor: Some(mem_cursor.clone()),
+    };
+    assert_roundtrip(&mem_req);
+    assert_roundtrip(&HumanMemoriesRequest {
+        state: MemoryListState::Proposed,
+        project: MemoryProjectFilter::Global,
+        limit: None,
+        cursor: None,
+    });
+    assert_roundtrip(&HumanMemoriesResponse {
+        items: vec![MemoryListItem {
+            memory_id: MemoryId::from_raw("m-1"),
+            version_id: VersionId::from_raw("v-1"),
+            scope: Scope::Project,
+            project_id: Some(ProjectId::from_raw("p-1")),
+            lifecycle: Lifecycle::Durable,
+            topic_key: Some("k".to_string()),
+            category: Category::Decision,
+            stance: Stance::Affirmed,
+            title: "Use WAL".to_string(),
+            body_excerpt: "SQLite runs in WAL mode.".to_string(),
+            body_chars: 24,
+            head_state: HeadState::Active,
+            effective_basis: Some(EffectiveBasis::HumanApproved),
+            has_pending_update: false,
+            pinned: true,
+            archived_at: None,
+            superseded_by: None,
+            valid_from: Some(10),
+            valid_to: Some(20),
+            expires_at: Some(30),
+            active_now: true,
+            recorded_at: 1_700_000_000_000,
+            approved_at: Some(1_700_000_000_500),
+            provider: Some("claude_code".to_string()),
+        }],
+        total: 1,
+        next_cursor: Some(mem_cursor),
+    });
+
+    assert_roundtrip(&HumanMemoryHistoryRequest {
+        memory_id: MemoryId::from_raw("m-1"),
+        version_id: None,
+    });
+    assert_roundtrip(&MemoryHistoryOutcome::NotFound);
+    assert_roundtrip(&MemoryHistoryOutcome::Found(MemoryHistory {
+        memory_id: MemoryId::from_raw("m-1"),
+        head_version_id: VersionId::from_raw("v-2"),
+        versions: vec![MemoryVersionProvenance {
+            version_id: VersionId::from_raw("v-2"),
+            author_kind: AuthorKind::Agent,
+            provider: Some("codex".to_string()),
+            native_session_id: Some("ns-1".to_string()),
+            session_id: Some(SessionId::from_raw("s-1")),
+            recorded_at: 2_000,
+        }],
+        versions_total: 2,
+        actions: vec![MemoryReviewActionItem {
+            action: MemoryReviewAction::ProposeArchive,
+            actor: MemoryReviewActor::Agent,
+            version_id: VersionId::from_raw("v-2"),
+            reason: Some("obsolete".to_string()),
+            recorded_at: 2_500,
+        }],
+        actions_total: 1,
+        anchor: Some(MemoryHistoryAnchor {
+            session_id: SessionId::from_raw("s-1"),
+            event_id: EventId::from_raw("e-1"),
+        }),
+        anchor_version_id: Some(VersionId::from_raw("v-2")),
+        pending_archive_proposal: None,
+        pending_supersede: None,
+    }));
+
+    assert_roundtrip(&HumanEditRequest {
+        memory_id: MemoryId::from_raw("m-1"),
+        expected_version: VersionId::from_raw("v-1"),
+        category: Category::Preference,
+        stance: Stance::Rejected,
+        title: "Updated".to_string(),
+        body: "Updated body".to_string(),
+        reason: "Clarified".to_string(),
+        supersede_decision: Some(SupersedeDecision::Decline),
+        expected_state: None,
+    });
+
+    // `deny_unknown_fields` on all three new request types and nested selector/cursor.
+    assert!(
+        serde_json::from_value::<HumanMemoriesRequest>(json!({
+            "state": "effective",
+            "extra": true
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<MemoryListCursor>(json!({
+            "recorded_at": 1,
+            "memory_id": "m-1",
+            "extra": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<HumanMemoryHistoryRequest>(json!({
+            "memory_id": "m-1",
+            "extra": true
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<HumanEditRequest>(json!({
+            "memory_id": "m-1",
+            "expected_version": "v-1",
+            "category": "fact",
+            "stance": "affirmed",
+            "title": "t",
+            "body": "b",
+            "reason": "r",
+            "extra": true
+        }))
+        .is_err()
+    );
+
+    // Pre-D1 `PendingReviewItem` JSON lacking `head_provider`/`head_native_session_id` parses as `None`.
+    let legacy_review = json!({
+        "memory_id": "m-1",
+        "scope": "global",
+        "project_id": null,
+        "lifecycle": "durable",
+        "topic_key": null,
+        "head_version_id": "v-1",
+        "head_state": "proposed",
+        "head_category": "fact",
+        "head_stance": "affirmed",
+        "head_title": "T",
+        "head_body": "B",
+        "head_reason": "R",
+        "head_content_hash": SAMPLE_HASH_HEX,
+        "head_recorded_at": 100,
+        "head_valid_from": null,
+        "head_valid_to": null,
+        "head_expires_at": null,
+        "head_supersedes_memory_id": null,
+        "effective_version_id": null,
+        "effective_basis": null,
+        "effective_detail": null,
+        "pinned_at": null,
+        "needs_approval": true,
+        "pending_archive_proposal": null,
+        "pending_supersede": null,
+        "head_evidence": [],
+        "effective_evidence_stale": false
+    });
+    let parsed_review: PendingReviewItem = serde_json::from_value(legacy_review).unwrap();
+    assert_eq!(parsed_review.head_provider, None);
+    assert_eq!(parsed_review.head_native_session_id, None);
 }

@@ -154,6 +154,7 @@ pub async fn run_approve(paths: &SiltbedPaths, args: ApproveArgs) -> ExitCode {
             content_hash: prepared.content_hash,
             supersede_decision,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -341,6 +342,7 @@ pub async fn run_dismiss(paths: &SiltbedPaths, args: DismissArgs) -> ExitCode {
             memory_id,
             version_id: target_version,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -419,6 +421,7 @@ pub async fn run_revoke(paths: &SiltbedPaths, args: MemoryActionArgs) -> ExitCod
         .revoke(&HumanRevokeRequest {
             memory_id,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -461,6 +464,7 @@ pub async fn run_archive(paths: &SiltbedPaths, args: ArchiveArgs) -> ExitCode {
             memory_id,
             expected_version,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -502,6 +506,7 @@ pub async fn run_restore(paths: &SiltbedPaths, args: MemoryActionArgs) -> ExitCo
         .restore(&HumanRestoreRequest {
             memory_id,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -542,6 +547,7 @@ pub async fn run_pin(paths: &SiltbedPaths, args: MemoryActionArgs) -> ExitCode {
         .pin(&HumanPinRequest {
             memory_id,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -572,6 +578,7 @@ pub async fn run_unpin(paths: &SiltbedPaths, args: MemoryActionArgs) -> ExitCode
         .unpin(&HumanUnpinRequest {
             memory_id,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {
@@ -602,6 +609,7 @@ pub async fn run_dismiss_archive(paths: &SiltbedPaths, args: MemoryActionArgs) -
         .dismiss_archive(&HumanDismissArchiveRequest {
             memory_id,
             reason: args.reason,
+            expected_state: None,
         })
         .await
     {

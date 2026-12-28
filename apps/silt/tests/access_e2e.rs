@@ -494,6 +494,7 @@ async fn seed_approved_memory(env: &Env, title: &str, body: &str) -> (String, i6
             content_hash: rev.items[0].head_content_hash,
             supersede_decision: None,
             reason: None,
+            expected_state: None,
         })
         .await
         .unwrap()

@@ -198,6 +198,7 @@ async fn claude_memory_e2e_import_approve_purge_restart_and_never_mutate_claude_
             content_hash: item.head_content_hash,
             supersede_decision: None,
             reason: Some("approved in e2e".into()),
+            expected_state: None,
         })
         .await
         .unwrap();

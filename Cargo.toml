@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["apps/desktop"]
 members = [
     "crates/siltbed-core",
     "crates/siltbed-adapters",
@@ -10,6 +11,7 @@ members = [
     "crates/siltbed-human-api",
     "crates/siltbed-daemon",
     "crates/siltbed-mcp",
+    "crates/siltbed-app",
     "apps/silt",
 ]
 
@@ -44,6 +46,7 @@ siltbed-human-api = { path = "crates/siltbed-human-api" }
 siltbed-api = { path = "crates/siltbed-api" }
 siltbed-daemon = { path = "crates/siltbed-daemon" }
 siltbed-mcp = { path = "crates/siltbed-mcp" }
+siltbed-app = { path = "crates/siltbed-app" }
 
 aho-corasick = "1"
 axum = "0.8"
@@ -68,6 +71,7 @@ tokio = { version = "1", features = ["io-std", "macros", "net", "process", "rt-m
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = "12"
 uuid = { version = "1", features = ["serde", "v7"] }
 zstd = { version = "0.13", default-features = false }
 

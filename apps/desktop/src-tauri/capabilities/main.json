@@ -1,0 +1,32 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Minimal capability for the single Siltbed main window: explicit SiltbedApp commands and window dragging only.",
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "allow-connection-status",
+    "allow-presence-status",
+    "allow-end-verification",
+    "allow-verify-presence",
+    "allow-access-policy",
+    "allow-daemon-status",
+    "allow-list-pending-reviews",
+    "allow-list-memories",
+    "allow-memory-detail",
+    "allow-event-context",
+    "allow-approve",
+    "allow-batch-approve",
+    "allow-edit-and-approve",
+    "allow-dismiss",
+    "allow-dismiss-session",
+    "allow-archive",
+    "allow-dismiss-archive",
+    "allow-revoke",
+    "allow-restore",
+    "allow-pin",
+    "allow-unpin",
+    "allow-get-theme-preference",
+    "allow-set-theme-preference"
+  ]
+}

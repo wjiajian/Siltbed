@@ -45,6 +45,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .nest("/v1/agent", build_agent_router(state.clone()))
         // Human approval & review routes
         .route(routes::HUMAN_REVIEW, post(human::handle_review))
+        .route(routes::HUMAN_MEMORIES, post(human::handle_memories))
+        .route(
+            routes::HUMAN_MEMORY_HISTORY,
+            post(human::handle_memory_history),
+        )
+        .route(routes::HUMAN_EDIT, post(human::handle_edit))
         .route(routes::HUMAN_APPROVE, post(human::handle_approve))
         .route(routes::HUMAN_DISMISS, post(human::handle_dismiss))
         .route(

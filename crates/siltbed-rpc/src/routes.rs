@@ -14,6 +14,9 @@ pub const AGENT_ARCHIVE: &str = "/v1/agent/archive";
 
 // Human approval & review routes
 pub const HUMAN_REVIEW: &str = "/v1/human/review";
+pub const HUMAN_MEMORIES: &str = "/v1/human/memories";
+pub const HUMAN_MEMORY_HISTORY: &str = "/v1/human/memory_history";
+pub const HUMAN_EDIT: &str = "/v1/human/edit";
 pub const HUMAN_APPROVE: &str = "/v1/human/approve";
 pub const HUMAN_DISMISS: &str = "/v1/human/dismiss";
 pub const HUMAN_DISMISS_SESSION: &str = "/v1/human/dismiss_session";
@@ -73,8 +76,11 @@ pub mod error_codes {
     pub const AGENT_ACCESS_DISABLED: &str = "agent_access_disabled";
     pub const READ_ACCESS_REQUIRED: &str = "read_access_required";
     pub const UPGRADE_REJECTED: &str = "upgrade_rejected";
+    pub const MEMORY_CHANGED: &str = "memory_changed";
     pub const INDEX_NOT_READY: &str = "index_not_ready";
     pub const STORE_CORRUPT: &str = "store_corrupt";
     pub const SHUTTING_DOWN: &str = "shutting_down";
     pub const INTERNAL: &str = "internal";
+    /// Fallback code synthesized client-side when a non-2xx HTTP body is not a valid `ErrorEnvelope`.
+    pub const HTTP_ERROR: &str = "http_error";
 }

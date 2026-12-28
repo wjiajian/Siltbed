@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use siltbed_core::api::human::HumanEditRequest;
 use siltbed_core::hash::{
     ContentHashInput, DedupeHashInput, IdempotencyRequestInput, content_hash, dedupe_hash,
     idempotency_key_hash, idempotency_request_hash, tombstone_memory_dedupe_hmac,
@@ -30,6 +31,7 @@ use crate::evidence::{
     examine_message, find_candidate_events, message_of_event,
 };
 use crate::ingest::is_session_tombstoned;
+use crate::queries::load_open_archive_proposal;
 use crate::truth::{TruthStore, load_tombstone_hmac_key, redact_text_with};
 #[cfg(test)]
 use crate::types::{
@@ -38,9 +40,9 @@ use crate::types::{
 };
 use crate::types::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, DismissArchiveOutcome,
-    DismissOutcome, PinOutcome, RememberOutcome, RememberRequest, RememberVersionState,
-    RestoreOutcome, RevokeOutcome, SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome,
-    ValidationFailure,
+    DismissOutcome, ExpectedMemoryState, ExpectedSupersedeTarget, MemoryRefInput, PinOutcome,
+    RememberOutcome, RememberRequest, RememberVersionState, RestoreOutcome, RevokeOutcome,
+    SupersedeDecision, SupersedeTargetSnapshot, UnpinOutcome, ValidationFailure,
 };
 use crate::{StoreError, parse_stored};
 
@@ -143,6 +145,81 @@ pub(crate) fn compute_version_supersede_status(
     };
 
     Ok(VersionSupersedeStatus::Pending(target))
+}
+
+/// Authoritative undecided supersede target for a memory's current head (§11.1, §11.4).
+///
+/// Only a `proposed` head can carry an undecided supersede declaration; dismissed or active heads
+/// never expose or inherit a pending supersede.
+pub(crate) fn load_active_pending_supersede(
+    conn: &Connection,
+    mem: &MemoryRow,
+) -> Result<Option<SupersedeTargetSnapshot>, StoreError> {
+    if mem.head_state != HeadState::Proposed {
+        return Ok(None);
+    }
+    let Some(head_ver) = load_version(conn, &mem.head_version_id)? else {
+        return Err(StoreError::CorruptData {
+            context: "memories.head_version_id",
+        });
+    };
+    match compute_version_supersede_status(
+        conn,
+        &mem.id,
+        &head_ver.id,
+        head_ver.supersedes_memory_id.as_deref(),
+    )? {
+        VersionSupersedeStatus::Pending(target) => Ok(Some(target.to_snapshot())),
+        VersionSupersedeStatus::None
+        | VersionSupersedeStatus::Applied
+        | VersionSupersedeStatus::Declined => Ok(None),
+    }
+}
+
+/// Single shared pre-write state guard for all single-memory mutations (§11.4).
+///
+/// Runs inside the caller's `IMMEDIATE` write transaction before any write or business mutation.
+/// Returns `Ok(())` when `expected` is `None` (preserving CLI/Agent compatibility), or
+/// `Err(StoreError::MemoryChanged)` with zero writes if any field differs or the memory vanished.
+fn check_expected_memory_state(
+    tx: &Transaction<'_>,
+    memory_id: &str,
+    expected: Option<&ExpectedMemoryState>,
+) -> Result<(), StoreError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let Some(mem) = load_memory(tx, memory_id)? else {
+        return Err(StoreError::MemoryChanged);
+    };
+
+    let archive_proposal_review_id = if mem.archived_at.is_some() {
+        None
+    } else {
+        load_open_archive_proposal(tx, &mem.id)?.map(|p| p.review_id)
+    };
+    let supersede_target =
+        load_active_pending_supersede(tx, &mem)?.map(|t| ExpectedSupersedeTarget {
+            memory_id: t.memory_id,
+            head_version_id: t.head_version_id,
+            effective_version_id: t.effective_version_id,
+        });
+
+    let actual = ExpectedMemoryState {
+        head_version_id: VersionId::from_raw(mem.head_version_id),
+        head_state: mem.head_state,
+        effective_version_id: mem.effective_version_id.map(VersionId::from_raw),
+        archive_proposal_review_id,
+        pinned: mem.pinned_at.is_some(),
+        archived: mem.archived_at.is_some(),
+        superseded_by: mem.superseded_by.map(MemoryId::from_raw),
+        supersede_target,
+    };
+
+    if actual != *expected {
+        return Err(StoreError::MemoryChanged);
+    }
+    Ok(())
 }
 
 fn load_supersede_target_info(
@@ -362,6 +439,155 @@ impl TruthStore {
         Ok(outcome)
     }
 
+    /// Edit an existing memory by creating a new `WriteActor::Human` version through the
+    /// canonical `remember` state machine in a single atomic transaction (§11.1).
+    ///
+    /// Preserves scope, project, lifecycle, topic key, and origin project; copies `refs` and
+    /// validity window from `expected_version`; omits `quote`, `provider`, and session; and
+    /// carries forward any unresolved pending supersede on the current head version.
+    ///
+    /// When the head is a dismissed update, `expected_version` may also name the effective
+    /// version: that is what the person sees and edits, so its refs and validity are copied and
+    /// nothing from the dismissed version leaks into the result.
+    #[allow(clippy::too_many_lines)]
+    pub fn edit_memory(
+        &mut self,
+        req: &HumanEditRequest,
+        now_ms: i64,
+    ) -> Result<RememberOutcome, StoreError> {
+        let redactor_override = self.redactor_override();
+        let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, req.memory_id.as_str(), req.expected_state.as_ref())?;
+
+        let (rem_req, require_supersede_decision) = match load_memory(&tx, req.memory_id.as_str())?
+        {
+            None => (
+                RememberRequest {
+                    actor: WriteActor::Human,
+                    scope: Scope::Global,
+                    project_id: None,
+                    origin_project_id: None,
+                    lifecycle: Lifecycle::Durable,
+                    topic_key: None,
+                    memory_id: Some(req.memory_id.clone()),
+                    expected_version: Some(req.expected_version.clone()),
+                    supersedes_memory_id: None,
+                    supersede_decision: req.supersede_decision.clone(),
+                    category: req.category,
+                    stance: req.stance,
+                    title: req.title.clone(),
+                    body: req.body.clone(),
+                    reason: req.reason.clone(),
+                    quote: None,
+                    unverified_quote: None,
+                    refs: Vec::new(),
+                    provider: None,
+                    native_session_id: None,
+                    git_branch: None,
+                    confidence: 1.0,
+                    valid_from: None,
+                    valid_to: None,
+                    expires_at: None,
+                    idempotency_key: None,
+                    allow_global_policy_override: false,
+                },
+                false,
+            ),
+            Some(mem) => {
+                let Some(head_ver) = load_version(&tx, &mem.head_version_id)? else {
+                    return Err(StoreError::CorruptData {
+                        context: "memories.head_version_id",
+                    });
+                };
+
+                let edits_effective_behind_dismissed_head = mem.head_state == HeadState::Dismissed
+                    && mem.effective_version_id.as_deref() == Some(req.expected_version.as_str());
+                let expected_head = if edits_effective_behind_dismissed_head {
+                    VersionId::from_raw(mem.head_version_id.clone())
+                } else {
+                    req.expected_version.clone()
+                };
+
+                let base_row =
+                    load_version_edit_metadata(&tx, &mem.id, req.expected_version.as_str())?;
+                let (origin_project_id, valid_from, valid_to, expires_at, refs) =
+                    if let Some(base) = base_row {
+                        let refs = load_version_ref_inputs(&tx, req.expected_version.as_str())?;
+                        (
+                            base.origin_project_id,
+                            base.valid_from,
+                            base.valid_to,
+                            base.expires_at,
+                            refs,
+                        )
+                    } else {
+                        let head_meta = load_version_edit_metadata(&tx, &mem.id, &head_ver.id)?
+                            .ok_or(StoreError::CorruptData {
+                                context: "memories.head_version_id",
+                            })?;
+                        (
+                            head_meta.origin_project_id,
+                            None,
+                            None,
+                            head_meta.expires_at,
+                            Vec::new(),
+                        )
+                    };
+
+                // §11.1: a dismissed head's supersede declaration is discarded with the dismissal
+                // and must never be inherited when editing.
+                let pending_supersede_id =
+                    load_active_pending_supersede(&tx, &mem)?.map(|target| target.memory_id);
+                let require_decision = pending_supersede_id.is_some();
+
+                (
+                    RememberRequest {
+                        actor: WriteActor::Human,
+                        scope: mem.scope,
+                        project_id: mem.project_id.as_deref().map(ProjectId::from_raw),
+                        origin_project_id: origin_project_id.map(ProjectId::from_raw),
+                        lifecycle: mem.lifecycle,
+                        topic_key: mem.topic_key.clone(),
+                        memory_id: Some(req.memory_id.clone()),
+                        expected_version: Some(expected_head),
+                        supersedes_memory_id: pending_supersede_id,
+                        supersede_decision: req.supersede_decision.clone(),
+                        category: req.category,
+                        stance: req.stance,
+                        title: req.title.clone(),
+                        body: req.body.clone(),
+                        reason: req.reason.clone(),
+                        quote: None,
+                        unverified_quote: None,
+                        refs,
+                        provider: None,
+                        native_session_id: None,
+                        git_branch: None,
+                        confidence: 1.0,
+                        valid_from,
+                        valid_to,
+                        expires_at,
+                        idempotency_key: None,
+                        allow_global_policy_override: false,
+                    },
+                    require_decision,
+                )
+            }
+        };
+
+        let redacted = match validate_and_redact_remember(redactor_override, &rem_req, now_ms)? {
+            Ok(r) => r,
+            Err(failure) => return Ok(RememberOutcome::ValidationFailed(failure)),
+        };
+
+        let outcome =
+            remember_in_tx_inner(&tx, &rem_req, &redacted, now_ms, require_supersede_decision)?;
+        if matches!(outcome, RememberOutcome::Written { .. }) {
+            tx.commit()?;
+        }
+        Ok(outcome)
+    }
+
     /// Apply a candidate L1 evidence match result to a `memory_evidence` row (§3.9).
     ///
     /// Kept store-internal (`#[cfg(test)] pub(crate)`) because candidate uniqueness must be
@@ -569,12 +795,35 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<ApproveOutcome, StoreError> {
+        self.approve_with_expected_state(
+            memory_id,
+            version_id,
+            expected_content_hash,
+            supersede_decision,
+            reason,
+            None,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        version_id: &VersionId,
+        expected_content_hash: &[u8; 32],
+        supersede_decision: Option<&SupersedeDecision>,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<ApproveOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(ApproveOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(ApproveOutcome::NotFound);
         };
@@ -646,12 +895,24 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<DismissOutcome, StoreError> {
+        self.dismiss_with_expected_state(memory_id, version_id, reason, None, now_ms)
+    }
+
+    pub fn dismiss_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        version_id: &VersionId,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<DismissOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(DismissOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(DismissOutcome::NotFound);
         };
@@ -805,12 +1066,23 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<RevokeOutcome, StoreError> {
+        self.revoke_with_expected_state(memory_id, reason, None, now_ms)
+    }
+
+    pub fn revoke_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<RevokeOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(RevokeOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(RevokeOutcome::NotFound);
         };
@@ -850,6 +1122,16 @@ impl TruthStore {
         req: &ArchiveRequest,
         now_ms: i64,
     ) -> Result<ArchiveOutcome, StoreError> {
+        self.archive_with_expected_state(req, None, now_ms)
+    }
+
+    /// Archive (or propose archiving) a memory with an optional atomic `expected_state` guard (§11.4).
+    pub fn archive_with_expected_state(
+        &mut self,
+        req: &ArchiveRequest,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<ArchiveOutcome, StoreError> {
         if let Err(err) = validate_reason_limit(&req.reason) {
             return Ok(ArchiveOutcome::ValidationFailed(ValidationFailure::Domain(
                 err,
@@ -858,6 +1140,7 @@ impl TruthStore {
         let redacted_reason = self.redact_text(&req.reason)?.text;
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, req.memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, req.memory_id.as_str())? else {
             return Ok(ArchiveOutcome::NotFound);
         };
@@ -957,12 +1240,23 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<RestoreOutcome, StoreError> {
+        self.restore_with_expected_state(memory_id, reason, None, now_ms)
+    }
+
+    pub fn restore_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<RestoreOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(RestoreOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(RestoreOutcome::NotFound);
         };
@@ -1019,12 +1313,23 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<PinOutcome, StoreError> {
+        self.pin_with_expected_state(memory_id, reason, None, now_ms)
+    }
+
+    pub fn pin_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<PinOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(PinOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(PinOutcome::NotFound);
         };
@@ -1079,12 +1384,23 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<UnpinOutcome, StoreError> {
+        self.unpin_with_expected_state(memory_id, reason, None, now_ms)
+    }
+
+    pub fn unpin_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<UnpinOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(UnpinOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(UnpinOutcome::NotFound);
         };
@@ -1134,12 +1450,23 @@ impl TruthStore {
         reason: Option<&str>,
         now_ms: i64,
     ) -> Result<DismissArchiveOutcome, StoreError> {
+        self.dismiss_archive_with_expected_state(memory_id, reason, None, now_ms)
+    }
+
+    pub fn dismiss_archive_with_expected_state(
+        &mut self,
+        memory_id: &MemoryId,
+        reason: Option<&str>,
+        expected_state: Option<&ExpectedMemoryState>,
+        now_ms: i64,
+    ) -> Result<DismissArchiveOutcome, StoreError> {
         let redacted_reason = match self.validate_and_redact_optional_reason(reason)? {
             Ok(r) => r,
             Err(failure) => return Ok(DismissArchiveOutcome::ValidationFailed(failure)),
         };
 
         let tx = self.write_tx()?;
+        check_expected_memory_state(&tx, memory_id.as_str(), expected_state)?;
         let Some(mem) = load_memory(&tx, memory_id.as_str())? else {
             return Ok(DismissArchiveOutcome::NotFound);
         };
@@ -1198,6 +1525,16 @@ pub(crate) fn remember_in_tx(
     redacted: &RedactedRemember,
     now_ms: i64,
 ) -> Result<RememberOutcome, StoreError> {
+    remember_in_tx_inner(tx, req, redacted, now_ms, false)
+}
+
+fn remember_in_tx_inner(
+    tx: &Transaction<'_>,
+    req: &RememberRequest,
+    redacted: &RedactedRemember,
+    now_ms: i64,
+    require_supersede_decision: bool,
+) -> Result<RememberOutcome, StoreError> {
     let key_scope = (
         req.provider.as_deref().unwrap_or(""),
         req.native_session_id.as_deref().unwrap_or(""),
@@ -1253,6 +1590,7 @@ pub(crate) fn remember_in_tx(
         tx,
         req,
         target_existing.as_ref().map(|m| m.id.as_str()),
+        require_supersede_decision,
     )? {
         Ok(t) => t,
         Err(early_outcome) => return Ok(early_outcome),
@@ -1820,6 +2158,7 @@ fn validate_supersede_on_remember(
     tx: &Transaction<'_>,
     req: &RememberRequest,
     current_memory_id: Option<&str>,
+    require_supersede_decision: bool,
 ) -> Result<Result<Option<SupersedePlan>, RememberOutcome>, StoreError> {
     let Some(target_id) = req.supersedes_memory_id.as_ref().map(MemoryId::as_str) else {
         return Ok(Ok(None));
@@ -1877,10 +2216,11 @@ fn validate_supersede_on_remember(
             }
         }
         WriteActor::Human => {
-            // §3.3 / M1-62: Human direct writes targeting a protected memory MUST carry an
-            // explicit `SupersedeDecision` (same contract as `approve`), never creating `pending`.
+            // §3.3 / M1-62: Human direct writes targeting a protected memory (or carrying forward
+            // an undecided supersede during `edit`, §11.1) MUST carry an explicit
+            // `SupersedeDecision` (same contract as `approve`), never creating `pending`.
             match req.supersede_decision.as_ref() {
-                None if target_protected => Ok(Err(
+                None if target_protected || require_supersede_decision => Ok(Err(
                     RememberOutcome::SupersedeConfirmationRequired(target.to_snapshot()),
                 )),
                 None => Ok(Ok(Some(SupersedePlan::ApplyImmediate(target.id)))),
@@ -4040,4 +4380,56 @@ pub(crate) fn revoke_effective_for_purged_evidence(
     };
     revoke_effective_in_tx(tx, &mem, &eff_ver, "daemon", None, now_ms)?;
     Ok(true)
+}
+
+struct VersionEditMetadata {
+    origin_project_id: Option<String>,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    expires_at: Option<i64>,
+}
+
+fn load_version_edit_metadata(
+    conn: &Connection,
+    memory_id: &str,
+    version_id: &str,
+) -> Result<Option<VersionEditMetadata>, StoreError> {
+    conn.query_row(
+        "SELECT origin_project_id, valid_from, valid_to, expires_at
+         FROM memory_versions
+         WHERE memory_id = ?1 AND id = ?2",
+        params![memory_id, version_id],
+        |r| {
+            Ok(VersionEditMetadata {
+                origin_project_id: r.get(0)?,
+                valid_from: r.get(1)?,
+                valid_to: r.get(2)?,
+                expires_at: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn load_version_ref_inputs(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<Vec<MemoryRefInput>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, value
+         FROM memory_refs
+         WHERE version_id = ?1
+         ORDER BY kind ASC, value ASC",
+    )?;
+    let rows = stmt.query_map(params![version_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (kind_s, value) = row?;
+        let kind = parse_stored::<RefKind>(&kind_s, "memory_refs.kind")?;
+        out.push(MemoryRefInput { kind, value });
+    }
+    Ok(out)
 }
