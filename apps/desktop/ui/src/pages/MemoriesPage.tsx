@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ToastOptions } from "../App";
 import { fetchHeadDetail } from "../api/headDetail";
 import type { DesktopTransport } from "../api/types";
@@ -17,6 +17,7 @@ import { RouteMissingView } from "../components/ConnectionView";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EventContextBlock } from "../components/EventContextBlock";
 import { Icon } from "../components/Icon";
+import { MarkdownView } from "../components/MarkdownView";
 import {
   CONFLICT_LATEST_UNREADABLE,
   InlineEditor,
@@ -32,6 +33,11 @@ import {
   toMutationError,
   toReadError,
 } from "../utils/error";
+import type {
+  ConversationTarget,
+  MemoryReturnState,
+  MemoryTarget,
+} from "../utils/navigation";
 import { fetchEventWindowForQuote } from "../utils/eventContextLoader";
 import {
   expectedStateFromMemoryDetail,
@@ -83,7 +89,12 @@ interface MemoriesPageProps {
   projects: readonly ProjectSummaryView[];
   refreshToken: number;
   reconnectToken: number;
-  onJumpToPending(memoryId: string): void;
+  initialMemoryTarget?: MemoryTarget | null;
+  onConsumeMemoryTarget?(): void;
+  restoreState?: MemoryReturnState | null;
+  onConsumeRestoreState?(): void;
+  onJumpToPending(memoryId: string, returnState?: MemoryReturnState): void;
+  onOpenConversation?(target: ConversationTarget, returnState: MemoryReturnState): void;
   onMutationComplete(): void;
   onMutationBusyChange(busy: boolean): void;
   onPresenceRequired(): void;
@@ -124,7 +135,12 @@ export function MemoriesPage({
   projects,
   refreshToken,
   reconnectToken,
+  initialMemoryTarget = null,
+  onConsumeMemoryTarget,
+  restoreState = null,
+  onConsumeRestoreState,
   onJumpToPending,
+  onOpenConversation,
   onMutationComplete,
   onMutationBusyChange,
   onPresenceRequired,
@@ -134,8 +150,20 @@ export function MemoriesPage({
   savedDraft,
   onSavedDraftChange,
 }: MemoriesPageProps) {
-  const [projectFilter, setProjectFilter] = useState<string>("all");
-  const [stateFilter, setStateFilter] = useState<MemoryListStateInput>("effective");
+  const [projectFilter, setProjectFilter] = useState<string>(
+    restoreState?.projectFilter ?? "all",
+  );
+  const [stateFilter, setStateFilter] = useState<MemoryListStateInput>(
+    initialMemoryTarget?.preferredState ?? restoreState?.stateFilter ?? "effective",
+  );
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingTargetRef = useRef<MemoryTarget | null>(
+    initialMemoryTarget ??
+      (restoreState?.memoryId
+        ? { memoryId: restoreState.memoryId, versionId: restoreState.versionId }
+        : null),
+  );
+  const pendingRestoreScrollRef = useRef<number | null>(restoreState?.scrollTop ?? null);
 
   const [items, setItems] = useState<MemoryListItemView[]>([]);
   const [nextCursor, setNextCursor] = useState<MemoryListCursorView | null>(null);
@@ -150,6 +178,7 @@ export function MemoriesPage({
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [staleBanner, setStaleBanner] = useState<boolean>(false);
+  const [bodyRaw, setBodyRaw] = useState<boolean>(false);
 
   // Expanded evidence transcript snippets keyed by evidence ord.
   const [openEvidenceOrd, setOpenEvidenceOrd] = useState<number | null>(null);
@@ -185,25 +214,33 @@ export function MemoriesPage({
   const lastRefreshTokenRef = useRef<number>(refreshToken);
   const lastReconnectTokenRef = useRef<number>(reconnectToken);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
       onMutationBusyChange(false);
     };
   }, [onMutationBusyChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     selectedIdRef.current = selectedId;
     detailRef.current = detail;
   }, [selectedId, detail]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     savedDraftRef.current = savedDraft;
   }, [savedDraft]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     submittingRef.current = submitting;
+  }, [submitting]);
+
+  useEffect(() => {
     onMutationBusyChange(submitting);
   }, [onMutationBusyChange, submitting]);
 
@@ -246,6 +283,29 @@ export function MemoriesPage({
     return out;
   }, [items, projectFilterInput.kind]);
 
+  useEffect(() => {
+    if (restoreState) {
+      onConsumeRestoreState?.();
+    }
+  }, [onConsumeRestoreState, restoreState]);
+
+  useEffect(() => {
+    if (!initialMemoryTarget) return;
+    pendingTargetRef.current = initialMemoryTarget;
+    const nextState = initialMemoryTarget.preferredState;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (nextState && nextState !== stateFilter) {
+        setStateFilter(nextState);
+      }
+      onConsumeMemoryTarget?.();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialMemoryTarget, onConsumeMemoryTarget, stateFilter]);
+
   const loadDetail = useCallback(
     async (
       memoryId: string,
@@ -257,6 +317,9 @@ export function MemoriesPage({
 
       const isSameItemReload =
         opts.keepExisting === true && detailRef.current?.memory_id === memoryId;
+      const isSameVersionReload =
+        isSameItemReload &&
+        (versionId === null || detailRef.current?.version.version_id === versionId);
 
       setSelectedVersionId(versionId);
       setDetailLoading(true);
@@ -265,6 +328,9 @@ export function MemoriesPage({
       setOpenEvidenceOrd(null);
       setEvidenceWindow(null);
       setEvidenceMsg(null);
+      if (!isSameVersionReload) {
+        setBodyRaw(false);
+      }
       if (!isSameItemReload) {
         setDetail(null);
       }
@@ -399,6 +465,26 @@ export function MemoriesPage({
           const curId = selectedIdRef.current;
           const curDetail = detailRef.current;
 
+          const pendingTarget = pendingTargetRef.current;
+          if (!isBg && pendingTarget) {
+            pendingTargetRef.current = null;
+            setSelectedId(pendingTarget.memoryId);
+            const matchingRow = fetched.items.find((x) => x.memory_id === pendingTarget.memoryId);
+            const targetVer = pendingTarget.versionId ?? matchingRow?.version_id ?? null;
+            const scrollTarget = pendingRestoreScrollRef.current;
+            pendingRestoreScrollRef.current = null;
+            void loadDetail(pendingTarget.memoryId, targetVer).then(() => {
+              if (scrollTarget !== null) {
+                window.requestAnimationFrame(() => {
+                  if (detailScrollRef.current) {
+                    detailScrollRef.current.scrollTop = scrollTarget;
+                  }
+                });
+              }
+            });
+            return;
+          }
+
           const pendingSaved = savedDraftRef.current;
           if (!isBg && pendingSaved) {
             const matchingRow = fetched.items.find((x) => x.memory_id === pendingSaved.memoryId);
@@ -424,10 +510,17 @@ export function MemoriesPage({
                 setStaleBanner(true);
               }
             } catch (verifyErr) {
+              const err = toReadError(verifyErr);
+              if (err.kind === "presence_required") {
+                lastLoadFailedRef.current = false;
+                setItems([]);
+                setDetail(null);
+                onPresenceRequired();
+                return;
+              }
               if (reqId !== listReqRef.current) {
                 return;
               }
-              const err = toReadError(verifyErr);
               if (isConnectionOrProtocolError(err)) {
                 onConnectionIssue(err);
               }
@@ -616,6 +709,100 @@ export function MemoriesPage({
       void loadDetail(item.memory_id, item.version_id, { keepExisting: sameItem });
     });
   };
+
+  const captureReturnState = useCallback((): MemoryReturnState => {
+    return {
+      memoryId: selectedIdRef.current,
+      versionId: detailRef.current?.version.version_id ?? selectedVersionId,
+      projectFilter,
+      stateFilter,
+      scrollTop: detailScrollRef.current?.scrollTop ?? 0,
+    };
+  }, [projectFilter, selectedVersionId, stateFilter]);
+
+  const handleOpenEvidenceConversation = useCallback(
+    async (ev: { ord: number; event_id: string | null; source_state: string } | null) => {
+      if (!detail || !onOpenConversation) return;
+      const ret = captureReturnState();
+
+      if (ev && ev.source_state === "matched" && ev.event_id) {
+        let sessionId =
+          openEvidenceOrd === ev.ord && evidenceWindow ? evidenceWindow.session_id : null;
+        if (!sessionId) {
+          try {
+            const res = await transport.eventContext({
+              event_id: ev.event_id,
+              session_id: null,
+              before: 0,
+              after: 0,
+              text_from: 0,
+            });
+            if (res.outcome === "found") {
+              sessionId = res.detail.session_id;
+            }
+          } catch (rawErr) {
+            const err = toReadError(rawErr);
+            if (err.kind === "presence_required") {
+              onPresenceRequired();
+              return;
+            }
+            onToast(presentAppError(err).body, "error");
+            return;
+          }
+        }
+        if (sessionId) {
+          onOpenConversation(
+            {
+              sessionId,
+              focusEventId: ev.event_id,
+              focusMemoryId: detail.memory_id,
+              locationNote: null,
+            },
+            ret,
+          );
+          return;
+        }
+      }
+
+      const nonSourceNote =
+        "原话没有核对上，这里只按提交时的位置定位，不代表这条消息是原话出处。";
+      if (detail.anchor) {
+        onOpenConversation(
+          {
+            sessionId: detail.anchor.session_id,
+            focusEventId: detail.anchor.event_id,
+            focusMemoryId: detail.memory_id,
+            locationNote: nonSourceNote,
+          },
+          ret,
+        );
+        return;
+      }
+      if (detail.version.session_id) {
+        onOpenConversation(
+          {
+            sessionId: detail.version.session_id,
+            focusEventId: null,
+            focusMemoryId: detail.memory_id,
+            locationNote: nonSourceNote,
+          },
+          ret,
+        );
+        return;
+      }
+      onToast("找不到对应的对话会话（会话尚未入库、已删除或未记录会话信息）。", "warning");
+    },
+    [
+      captureReturnState,
+      detail,
+      evidenceWindow,
+      onOpenConversation,
+      onPresenceRequired,
+      onToast,
+      openEvidenceOrd,
+      transport,
+    ],
+  );
 
   const toggleEvidenceContext = async (ord: number, eventId: string, quote: string | null) => {
     if (openEvidenceOrd === ord) {
@@ -1211,7 +1398,7 @@ export function MemoriesPage({
         </div>
       ) : detail ? (
         <div className="detail-pane">
-          <div className="detail-scroll">
+          <div ref={detailScrollRef} className="detail-scroll">
             <div className="detail-content">
               {detailError && (
                 <div className="notice-card notice-danger" role="alert">
@@ -1350,8 +1537,9 @@ export function MemoriesPage({
                       disabled={submitting}
                       onClick={() =>
                         guardDirtyAction(() => {
+                          const ret = captureReturnState();
                           updateSavedDraft(null);
-                          onJumpToPending(detail.memory_id);
+                          onJumpToPending(detail.memory_id, ret);
                         })
                       }
                     >
@@ -1371,8 +1559,9 @@ export function MemoriesPage({
                     disabled={submitting}
                     onClick={() =>
                       guardDirtyAction(() => {
+                        const ret = captureReturnState();
                         updateSavedDraft(null);
-                        onJumpToPending(detail.memory_id);
+                        onJumpToPending(detail.memory_id, ret);
                       })
                     }
                   >
@@ -1411,7 +1600,22 @@ export function MemoriesPage({
                   }}
                 />
               ) : (
-                <p className="body-text bidi-isolate">{detail.version.body}</p>
+                <div className="body-card">
+                  <div className="body-card-header">
+                    <h3 className="muted">正文</h3>
+                    <button
+                      type="button"
+                      className={
+                        bodyRaw ? "btn btn-compact btn-selected" : "btn btn-compact"
+                      }
+                      aria-pressed={bodyRaw}
+                      onClick={() => setBodyRaw((prev) => !prev)}
+                    >
+                      原文
+                    </button>
+                  </div>
+                  <MarkdownView content={detail.version.body} raw={bodyRaw} />
+                </div>
               )}
 
               <div className="detail-section">
@@ -1462,7 +1666,25 @@ export function MemoriesPage({
               </div>
 
               <div className="detail-section">
-                <h3 className="detail-section-title">依据的原话</h3>
+                <div className="detail-section-header">
+                  <h3 className="detail-section-title">依据的原话</h3>
+                  {onOpenConversation &&
+                    detail.version.evidence.length === 0 &&
+                    (detail.anchor !== null || detail.version.session_id !== null) && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={submitting}
+                        onClick={() =>
+                          guardDirtyAction(() => {
+                            void handleOpenEvidenceConversation(null);
+                          })
+                        }
+                      >
+                        查看整段对话
+                      </button>
+                    )}
+                </div>
                 {detail.version.evidence.length === 0 ? (
                   <p className="muted">这条记忆没有附带对话原话。</p>
                 ) : (
@@ -1488,6 +1710,23 @@ export function MemoriesPage({
                                   </span>
                                 </>
                               )}
+                              {onOpenConversation &&
+                                (ev.event_id !== null ||
+                                  detail.anchor !== null ||
+                                  detail.version.session_id !== null) && (
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    disabled={submitting}
+                                    onClick={() =>
+                                      guardDirtyAction(() => {
+                                        void handleOpenEvidenceConversation(ev);
+                                      })
+                                    }
+                                  >
+                                    查看整段对话
+                                  </button>
+                                )}
                               {ev.event_id && (
                                 <button
                                   type="button"

@@ -21,7 +21,9 @@ use siltbed_core::api::human::{
     HumanDismissArchiveRequest, HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
     HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
     HumanPinRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanUnpinRequest, MemoryHistoryOutcome,
+    HumanRevokeRequest, HumanSessionEventsRequest, HumanSessionMemoriesRequest,
+    HumanSessionsRequest, HumanSessionsResponse, HumanUnpinRequest, MemoryHistoryOutcome,
+    SessionEventsOutcome, SessionMemoriesOutcome,
 };
 use siltbed_core::api::limits::{DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPAWN_TIMEOUT_MS};
 use siltbed_core::api::memory::{
@@ -29,6 +31,7 @@ use siltbed_core::api::memory::{
     PinOutcome, RememberOutcome, RestoreOutcome, RevokeOutcome, UnpinOutcome,
 };
 use siltbed_core::api::rpc::{HelloResponse, OpenOutcome, OpenTarget};
+use siltbed_core::api::search::{RecallOutcome, RecallRequest};
 use siltbed_core::ids::{MemoryId, VersionId};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
@@ -194,6 +197,56 @@ impl RpcTransport {
         let (client, installed) = self.current_client().await;
         client
             .memory_history(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_sessions(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanSessionsRequest,
+    ) -> Result<HumanSessionsResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .sessions(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_session_events(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanSessionEventsRequest,
+    ) -> Result<SessionEventsOutcome, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .session_events(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_session_memories(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanSessionMemoriesRequest,
+    ) -> Result<SessionMemoriesOutcome, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .session_memories(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    /// Execute `/v1/human/recall` WITHOUT `caller`, guaranteeing zero egress to remote online
+    /// embedding providers (§6.5, §13.3).
+    pub(crate) async fn read_recall(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &RecallRequest,
+    ) -> Result<RecallOutcome, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .recall(req)
             .await
             .map_err(|err| AppError::from_read_api_error(&err, installed))
     }

@@ -16,6 +16,7 @@ mod projects;
 mod purge;
 mod queries;
 mod search;
+mod sessions;
 pub mod t3;
 #[cfg(test)]
 mod tests;

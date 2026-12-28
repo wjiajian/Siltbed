@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::agent::CallerIdentity;
 use crate::api::backup::{BackupOutcome, RotateBackupsReport};
-use crate::api::limits::DEFAULT_RECALL_LIMIT;
+use crate::api::limits::{DEFAULT_RECALL_LIMIT, MAX_SESSION_IDS_LOOKUP};
 use crate::api::maintenance::PurgeCleanupReport;
 use crate::api::memory::{
-    ExpectedMemoryState, PendingArchiveProposal, PendingReviewFilter, PendingReviewItem,
-    SupersedeDecision, SupersedeTargetSnapshot,
+    EvidenceSummary, ExpectedMemoryState, PendingArchiveProposal, PendingReviewFilter,
+    PendingReviewItem, SupersedeDecision, SupersedeTargetSnapshot,
 };
 use crate::api::purge::{PurgeOutcome, PurgePlanOutcome, PurgeTarget};
 use crate::api::read::{ProjectSummary, StoreStatus};
@@ -20,7 +20,7 @@ use crate::api::serde_ext;
 use crate::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
 use crate::model::{
     AgentAccessMode, AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, ParseEnumError,
-    Scope, Stance,
+    Scope, Stance, TranscriptRole,
 };
 use crate::recall::{ExcludeSession, RecallLayer, RecallProjectFilter};
 
@@ -981,4 +981,292 @@ pub struct HumanEditRequest {
     pub supersede_decision: Option<SupersedeDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_state: Option<ExpectedMemoryState>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 D2: sessions, session_events, session_memories (§13)
+// ---------------------------------------------------------------------------
+
+/// Provenance of a session's display title returned by `POST /v1/human/sessions` (§13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTitleSource {
+    Native,
+    FirstHuman,
+    None,
+}
+
+impl SessionTitleSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::FirstHuman => "first_human",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Hierarchy filter for `POST /v1/human/sessions` (§13.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    content = "detail",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum SessionParentFilter {
+    #[default]
+    TopLevel,
+    ChildrenOf {
+        session_id: SessionId,
+    },
+}
+
+/// Keyset pagination cursor for `POST /v1/human/sessions` (§13.2).
+///
+/// Matches ordering `(COALESCE(last_event_at, started_at, 0) DESC, session_id ASC)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionListCursor {
+    pub sort_time: i64,
+    pub session_id: SessionId,
+}
+
+/// Request payload for `POST /v1/human/sessions` (§13.2).
+///
+/// Either filter/paginate with `project`/`provider`/`after`/`before`/`parent`/`limit`/`cursor`,
+/// OR supply `session_ids` alone (1–100 IDs, mutually exclusive with all other fields).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSessionsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<MemoryProjectFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionParentFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<SessionListCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ids: Option<Vec<SessionId>>,
+}
+
+impl HumanSessionsRequest {
+    /// Validate mutual exclusivity and length bounds for `session_ids` (§13.2).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(ref ids) = self.session_ids {
+            if ids.is_empty() || ids.len() > MAX_SESSION_IDS_LOOKUP {
+                return Err("session_ids must contain between 1 and 100 session IDs");
+            }
+            if self.project.is_some()
+                || self.provider.is_some()
+                || self.after.is_some()
+                || self.before.is_some()
+                || self.parent.is_some()
+                || self.limit.is_some()
+                || self.cursor.is_some()
+            {
+                return Err(
+                    "session_ids cannot be combined with other filter or pagination fields",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_project(&self) -> &MemoryProjectFilter {
+        static ALL: MemoryProjectFilter = MemoryProjectFilter::All;
+        self.project.as_ref().unwrap_or(&ALL)
+    }
+
+    pub fn effective_parent(&self) -> &SessionParentFilter {
+        static TOP: SessionParentFilter = SessionParentFilter::TopLevel;
+        self.parent.as_ref().unwrap_or(&TOP)
+    }
+}
+
+/// Single session summary row returned by `POST /v1/human/sessions` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListItem {
+    pub session_id: SessionId,
+    pub provider: String,
+    pub native_session_id: String,
+    pub title: Option<String>,
+    pub title_source: SessionTitleSource,
+    pub project_id: Option<ProjectId>,
+    pub started_at: Option<i64>,
+    pub last_event_at: Option<i64>,
+    pub event_count: usize,
+    pub human_count: usize,
+    pub child_count: usize,
+    pub parent_session_id: Option<SessionId>,
+    pub memory_count: usize,
+    pub pending_count: usize,
+    pub text_purged: bool,
+}
+
+/// Response payload for `POST /v1/human/sessions` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanSessionsResponse {
+    pub items: Vec<SessionListItem>,
+    pub total: usize,
+    #[serde(default)]
+    pub next_cursor: Option<SessionListCursor>,
+}
+
+/// Unique keyset position of a message inside a session (`ordinal` + `event_id`, §13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEventCursor {
+    pub ordinal: i64,
+    pub event_id: EventId,
+}
+
+/// Window anchor / pagination direction for `POST /v1/human/session_events` (§13.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    content = "detail",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum SessionEventsPosition {
+    #[default]
+    Start,
+    End,
+    Around {
+        event_id: EventId,
+    },
+    After {
+        cursor: SessionEventCursor,
+    },
+    Before {
+        cursor: SessionEventCursor,
+    },
+}
+
+/// Request payload for `POST /v1/human/session_events` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSessionEventsRequest {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub position: SessionEventsPosition,
+    #[serde(default)]
+    pub only_human: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Single transcript message returned by `POST /v1/human/session_events` (§13.2).
+///
+/// Matches [`crate::api::read::EventText`] (truncated to at most 4,000 Unicode chars) plus `inherited`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventItem {
+    pub event_id: EventId,
+    pub ordinal: i64,
+    pub role: TranscriptRole,
+    pub author_kind: AuthorKind,
+    pub occurred_at: Option<i64>,
+    pub text: String,
+    pub text_from: usize,
+    pub total_chars: usize,
+    pub inherited: bool,
+}
+
+/// Successful page payload for `POST /v1/human/session_events` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventsPage {
+    /// Always in chronological conversation order `(ordinal ASC, event_id ASC)`.
+    pub items: Vec<SessionEventItem>,
+    pub total: usize,
+    pub human_total: usize,
+    pub has_before: bool,
+    pub has_after: bool,
+}
+
+/// Response payload for `POST /v1/human/session_events` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "detail", rename_all = "snake_case")]
+pub enum SessionEventsOutcome {
+    Found(SessionEventsPage),
+    SessionNotFound,
+    EventNotInSession,
+}
+
+/// Request payload for `POST /v1/human/session_memories` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSessionMemoriesRequest {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<MemoryListCursor>,
+}
+
+/// Currently effective version body attached when `shown_version` updates an existing effective
+/// memory (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemoryEffectiveBody {
+    pub version_id: VersionId,
+    pub body: String,
+}
+
+/// Evidence row augmented with whether its bound event belongs to the queried session (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemoryEvidence {
+    pub evidence: EvidenceSummary,
+    pub in_session: bool,
+    pub ordinal: Option<i64>,
+}
+
+/// Time-based visual placement anchor in the session when no matched in-session evidence exists
+/// (§13.2). Strictly a timeline position — NEVER denotes quote provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemoryPlacement {
+    pub event_id: EventId,
+    pub ordinal: i64,
+}
+
+/// Single memory card associated with a session returned by `POST /v1/human/session_memories` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemoryItem {
+    pub memory: MemoryListItem,
+    pub body: String,
+    pub is_head: bool,
+    pub is_effective: bool,
+    pub head_state: HeadState,
+    pub submitted_here: bool,
+    pub submitted_provider: Option<String>,
+    pub submitted_native_session_id: Option<String>,
+    pub effective_body: Option<SessionMemoryEffectiveBody>,
+    pub evidence: Vec<SessionMemoryEvidence>,
+    pub placement: Option<SessionMemoryPlacement>,
+    pub pending: Option<PendingReviewItem>,
+}
+
+/// Successful page payload for `POST /v1/human/session_memories` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemoriesPage {
+    /// Ordered oldest-to-newest by `shown_version.recorded_at ASC`, then `memory_id ASC`.
+    pub items: Vec<SessionMemoryItem>,
+    pub total: usize,
+    pub pending_total: usize,
+    #[serde(default)]
+    pub next_cursor: Option<MemoryListCursor>,
+}
+
+/// Response payload for `POST /v1/human/session_memories` (§13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "detail", rename_all = "snake_case")]
+pub enum SessionMemoriesOutcome {
+    Found(SessionMemoriesPage),
+    SessionNotFound,
 }

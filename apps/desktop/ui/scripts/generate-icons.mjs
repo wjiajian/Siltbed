@@ -15,12 +15,19 @@ const iconsDir = path.join(pkgDir, "icons");
 
 const ICON_NAMES = [
   "archive",
+  "arrow_down",
+  "arrow_left",
+  "arrow_right",
   "arrow_sync",
   "arrow_undo",
+  "arrow_up",
   "book",
+  "branch_fork",
+  "chat",
   "checkmark_circle",
   "chevron_down",
   "chevron_right",
+  "chevron_up",
   "clipboard_checkmark",
   "dismiss",
   "document_text",
@@ -33,8 +40,10 @@ const ICON_NAMES = [
   "lightbulb",
   "lock_closed",
   "lock_open",
+  "open",
   "plug_disconnected",
   "prohibited",
+  "search",
   "settings",
   "shield_checkmark",
   "shield_lock",
@@ -106,6 +115,11 @@ const licenseText = `Siltbed Desktop — Third-Party Notices
 
 const noticePath = path.resolve(uiDir, "../src-tauri/resources/THIRD_PARTY_LICENSES.txt");
 fs.mkdirSync(path.dirname(noticePath), { recursive: true });
-fs.writeFileSync(noticePath, licenseText, "utf8");
+// Only section 1 (Fluent icons) is generated here; keep the notices that follow it.
+const SECTION_SEPARATOR = `\n${"-".repeat(80)}\n`;
+const existingNotice = fs.existsSync(noticePath) ? fs.readFileSync(noticePath, "utf8") : "";
+const separatorAt = existingNotice.indexOf(SECTION_SEPARATOR);
+const otherNotices = separatorAt >= 0 ? existingNotice.slice(separatorAt) : "";
+fs.writeFileSync(noticePath, licenseText + otherNotices, "utf8");
 
 console.log(`Generated ${ICON_NAMES.length} icons from @fluentui/svg-icons@${pkgJson.version}`);

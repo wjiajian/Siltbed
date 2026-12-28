@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { defaultTransport, type DesktopTransport, type ThemePreference } from "./api/client";
+import { createPresenceGuardedTransport } from "./api/presenceGuard";
 import type {
   AccessPolicyView,
   AppError,
@@ -20,10 +21,22 @@ import {
   ToastBanner,
   type ToastNotice,
 } from "./components/ToastBanner";
+import { ConversationsPage } from "./pages/ConversationsPage";
 import { MemoriesPage } from "./pages/MemoriesPage";
 import { PendingReviewsPage } from "./pages/PendingReviewsPage";
+import { SearchPage } from "./pages/SearchPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { isConnectionOrProtocolError, presentAppError, toReadError } from "./utils/error";
+import {
+  createInitialSearchState,
+  type BackEntry,
+  type ConversationReturnState,
+  type ConversationTarget,
+  type MemoryReturnState,
+  type MemoryTarget,
+  type ReviewReturnState,
+  type SearchPageState,
+} from "./utils/navigation";
 
 const POLL_INTERVAL_MS = 15_000;
 const PRESENCE_TICK_MS = 10_000;
@@ -40,6 +53,8 @@ export interface ToastOptions {
 export interface AppInitialOptions {
   initialPage?: AppPage;
   initialFocusMemoryId?: string | null;
+  initialConversationTarget?: ConversationTarget | null;
+  initialSearchQuery?: string | null;
   initialBatchMode?: boolean;
   initialEditMode?: boolean;
   initialOutcomeUnknown?: string | null;
@@ -69,6 +84,10 @@ function pageTitle(page: AppPage): string {
       return "待审";
     case "memories":
       return "记忆";
+    case "conversations":
+      return "对话";
+    case "search":
+      return "搜索";
     case "settings":
       return "设置";
   }
@@ -79,6 +98,26 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const [focusPendingMemoryId, setFocusPendingMemoryId] = useState<string | null>(
     initialOptions?.initialFocusMemoryId ?? null,
   );
+  const [memoryTarget, setMemoryTarget] = useState<MemoryTarget | null>(null);
+  const [conversationTarget, setConversationTarget] = useState<ConversationTarget | null>(
+    initialOptions?.initialConversationTarget ?? null,
+  );
+  const [reviewRestore, setReviewRestore] = useState<ReviewReturnState | null>(null);
+  const [memoryRestore, setMemoryRestore] = useState<MemoryReturnState | null>(null);
+  const [conversationRestore, setConversationRestore] = useState<ConversationReturnState | null>(
+    null,
+  );
+  const [backStack, setBackStack] = useState<BackEntry[]>([]);
+
+  // In-memory-only Search state (§14.1, §14.6): survives Back navigation without re-querying,
+  // never persisted to URL/disk/storage, and completely cleared when presence mask activates.
+  const [searchState, setSearchState] = useState<SearchPageState>(() => {
+    const base = createInitialSearchState();
+    if (initialOptions?.initialSearchQuery) {
+      return { ...base, query: initialOptions.initialSearchQuery };
+    }
+    return base;
+  });
 
   const [themePref, setThemePref] = useState<ThemePreference>("system");
   const [systemDark, setSystemDark] = useState<boolean>(() => getSystemDark());
@@ -112,13 +151,16 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   // In-flight mutation lock disables navigation across pages (Blocking #9), while still allowing
   // immediate presence expiry masking.
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
-  const [pendingNavPage, setPendingNavPage] = useState<AppPage | null>(null);
+  const [pendingNavAction, setPendingNavAction] = useState<
+    { kind: "page"; target: AppPage } | { kind: "back" } | null
+  >(null);
 
   // Unified in-memory-only edit drafts owned by App (§12.4, A8, Blocking #8).
   // Dirty state is derived solely here so unmounting on presence mask can never clear it.
   // Never written to localStorage, sessionStorage, or disk.
   const [reviewDraft, setReviewDraft] = useState<SavedEditDraft | null>(null);
   const [memoryDraft, setMemoryDraft] = useState<SavedEditDraft | null>(null);
+  const [conversationDraft, setConversationDraft] = useState<SavedEditDraft | null>(null);
 
   // Batch results owned by App so they survive page switches and are cleared on mask (Blocking #9).
   const [batchResult, setBatchResult] = useState<BatchApproveResultView | null>(null);
@@ -139,19 +181,21 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   // in-flight metadata/read responses from before masking are discarded (Blocking #6).
   const maskEpochRef = useRef<number>(0);
 
-  useEffect(() => {
+  // Section C: Sync refs in useLayoutEffect so late async callbacks / event handlers never read
+  // stale pre-commit values (especially `presenceGatedRef` on protected mask transitions).
+  useLayoutEffect(() => {
     reconnectingRef.current = reconnecting;
   }, [reconnecting]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     presenceRef.current = presence;
   }, [presence]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     accessPolicyRef.current = accessPolicy;
   }, [accessPolicy]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     presenceGatedRef.current = presenceGated;
   }, [presenceGated]);
 
@@ -208,10 +252,11 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   /**
    * Immediately activate the protected screen mask, bump `maskEpochRef` to invalidate any
    * in-flight pre-mask metadata responses, and purge all title-bearing cross-page UI state
-   * (toast, confirm nav dialog, batch results). Drafts stay safely in App memory (Blocking #6/#8).
+   * (toast, confirm nav dialog, batch results). Drafts stay safely in App memory (Blocking #6/#8,
+   * Round 3 Blocking #4b: ALWAYS bumps `maskEpochRef` even when already masked!).
    */
   const activateMask = useCallback(
-    (opts: { clearPresence?: boolean } = {}) => {
+    (opts: { clearPresence?: boolean; preserveNeutralToast?: boolean } = {}) => {
       maskEpochRef.current += 1;
       presenceGatedRef.current = true;
       setPresenceGated(true);
@@ -224,25 +269,61 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
         presenceRef.current = unverified;
         setPresence(unverified);
       }
-      clearToast();
-      setPendingNavPage(null);
+      if (!opts.preserveNeutralToast) {
+        clearToast();
+      }
+      setPendingNavAction(null);
       setBatchResult(null);
       setBatchResultTitles(new Map());
+      // §14.6, §14.7: Wipe search query, search results, and jump history immediately on mask so
+      // zero query text, titles, or session targets survive while gated.
+      setSearchState(createInitialSearchState());
+      setBackStack([]);
+      setConversationTarget(null);
+      setMemoryTarget(null);
+      setReviewRestore(null);
+      setMemoryRestore(null);
+      setConversationRestore(null);
     },
     [clearToast],
   );
+
+  // Blocking #4b: Even when already masked, receiving `presence_required` MUST increment
+  // `maskEpochRef` so any earlier in-flight metadata/presence response is discarded, while
+  // preserving an already-displayed neutral masked toast.
+  const handlePresenceRequired = useCallback(() => {
+    activateMask({
+      clearPresence: true,
+      preserveNeutralToast: presenceGatedRef.current,
+    });
+  }, [activateMask]);
+
+  // Blocking #4a: Single central presence_required wrapper over every transport method.
+  // Handler is wired in useLayoutEffect so it is live before any child effect or transport call.
+  const guardedTransportHandle = useMemo(
+    () => createPresenceGuardedTransport(transport),
+    [transport],
+  );
+  const guardedTransport = guardedTransportHandle.transport;
+
+  useLayoutEffect(() => {
+    guardedTransportHandle.setOnPresenceRequired(handlePresenceRequired);
+    return () => {
+      guardedTransportHandle.setOnPresenceRequired(null);
+    };
+  }, [guardedTransportHandle, handlePresenceRequired]);
 
   const fetchConnectedMetadata = useCallback(
     async (opts: { emitSeqRefresh?: boolean; forceRefresh?: boolean } = {}) => {
       const epochAtStart = maskEpochRef.current;
 
       const [presRes, policyRes, statusRes] = await Promise.allSettled([
-        transport.presenceStatus(),
-        transport.accessPolicy(),
-        transport.daemonStatus(),
+        guardedTransport.presenceStatus(),
+        guardedTransport.accessPolicy(),
+        guardedTransport.daemonStatus(),
       ]);
 
-      // Discard stale responses if masking or manual end-verification happened while in flight (#6).
+      // Discard stale responses if masking or manual end-verification happened while in flight (#6, #4b).
       if (epochAtStart !== maskEpochRef.current) {
         return [];
       }
@@ -250,6 +331,11 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
       const rejectedErrors = [presRes, policyRes, statusRes]
         .filter((r): r is PromiseRejectedResult => r.status === "rejected")
         .map((r) => toReadError(r.reason));
+
+      if (rejectedErrors.some((e) => e.kind === "presence_required")) {
+        handlePresenceRequired();
+        return rejectedErrors;
+      }
 
       let nextPolicy = accessPolicyRef.current;
       if (policyRes.status === "fulfilled") {
@@ -315,7 +401,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
       return rejectedErrors;
     },
-    [activateMask, transport],
+    [activateMask, guardedTransport, handlePresenceRequired],
   );
 
   // Re-check connectionStatus() whenever any read/refresh hits a connection or protocol error (A5, #11).
@@ -326,7 +412,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     connProbeInFlightRef.current = true;
     setReconnectingBusy(true);
     try {
-      const nextConn = await transport.connectionStatus();
+      const nextConn = await guardedTransport.connectionStatus();
       if (nextConn.state === "connected") {
         const wasReconnecting = reconnectingRef.current;
         wasConnectedRef.current = true;
@@ -372,7 +458,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
       connProbeInFlightRef.current = false;
       setReconnectingBusy(false);
     }
-  }, [fetchConnectedMetadata, transport]);
+  }, [fetchConnectedMetadata, guardedTransport]);
 
   const handleConnectionIssue = useCallback(
     (err: AppError) => {
@@ -410,20 +496,26 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     setConnecting(true);
     try {
       const [savedTheme, conn] = await Promise.all([
-        transport.getThemePreference().catch((): ThemePreference => "system"),
-        transport.connectionStatus(),
+        guardedTransport.getThemePreference().catch((): ThemePreference => "system"),
+        guardedTransport.connectionStatus(),
       ]);
       setThemePref(savedTheme);
-      setConnection(conn);
-      setReconnecting(false);
 
       if (conn.state === "connected") {
         wasConnectedRef.current = true;
+        // Fetch access policy, presence status, and initial daemon_seq BEFORE revealing protected
+        // pages so (1) masked startup never briefly mounts protected views, and (2) `lastSeqRef`,
+        // `accessPolicyRef`, and `presenceRef` are always populated before child pages mount (Section C).
         const rejectedErrors = await fetchConnectedMetadata({ emitSeqRefresh: false });
+        setConnection(conn);
+        setReconnecting(false);
         const connErr = rejectedErrors.find((e) => isConnectionOrProtocolError(e));
         if (connErr) {
           await probeConnection();
         }
+      } else {
+        setConnection(conn);
+        setReconnecting(false);
       }
     } catch (rawErr) {
       const err = toReadError(rawErr);
@@ -441,7 +533,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     } finally {
       setConnecting(false);
     }
-  }, [fetchConnectedMetadata, probeConnection, transport]);
+  }, [fetchConnectedMetadata, guardedTransport, probeConnection]);
 
   useEffect(() => {
     let cancelled = false;
@@ -456,7 +548,8 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   }, [bootstrap]);
 
   // Visible-only 15-second + focus/visibilitychange polling (§4, §12.4, A5, Blocking #6).
-  useEffect(() => {
+  // Attached in useLayoutEffect so focus/visibility events right after commit are never missed (Section C).
+  useLayoutEffect(() => {
     if (connection?.state !== "connected") {
       return;
     }
@@ -525,7 +618,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
     const checkPresenceNow = async (epochAtStart: number) => {
       try {
-        const next = await transport.presenceStatus();
+        const next = await guardedTransport.presenceStatus();
         if (epochAtStart !== maskEpochRef.current) {
           return;
         }
@@ -577,13 +670,13 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
       }
       window.clearInterval(tickId);
     };
-  }, [activateMask, connection?.state, presence.expires_at, presence.verified, probeConnection, transport]);
+  }, [activateMask, connection?.state, guardedTransport, presence.expires_at, presence.verified, probeConnection]);
 
   const handleChangeTheme = async (next: ThemePreference) => {
     if (themeBusy) return;
     setThemeBusy(true);
     try {
-      const saved = await transport.setThemePreference(next);
+      const saved = await guardedTransport.setThemePreference(next);
       setThemePref(saved);
     } catch (rawErr) {
       showToast(presentAppError(toReadError(rawErr)).body, "error");
@@ -600,6 +693,26 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     setFocusPendingMemoryId(null);
   }, []);
 
+  const handleConsumeMemoryTarget = useCallback(() => {
+    setMemoryTarget(null);
+  }, []);
+
+  const handleConsumeConversationTarget = useCallback(() => {
+    setConversationTarget(null);
+  }, []);
+
+  const handleConsumeReviewRestore = useCallback(() => {
+    setReviewRestore(null);
+  }, []);
+
+  const handleConsumeMemoryRestore = useCallback(() => {
+    setMemoryRestore(null);
+  }, []);
+
+  const handleConsumeConversationRestore = useCallback(() => {
+    setConversationRestore(null);
+  }, []);
+
   const handlePendingTotalChange = useCallback((total: number) => {
     if (!presenceGatedRef.current) {
       setPendingTotal(total);
@@ -608,23 +721,107 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
   const handleMutationComplete = useCallback(() => {
     void syncMetadata({ emitSeqRefresh: false });
+    // Also bump refreshToken so other pages (PendingReviews, Memories, Conversations) reflect
+    // cross-page mutations cleanly (§14.5).
+    setRefreshToken((n) => n + 1);
   }, [syncMetadata]);
-
-  const handlePresenceRequired = useCallback(() => {
-    activateMask({ clearPresence: true });
-  }, [activateMask]);
 
   const handleOutcomeUnknown = useCallback((msg: string) => {
     setUnknownBanner(msg);
   }, []);
 
-  const handleJumpToPending = useCallback(
-    (memoryId: string) => {
+  const pushBackEntry = useCallback((entry: BackEntry) => {
+    setBackStack((prev) => [...prev, entry]);
+  }, []);
+
+  const handleJumpToPendingFromMemories = useCallback(
+    (memoryId: string, returnState?: MemoryReturnState) => {
       if (mutationBusy) return;
+      if (returnState) {
+        pushBackEntry({ page: "memories", state: returnState });
+      }
+      setReviewRestore(null);
       setFocusPendingMemoryId(memoryId);
       setPage("review");
     },
-    [mutationBusy],
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleJumpToPendingFromConversations = useCallback(
+    (memoryId: string, returnState: ConversationReturnState) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "conversations", state: returnState });
+      setReviewRestore(null);
+      setFocusPendingMemoryId(memoryId);
+      setPage("review");
+    },
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleJumpToPendingFromSearch = useCallback(
+    (memoryId: string, scrollTop: number) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "search", scrollTop });
+      setReviewRestore(null);
+      setFocusPendingMemoryId(memoryId);
+      setPage("review");
+    },
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleJumpToMemoryFromConversations = useCallback(
+    (target: MemoryTarget, returnState: ConversationReturnState) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "conversations", state: returnState });
+      setMemoryRestore(null);
+      setMemoryTarget(target);
+      setPage("memories");
+    },
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleJumpToMemoryFromSearch = useCallback(
+    (target: MemoryTarget, scrollTop: number) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "search", scrollTop });
+      setMemoryRestore(null);
+      setMemoryTarget(target);
+      setPage("memories");
+    },
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleOpenConversationFromReview = useCallback(
+    (target: ConversationTarget, returnState: ReviewReturnState) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "review", state: returnState });
+      setConversationRestore(null);
+      setConversationTarget(target);
+      setPage("conversations");
+    },
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleOpenConversationFromMemories = useCallback(
+    (target: ConversationTarget, returnState: MemoryReturnState) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "memories", state: returnState });
+      setConversationRestore(null);
+      setConversationTarget(target);
+      setPage("conversations");
+    },
+    [mutationBusy, pushBackEntry],
+  );
+
+  const handleOpenConversationFromSearch = useCallback(
+    (target: ConversationTarget, scrollTop: number) => {
+      if (mutationBusy) return;
+      pushBackEntry({ page: "search", scrollTop });
+      setConversationRestore(null);
+      setConversationTarget(target);
+      setPage("conversations");
+    },
+    [mutationBusy, pushBackEntry],
   );
 
   const handleBatchResultChange = useCallback(
@@ -651,13 +848,18 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     const epochAtStart = maskEpochRef.current;
     try {
       const wasGated = presenceGatedRef.current;
-      const status = await transport.verifyPresence();
+      const status = await guardedTransport.verifyPresence();
       if (epochAtStart !== maskEpochRef.current) {
         return;
       }
       presenceRef.current = status;
       setPresence(status);
       if (status.verified) {
+        // Round 4 NB #1 (V2): Advance maskEpochRef on successful verification so any earlier
+        // in-flight `fetchConnectedMetadata` / `presenceStatus` poll that observed `verified: false`
+        // is discarded instead of re-masking the freshly verified screen. Reads triggered AFTER
+        // this unmask capture the new epoch and are not affected.
+        maskEpochRef.current += 1;
         presenceGatedRef.current = false;
         setPresenceGated(false);
         if (!wasGated) {
@@ -698,8 +900,8 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
       setPresence(unverified);
     }
     try {
-      await transport.endVerification();
-      const status = await transport.presenceStatus();
+      await guardedTransport.endVerification();
+      const status = await guardedTransport.presenceStatus();
       presenceRef.current = status;
       setPresence(status);
       if (accessPolicyRef.current?.require_terminal && !status.verified) {
@@ -733,8 +935,53 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const memoryDirty = Boolean(
     memoryDraft && isDraftDirty(memoryDraft.draft, memoryDraft.baseline),
   );
+  const conversationDirty = Boolean(
+    conversationDraft && isDraftDirty(conversationDraft.draft, conversationDraft.baseline),
+  );
   const activePageDirty =
-    (page === "review" && reviewDirty) || (page === "memories" && memoryDirty);
+    (page === "review" && reviewDirty) ||
+    (page === "memories" && memoryDirty) ||
+    (page === "conversations" && conversationDirty);
+
+  // B16: Read `backStack` directly instead of calling sibling setStates inside a setBackStack updater.
+  const performGoBack = useCallback(() => {
+    if (backStack.length === 0) return;
+    const entry = backStack[backStack.length - 1]!;
+    setBackStack((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
+
+    setFocusPendingMemoryId(null);
+    setMemoryTarget(null);
+    setConversationTarget(null);
+    setReviewRestore(null);
+    setMemoryRestore(null);
+    setConversationRestore(null);
+
+    if (entry.page === "review") {
+      setReviewRestore(entry.state);
+      setPage("review");
+    } else if (entry.page === "memories") {
+      setMemoryRestore(entry.state);
+      setPage("memories");
+    } else if (entry.page === "conversations") {
+      setConversationRestore(entry.state);
+      setPage("conversations");
+    } else if (entry.page === "search") {
+      setSearchState((cur) => ({ ...cur, scrollTop: entry.scrollTop }));
+      setPage("search");
+    }
+  }, [backStack]);
+
+  const handleGoBack = () => {
+    if (backStack.length === 0 || mutationBusy) return;
+    if (activePageDirty && !presenceGated) {
+      setPendingNavAction({ kind: "back" });
+      return;
+    }
+    if (page === "review" && !reviewDirty) setReviewDraft(null);
+    if (page === "memories" && !memoryDirty) setMemoryDraft(null);
+    if (page === "conversations" && !conversationDirty) setConversationDraft(null);
+    performGoBack();
+  };
 
   const handleSelectPage = (target: AppPage) => {
     if (target === page || mutationBusy) return;
@@ -744,7 +991,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
       return;
     }
     if (activePageDirty) {
-      setPendingNavPage(target);
+      setPendingNavAction({ kind: "page", target });
       return;
     }
     // Only an untouched editor on the page being left is closed.
@@ -754,6 +1001,11 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     if (page === "memories" && !memoryDirty) {
       setMemoryDraft(null);
     }
+    if (page === "conversations" && !conversationDirty) {
+      setConversationDraft(null);
+    }
+    // Top-level sidebar navigation starts a fresh context (clears return stack).
+    setBackStack([]);
     setPage(target);
   };
 
@@ -793,6 +1045,17 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
           )}
 
           <header className="main-header" data-tauri-drag-region>
+            {backStack.length > 0 && isConnected && !presenceGated && (
+              <button
+                type="button"
+                className="btn btn-subtle back-nav-btn"
+                disabled={mutationBusy}
+                onClick={handleGoBack}
+              >
+                <Icon name="arrow_left" size={16} />
+                <span>返回</span>
+              </button>
+            )}
             <h1 className="main-header-title" data-tauri-drag-region>
               {pageTitle(page)}
             </h1>
@@ -857,12 +1120,15 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
               />
             ) : page === "review" ? (
               <PendingReviewsPage
-                transport={transport}
+                transport={guardedTransport}
                 projects={projects}
                 refreshToken={refreshToken}
                 reconnectToken={reconnectToken}
                 initialFocusMemoryId={focusPendingMemoryId}
                 onConsumeFocusMemoryId={handleConsumeFocusMemoryId}
+                restoreState={reviewRestore}
+                onConsumeRestoreState={handleConsumeReviewRestore}
+                onOpenConversation={handleOpenConversationFromReview}
                 onPendingTotalChange={handlePendingTotalChange}
                 onMutationComplete={handleMutationComplete}
                 onMutationBusyChange={setMutationBusy}
@@ -878,13 +1144,18 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 initialBatchMode={initialOptions?.initialBatchMode}
                 initialEditMode={initialOptions?.initialEditMode}
               />
-            ) : (
+            ) : page === "memories" ? (
               <MemoriesPage
-                transport={transport}
+                transport={guardedTransport}
                 projects={projects}
                 refreshToken={refreshToken}
                 reconnectToken={reconnectToken}
-                onJumpToPending={handleJumpToPending}
+                initialMemoryTarget={memoryTarget}
+                onConsumeMemoryTarget={handleConsumeMemoryTarget}
+                restoreState={memoryRestore}
+                onConsumeRestoreState={handleConsumeMemoryRestore}
+                onJumpToPending={handleJumpToPendingFromMemories}
+                onOpenConversation={handleOpenConversationFromMemories}
                 onMutationComplete={handleMutationComplete}
                 onMutationBusyChange={setMutationBusy}
                 onPresenceRequired={handlePresenceRequired}
@@ -894,6 +1165,40 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 savedDraft={memoryDraft}
                 onSavedDraftChange={setMemoryDraft}
               />
+            ) : page === "conversations" ? (
+              <ConversationsPage
+                transport={guardedTransport}
+                projects={projects}
+                refreshToken={refreshToken}
+                reconnectToken={reconnectToken}
+                initialTarget={conversationTarget}
+                onConsumeTarget={handleConsumeConversationTarget}
+                restoreState={conversationRestore}
+                onConsumeRestoreState={handleConsumeConversationRestore}
+                savedDraft={conversationDraft}
+                onSavedDraftChange={setConversationDraft}
+                onMutationComplete={handleMutationComplete}
+                onMutationBusyChange={setMutationBusy}
+                onPresenceRequired={handlePresenceRequired}
+                onConnectionIssue={handleConnectionIssue}
+                onOutcomeUnknown={handleOutcomeUnknown}
+                onToast={showToast}
+                onOpenPendingMemory={handleJumpToPendingFromConversations}
+                onOpenMemoryDetail={handleJumpToMemoryFromConversations}
+              />
+            ) : (
+              <SearchPage
+                transport={guardedTransport}
+                projects={projects}
+                state={searchState}
+                onStateChange={setSearchState}
+                onPresenceRequired={handlePresenceRequired}
+                onConnectionIssue={handleConnectionIssue}
+                onToast={showToast}
+                onOpenConversation={handleOpenConversationFromSearch}
+                onOpenPendingMemory={handleJumpToPendingFromSearch}
+                onOpenMemoryDetail={handleJumpToMemoryFromSearch}
+              />
             )}
           </div>
         </main>
@@ -901,20 +1206,26 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
       <ToastBanner toast={toast} />
 
-      {pendingNavPage && !presenceGated && (
+      {pendingNavAction && !presenceGated && (
         <ConfirmDialog
           title="放弃尚未保存的修改？"
           description="你正在编辑记忆内容，切换页面会丢掉刚才写的内容。"
           confirmLabel="放弃并切换"
           cancelLabel="留在当前页"
           onConfirm={() => {
-            const next = pendingNavPage;
-            setPendingNavPage(null);
+            const act = pendingNavAction;
+            setPendingNavAction(null);
             if (page === "review") setReviewDraft(null);
             if (page === "memories") setMemoryDraft(null);
-            setPage(next);
+            if (page === "conversations") setConversationDraft(null);
+            if (act.kind === "back") {
+              performGoBack();
+            } else {
+              setBackStack([]);
+              setPage(act.target);
+            }
           }}
-          onCancel={() => setPendingNavPage(null)}
+          onCancel={() => setPendingNavAction(null)}
         />
       )}
     </div>

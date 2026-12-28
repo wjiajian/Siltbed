@@ -19,6 +19,7 @@ import type {
   EventContextInput,
   EventContextOutcomeView,
   ListMemoriesInput,
+  ListSessionsInput,
   MemoriesPageView,
   MemoryDetailInput,
   MemoryDetailOutcomeView,
@@ -29,6 +30,13 @@ import type {
   RestoreOutcomeView,
   ReviewFilterInput,
   RevokeOutcomeView,
+  SearchInput,
+  SearchResultView,
+  SessionEventsInput,
+  SessionEventsOutcomeView,
+  SessionMemoriesInput,
+  SessionMemoriesOutcomeView,
+  SessionsPageView,
   UnpinOutcomeView,
 } from "../bindings";
 import type { DesktopTransport, ThemePreference } from "./types";
@@ -48,6 +56,13 @@ export const desktopTransport: DesktopTransport = {
     invoke<MemoryDetailOutcomeView>("memory_detail", { input }),
   eventContext: (input: EventContextInput) =>
     invoke<EventContextOutcomeView>("event_context", { input }),
+  listSessions: (input: ListSessionsInput) =>
+    invoke<SessionsPageView>("list_sessions", { input }),
+  sessionEvents: (input: SessionEventsInput) =>
+    invoke<SessionEventsOutcomeView>("session_events", { input }),
+  sessionMemories: (input: SessionMemoriesInput) =>
+    invoke<SessionMemoriesOutcomeView>("session_memories", { input }),
+  search: (input: SearchInput) => invoke<SearchResultView>("search", { input }),
   approve: (input: ApproveInput) => invoke<ApproveOutcomeView>("approve", { input }),
   batchApprove: (input: BatchApproveInput) =>
     invoke<BatchApproveResultView>("batch_approve", { input }),

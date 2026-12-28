@@ -2,4 +2,8 @@
 import type { AuthorKindView } from "./AuthorKindView";
 import type { TranscriptRoleView } from "./TranscriptRoleView";
 
-export type EventTextView = { event_id: string, ordinal: number, role: TranscriptRoleView, author_kind: AuthorKindView, occurred_at: number | null, text: string, text_from: number, total_chars: number, hidden_chars: boolean, };
+export type EventTextView = { event_id: string, ordinal: number, role: TranscriptRoleView, author_kind: AuthorKindView, occurred_at: number | null, text: string, text_from: number, total_chars: number, 
+/**
+ * Raw offset of the next unread slice, or `None` once the message is fully read.
+ */
+next_text_from: number | null, hidden_chars: boolean, };

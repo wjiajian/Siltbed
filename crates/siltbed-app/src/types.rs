@@ -1440,6 +1440,16 @@ pub struct EventContextInput {
     pub text_from: usize,
 }
 
+/// Raw character offset where the next slice of a long message starts.
+pub(crate) fn next_text_from(
+    raw_slice: &str,
+    text_from: usize,
+    total_chars: usize,
+) -> Option<usize> {
+    let end = text_from.saturating_add(raw_slice.chars().count());
+    (end < total_chars && !raw_slice.is_empty()).then_some(end)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct EventTextView {
@@ -1453,6 +1463,8 @@ pub struct EventTextView {
     pub text: String,
     pub text_from: usize,
     pub total_chars: usize,
+    /// Raw offset of the next unread slice, or `None` once the message is fully read.
+    pub next_text_from: Option<usize>,
     pub hidden_chars: bool,
 }
 
@@ -1468,6 +1480,7 @@ impl From<EventText> for EventTextView {
             text: text.text,
             text_from: e.text_from,
             total_chars: e.total_chars,
+            next_text_from: next_text_from(&e.text, e.text_from, e.total_chars),
             hidden_chars: text.hidden_chars,
         }
     }

@@ -375,16 +375,18 @@ describe("Independent review blocking probes (Blocking #1–#4, #6–#13)", () =
     unmount();
 
     // Part B: long message where quote is past initial slice -> fetches via text_from > 0 and verifies!
-    const longPrefix = "前".repeat(100);
+    const longPrefix = "前\u200b".repeat(150);
     const quote = "这是核对到的原话";
     const fullText = `${longPrefix}${quote}后缀`;
     const trLong = createFakeTransport({
       eventContext: async (input) => {
         const win = makeEventWindow();
-        const slice = fullText.slice(input.text_from, input.text_from + 80);
-        win.event.text = slice;
+        // The backend cuts raw text, then drops invisible characters: displayed text is shorter.
+        const end = Math.min(input.text_from + 80, fullText.length);
+        win.event.text = fullText.slice(input.text_from, end).replaceAll("\u200b", "");
         win.event.text_from = input.text_from;
         win.event.total_chars = fullText.length;
+        win.event.next_text_from = end < fullText.length ? end : null;
         return { outcome: "found", detail: win };
       },
     });

@@ -127,7 +127,7 @@ describe("XSS, hostile text, bidi isolation, and D1 scope boundaries (§3.2, §9
     expect(container.querySelectorAll("a")).toHaveLength(0);
   });
 
-  it("omits unimplemented D2/D4 entries (conversations, search, hard delete) and does not fabricate archive proposal provider", async () => {
+  it("shows D2 navigation entries, omits unimplemented D4 hard delete, and does not fabricate archive proposal provider", async () => {
     const archiveItem = makePendingItem({
       memory_id: "mem-arch-prop",
       head_title: "手工复制图片",
@@ -157,13 +157,13 @@ describe("XSS, hostile text, bidi isolation, and D1 scope boundaries (§3.2, §9
 
     await screen.findByRole("heading", { level: 2, name: "手工复制图片" });
 
-    // Only 待审, 记忆, 设置 exist in primary navigation.
+    // D2 navigation (§14.1): 待审、记忆、对话、搜索、设置.
     const nav = screen.getByRole("navigation", { name: "主导航" });
     expect(nav).toHaveTextContent("待审");
     expect(nav).toHaveTextContent("记忆");
+    expect(nav).toHaveTextContent("对话");
+    expect(nav).toHaveTextContent("搜索");
     expect(nav).toHaveTextContent("设置");
-    expect(nav).not.toHaveTextContent("对话");
-    expect(nav).not.toHaveTextContent("搜索");
 
     // Archive proposal must show generic "Agent 提议归档", never a fabricated provider name
     // in either the list item or the detail pane (excluding the top filter dropdown options).

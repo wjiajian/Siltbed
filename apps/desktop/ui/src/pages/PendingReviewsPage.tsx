@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ToastOptions } from "../App";
-import { fetchHeadDetail } from "../api/headDetail";
 import type { DesktopTransport } from "../api/types";
 import type {
   AppError,
   BatchApproveResultView,
+  EvidenceSummaryView,
   MemoryDetailView,
   PendingReviewItemView,
   ProjectSummaryView,
@@ -17,28 +17,25 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DiffBodyView } from "../components/DiffBodyView";
 import { EventContextBlock } from "../components/EventContextBlock";
 import { Icon } from "../components/Icon";
+import { MarkdownView } from "../components/MarkdownView";
 import {
-  CONFLICT_LATEST_UNREADABLE,
   InlineEditor,
   isDraftDirty,
+  nextEditSessionId,
   type SavedEditDraft,
 } from "../components/InlineEditor";
 import { VirtualList } from "../components/VirtualList";
 import { useEvidenceContexts } from "../hooks/useEvidenceContexts";
 import { usePendingList, type PendingListFetchedEvent } from "../hooks/usePendingList";
+import {
+  buildRebasedConflictDraft,
+  usePendingReviewSubmit,
+} from "../hooks/usePendingReviewSubmit";
 import { useSupersedeTarget } from "../hooks/useSupersedeTarget";
-import {
-  isConnectionOrProtocolError,
-  isMemoryChangedError,
-  presentAppError,
-  toMutationError,
-  toReadError,
-} from "../utils/error";
-import {
-  expectedStateFromPending,
-  isEffectiveActiveNow,
-  pendingSnapshotsEqual,
-} from "../utils/expectedState";
+import { presentAppError, toReadError } from "../utils/error";
+import type { ConversationTarget, ReviewReturnState } from "../utils/navigation";
+import { expectedStateFromPending, pendingSnapshotsEqual } from "../utils/expectedState";
+import { reconcileSavedDraftConflictEvidence } from "../utils/purgedEvidence";
 import {
   categoryIcon,
   categoryLabel,
@@ -49,14 +46,12 @@ import {
   sourceStateLabel,
 } from "../utils/format";
 import {
-  handleApproveOutcome,
   handleArchiveOutcome,
   handleBatchDismissOutcome,
   handleDismissArchiveOutcome,
-  handleDismissOutcome,
-  handleEditAndApproveOutcome,
   handleRevokeOutcome,
 } from "../utils/outcomes";
+import { copyDraftText } from "../utils/copyDraft";
 import {
   batchDisableReason,
   checkBodyEndVisible,
@@ -70,7 +65,6 @@ import {
   pendingKindLabel,
   pruneBatchSelection,
   resolveDisplayedVersion,
-  synthesizePendingItemFromHeadDetail,
   type BatchSnapshot,
 } from "../utils/pendingView";
 
@@ -102,6 +96,9 @@ interface PendingReviewsPageProps {
   ): void;
   initialBatchMode?: boolean;
   initialEditMode?: boolean;
+  restoreState?: ReviewReturnState | null;
+  onConsumeRestoreState?(): void;
+  onOpenConversation?(target: ConversationTarget, returnState: ReviewReturnState): void;
 }
 
 export function PendingReviewsPage({
@@ -125,20 +122,33 @@ export function PendingReviewsPage({
   onBatchResultChange,
   initialBatchMode = false,
   initialEditMode = false,
+  restoreState = null,
+  onConsumeRestoreState,
+  onOpenConversation,
 }: PendingReviewsPageProps) {
-  const [projectFilter, setProjectFilter] = useState<string>("all");
-  const [providerFilter, setProviderFilter] = useState<string>("all");
+  const [projectFilter, setProjectFilter] = useState<string>(
+    restoreState?.projectFilter ?? "all",
+  );
+  const [providerFilter, setProviderFilter] = useState<string>(
+    restoreState?.providerFilter ?? "all",
+  );
+  const pendingRestoreScrollRef = useRef<number | null>(restoreState?.scrollTop ?? null);
+  const restoreTargetMemoryIdRef = useRef<string | null>(restoreState?.memoryId ?? null);
 
   // Snapshot currently displayed in the detail pane (never silently swapped by background refresh).
   const [displayedItem, setDisplayedItem] = useState<PendingReviewItemView | null>(null);
   const [staleNotice, setStaleNotice] = useState<"changed" | "removed" | null>(null);
   const [latestReplacement, setLatestReplacement] = useState<PendingReviewItemView | null>(null);
+  /** The saved draft's memory was looked up and is no longer pending, with nothing on screen. */
+  const [draftLeftPending, setDraftLeftPending] = useState<boolean>(false);
   const [missingFocusNotice, setMissingFocusNotice] = useState<string | null>(null);
   // Bumped on every selection so per-item reads restart even for the same item or target.
   const [selectionEpoch, setSelectionEpoch] = useState<number>(0);
 
-  // Full-body-seen tracking keyed by `${memory_id}:${displayed.versionId}` (§12.4).
+  // Full-body-seen tracking keyed by `${memory_id}:${displayed.versionId}` (§12.4)
+  // and per-edit-session editor body-seen tracking keyed by `${memoryId}:${expectedVersion}:${editSessionId}` (Blocking #1b/#1c).
   const [seenVersions, setSeenVersions] = useState<Set<string>>(() => new Set());
+  const [seenEditorBodies, setSeenEditorBodies] = useState<Set<string>>(() => new Set());
 
   // Multi-select batch approval state (mutually exclusive with editing — Blocking #7).
   const [batchMode, setBatchMode] = useState<boolean>(initialBatchMode);
@@ -148,9 +158,10 @@ export function PendingReviewsPage({
 
   const [pendingSupersedeOverride, setPendingSupersedeOverride] =
     useState<SupersedeTargetView | null>(null);
+  const [bodyRaw, setBodyRaw] = useState<boolean>(false);
+  const [supersedeRaw, setSupersedeRaw] = useState<boolean>(false);
 
   // Operation state & confirmation dialogs.
-  const [submitting, setSubmitting] = useState<boolean>(false);
   const [pendingConfirm, setPendingConfirm] = useState<
     | { kind: "discard_edit"; onProceed: () => void }
     | { kind: "dismiss_session"; provider: string; nativeSessionId: string }
@@ -161,50 +172,105 @@ export function PendingReviewsPage({
   const bodyEndRef = useRef<HTMLDivElement | null>(null);
   const initialEditAppliedRef = useRef<boolean>(false);
   const displayedItemRef = useRef<PendingReviewItemView | null>(null);
-  const savedDraftRef = useRef<SavedEditDraft | null>(savedDraft);
-  const submittingRef = useRef<boolean>(false);
   const selectedSnapshotsRef = useRef<Map<string, BatchSnapshot>>(selectedSnapshots);
   const seenVersionsRef = useRef<Set<string>>(seenVersions);
   const selfHandledIdsRef = useRef<Set<string>>(new Set());
   const handledFocusIdRef = useRef<string | null>(null);
   const initialFocusRef = useRef<string | null>(initialFocusMemoryId);
-  const mountedRef = useRef<boolean>(true);
   const listItemsRef = useRef<PendingReviewItemView[]>([]);
   const listActionsRef = useRef<{
+    loadList: (opts?: {
+      background?: boolean;
+      selectNextAfterId?: string;
+      stayOnMemoryId?: string;
+    }) => Promise<void>;
     fetchSingleByMemoryId: (id: string) => Promise<PendingReviewItemView | null>;
     prependIfMissing: (item: PendingReviewItemView) => void;
+    clearList: () => void;
   } | null>(null);
+  const applySelectionRef = useRef<
+    (
+      nextItem: PendingReviewItemView | null,
+      opts?: { preserveSavedDraft?: boolean; clearMissingFocus?: boolean },
+    ) => void
+  >(() => {});
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      onMutationBusyChange(false);
-    };
-  }, [onMutationBusyChange]);
+  const handlePresenceRequiredCleanup = useCallback(() => {
+    listActionsRef.current?.clearList();
+    applySelectionRef.current(null, { preserveSavedDraft: true });
+  }, []);
 
-  useEffect(() => {
+  const handleRefreshForeground = useCallback(async () => {
+    await listActionsRef.current?.loadList({ background: false });
+  }, []);
+
+  const handleFetchLatestPending = useCallback(async (memoryId: string) => {
+    return listActionsRef.current ? listActionsRef.current.fetchSingleByMemoryId(memoryId) : null;
+  }, []);
+
+  const handleSelfHandled = useCallback((memoryId: string) => {
+    selfHandledIdsRef.current.add(memoryId);
+  }, []);
+
+  const handleSupersedeRequired = useCallback((target: SupersedeTargetView) => {
+    setPendingSupersedeOverride(target);
+  }, []);
+
+  const handleAfterPendingSuccess = useCallback(async (item: PendingReviewItemView) => {
+    await listActionsRef.current?.loadList({ selectNextAfterId: item.memory_id });
+  }, []);
+
+  const {
+    submitting,
+    setSubmitting,
+    submittingRef,
+    mountedRef,
+    savedDraftRef,
+    updateSavedDraft,
+    handleOperationError,
+    loadConflictProposal,
+    submitApprove,
+    submitEditAndApprove,
+    submitDismiss,
+  } = usePendingReviewSubmit({
+    transport,
+    savedDraft,
+    onSavedDraftChange,
+    onMutationComplete,
+    onMutationBusyChange,
+    onPresenceRequired,
+    onPresenceRequiredCleanup: handlePresenceRequiredCleanup,
+    onConnectionIssue,
+    onOutcomeUnknown,
+    onToast,
+    onRefreshForeground: handleRefreshForeground,
+    fetchLatestPendingByMemoryId: handleFetchLatestPending,
+    onSelfHandled: handleSelfHandled,
+    onSupersedeRequired: handleSupersedeRequired,
+    onAfterApproveSuccess: handleAfterPendingSuccess,
+    onAfterEditSuccess: handleAfterPendingSuccess,
+    onAfterDismissSuccess: handleAfterPendingSuccess,
+  });
+
+  useLayoutEffect(() => {
     displayedItemRef.current = displayedItem;
   }, [displayedItem]);
 
   useEffect(() => {
-    initialFocusRef.current = initialFocusMemoryId;
+    if (restoreState) {
+      onConsumeRestoreState?.();
+    }
+  }, [onConsumeRestoreState, restoreState]);
+
+  useLayoutEffect(() => {
+    initialFocusRef.current = initialFocusMemoryId ?? restoreTargetMemoryIdRef.current;
   }, [initialFocusMemoryId]);
 
-  useEffect(() => {
-    submittingRef.current = submitting;
-    onMutationBusyChange(submitting);
-  }, [onMutationBusyChange, submitting]);
-
-  useEffect(() => {
-    savedDraftRef.current = savedDraft;
-  }, [savedDraft]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     selectedSnapshotsRef.current = selectedSnapshots;
   }, [selectedSnapshots]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     seenVersionsRef.current = seenVersions;
   }, [seenVersions]);
 
@@ -217,14 +283,12 @@ export function PendingReviewsPage({
   const conflictLatest = editing ? savedDraft!.conflictLatest : null;
   const conflictPendingItem = editing ? (savedDraft!.conflictPendingItem ?? null) : null;
   const unknownOutcomeNotice = editing ? Boolean(savedDraft!.unknownOutcomeNotice) : false;
-  const isDirty = Boolean(editDraft && editBaseline && isDraftDirty(editDraft, editBaseline));
-
-  const updateSavedDraft = useCallback(
-    (next: SavedEditDraft | null) => {
-      savedDraftRef.current = next;
-      onSavedDraftChange(next);
-    },
-    [onSavedDraftChange],
+  /** Unsaved text whose proposal is confirmed no longer pending; nothing is selected meanwhile. */
+  const orphanDraft = !displayedItem && draftLeftPending ? savedDraft : null;
+  const isDirty = Boolean(
+    savedDraft &&
+      (editing || !displayedItem) &&
+      isDraftDirty(savedDraft.draft, savedDraft.baseline),
   );
 
   const markVersionSeen = useCallback((memoryId: string, versionId: string) => {
@@ -233,6 +297,15 @@ export function PendingReviewsPage({
       if (prev.has(key)) return prev;
       const next = new Set(prev);
       next.add(key);
+      return next;
+    });
+  }, []);
+
+  const markEditorBodySeen = useCallback((seenKey: string) => {
+    setSeenEditorBodies((prev) => {
+      if (prev.has(seenKey)) return prev;
+      const next = new Set(prev);
+      next.add(seenKey);
       return next;
     });
   }, []);
@@ -291,8 +364,11 @@ export function PendingReviewsPage({
 
       setDisplayedItem(nextItem);
       setSelectionEpoch((n) => n + 1);
+      setBodyRaw(false);
+      setSupersedeRaw(false);
       setStaleNotice(null);
       setLatestReplacement(null);
+      setDraftLeftPending(false);
       if (opts.clearMissingFocus !== false) {
         setMissingFocusNotice(null);
       }
@@ -303,6 +379,10 @@ export function PendingReviewsPage({
     },
     [resetEvidenceContexts, resetSupersedeTarget, updateSavedDraft],
   );
+
+  useLayoutEffect(() => {
+    applySelectionRef.current = applySelection;
+  }, [applySelection]);
 
   const handleListFetched = useCallback(
     async (event: PendingListFetchedEvent) => {
@@ -331,10 +411,32 @@ export function PendingReviewsPage({
       const prependIfMissing = listActionsRef.current?.prependIfMissing;
       const current = displayedItemRef.current;
 
-      // C3: Explicit jump target from MemoriesPage ("去看提议").
+      // Round 5 Rule 3: Synchronously scrub purged quotes from any open conflict snapshot when the
+      // same memory appears in the refreshed list with the same version (if absent from the list,
+      // leave untouched because it may simply be on a later page).
+      const activeDraftForConflict = savedDraftRef.current;
+      if (
+        activeDraftForConflict &&
+        (activeDraftForConflict.conflictLatest || activeDraftForConflict.conflictPendingItem)
+      ) {
+        const freshInList =
+          fetchedItems.find((it) => it.memory_id === activeDraftForConflict.memoryId) ?? null;
+        const reconciled = reconcileSavedDraftConflictEvidence(activeDraftForConflict, {
+          freshPending: freshInList,
+          absentMeansLeftPending: false,
+          sessionTextPurged: false,
+        });
+        if (reconciled !== activeDraftForConflict) {
+          updateSavedDraft(reconciled);
+        }
+      }
+
+      // C3: Explicit jump target from MemoriesPage ("去看提议"), SearchPage, or Back restore.
       const focusId = initialFocusRef.current;
       if (focusId) {
         handledFocusIdRef.current = focusId;
+        const wasRestore = restoreTargetMemoryIdRef.current === focusId;
+        restoreTargetMemoryIdRef.current = null;
         let target = fetchedItems.find((it) => it.memory_id === focusId) ?? null;
         if (!target && fetchSingle) {
           target = await fetchSingle(focusId);
@@ -344,7 +446,17 @@ export function PendingReviewsPage({
         if (target) {
           prependIfMissing?.(target);
           applySelection(target);
+          if (wasRestore && pendingRestoreScrollRef.current !== null) {
+            const targetScroll = pendingRestoreScrollRef.current;
+            pendingRestoreScrollRef.current = null;
+            window.requestAnimationFrame(() => {
+              if (detailScrollRef.current) {
+                detailScrollRef.current.scrollTop = targetScroll;
+              }
+            });
+          }
         } else {
+          pendingRestoreScrollRef.current = null;
           applySelection(null, { clearMissingFocus: false });
           setMissingFocusNotice("这条提议已处理");
         }
@@ -353,11 +465,15 @@ export function PendingReviewsPage({
 
       // A8 & Blocking #8: Restore an unfinished App-held draft after foreground reload/re-verify.
       const pendingSaved = savedDraftRef.current;
-      if (!isBg && pendingSaved) {
+      // With nothing on screen (remounted after re-verification) a background refresh must follow
+      // the same path, or it would select another item and drop the preserved draft.
+      if (pendingSaved && (!isBg || !current)) {
         let target = fetchedItems.find((it) => it.memory_id === pendingSaved.memoryId) ?? null;
         if (!target && fetchSingle) {
           target = await fetchSingle(pendingSaved.memoryId);
           if (!isCurrent()) return;
+          // The user discarded this draft (and may be editing another one) while it was looked up.
+          if (savedDraftRef.current?.memoryId !== pendingSaved.memoryId) return;
         }
         if (target) {
           prependIfMissing?.(target);
@@ -372,16 +488,20 @@ export function PendingReviewsPage({
             return;
           }
           // Even if remounted, do not wipe draft or emit a misleading "handled elsewhere" toast.
+          applySelection(null, { preserveSavedDraft: true });
+          setDraftLeftPending(true);
           return;
         }
-        // Only clear an untouched draft; if dirty, keep currently displayed item so user decides.
-        if (
-          current &&
-          current.memory_id === pendingSaved.memoryId &&
-          isDraftDirty(pendingSaved.draft, pendingSaved.baseline)
-        ) {
-          setStaleNotice("removed");
-          setLatestReplacement(fetchedItems[0] ?? null);
+        // Only clear an untouched draft; if dirty, keep the displayed item, or with nothing on
+        // screen the preserved-draft panel, so the user decides.
+        if (isDraftDirty(pendingSaved.draft, pendingSaved.baseline)) {
+          if (current && current.memory_id === pendingSaved.memoryId) {
+            setStaleNotice("removed");
+            setLatestReplacement(fetchedItems[0] ?? null);
+          } else {
+            applySelection(null, { preserveSavedDraft: true });
+            setDraftLeftPending(true);
+          }
           return;
         }
         onToast("之前正在编辑的待审提议已在别处处理完。", "warning");
@@ -461,8 +581,10 @@ export function PendingReviewsPage({
           setSelectedSnapshots(new Map());
           updateSavedDraft({
             memoryId: first.memory_id,
+            editSessionId: nextEditSessionId(),
             draft: d,
             baseline: d,
+            basePending: first,
             conflictLatest: null,
           });
         }
@@ -476,6 +598,7 @@ export function PendingReviewsPage({
       onToast,
       projectFilter,
       providerFilter,
+      savedDraftRef,
       updateSavedDraft,
     ],
   );
@@ -513,13 +636,18 @@ export function PendingReviewsPage({
     onToast,
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     listItemsRef.current = items;
   }, [items]);
 
-  useEffect(() => {
-    listActionsRef.current = { fetchSingleByMemoryId, prependIfMissing };
-  }, [fetchSingleByMemoryId, prependIfMissing]);
+  useLayoutEffect(() => {
+    listActionsRef.current = {
+      loadList,
+      fetchSingleByMemoryId,
+      prependIfMissing,
+      clearList,
+    };
+  }, [clearList, fetchSingleByMemoryId, loadList, prependIfMissing]);
 
   // Handle a new jump target arriving while PendingReviewsPage is already mounted (C3).
   useEffect(() => {
@@ -538,7 +666,7 @@ export function PendingReviewsPage({
   }, [initialFocusMemoryId, loadList]);
 
   // Track body-end visibility for the displayed version (§12.4).
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!displayedItem || !displayedVersion || editing) {
       return;
     }
@@ -574,12 +702,20 @@ export function PendingReviewsPage({
       observer.observe(sentinel);
     }
 
+    let resizeObserver: ResizeObserver | null = null;
+    const wrap = sentinel.parentElement;
+    if (wrap && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(checkNow);
+      resizeObserver.observe(wrap);
+    }
+
     return () => {
       root.removeEventListener("scroll", checkNow);
       window.removeEventListener("resize", checkNow);
       observer?.disconnect();
+      resizeObserver?.disconnect();
     };
-  }, [displayedItem, displayedVersion, editing, markVersionSeen]);
+  }, [bodyRaw, displayedItem, displayedVersion, editing, markVersionSeen]);
 
   const guardDirtyAction = useCallback(
     (proceed: () => void) => {
@@ -592,174 +728,49 @@ export function PendingReviewsPage({
     [isDirty],
   );
 
-  const handleOperationError = useCallback(
-    (
-      rawErr: unknown,
-      opts: { isEditSave?: boolean; editMemoryId?: string } = {},
-    ) => {
-      const err = toMutationError(rawErr);
-      if (err.kind === "presence_required") {
-        clearList();
-        applySelection(null, { preserveSavedDraft: true });
-        onPresenceRequired();
-        return;
-      }
-      if (err.kind === "outcome_unknown") {
-        if (opts.isEditSave && opts.editMemoryId) {
-          selfHandledIdsRef.current.add(opts.editMemoryId);
-          const curDraft = savedDraftRef.current;
-          if (curDraft && curDraft.memoryId === opts.editMemoryId) {
-            updateSavedDraft({ ...curDraft, unknownOutcomeNotice: true });
-          }
-        }
-        onOutcomeUnknown(presentAppError(err).body);
-        if (mountedRef.current) {
-          void loadList({ background: false });
-        }
-        return;
-      }
-      if (isConnectionOrProtocolError(err)) {
-        onConnectionIssue(err);
-      }
-      const presented = presentAppError(err);
-      onToast(presented.body, err.kind === "presence_cancelled" ? "warning" : "error", {
-        neutralWhenMasked: presented.body,
-      });
-      if (
-        mountedRef.current &&
-        presented.requiresRefresh &&
-        !isConnectionOrProtocolError(err) &&
-        !opts.isEditSave
-      ) {
-        void loadList({ background: false });
-      }
-    },
-    [
-      applySelection,
-      clearList,
-      loadList,
-      onConnectionIssue,
-      onOutcomeUnknown,
-      onPresenceRequired,
-      onToast,
-      updateSavedDraft,
-    ],
-  );
-
   const staleLocked = staleNotice !== null;
+  const isCurrentBodySeen = Boolean(
+    displayedItem &&
+      displayedVersion &&
+      seenVersions.has(`${displayedItem.memory_id}:${displayedVersion.versionId}`),
+  );
+  const currentEditorSeenKey =
+    editing && savedDraft
+      ? `${savedDraft.memoryId}:${savedDraft.draft.expectedVersion}:${savedDraft.editSessionId ?? 0}`
+      : null;
+  const isCurrentEditorBodySeen = Boolean(
+    currentEditorSeenKey && seenEditorBodies.has(currentEditorSeenKey),
+  );
 
   const doApprove = useCallback(
     async (decision: SupersedeDecisionInput | null) => {
-      if (!displayedItem || !displayedVersion || submitting || staleLocked) {
+      if (!displayedItem || !displayedVersion) {
         return;
       }
-      if (decision?.kind === "apply" && supersedeApplyDisabledReason !== null) {
-        onToast(supersedeApplyDisabledReason, "warning");
-        return;
-      }
-
-      const targetItem = displayedItem;
-      const targetVersion = displayedVersion;
-      setSubmitting(true);
-      try {
-        const outcome = await transport.approve({
-          memory_id: targetItem.memory_id,
-          version_id: targetVersion.versionId,
-          content_hash: targetVersion.contentHash,
-          expected_state: expectedStateFromPending(targetItem),
-          supersede_decision: decision,
-          reason: null,
-        });
-        const activeNow = isEffectiveActiveNow(
-          targetVersion.validFrom,
-          targetVersion.validTo,
-          targetVersion.expiresAt,
-        );
-        const fb = handleApproveOutcome(outcome, targetVersion.title, { activeNow });
-        onToast(fb.message, fb.severity, {
-          neutralWhenMasked: fb.succeeded
-            ? "批准已完成，验证后可查看最新状态。"
-            : "未能完成批准，验证后可查看详情。",
-        });
-        if (!mountedRef.current) return;
-        if (fb.supersedeTarget) {
-          setPendingSupersedeOverride(fb.supersedeTarget);
-        }
-        if (fb.succeeded) {
-          selfHandledIdsRef.current.add(targetItem.memory_id);
-          onMutationComplete();
-          await loadList({ selectNextAfterId: targetItem.memory_id });
-        } else if (fb.needsRefresh) {
-          await loadList({ background: false });
-        }
-      } catch (err) {
-        handleOperationError(err);
-      } finally {
-        if (mountedRef.current) {
-          setSubmitting(false);
-        }
-      }
+      await submitApprove(displayedItem, {
+        decision,
+        staleLocked,
+        bodySeen: isCurrentBodySeen,
+        bodyUnseenMessage: "请先看完正文末尾后再批准。",
+        supersedeApplyDisabledReason,
+      });
     },
     [
       displayedItem,
       displayedVersion,
-      handleOperationError,
-      loadList,
-      onMutationComplete,
-      onToast,
+      isCurrentBodySeen,
       staleLocked,
-      submitting,
+      submitApprove,
       supersedeApplyDisabledReason,
-      transport,
     ],
   );
 
   const doDismiss = useCallback(async () => {
-    if (!displayedItem || !displayedVersion || submitting || staleLocked) {
+    if (!displayedItem || !displayedVersion) {
       return;
     }
-    const targetItem = displayedItem;
-    const targetVersion = displayedVersion;
-    setSubmitting(true);
-    try {
-      const outcome = await transport.dismiss({
-        memory_id: targetItem.memory_id,
-        version_id: targetVersion.versionId,
-        expected_state: expectedStateFromPending(targetItem),
-        reason: null,
-      });
-      const fb = handleDismissOutcome(outcome, targetVersion.title);
-      onToast(fb.message, fb.severity, {
-        neutralWhenMasked: fb.succeeded
-          ? "驳回已完成，验证后可查看最新状态。"
-          : "未能完成驳回，验证后可查看详情。",
-      });
-      if (!mountedRef.current) return;
-      if (fb.succeeded) {
-        selfHandledIdsRef.current.add(targetItem.memory_id);
-        onMutationComplete();
-        await loadList({ selectNextAfterId: targetItem.memory_id });
-      } else if (fb.needsRefresh) {
-        await loadList({ background: false });
-      }
-    } catch (err) {
-      handleOperationError(err);
-    } finally {
-      if (mountedRef.current) {
-        setSubmitting(false);
-      }
-    }
-  }, [
-    displayedItem,
-    displayedVersion,
-    handleOperationError,
-    loadList,
-    onMutationComplete,
-    onToast,
-    staleLocked,
-    submitting,
-    transport,
-  ]);
+    await submitDismiss(displayedItem, { staleLocked });
+  }, [displayedItem, displayedVersion, staleLocked, submitDismiss]);
 
   const doConfirmArchive = useCallback(async () => {
     if (!displayedItem || !displayedVersion || submitting || staleLocked) {
@@ -801,8 +812,10 @@ export function PendingReviewsPage({
     displayedVersion,
     handleOperationError,
     loadList,
+    mountedRef,
     onMutationComplete,
     onToast,
+    setSubmitting,
     staleLocked,
     submitting,
     transport,
@@ -855,8 +868,10 @@ export function PendingReviewsPage({
       displayedVersion,
       handleOperationError,
       loadList,
+      mountedRef,
       onMutationComplete,
       onToast,
+      setSubmitting,
       staleLocked,
       submitting,
       transport,
@@ -902,138 +917,38 @@ export function PendingReviewsPage({
     displayedVersion,
     handleOperationError,
     loadList,
+    mountedRef,
     onMutationComplete,
     onToast,
+    setSubmitting,
     staleLocked,
     submitting,
     transport,
   ]);
 
-  const loadConflictProposal = useCallback(
-    async (memoryId: string) => {
-      try {
-        const [latestHead, latestPending] = await Promise.all([
-          fetchHeadDetail(transport, memoryId),
-          fetchSingleByMemoryId(memoryId).catch(() => null),
-        ]);
-        if (!mountedRef.current) return;
-        if (!latestHead) {
-          onToast(CONFLICT_LATEST_UNREADABLE, "warning");
-          return;
-        }
-        const curDraft = savedDraftRef.current;
-        if (curDraft && curDraft.memoryId === memoryId) {
-          updateSavedDraft({
-            ...curDraft,
-            conflictLatest: latestHead,
-            conflictPendingItem: latestPending,
-            unknownOutcomeNotice: false,
-          });
-        }
-      } catch (rawErr) {
-        // Keep user draft intact even if latest detail fetch fails.
-        if (!mountedRef.current) return;
-        if (toReadError(rawErr).kind === "presence_required") {
-          onPresenceRequired();
-          return;
-        }
-        onToast(CONFLICT_LATEST_UNREADABLE, "warning");
-      }
-    },
-    [fetchSingleByMemoryId, onPresenceRequired, onToast, transport, updateSavedDraft],
-  );
-
   const doSaveEdit = useCallback(
     async (decision: SupersedeDecisionInput | null) => {
-      if (!displayedItem || !displayedVersion || !editDraft || submitting || staleLocked) {
+      if (!displayedItem || !displayedVersion || !editDraft) {
         return;
       }
-      if (decision?.kind === "apply" && supersedeApplyDisabledReason !== null) {
-        onToast(supersedeApplyDisabledReason, "warning");
-        return;
-      }
-      if (!editDraft.title.trim() || !editDraft.body.trim()) {
-        onToast("标题和正文不能为空。", "error");
-        return;
-      }
-
-      const targetItem = displayedItem;
-      const targetVersion = displayedVersion;
-      setSubmitting(true);
-      try {
-        const outcome = await transport.editAndApprove({
-          memory_id: targetItem.memory_id,
-          expected_version: editDraft.expectedVersion,
-          expected_content_hash: editDraft.expectedContentHash,
-          expected_state: expectedStateFromPending(targetItem),
-          category: editDraft.category,
-          stance: editDraft.stance,
-          title: editDraft.title,
-          body: editDraft.body,
-          reason: editDraft.reason,
-          supersede_decision: decision,
-        });
-        const activeNow = isEffectiveActiveNow(
-          targetVersion.validFrom,
-          targetVersion.validTo,
-          targetVersion.expiresAt,
-        );
-        const fb = handleEditAndApproveOutcome(outcome, editDraft.title, { activeNow });
-        onToast(fb.message, fb.severity, {
-          neutralWhenMasked: fb.succeeded
-            ? "修改已保存并批准，验证后可查看最新状态。"
-            : "未能保存修改，验证后可查看详情。",
-        });
-        if (!mountedRef.current) return;
-        if (fb.supersedeTarget) {
-          setPendingSupersedeOverride(fb.supersedeTarget);
-        }
-        if (fb.succeeded) {
-          selfHandledIdsRef.current.add(targetItem.memory_id);
-          updateSavedDraft(null);
-          onMutationComplete();
-          await loadList({ selectNextAfterId: targetItem.memory_id });
-          return;
-        }
-        if (fb.versionConflict) {
-          await loadConflictProposal(targetItem.memory_id);
-          return;
-        }
-        if (fb.needsRefresh && !fb.keepDraft) {
-          await loadList({ background: false });
-        }
-      } catch (rawErr) {
-        const err = toMutationError(rawErr);
-        if (isMemoryChangedError(err)) {
-          onToast("这条记忆刚刚发生变化，你的修改已保留。请核对最新版本后再决定。", "warning", {
-            neutralWhenMasked: "记忆刚发生变化，修改未提交。",
-          });
-          if (mountedRef.current) {
-            await loadConflictProposal(targetItem.memory_id);
-          }
-          return;
-        }
-        handleOperationError(rawErr, { isEditSave: true, editMemoryId: targetItem.memory_id });
-      } finally {
-        if (mountedRef.current) {
-          setSubmitting(false);
-        }
-      }
+      await submitEditAndApprove(displayedItem, editDraft, {
+        decision,
+        staleLocked,
+        bodySeen: isCurrentBodySeen,
+        editorBodySeen: isCurrentEditorBodySeen,
+        bodyUnseenMessage: "请先看完正文末尾（或在编辑框里滚到正文末尾）后再保存。",
+        supersedeApplyDisabledReason,
+      });
     },
     [
       displayedItem,
       displayedVersion,
       editDraft,
-      handleOperationError,
-      loadConflictProposal,
-      loadList,
-      onMutationComplete,
-      onToast,
+      isCurrentBodySeen,
+      isCurrentEditorBodySeen,
       staleLocked,
-      submitting,
+      submitEditAndApprove,
       supersedeApplyDisabledReason,
-      transport,
-      updateSavedDraft,
     ],
   );
 
@@ -1042,26 +957,15 @@ export function PendingReviewsPage({
   const handleAdoptConflictBase = useCallback(
     (latestHead: MemoryDetailView) => {
       if (!displayedItem || !savedDraft || !editDraft) return;
-      const fullLatestItem =
-        conflictPendingItem && conflictPendingItem.head_version_id === latestHead.version.version_id
-          ? conflictPendingItem
-          : synthesizePendingItemFromHeadDetail(displayedItem, latestHead);
-
-      const nextDv = resolveDisplayedVersion(fullLatestItem);
+      const { fullLatestItem, nextSavedDraft } = buildRebasedConflictDraft(
+        displayedItem,
+        editDraft,
+        latestHead,
+        conflictPendingItem,
+      );
       replaceItemInList(fullLatestItem);
       applySelection(fullLatestItem, { preserveSavedDraft: true });
-      updateSavedDraft({
-        memoryId: fullLatestItem.memory_id,
-        draft: {
-          ...editDraft,
-          expectedVersion: nextDv.versionId,
-          expectedContentHash: nextDv.contentHash,
-        },
-        baseline: draftFromDisplayed(nextDv),
-        conflictLatest: null,
-        conflictPendingItem: null,
-        unknownOutcomeNotice: false,
-      });
+      updateSavedDraft(nextSavedDraft);
       onToast(
         fullLatestItem.pending_supersede
           ? "已切换到完整最新版本作为基础，请重新核对取代目标后再提交。"
@@ -1156,9 +1060,9 @@ export function PendingReviewsPage({
   };
 
   // Keyboard shortcuts (§6.2, §12.4): ArrowUp/Down, Enter (approve), Backspace (dismiss).
-  // Disabled when typing, focus on button/link/control, overlay open, repeat key, submitting,
-  // or when staleNotice is shown (Blocking #2, #9).
-  useEffect(() => {
+  // Bound in useLayoutEffect so staleNotice/submitting locks take effect immediately on commit
+  // with zero post-commit race window (Section C).
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
         return;
@@ -1198,7 +1102,8 @@ export function PendingReviewsPage({
           curIdx < 0 ? 0 : Math.max(0, Math.min(items.length - 1, curIdx + delta));
         const nextItem = items[nextIdx];
         if (nextItem && nextItem.memory_id !== displayedItem?.memory_id) {
-          applySelection(nextItem);
+          // A preserved draft is unsaved text too: same confirmation as clicking the row.
+          guardDirtyAction(() => applySelection(nextItem));
         }
         return;
       }
@@ -1231,6 +1136,7 @@ export function PendingReviewsPage({
     doApprove,
     doDismiss,
     editing,
+    guardDirtyAction,
     items,
     pendingConfirm,
     staleNotice,
@@ -1244,6 +1150,130 @@ export function PendingReviewsPage({
     }
     return Array.from(base);
   }, [items]);
+
+  const captureReturnState = useCallback((): ReviewReturnState => {
+    return {
+      memoryId: displayedItemRef.current?.memory_id ?? null,
+      projectFilter,
+      providerFilter,
+      scrollTop: detailScrollRef.current?.scrollTop ?? 0,
+    };
+  }, [projectFilter, providerFilter]);
+
+  const handleOpenEvidenceConversation = useCallback(
+    async (ev: EvidenceSummaryView | null) => {
+      if (!displayedItem || !displayedVersion || !onOpenConversation) return;
+      const ret = captureReturnState();
+      const slot = ev ? evidenceContexts[ev.ord] : undefined;
+
+      // Matched evidence: jump straight to the exact matched event in its session (§14.1).
+      if (ev && ev.source_state === "matched" && ev.event_id) {
+        let sessionId = slot?.window?.session_id ?? null;
+        if (!sessionId) {
+          try {
+            const res = await transport.eventContext({
+              event_id: ev.event_id,
+              session_id: null,
+              before: 0,
+              after: 0,
+              text_from: 0,
+            });
+            if (res.outcome === "found") {
+              sessionId = res.detail.session_id;
+            }
+          } catch (rawErr) {
+            const err = toReadError(rawErr);
+            if (err.kind === "presence_required") {
+              onPresenceRequired();
+              return;
+            }
+            onToast(presentAppError(err).body, "error");
+            return;
+          }
+        }
+        if (sessionId) {
+          onOpenConversation(
+            {
+              sessionId,
+              focusEventId: ev.event_id,
+              focusMemoryId: displayedItem.memory_id,
+              locationNote: null,
+            },
+            ret,
+          );
+          return;
+        }
+      }
+
+      // Unmatched / non-matched / no evidence: locate by anchor or submitting session with explicit
+      // non-source notice (§14.1).
+      const nonSourceNote =
+        "原话没有核对上，这里只按提交时的位置定位，不代表这条消息是原话出处。";
+      if (slot?.window) {
+        onOpenConversation(
+          {
+            sessionId: slot.window.session_id,
+            focusEventId: slot.window.event.event_id,
+            focusMemoryId: displayedItem.memory_id,
+            locationNote: nonSourceNote,
+          },
+          ret,
+        );
+        return;
+      }
+
+      try {
+        const detailRes = await transport.memoryDetail({
+          memory_id: displayedItem.memory_id,
+          version_id: displayedVersion.versionId,
+        });
+        if (detailRes.outcome === "found") {
+          if (detailRes.detail.anchor) {
+            onOpenConversation(
+              {
+                sessionId: detailRes.detail.anchor.session_id,
+                focusEventId: detailRes.detail.anchor.event_id,
+                focusMemoryId: displayedItem.memory_id,
+                locationNote: nonSourceNote,
+              },
+              ret,
+            );
+            return;
+          }
+          if (detailRes.detail.version.session_id) {
+            onOpenConversation(
+              {
+                sessionId: detailRes.detail.version.session_id,
+                focusEventId: null,
+                focusMemoryId: displayedItem.memory_id,
+                locationNote: nonSourceNote,
+              },
+              ret,
+            );
+            return;
+          }
+        }
+        onToast("找不到对应的对话会话（会话尚未入库、已删除或未记录会话信息）。", "warning");
+      } catch (rawErr) {
+        const err = toReadError(rawErr);
+        if (err.kind === "presence_required") {
+          onPresenceRequired();
+          return;
+        }
+        onToast(presentAppError(err).body, "error");
+      }
+    },
+    [
+      captureReturnState,
+      displayedItem,
+      displayedVersion,
+      evidenceContexts,
+      onOpenConversation,
+      onPresenceRequired,
+      onToast,
+      transport,
+    ],
+  );
 
   if (routeMissing) {
     return <RouteMissingView pageLabel="待审" onRetry={retryLoad} />;
@@ -1635,9 +1665,19 @@ export function PendingReviewsPage({
                 {editing && editDraft && editBaseline ? (
                   <InlineEditor
                     draft={editDraft}
+                    baseline={editBaseline}
+                    basePending={savedDraft?.basePending ?? displayedItem}
                     disabled={submitting}
                     conflictLatest={conflictLatest}
+                    conflictPendingItem={conflictPendingItem}
                     unknownOutcomeNotice={unknownOutcomeNotice}
+                    scrollContainerRef={detailScrollRef}
+                    seenKey={currentEditorSeenKey ?? undefined}
+                    onBodyEndSeen={() => {
+                      if (currentEditorSeenKey) {
+                        markEditorBodySeen(currentEditorSeenKey);
+                      }
+                    }}
                     onChange={(nextDraft) => {
                       updateSavedDraft({
                         ...savedDraft!,
@@ -1648,14 +1688,27 @@ export function PendingReviewsPage({
                   />
                 ) : displayedItem.effective_detail && currentKind === "update" ? (
                   <DiffBodyView
+                    key={`${displayedItem.memory_id}:${displayedVersion.versionId}:${selectionEpoch}`}
                     oldBody={displayedItem.effective_detail.body}
                     newBody={displayedVersion.body}
                     oldCaption={`${formatLocalDate(displayedItem.effective_detail.recorded_at)}生效的版本`}
                   />
                 ) : (
                   <div className="body-card">
-                    <h3 className="muted">正文</h3>
-                    <p className="body-text bidi-isolate">{displayedVersion.body}</p>
+                    <div className="body-card-header">
+                      <h3 className="muted">正文</h3>
+                      <button
+                        type="button"
+                        className={
+                          bodyRaw ? "btn btn-compact btn-selected" : "btn btn-compact"
+                        }
+                        aria-pressed={bodyRaw}
+                        onClick={() => setBodyRaw((prev) => !prev)}
+                      >
+                        原文
+                      </button>
+                    </div>
+                    <MarkdownView content={displayedVersion.body} raw={bodyRaw} />
                   </div>
                 )}
 
@@ -1670,12 +1723,26 @@ export function PendingReviewsPage({
                       <p className="muted">正在读取目标记忆内容…</p>
                     ) : verifiedSupersedeDetail ? (
                       <>
-                        <p className="notice-title bidi-isolate">
-                          {verifiedSupersedeDetail.version.title}
-                        </p>
-                        <p className="body-text body-text-old bidi-isolate">
-                          {verifiedSupersedeDetail.version.body}
-                        </p>
+                        <div className="body-card-header">
+                          <p className="notice-title bidi-isolate">
+                            {verifiedSupersedeDetail.version.title}
+                          </p>
+                          <button
+                            type="button"
+                            className={
+                              supersedeRaw ? "btn btn-compact btn-selected" : "btn btn-compact"
+                            }
+                            aria-pressed={supersedeRaw}
+                            onClick={() => setSupersedeRaw((prev) => !prev)}
+                          >
+                            原文
+                          </button>
+                        </div>
+                        <MarkdownView
+                          content={verifiedSupersedeDetail.version.body}
+                          raw={supersedeRaw}
+                          className="md-muted"
+                        />
                         <p className="muted">
                           {verifiedSupersedeDetail.pinned_at !== null
                             ? "已锁定，需先解除锁定才能被取代。"
@@ -1736,22 +1803,38 @@ export function PendingReviewsPage({
                       ? `（共 ${displayedVersion.evidence.length} 条）`
                       : ""}
                   </h3>
-                  {singleEvidence && singleEvidenceSlot?.open && singleEvidenceSlot.window && (
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() =>
-                        void loadEvidenceContext(
-                          displayedItem,
-                          displayedVersion,
-                          singleEvidence,
-                          !singleEvidenceSlot.expanded,
-                        )
-                      }
-                    >
-                      {singleEvidenceSlot.expanded ? "收起前后对话" : "查看更多前后对话"}
-                    </button>
-                  )}
+                  <div className="notice-actions">
+                    {onOpenConversation && (singleEvidence || displayedVersion.evidence.length === 0) && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={submitting}
+                        onClick={() =>
+                          guardDirtyAction(() => {
+                            void handleOpenEvidenceConversation(singleEvidence);
+                          })
+                        }
+                      >
+                        查看整段对话
+                      </button>
+                    )}
+                    {singleEvidence && singleEvidenceSlot?.open && singleEvidenceSlot.window && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() =>
+                          void loadEvidenceContext(
+                            displayedItem,
+                            displayedVersion,
+                            singleEvidence,
+                            !singleEvidenceSlot.expanded,
+                          )
+                        }
+                      >
+                        {singleEvidenceSlot.expanded ? "收起前后对话" : "查看更多前后对话"}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {displayedVersion.evidence.length === 0 ? (
@@ -1776,6 +1859,20 @@ export function PendingReviewsPage({
                                 {!isOpen ? ` · ${sourceStateLabel(ev.source_state)}` : ""}
                               </span>
                               <div className="notice-actions">
+                                {onOpenConversation && (
+                                  <button
+                                    type="button"
+                                    className="link-btn"
+                                    disabled={submitting}
+                                    onClick={() =>
+                                      guardDirtyAction(() => {
+                                        void handleOpenEvidenceConversation(ev);
+                                      })
+                                    }
+                                  >
+                                    查看整段对话
+                                  </button>
+                                )}
                                 {isOpen && slot?.window && (
                                   <button
                                     type="button"
@@ -2007,8 +2104,10 @@ export function PendingReviewsPage({
                     setSelectedSnapshots(new Map());
                     updateSavedDraft({
                       memoryId: displayedItem.memory_id,
+                      editSessionId: nextEditSessionId(),
                       draft: d,
                       baseline: d,
+                      basePending: displayedItem,
                       conflictLatest: null,
                     });
                   }}
@@ -2045,6 +2144,66 @@ export function PendingReviewsPage({
                 )}
               </>
             )}
+          </div>
+        </div>
+      ) : orphanDraft ? (
+        <div className="detail-pane">
+          <div className="detail-scroll" tabIndex={-1}>
+            <div className="detail-content">
+              {batchResult && (
+                <BatchResultPanel
+                  result={batchResult}
+                  titlesById={batchResultTitles}
+                  onClose={() => onBatchResultChange(null)}
+                />
+              )}
+              <div className="notice-card notice-warning" role="alert">
+                <Icon name="warning" className="notice-icon-warn" />
+                <div className="notice-body">
+                  <p className="notice-title">
+                    {orphanDraft.unknownOutcomeNotice
+                      ? "这条已不在待审里，上次保存结果未知（可能已经保存）"
+                      : "这条提议已在别处处理完"}
+                  </p>
+                  <p className="muted">
+                    你的草稿已完整保留在下方。你可以复制文字，或确认后放弃，再处理其他待审。
+                  </p>
+                  <p className="bidi-isolate">标题：{orphanDraft.draft.title}</p>
+                  {orphanDraft.draft.reason.trim() && (
+                    <p className="bidi-isolate">修改理由：{orphanDraft.draft.reason}</p>
+                  )}
+                  <textarea
+                    className="field field-textarea"
+                    aria-label="保留的草稿正文"
+                    rows={8}
+                    readOnly
+                    value={orphanDraft.draft.body}
+                  />
+                  <div className="notice-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => copyDraftText(orphanDraft.draft.body, onToast)}
+                    >
+                      复制草稿
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={submitting}
+                      onClick={() =>
+                        setPendingConfirm({
+                          kind: "discard_edit",
+                          onProceed: () => applySelection(items[0] ?? null),
+                        })
+                      }
+                    >
+                      放弃草稿
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       ) : missingFocusNotice ? (

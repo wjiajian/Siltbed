@@ -15,7 +15,7 @@ import type {
   SupersedeTargetView,
   UnpinOutcomeView,
 } from "../bindings";
-import { computeWordDiff, MAX_DIFF_CHARS } from "../utils/diff";
+import { computeLineDiff, reconstructFromDiff } from "../utils/diff";
 import { presentAppError } from "../utils/error";
 import {
   formatLocalDate,
@@ -38,32 +38,36 @@ import {
 } from "../utils/outcomes";
 import { makeMemoryListItem } from "./testHelpers";
 
-describe("computeWordDiff (§12.4)", () => {
-  it("highlights word-level additions and removals in Chinese text", () => {
-    const res = computeWordDiff(
-      "任务失败后重试，最多五次，之后停下。",
-      "任务失败后重试，最多三次，之后停下。",
-    );
-    expect(res.tooLong).toBe(false);
-    expect(res.oldSegments.some((s) => s.kind === "removed" && s.text.includes("五"))).toBe(true);
-    expect(res.newSegments.some((s) => s.kind === "added" && s.text.includes("三"))).toBe(true);
-    expect(res.oldSegments.map((s) => s.text).join("")).toBe(
-      "任务失败后重试，最多五次，之后停下。",
-    );
-    expect(res.newSegments.map((s) => s.text).join("")).toBe(
-      "任务失败后重试，最多三次，之后停下。",
-    );
+describe("computeLineDiff (§12.6)", () => {
+  it("highlights line-level and word-level additions and removals in Chinese text", () => {
+    const oldText = "任务失败后重试，最多五次，之后停下。";
+    const newText = "任务失败后重试，最多三次，之后停下。";
+    const res = computeLineDiff(oldText, newText);
+    expect(res.hasChanges).toBe(true);
+    expect(res.removedCount).toBe(1);
+    expect(res.addedCount).toBe(1);
+    const lines = res.blocks.flatMap((b) => b.lines);
+    const removed = lines.find((l) => l.kind === "removed")!;
+    const added = lines.find((l) => l.kind === "added")!;
+    expect(removed.segments?.some((s) => s.kind === "removed" && s.text.includes("五"))).toBe(true);
+    expect(added.segments?.some((s) => s.kind === "added" && s.text.includes("三"))).toBe(true);
+    expect(reconstructFromDiff(res)).toEqual({ oldText, newText });
   });
 
-  it("disables diff highlighting when either side exceeds 4000 characters", () => {
-    const ok4000 = "字".repeat(MAX_DIFF_CHARS);
-    expect(computeWordDiff(ok4000, `${ok4000.slice(0, 3999)}新`).tooLong).toBe(false);
+  it("handles bodies well over 4000 characters with line diff and folding instead of disabling diff", () => {
+    const baseLines = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 行：${"规则说明内容".repeat(6)}`);
+    const oldText = baseLines.join("\n");
+    const nextLines = [...baseLines];
+    nextLines[60] = `第 61 行：${"修改后的规则内容".repeat(4)}`;
+    const newText = nextLines.join("\n");
 
-    const over4001 = "字".repeat(MAX_DIFF_CHARS + 1);
-    const res = computeWordDiff(over4001, "短文本");
-    expect(res.tooLong).toBe(true);
-    expect(res.oldSegments).toEqual([{ text: over4001, kind: "same" }]);
-    expect(res.newSegments).toEqual([{ text: "短文本", kind: "same" }]);
+    expect(oldText.length).toBeGreaterThan(4000);
+    const res = computeLineDiff(oldText, newText);
+    expect(res.hasChanges).toBe(true);
+    expect(res.removedCount).toBe(1);
+    expect(res.addedCount).toBe(1);
+    expect(res.blocks.some((b) => b.kind === "fold")).toBe(true);
+    expect(reconstructFromDiff(res)).toEqual({ oldText, newText });
   });
 });
 

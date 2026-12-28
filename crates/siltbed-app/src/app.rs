@@ -9,7 +9,7 @@
 //! - Connection status reporting (`Connected`, `NotInstalled`, `DaemonUnavailable`,
 //!   `ClientOutdated`, `DaemonOutdated`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,17 +19,29 @@ use siltbed_core::api::human::{
     HumanApproveRequest, HumanArchiveRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanEditRequest, HumanMemoriesRequest, HumanMemoryHistoryRequest,
     HumanOpenRequest, HumanPinRequest, HumanRestoreRequest, HumanReviewRequest, HumanRevokeRequest,
+    HumanSessionEventsRequest, HumanSessionMemoriesRequest, HumanSessionsRequest,
     HumanUnpinRequest, MemoryHistoryOutcome,
+};
+use siltbed_core::api::limits::{
+    DEFAULT_RECALL_LIMIT, MAX_RECALL_QUERY_CHARS, MAX_SESSION_IDS_LOOKUP,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ExpectedMemoryState, ExpectedSupersedeTarget, PendingReviewFilter,
 };
 use siltbed_core::api::read::OpenEventsOutcome;
 use siltbed_core::api::rpc::{OpenOutcome, OpenTarget, RPC_VERSION};
+use siltbed_core::api::search::{RecallHitItem, RecallOutcome, RecallRequest};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
 use siltbed_core::model::HeadState;
 use siltbed_core::paths::{SILTBED_HOME_ENV, SiltbedPaths};
+use siltbed_core::recall::{RecallInvalidReason, RecallProjectFilter};
 use siltbed_rpc::ApiError;
+
+use crate::d2_types::{
+    ListSessionsInput, ResolvedSessionTitle, SearchInput, SearchResultView, SessionEventsInput,
+    SessionEventsOutcomeView, SessionEventsPositionInput, SessionMemoriesInput,
+    SessionMemoriesOutcomeView, SessionParentFilterInput, SessionsPageView,
+};
 
 use crate::error::{AppError, AppErrorKind};
 use crate::gate::{
@@ -337,6 +349,165 @@ impl SiltbedApp {
                     ));
                 }
             };
+            Ok((view, permit))
+        })
+        .await
+    }
+
+    /// List sessions with filters/hierarchy pagination or batch `session_ids` lookup
+    /// (`POST /v1/human/sessions`, §13.2, §13.4).
+    pub async fn list_sessions(
+        &self,
+        input: ListSessionsInput,
+    ) -> Result<SessionsPageView, AppError> {
+        if let Some(SessionParentFilterInput::ChildrenOf { ref session_id }) = input.parent
+            && session_id.trim().is_empty()
+        {
+            return Err(AppError::invalid_request("父会话 ID 不能为空。"));
+        }
+        let req = HumanSessionsRequest::from(input);
+        req.validate().map_err(|_| {
+            AppError::invalid_request(
+                "按会话 ID 批量查询时需提供 1 到 100 个 ID，且不能与其他筛选条件同时使用。",
+            )
+        })?;
+        self.guarded_content_read(|transport, permit| async move {
+            let resp = transport.read_sessions(&permit, &req).await?;
+            Ok((SessionsPageView::from(resp), permit))
+        })
+        .await
+    }
+
+    /// Read a window of messages from a session (`POST /v1/human/session_events`, §13.2, §13.4).
+    pub async fn session_events(
+        &self,
+        input: SessionEventsInput,
+    ) -> Result<SessionEventsOutcomeView, AppError> {
+        if input.session_id.trim().is_empty() {
+            return Err(AppError::invalid_request("会话 ID 不能为空。"));
+        }
+        match &input.position {
+            SessionEventsPositionInput::Around { event_id } if event_id.trim().is_empty() => {
+                return Err(AppError::invalid_request("消息 ID 不能为空。"));
+            }
+            SessionEventsPositionInput::After { cursor }
+            | SessionEventsPositionInput::Before { cursor }
+                if cursor.event_id.trim().is_empty() =>
+            {
+                return Err(AppError::invalid_request("翻页游标中的消息 ID 不能为空。"));
+            }
+            _ => {}
+        }
+        let req = HumanSessionEventsRequest::from(input);
+        self.guarded_content_read(|transport, permit| async move {
+            let outcome = transport.read_session_events(&permit, &req).await?;
+            Ok((SessionEventsOutcomeView::from(outcome), permit))
+        })
+        .await
+    }
+
+    /// Read memories associated with a session (`POST /v1/human/session_memories`, §13.2, §13.4).
+    pub async fn session_memories(
+        &self,
+        input: SessionMemoriesInput,
+    ) -> Result<SessionMemoriesOutcomeView, AppError> {
+        if input.session_id.trim().is_empty() {
+            return Err(AppError::invalid_request("会话 ID 不能为空。"));
+        }
+        let req = HumanSessionMemoriesRequest::from(input);
+        self.guarded_content_read(|transport, permit| async move {
+            let outcome = transport.read_session_memories(&permit, &req).await?;
+            Ok((SessionMemoriesOutcomeView::from(outcome), permit))
+        })
+        .await
+    }
+
+    /// Search memories and conversations via `/v1/human/recall` without `caller` (zero online
+    /// embedding egress, §6.5, §13.3, §13.4), enriching conversation hits with session titles
+    /// in a single best-effort `/v1/human/sessions` batch lookup.
+    pub async fn search(&self, input: SearchInput) -> Result<SearchResultView, AppError> {
+        let trimmed = input.query.trim();
+        let char_len = trimmed.chars().count();
+        if char_len == 0 || char_len > MAX_RECALL_QUERY_CHARS || trimmed.contains('\0') {
+            return Err(AppError::invalid_request(
+                "搜索关键词不能为空，且长度不能超过 512 个字符。",
+            ));
+        }
+        let query = trimmed.to_string();
+        let projects = match input.project {
+            crate::types::MemoryProjectFilterInput::All => RecallProjectFilter::All,
+            crate::types::MemoryProjectFilterInput::Global => RecallProjectFilter::GlobalOnly,
+            crate::types::MemoryProjectFilterInput::Project(pid) => {
+                RecallProjectFilter::Only(ProjectId::from_raw(pid))
+            }
+        };
+        let recall_req = RecallRequest {
+            queries: vec![query.clone()],
+            layer: input.layer.into(),
+            projects,
+            after: input.after,
+            before: input.before,
+            as_of: None,
+            include_human_only_states: input.include_human_only_states,
+            exclude_session: None,
+            limit: DEFAULT_RECALL_LIMIT,
+            cursor: input.cursor,
+        };
+
+        self.guarded_content_read(|transport, permit| async move {
+            let outcome = transport.read_recall(&permit, &recall_req).await?;
+            let result = match outcome {
+                RecallOutcome::Ok(res) => res,
+                RecallOutcome::InvalidRequest(reason) => {
+                    return Err(map_recall_invalid_reason(reason));
+                }
+            };
+
+            // Collect up to 100 unique session IDs from event hits and fetch titles in one call.
+            let mut seen_sids = HashSet::new();
+            let mut session_ids = Vec::new();
+            for hit in &result.hits {
+                if let RecallHitItem::Event(ev) = &hit.item {
+                    for s in &ev.sessions {
+                        if session_ids.len() >= MAX_SESSION_IDS_LOOKUP {
+                            break;
+                        }
+                        if seen_sids.insert(s.session_id.as_str().to_string()) {
+                            session_ids.push(s.session_id.clone());
+                        }
+                    }
+                }
+            }
+
+            let mut session_titles: HashMap<String, ResolvedSessionTitle> = HashMap::new();
+            if !session_ids.is_empty() {
+                let batch_req = HumanSessionsRequest {
+                    session_ids: Some(session_ids),
+                    ..HumanSessionsRequest::default()
+                };
+                // Best-effort title lookup: failure never breaks search results (§13.4).
+                if let Ok(resp) = transport.read_sessions(&permit, &batch_req).await {
+                    for item in resp.items {
+                        let (title, hidden_chars) = match item.title {
+                            Some(raw) => {
+                                let s = sanitize_for_display(&raw);
+                                (Some(s.text), s.hidden_chars)
+                            }
+                            None => (None, false),
+                        };
+                        session_titles.insert(
+                            item.session_id.as_str().to_string(),
+                            ResolvedSessionTitle {
+                                title,
+                                title_source: item.title_source.into(),
+                                hidden_chars,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let view = SearchResultView::from_recall(result, &query, &session_titles);
             Ok((view, permit))
         })
         .await
@@ -988,6 +1159,36 @@ async fn fetch_combined_memory_detail(
     }
 
     unreachable!("loop always returns on attempt 1")
+}
+
+fn map_recall_invalid_reason(reason: RecallInvalidReason) -> AppError {
+    match reason {
+        RecallInvalidReason::TooManyQueries => AppError::with_code(
+            AppErrorKind::InvalidRequest,
+            "too_many_queries",
+            "搜索条件过多。",
+        ),
+        RecallInvalidReason::QueryTooLong => AppError::with_code(
+            AppErrorKind::InvalidRequest,
+            "query_too_long",
+            "搜索关键词过长，请控制在 512 个字符以内。",
+        ),
+        RecallInvalidReason::InvalidLimit => AppError::with_code(
+            AppErrorKind::InvalidRequest,
+            "invalid_limit",
+            "分页大小不合法。",
+        ),
+        RecallInvalidReason::InvalidCursor => AppError::with_code(
+            AppErrorKind::InvalidRequest,
+            "invalid_cursor",
+            "翻页游标无效，请重新搜索。",
+        ),
+        RecallInvalidReason::CursorQueryMismatch => AppError::with_code(
+            AppErrorKind::InvalidRequest,
+            "cursor_query_mismatch",
+            "搜索条件或模型已变化，请重新搜索。",
+        ),
+    }
 }
 
 fn parse_expected_state(input: ExpectedMemoryStateInput) -> Result<ExpectedMemoryState, AppError> {

@@ -71,5 +71,41 @@ pub const MAX_MEMORY_HISTORY_VERSIONS: usize = 50;
 /// Maximum review actions returned by `/v1/human/memory_history` (§11.1).
 pub const MAX_MEMORY_HISTORY_ACTIONS: usize = 100;
 
+/// Default page size for `/v1/human/sessions` (§13.2).
+pub const DEFAULT_SESSIONS_LIMIT: usize = 100;
+
+/// Upper bound on items returned by `/v1/human/sessions` in one response (§13.2).
+pub const MAX_SESSIONS_LIMIT: usize = 200;
+
+/// Maximum number of IDs accepted by `/v1/human/sessions` in `session_ids` mode (§13.2).
+pub const MAX_SESSION_IDS_LOOKUP: usize = 100;
+
+/// Soft JSON response size limit (1 MiB) for one page of `/v1/human/sessions` (§5, §13.2).
+pub const SESSIONS_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum Unicode scalar count for fallback session titles derived from the first human message (§13.2).
+pub const MAX_SESSION_TITLE_FALLBACK_CHARS: usize = 80;
+
+/// Default page size for `/v1/human/session_events` (§13.2).
+pub const DEFAULT_SESSION_EVENTS_LIMIT: usize = 50;
+
+/// Upper bound on items returned by `/v1/human/session_events` in one response (§13.2).
+pub const MAX_SESSION_EVENTS_LIMIT: usize = 100;
+
+/// Maximum Unicode scalar count per message text returned by `/v1/human/session_events` (§13.2).
+pub const MAX_SESSION_EVENT_CHARS: usize = 4_000;
+
+/// Soft JSON response size limit (1 MiB) for one page of `/v1/human/session_events` (§5, §13.2).
+pub const SESSION_EVENTS_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Default page size for `/v1/human/session_memories` (§13.2).
+pub const DEFAULT_SESSION_MEMORIES_LIMIT: usize = 100;
+
+/// Upper bound on items returned by `/v1/human/session_memories` in one response (§13.2).
+pub const MAX_SESSION_MEMORIES_LIMIT: usize = 200;
+
+/// Soft JSON response size limit (1 MiB) for one page of `/v1/human/session_memories` (§5, §13.2).
+pub const SESSION_MEMORIES_PAGE_BYTES: usize = 1024 * 1024;
+
 /// Upper bound on a single context metadata string (`cwd`, `git_remote`, `git_common_dir`, etc.).
 pub const MAX_CONTEXT_FIELD_BYTES: usize = 4 * 1024;

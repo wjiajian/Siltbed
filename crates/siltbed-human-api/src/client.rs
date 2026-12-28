@@ -14,8 +14,10 @@ use siltbed_core::api::human::{
     HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
     HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
     HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
-    HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse,
-    HumanUnpinRequest, MemoryHistoryOutcome, ScanReport, SourceStatusItem,
+    HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
+    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
+    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
+    ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
@@ -120,6 +122,31 @@ impl HumanClient {
     ) -> Result<MemoryHistoryOutcome, ApiError> {
         self.connector
             .post_json(routes::HUMAN_MEMORY_HISTORY, req)
+            .await
+    }
+
+    pub async fn sessions(
+        &self,
+        req: &HumanSessionsRequest,
+    ) -> Result<HumanSessionsResponse, ApiError> {
+        self.connector.post_json(routes::HUMAN_SESSIONS, req).await
+    }
+
+    pub async fn session_events(
+        &self,
+        req: &HumanSessionEventsRequest,
+    ) -> Result<SessionEventsOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_SESSION_EVENTS, req)
+            .await
+    }
+
+    pub async fn session_memories(
+        &self,
+        req: &HumanSessionMemoriesRequest,
+    ) -> Result<SessionMemoriesOutcome, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_SESSION_MEMORIES, req)
             .await
     }
 

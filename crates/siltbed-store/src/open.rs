@@ -952,7 +952,11 @@ fn load_neighbor_events(
 
 /// Slice `text` starting at character offset `text_from` for at most `max_chars` Unicode scalar
 /// values, returning `(slice, clamped_text_from, total_chars)`.
-fn slice_event_text(text: &str, text_from: usize, max_chars: usize) -> (String, usize, usize) {
+pub(crate) fn slice_event_text(
+    text: &str,
+    text_from: usize,
+    max_chars: usize,
+) -> (String, usize, usize) {
     let mut total_chars = 0usize;
     let mut start_byte = None;
     let mut end_byte = None;

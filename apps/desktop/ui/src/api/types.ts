@@ -18,6 +18,7 @@ import type {
   EventContextInput,
   EventContextOutcomeView,
   ListMemoriesInput,
+  ListSessionsInput,
   MemoriesPageView,
   MemoryDetailInput,
   MemoryDetailOutcomeView,
@@ -28,6 +29,13 @@ import type {
   RestoreOutcomeView,
   ReviewFilterInput,
   RevokeOutcomeView,
+  SearchInput,
+  SearchResultView,
+  SessionEventsInput,
+  SessionEventsOutcomeView,
+  SessionMemoriesInput,
+  SessionMemoriesOutcomeView,
+  SessionsPageView,
   UnpinOutcomeView,
 } from "../bindings";
 
@@ -44,6 +52,10 @@ export interface DesktopTransport {
   listMemories(input: ListMemoriesInput): Promise<MemoriesPageView>;
   memoryDetail(input: MemoryDetailInput): Promise<MemoryDetailOutcomeView>;
   eventContext(input: EventContextInput): Promise<EventContextOutcomeView>;
+  listSessions(input: ListSessionsInput): Promise<SessionsPageView>;
+  sessionEvents(input: SessionEventsInput): Promise<SessionEventsOutcomeView>;
+  sessionMemories(input: SessionMemoriesInput): Promise<SessionMemoriesOutcomeView>;
+  search(input: SearchInput): Promise<SearchResultView>;
   approve(input: ApproveInput): Promise<ApproveOutcomeView>;
   batchApprove(input: BatchApproveInput): Promise<BatchApproveResultView>;
   editAndApprove(input: EditAndApproveInput): Promise<EditAndApproveOutcomeView>;

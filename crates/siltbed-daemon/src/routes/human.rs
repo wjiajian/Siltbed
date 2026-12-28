@@ -19,9 +19,11 @@ use siltbed_core::api::human::{
     HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
     HumanPageRequest, HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse,
     HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest,
-    HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome, ReviewCursor, ScanReport,
-    SourceSetAction, SourceSetting, SourceStatusItem,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
+    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
+    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
+    ReviewCursor, ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceSetAction,
+    SourceSetting, SourceStatusItem,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
@@ -110,6 +112,47 @@ pub(crate) async fn handle_memory_history(
         .with_truth(move |truth| {
             truth.memory_history_for_version(&req.memory_id, req.version_id.as_ref())
         })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_sessions(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanSessionsRequest>,
+) -> Result<Json<HumanSessionsResponse>, HttpError> {
+    req.validate().map_err(HttpError::bad_request)?;
+    let resp = state
+        .readers
+        .with_truth(move |truth| truth.list_sessions(&req))
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(resp))
+}
+
+pub(crate) async fn handle_session_events(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanSessionEventsRequest>,
+) -> Result<Json<SessionEventsOutcome>, HttpError> {
+    let outcome = state
+        .readers
+        .with_truth(move |truth| truth.session_events(&req))
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    Ok(Json(outcome))
+}
+
+pub(crate) async fn handle_session_memories(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanSessionMemoriesRequest>,
+) -> Result<Json<SessionMemoriesOutcome>, HttpError> {
+    let now_ms = state.now_ms();
+    let outcome = state
+        .readers
+        .with_truth(move |truth| truth.session_memories(&req, now_ms))
         .await
         .map_err(|err| state.map_read_error(err))?;
 

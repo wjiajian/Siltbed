@@ -147,6 +147,7 @@ export function pendingSnapshotsEqual(
     a.head_valid_from !== b.head_valid_from ||
     a.head_valid_to !== b.head_valid_to ||
     a.head_expires_at !== b.head_expires_at ||
+    a.head_supersedes_memory_id !== b.head_supersedes_memory_id ||
     a.needs_approval !== b.needs_approval ||
     a.effective_evidence_stale !== b.effective_evidence_stale ||
     a.hidden_chars !== b.hidden_chars ||
@@ -193,6 +194,146 @@ export function memoryDetailSnapshotsEqual(
     a.hidden_chars === b.hidden_chars &&
     evidenceBriefsEqual(a.version.evidence, b.version.evidence)
   );
+}
+
+/**
+ * Verifies that a freshly reloaded `PendingReviewItemView` matches EVERY field of the conflict
+ * proposal the user just inspected and confirmed (Blocking #2c: version, hash, state, supersede
+ * target, validity, reason, archive proposal, and evidence). Any mismatch forces a fresh conflict
+ * confirmation so an uninspected version can NEVER silently enter `expected_state`.
+ */
+export function doesPendingMatchConfirmedConflict(
+  confirmedHead: MemoryDetailView,
+  confirmedPending: PendingReviewItemView | null,
+  freshPending: PendingReviewItemView,
+): boolean {
+  if (
+    confirmedPending !== null &&
+    confirmedPending.head_version_id === confirmedHead.version.version_id
+  ) {
+    return pendingSnapshotsEqual(confirmedPending, freshPending);
+  }
+
+  if (
+    freshPending.head_version_id !== confirmedHead.version.version_id ||
+    freshPending.head_version_id !== confirmedHead.head_version_id ||
+    freshPending.head_content_hash !== confirmedHead.version.content_hash ||
+    freshPending.head_state !== confirmedHead.head_state ||
+    freshPending.effective_version_id !== confirmedHead.effective_version_id ||
+    (freshPending.pinned_at !== null) !== (confirmedHead.pinned_at !== null) ||
+    freshPending.head_title !== confirmedHead.version.title ||
+    freshPending.head_body !== confirmedHead.version.body ||
+    freshPending.head_reason !== confirmedHead.version.reason ||
+    freshPending.head_category !== confirmedHead.version.category ||
+    freshPending.head_stance !== confirmedHead.version.stance ||
+    freshPending.head_valid_from !== confirmedHead.version.valid_from ||
+    freshPending.head_valid_to !== confirmedHead.version.valid_to ||
+    freshPending.head_expires_at !== confirmedHead.version.expires_at ||
+    freshPending.hidden_chars !== confirmedHead.hidden_chars
+  ) {
+    return false;
+  }
+
+  const freshArch = freshPending.pending_archive_proposal;
+  const confArch = confirmedHead.pending_archive_proposal;
+  if (
+    (freshArch?.review_id ?? null) !== (confArch?.review_id ?? null) ||
+    (freshArch?.reason ?? null) !== (confArch?.reason ?? null)
+  ) {
+    return false;
+  }
+
+  const freshSup = freshPending.pending_supersede;
+  const confSup = confirmedHead.pending_supersede;
+  if (
+    (freshSup?.memory_id ?? null) !== (confSup?.memory_id ?? null) ||
+    (freshSup?.head_version_id ?? null) !== (confSup?.head_version_id ?? null) ||
+    (freshSup?.effective_version_id ?? null) !== (confSup?.effective_version_id ?? null) ||
+    freshPending.head_supersedes_memory_id !== (confSup?.memory_id ?? null)
+  ) {
+    return false;
+  }
+
+  const freshEv = freshPending.head_evidence;
+  const confEv = confirmedHead.version.evidence;
+  if (freshEv.length !== confEv.length) {
+    return false;
+  }
+  for (let i = 0; i < freshEv.length; i++) {
+    const a = freshEv[i]!;
+    const b = confEv[i]!;
+    if (
+      a.ord !== b.ord ||
+      a.quote !== b.quote ||
+      a.event_id !== b.event_id ||
+      a.source_state !== b.source_state ||
+      a.hidden_chars !== b.hidden_chars
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Synthesizes a `MemoryDetailView` from a freshly fetched `PendingReviewItemView` so a newly
+ * arrived unseen version discovered during conflict rebase can be shown immediately for user
+ * inspection without waiting on a second detail fetch (Blocking #2c).
+ */
+export function synthesizeDetailFromPending(
+  pending: PendingReviewItemView,
+  sessionId: string | null = null,
+): MemoryDetailView {
+  return {
+    memory_id: pending.memory_id,
+    scope: pending.scope,
+    project_id: pending.project_id,
+    lifecycle: pending.lifecycle,
+    topic_key: pending.topic_key,
+    head_version_id: pending.head_version_id,
+    head_state: pending.head_state,
+    effective_version_id: pending.effective_version_id,
+    effective_basis: pending.effective_basis,
+    has_pending_update: pending.needs_approval && pending.effective_version_id !== null,
+    superseded_by: null,
+    pinned_at: pending.pinned_at,
+    archived_at: null,
+    unverified: false,
+    pending_archive_proposal: pending.pending_archive_proposal,
+    pending_supersede: pending.pending_supersede,
+    version: {
+      version_id: pending.head_version_id,
+      category: pending.head_category,
+      stance: pending.head_stance,
+      author_kind: "agent",
+      recorded_at: pending.head_recorded_at,
+      valid_from: pending.head_valid_from,
+      valid_to: pending.head_valid_to,
+      expires_at: pending.head_expires_at,
+      content_hash: pending.head_content_hash,
+      title: pending.head_title,
+      body: pending.head_body,
+      reason: pending.head_reason,
+      provider: pending.head_provider,
+      native_session_id: pending.head_native_session_id,
+      session_id: sessionId,
+      refs: [],
+      evidence: pending.head_evidence.map((ev) => ({
+        ord: ev.ord,
+        quote: ev.quote,
+        event_id: ev.event_id,
+        source_state: ev.source_state,
+        hidden_chars: ev.hidden_chars,
+      })),
+      hidden_chars: pending.hidden_chars,
+    },
+    versions: [],
+    versions_total: 0,
+    actions: [],
+    actions_total: 0,
+    anchor: null,
+    hidden_chars: pending.hidden_chars,
+  };
 }
 
 /**

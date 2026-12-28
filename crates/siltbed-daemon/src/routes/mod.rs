@@ -51,6 +51,15 @@ pub(crate) fn build_router(state: AppState) -> Router {
             post(human::handle_memory_history),
         )
         .route(routes::HUMAN_EDIT, post(human::handle_edit))
+        .route(routes::HUMAN_SESSIONS, post(human::handle_sessions))
+        .route(
+            routes::HUMAN_SESSION_EVENTS,
+            post(human::handle_session_events),
+        )
+        .route(
+            routes::HUMAN_SESSION_MEMORIES,
+            post(human::handle_session_memories),
+        )
         .route(routes::HUMAN_APPROVE, post(human::handle_approve))
         .route(routes::HUMAN_DISMISS, post(human::handle_dismiss))
         .route(

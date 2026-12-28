@@ -2,7 +2,7 @@
 //! (with same-transaction re-verification of `human_verbatim` evidence, M1-03), and
 //! version-aggregated `no_egress` checks (M1-14).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use siltbed_core::api::human::{
@@ -511,7 +511,113 @@ fn count_pending_reviews_for_page_in_snapshot(
     Ok(count)
 }
 
-fn collect_pending_review_memory_ids(conn: &Connection) -> Result<BTreeSet<String>, StoreError> {
+/// Pending-review targets for one non-archived, non-superseded memory (§13.1).
+///
+/// Single source of truth shared by `list_pending_reviews`, `list_sessions`, and
+/// `session_memories` so session pending counts and session memory pending cards never drift
+/// from the pending review queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingMemoryTargets {
+    pub(crate) head_version_id: String,
+    pub(crate) effective_version_id: Option<String>,
+    pub(crate) needs_approval: bool,
+    pub(crate) archive_proposal_version_id: Option<String>,
+    pub(crate) effective_evidence_stale: bool,
+}
+
+impl PendingMemoryTargets {
+    /// Whether this pending memory awaits a decision specifically on `shown_version_id` (§13.1):
+    /// - new / updated proposal -> `head_version_id`
+    /// - open archive proposal -> `archive_proposal_version_id`
+    /// - stale effective evidence -> `effective_version_id`
+    pub(crate) fn is_pending_for(&self, shown_version_id: &str) -> bool {
+        (self.needs_approval && self.head_version_id == shown_version_id)
+            || self
+                .archive_proposal_version_id
+                .as_deref()
+                .is_some_and(|vid| vid == shown_version_id)
+            || (self.effective_evidence_stale
+                && self.effective_version_id.as_deref() == Some(shown_version_id))
+    }
+}
+
+/// Evaluate pending-review status for one active memory row using the exact same criteria as
+/// [`load_review_item_if_pending`], without reading version bodies or evidence details.
+pub(crate) fn evaluate_pending_targets(
+    conn: &Connection,
+    memory_id: &str,
+    head_version_id: &str,
+    head_state: HeadState,
+    effective_version_id: Option<&str>,
+    effective_basis: Option<EffectiveBasis>,
+) -> Result<(Option<PendingMemoryTargets>, Option<PendingArchiveProposal>), StoreError> {
+    let needs_approval = head_state == HeadState::Proposed;
+    let pending_archive_proposal = load_open_archive_proposal(conn, memory_id)?;
+    let effective_evidence_stale =
+        has_unreviewed_stale_evidence(conn, effective_version_id, effective_basis)?;
+
+    if !needs_approval && pending_archive_proposal.is_none() && !effective_evidence_stale {
+        return Ok((None, None));
+    }
+
+    let targets = PendingMemoryTargets {
+        head_version_id: head_version_id.to_string(),
+        effective_version_id: effective_version_id.map(str::to_string),
+        needs_approval,
+        archive_proposal_version_id: pending_archive_proposal
+            .as_ref()
+            .map(|p| p.version_id.as_str().to_string()),
+        effective_evidence_stale,
+    };
+    Ok((Some(targets), pending_archive_proposal))
+}
+
+/// Compute pending-review targets for the entire store ONCE inside an active read snapshot (§13.2).
+pub(crate) fn load_all_pending_targets_in_snapshot(
+    conn: &Connection,
+) -> Result<HashMap<String, PendingMemoryTargets>, StoreError> {
+    let candidate_ids = collect_pending_review_memory_ids(conn)?;
+    let mut out = HashMap::with_capacity(candidate_ids.len());
+    let mut stmt = conn.prepare_cached(
+        "SELECT head_version_id, head_state, effective_version_id, effective_basis
+         FROM memories
+         WHERE id = ?1
+           AND archived_at IS NULL
+           AND superseded_by IS NULL",
+    )?;
+    for mid in candidate_ids {
+        let row: Option<(String, String, Option<String>, Option<String>)> = stmt
+            .query_row(params![mid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((head_version_id, head_state_s, effective_version_id, effective_basis_s)) = row
+        else {
+            continue;
+        };
+        let head_state = parse_stored::<HeadState>(&head_state_s, "memories.head_state")?;
+        let effective_basis = effective_basis_s
+            .as_deref()
+            .map(|s| parse_stored::<EffectiveBasis>(s, "memories.effective_basis"))
+            .transpose()?;
+        let (targets, _) = evaluate_pending_targets(
+            conn,
+            &mid,
+            &head_version_id,
+            head_state,
+            effective_version_id.as_deref(),
+            effective_basis,
+        )?;
+        if let Some(targets) = targets {
+            out.insert(mid, targets);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn collect_pending_review_memory_ids(
+    conn: &Connection,
+) -> Result<BTreeSet<String>, StoreError> {
     let mut ids = BTreeSet::new();
 
     // 1. Proposed heads (ix_memories_proposed).
@@ -767,7 +873,7 @@ fn has_unreviewed_stale_evidence(
     Ok(stale.is_some())
 }
 
-fn load_review_item_if_pending(
+pub(crate) fn load_review_item_if_pending(
     conn: &Connection,
     memory_id: &str,
     filter: &PendingReviewFilter,
@@ -792,8 +898,20 @@ fn load_review_item_if_pending(
         .transpose()?;
     let head_content_hash = blob_to_hash32(&raw.head_content_hash, "memory_versions.content_hash")?;
 
-    let needs_approval = head_state == HeadState::Proposed;
-    let pending_archive_proposal = load_open_archive_proposal(conn, &raw.memory_id)?;
+    let (targets, pending_archive_proposal) = evaluate_pending_targets(
+        conn,
+        &raw.memory_id,
+        &raw.head_version_id,
+        head_state,
+        raw.effective_version_id.as_deref(),
+        effective_basis,
+    )?;
+    let Some(targets) = targets else {
+        return Ok(None);
+    };
+
+    let needs_approval = targets.needs_approval;
+    let effective_evidence_stale = targets.effective_evidence_stale;
     // §3.3 / M1-40/M1-47: reuse the single unified supersede status function.
     let pending_supersede = if head_state == HeadState::Proposed {
         match compute_version_supersede_status(
@@ -810,16 +928,6 @@ fn load_review_item_if_pending(
     } else {
         None
     };
-    let effective_evidence_stale =
-        has_unreviewed_stale_evidence(conn, raw.effective_version_id.as_deref(), effective_basis)?;
-
-    if !needs_approval
-        && pending_archive_proposal.is_none()
-        && pending_supersede.is_none()
-        && !effective_evidence_stale
-    {
-        return Ok(None);
-    }
 
     let head_evidence = load_version_evidence(conn, &raw.head_version_id)?;
     // §3.3 / M1-43: attach effective version details so non-head effective versions
@@ -1066,7 +1174,7 @@ struct RawEvidenceSummaryRow {
     checked_at: Option<i64>,
 }
 
-fn load_version_evidence(
+pub(crate) fn load_version_evidence(
     conn: &Connection,
     version_id: &str,
 ) -> Result<Vec<EvidenceSummary>, StoreError> {
@@ -1234,28 +1342,28 @@ pub(crate) fn load_reverified_verbatim_excerpt(
     Ok(Some(slice.to_string()))
 }
 
-struct RawMemoryListRow {
-    memory_id: String,
-    version_id: String,
-    scope: String,
-    project_id: Option<String>,
-    lifecycle: String,
-    topic_key: Option<String>,
-    category: String,
-    stance: String,
-    title: String,
-    body: String,
-    head_state: String,
-    effective_version_id: Option<String>,
-    effective_basis: Option<String>,
-    pinned_at: Option<i64>,
-    archived_at: Option<i64>,
-    superseded_by: Option<String>,
-    valid_from: Option<i64>,
-    valid_to: Option<i64>,
-    expires_at: Option<i64>,
-    recorded_at: i64,
-    provider: Option<String>,
+pub(crate) struct RawMemoryListRow {
+    pub(crate) memory_id: String,
+    pub(crate) version_id: String,
+    pub(crate) scope: String,
+    pub(crate) project_id: Option<String>,
+    pub(crate) lifecycle: String,
+    pub(crate) topic_key: Option<String>,
+    pub(crate) category: String,
+    pub(crate) stance: String,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) head_state: String,
+    pub(crate) effective_version_id: Option<String>,
+    pub(crate) effective_basis: Option<String>,
+    pub(crate) pinned_at: Option<i64>,
+    pub(crate) archived_at: Option<i64>,
+    pub(crate) superseded_by: Option<String>,
+    pub(crate) valid_from: Option<i64>,
+    pub(crate) valid_to: Option<i64>,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) recorded_at: i64,
+    pub(crate) provider: Option<String>,
 }
 
 fn load_raw_memory_list_rows(
@@ -1296,7 +1404,7 @@ fn load_raw_memory_list_rows(
     Ok(out)
 }
 
-fn hydrate_memory_list_item(
+pub(crate) fn hydrate_memory_list_item(
     conn: &Connection,
     raw: &RawMemoryListRow,
     now_ms: i64,

@@ -17,6 +17,10 @@ const ALLOWED_JS_URLS = new Set([
   "http://www.w3.org/2000/svg",
   "http://www.w3.org/XML/1998/namespace",
   "https://react.dev/errors/",
+  // Scheme-prefix template literals inside linkify-it@6.1.2 (normalize) and
+  // markdown-it@15.2.1 (rules_core/linkify.ts); linkify is disabled at runtime.
+  "http://${e.url}",
+  "http://${i}",
 ]);
 
 function failScanError(message) {

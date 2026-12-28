@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopTransport } from "../api/types";
 import type { AppError, PendingReviewItemView, ReviewCursorView } from "../bindings";
 import { isConnectionOrProtocolError, presentAppError, toReadError } from "../utils/error";
@@ -75,19 +75,19 @@ export function usePendingList({
   const onConnectionIssueRef = useRef(onConnectionIssue);
   const onToastRef = useRef(onToast);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     itemsRef.current = items;
   }, [items]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onFetchedRef.current = onFetched;
   }, [onFetched]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     hasDisplayedItemRef.current = hasDisplayedItem;
   }, [hasDisplayedItem]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onPresenceRequiredRef.current = onPresenceRequired;
     onConnectionIssueRef.current = onConnectionIssue;
     onToastRef.current = onToast;

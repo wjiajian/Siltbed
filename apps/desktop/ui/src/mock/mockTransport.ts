@@ -16,6 +16,12 @@ import {
   createMockMemories,
   createMockPendingItems,
 } from "./mockData";
+import {
+  createMockSessionBundles,
+  findMockLongEventWindow,
+  runMockSearch,
+  sliceMockRawEvent,
+} from "./mockSessions";
 
 function readSearchParams(): URLSearchParams {
   if (typeof window === "undefined") {
@@ -58,7 +64,22 @@ function createMockTransport(): DesktopTransport {
 
   const details: Map<string, MemoryDetailView> = createMockDetails();
   const eventWindows = createMockEventWindows();
+  const sessionBundles = createMockSessionBundles(pendingItems);
   const accessPolicy = createMockAccessPolicy(scenario);
+
+  function syncSessionMemoryState(
+    memoryId: string,
+    update: (m: (typeof sessionBundles)[number]["memories"][number]) => void,
+  ): void {
+    for (const bundle of sessionBundles) {
+      for (const sm of bundle.memories) {
+        if (sm.memory.memory_id === memoryId) {
+          update(sm);
+        }
+      }
+      bundle.session.pending_count = bundle.memories.filter((m) => m.pending !== null).length;
+    }
+  }
 
   function currentPresence(): PresenceStatusView {
     if (!verified || expiresAt === null || expiresAt <= Date.now()) {
@@ -272,19 +293,227 @@ function createMockTransport(): DesktopTransport {
 
     async eventContext(input) {
       ensureReadable();
-      const win = eventWindows.get(input.event_id);
-      if (!win) {
-        return { outcome: "event_not_found" };
+      const dynamicWin = findMockLongEventWindow(
+        sessionBundles,
+        input.event_id,
+        input.text_from,
+      );
+      if (dynamicWin && input.text_from > 0) {
+        return { outcome: "found", detail: dynamicWin };
       }
-      return { outcome: "found", detail: win };
+      const win = eventWindows.get(input.event_id);
+      if (win) {
+        return { outcome: "found", detail: win };
+      }
+      if (dynamicWin) {
+        return { outcome: "found", detail: dynamicWin };
+      }
+      return { outcome: "event_not_found" };
+    },
+
+    async listSessions(input) {
+      ensureReadable();
+      if (scenario === "conv-route-not-found" || scenario === "route-not-found") {
+        throw makeMockError("route_not_found", "当前守护进程缺少对话列表接口。", "not_found");
+      }
+
+      if (input.session_ids && input.session_ids.length > 0) {
+        const byId = new Map(sessionBundles.map((b) => [b.session.session_id, b.session]));
+        const items = input.session_ids
+          .map((id) => byId.get(id))
+          .filter((x): x is NonNullable<typeof x> => x !== undefined);
+        return { items, total: items.length, next_cursor: null };
+      }
+
+      const matchesFilter = (s: (typeof sessionBundles)[number]["session"]) => {
+        if (input.provider && s.provider !== input.provider) return false;
+        if (input.project?.kind === "global" && s.project_id !== null) return false;
+        if (input.project?.kind === "project" && s.project_id !== input.project.project_id) {
+          return false;
+        }
+        const sortTime = s.last_event_at ?? s.started_at ?? 0;
+        if (input.after !== null && sortTime < input.after) return false;
+        if (input.before !== null && sortTime > input.before) return false;
+        return true;
+      };
+
+      const matching = sessionBundles.map((b) => b.session).filter(matchesFilter);
+      const matchingIds = new Set(matching.map((s) => s.session_id));
+
+      let filtered: typeof matching;
+      if (input.parent?.kind === "children_of") {
+        const parentSessionId = input.parent.session_id;
+        filtered = matching.filter((s) => s.parent_session_id === parentSessionId);
+      } else {
+        // top_level: no parent OR parent not in current filtered set (§13.2)
+        filtered = matching.filter(
+          (s) => s.parent_session_id === null || !matchingIds.has(s.parent_session_id),
+        );
+      }
+
+      filtered.sort((a, b) => {
+        const ta = a.last_event_at ?? a.started_at ?? 0;
+        const tb = b.last_event_at ?? b.started_at ?? 0;
+        if (ta !== tb) return tb - ta;
+        return a.session_id.localeCompare(b.session_id);
+      });
+
+      const limit = Math.max(1, Math.min(200, input.limit ?? 100));
+      let startIdx = 0;
+      if (input.cursor) {
+        const idx = filtered.findIndex((s) => s.session_id === input.cursor!.session_id);
+        startIdx = idx >= 0 ? idx + 1 : filtered.length;
+      }
+      const pageItems = filtered.slice(startIdx, startIdx + limit).map((s) => ({
+        ...s,
+        child_count: matching.filter((c) => c.parent_session_id === s.session_id).length,
+      }));
+      const last = pageItems[pageItems.length - 1];
+      const nextCursor =
+        startIdx + limit < filtered.length && last
+          ? {
+              sort_time: last.last_event_at ?? last.started_at ?? 0,
+              session_id: last.session_id,
+            }
+          : null;
+
+      return { items: pageItems, total: filtered.length, next_cursor: nextCursor };
+    },
+
+    async sessionEvents(input) {
+      ensureReadable();
+      if (scenario === "conv-route-not-found" || scenario === "route-not-found") {
+        throw makeMockError("route_not_found", "当前守护进程缺少对话消息接口。", "not_found");
+      }
+      const bundle = sessionBundles.find((b) => b.session.session_id === input.session_id);
+      if (!bundle) {
+        return { outcome: "session_not_found" };
+      }
+
+      const allRaw = bundle.events;
+      const humanRaw = allRaw.filter((e) => e.author_kind === "human" && e.role === "user");
+      const pool = input.only_human ? humanRaw : allRaw;
+      const limit = Math.max(1, Math.min(100, input.limit ?? 50));
+
+      let startIdx = 0;
+      let endIdx = pool.length;
+
+      if (input.position.kind === "start") {
+        startIdx = 0;
+        endIdx = Math.min(pool.length, limit);
+      } else if (input.position.kind === "end") {
+        endIdx = pool.length;
+        startIdx = Math.max(0, endIdx - limit);
+      } else if (input.position.kind === "around") {
+        const aroundEventId = input.position.event_id;
+        const targetRaw = allRaw.find((e) => e.event_id === aroundEventId);
+        if (!targetRaw) {
+          return { outcome: "event_not_in_session" };
+        }
+        let centerIdx = pool.findIndex((e) => e.event_id === targetRaw.event_id);
+        if (centerIdx < 0 && pool.length > 0) {
+          // Non-human event under `only_human`: nearest human event (§13.2).
+          let best = 0;
+          let bestDist = Infinity;
+          for (let i = 0; i < pool.length; i++) {
+            const d = Math.abs(pool[i]!.ordinal - targetRaw.ordinal);
+            if (d < bestDist) {
+              bestDist = d;
+              best = i;
+            }
+          }
+          centerIdx = best;
+        }
+        const half = Math.floor(limit / 2);
+        startIdx = Math.max(0, centerIdx - half);
+        endIdx = Math.min(pool.length, startIdx + limit);
+        startIdx = Math.max(0, endIdx - limit);
+      } else if (input.position.kind === "before") {
+        const cur = input.position.cursor;
+        endIdx = pool.findIndex(
+          (e) =>
+            e.ordinal > cur.ordinal ||
+            (e.ordinal === cur.ordinal && e.event_id >= cur.event_id),
+        );
+        if (endIdx < 0) endIdx = pool.length;
+        startIdx = Math.max(0, endIdx - limit);
+      } else if (input.position.kind === "after") {
+        const cur = input.position.cursor;
+        startIdx = pool.findIndex(
+          (e) =>
+            e.ordinal > cur.ordinal ||
+            (e.ordinal === cur.ordinal && e.event_id > cur.event_id),
+        );
+        if (startIdx < 0) startIdx = pool.length;
+        endIdx = Math.min(pool.length, startIdx + limit);
+      }
+
+      const items = pool.slice(startIdx, endIdx).map((e) => sliceMockRawEvent(e, 0));
+      return {
+        outcome: "found",
+        detail: {
+          items,
+          total: allRaw.length,
+          human_total: humanRaw.length,
+          has_before: startIdx > 0,
+          has_after: endIdx < pool.length,
+          hidden_chars: items.some((it) => it.hidden_chars),
+        },
+      };
+    },
+
+    async sessionMemories(input) {
+      ensureReadable();
+      if (scenario === "conv-route-not-found" || scenario === "route-not-found") {
+        throw makeMockError("route_not_found", "当前守护进程缺少会话记忆接口。", "not_found");
+      }
+      const bundle = sessionBundles.find((b) => b.session.session_id === input.session_id);
+      if (!bundle) {
+        return { outcome: "session_not_found" };
+      }
+      const pendingTotal = bundle.memories.filter((m) => m.pending !== null).length;
+      return {
+        outcome: "found",
+        detail: {
+          items: bundle.memories.map((m) => ({ ...m })),
+          total: bundle.memories.length,
+          pending_total: pendingTotal,
+          next_cursor: null,
+        },
+      };
+    },
+
+    async search(input) {
+      ensureReadable();
+      if (scenario === "search-route-not-found") {
+        throw makeMockError("route_not_found", "当前守护进程缺少搜索接口。", "not_found");
+      }
+      return runMockSearch(input, sessionBundles, scenario);
     },
 
     async approve(input) {
       ensureVerifiedForMutation();
       const idx = pendingItems.findIndex((x) => x.memory_id === input.memory_id);
-      if (idx < 0) return { outcome: "not_found" };
-      const item = pendingItems[idx]!;
+      const item =
+        idx >= 0
+          ? pendingItems[idx]!
+          : (sessionBundles
+              .flatMap((b) => b.memories)
+              .find((sm) => sm.memory.memory_id === input.memory_id && sm.pending !== null)
+              ?.pending ?? null);
+      if (!item) return { outcome: "not_found" };
       pendingItems = pendingItems.filter((x) => x.memory_id !== input.memory_id);
+      syncSessionMemoryState(input.memory_id, (sm) => {
+        sm.pending = null;
+        sm.is_effective = true;
+        sm.head_state = "active";
+        sm.memory = {
+          ...sm.memory,
+          head_state: "active",
+          effective_basis: "human_approved",
+          approved_at: Date.now(),
+        };
+      });
       return {
         outcome: "approved",
         detail: {
@@ -328,6 +557,23 @@ function createMockTransport(): DesktopTransport {
         det.version.category = input.category;
         det.version.stance = input.stance;
       }
+      syncSessionMemoryState(input.memory_id, (sm) => {
+        sm.pending = null;
+        sm.is_effective = true;
+        sm.head_state = "active";
+        sm.body = input.body;
+        sm.effective_body = null;
+        sm.memory = {
+          ...sm.memory,
+          title: input.title,
+          body_excerpt: input.body.slice(0, 200),
+          category: input.category,
+          stance: input.stance,
+          head_state: "active",
+          effective_basis: "human_approved",
+          approved_at: Date.now(),
+        };
+      });
       return {
         outcome: "edited",
         detail: {
@@ -348,6 +594,11 @@ function createMockTransport(): DesktopTransport {
     async dismiss(input) {
       ensureVerifiedForMutation();
       pendingItems = pendingItems.filter((x) => x.memory_id !== input.memory_id);
+      syncSessionMemoryState(input.memory_id, (sm) => {
+        sm.pending = null;
+        sm.head_state = "dismissed";
+        sm.memory = { ...sm.memory, head_state: "dismissed" };
+      });
       return {
         outcome: "dismissed",
         detail: {

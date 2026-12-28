@@ -18,9 +18,11 @@ use siltbed_app::{
     ArchiveOutcomeView, BatchApproveInput, BatchApproveResultView, BatchDismissOutcomeView,
     ConnectionStatusView, DaemonStatusView, DismissArchiveOutcomeView, DismissInput,
     DismissOutcomeView, DismissSessionInput, EditAndApproveInput, EditAndApproveOutcomeView,
-    EventContextInput, EventContextOutcomeView, ListMemoriesInput, MemoriesPageView,
-    MemoryDetailInput, MemoryDetailOutcomeView, MemoryIdReasonInput, PendingReviewsPageView,
-    PinOutcomeView, PresenceStatusView, RestoreOutcomeView, ReviewFilterInput, RevokeOutcomeView,
+    EventContextInput, EventContextOutcomeView, ListMemoriesInput, ListSessionsInput,
+    MemoriesPageView, MemoryDetailInput, MemoryDetailOutcomeView, MemoryIdReasonInput,
+    PendingReviewsPageView, PinOutcomeView, PresenceStatusView, RestoreOutcomeView,
+    ReviewFilterInput, RevokeOutcomeView, SearchInput, SearchResultView, SessionEventsInput,
+    SessionEventsOutcomeView, SessionMemoriesInput, SessionMemoriesOutcomeView, SessionsPageView,
     SiltbedApp, UnpinOutcomeView,
 };
 use tauri::{State, WebviewWindow};
@@ -141,6 +143,38 @@ pub async fn event_context(
     input: EventContextInput,
 ) -> Result<EventContextOutcomeView, AppError> {
     run_logged("event_context", state.app.event_context(input)).await
+}
+
+#[tauri::command]
+pub async fn list_sessions(
+    state: State<'_, DesktopState>,
+    input: ListSessionsInput,
+) -> Result<SessionsPageView, AppError> {
+    run_logged("list_sessions", state.app.list_sessions(input)).await
+}
+
+#[tauri::command]
+pub async fn session_events(
+    state: State<'_, DesktopState>,
+    input: SessionEventsInput,
+) -> Result<SessionEventsOutcomeView, AppError> {
+    run_logged("session_events", state.app.session_events(input)).await
+}
+
+#[tauri::command]
+pub async fn session_memories(
+    state: State<'_, DesktopState>,
+    input: SessionMemoriesInput,
+) -> Result<SessionMemoriesOutcomeView, AppError> {
+    run_logged("session_memories", state.app.session_memories(input)).await
+}
+
+#[tauri::command]
+pub async fn search(
+    state: State<'_, DesktopState>,
+    input: SearchInput,
+) -> Result<SearchResultView, AppError> {
+    run_logged("search", state.app.search(input)).await
 }
 
 #[tauri::command]

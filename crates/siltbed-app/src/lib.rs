@@ -22,6 +22,7 @@
 //! ```
 
 mod app;
+pub mod d2_types;
 mod error;
 pub mod gate;
 mod sanitize;
@@ -32,6 +33,16 @@ pub mod types;
 mod tests;
 
 pub use app::{AppConfig, SiltbedApp};
+pub use d2_types::{
+    ListSessionsInput, SearchEventHitView, SearchEventSessionView, SearchHighlightSpanView,
+    SearchHitView, SearchInput, SearchLayerInput, SearchMatchQualityView,
+    SearchMemoryDestinationView, SearchMemoryHitView, SearchResultView, SearchSemanticModeView,
+    SessionEventCursorView, SessionEventItemView, SessionEventsInput, SessionEventsOutcomeView,
+    SessionEventsPageView, SessionEventsPositionInput, SessionListCursorView, SessionListItemView,
+    SessionMemoriesInput, SessionMemoriesOutcomeView, SessionMemoriesPageView,
+    SessionMemoryEffectiveBodyView, SessionMemoryEvidenceView, SessionMemoryItemView,
+    SessionMemoryPlacementView, SessionParentFilterInput, SessionTitleSourceView, SessionsPageView,
+};
 pub use error::{AppError, AppErrorKind};
 pub use gate::{
     ActionTier, BatchMutatePermit, ContentReadPermit, CriticalPermit, MAX_BATCH_APPROVE_ITEMS,

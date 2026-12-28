@@ -11,7 +11,7 @@ function quotePresentInText(text: string, quote: string | null): boolean {
 
 /**
  * Fetch an event window and, if a matched quote is absent from a truncated long message
- * (`text_from + text.length < total_chars`), fetch subsequent slices via `text_from` until the
+ * (`next_text_from !== null`), fetch subsequent slices via `text_from` until the
  * quote is located or the message ends (§12.4, Blocking #10).
  */
 export async function fetchEventWindowForQuote(
@@ -49,19 +49,17 @@ export async function fetchEventWindowForQuote(
 
   while (
     chunksFetched < MAX_LONG_MESSAGE_CHUNKS &&
-    currentEvent.text_from + currentEvent.text.length < currentEvent.total_chars
+    currentEvent.next_text_from !== null
   ) {
     if (params.isCurrent && !params.isCurrent()) {
       return first;
     }
-    const chunkChars = [...currentEvent.text].length;
-    if (chunkChars === 0) {
-      break;
-    }
+    // `next_text_from` counts raw characters; the displayed text may be shorter after cleaning.
+    const rawChunkChars = currentEvent.next_text_from - currentEvent.text_from;
     // Slight overlap so a quote straddling a chunk boundary is never missed.
-    const overlap = Math.min(quoteLen, Math.floor(chunkChars / 2));
-    const nextOffset = currentEvent.text_from + Math.max(1, chunkChars - overlap);
-    if (nextOffset <= currentEvent.text_from || nextOffset >= currentEvent.total_chars) {
+    const overlap = Math.min(quoteLen, Math.floor(rawChunkChars / 2));
+    const nextOffset = currentEvent.next_text_from - overlap;
+    if (nextOffset <= currentEvent.text_from) {
       break;
     }
 

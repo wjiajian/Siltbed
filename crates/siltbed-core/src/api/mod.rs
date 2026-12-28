@@ -31,11 +31,17 @@ pub use human::{
     HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
     HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
     HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
-    HumanReviewResponse, HumanRevokeRequest, HumanSourceSetRequest, HumanSourcesResponse,
-    HumanUnpinRequest, MemoryHistory, MemoryHistoryAnchor, MemoryHistoryOutcome,
-    MemoryImportSummary, MemoryListCursor, MemoryListItem, MemoryListState, MemoryProjectFilter,
-    MemoryReviewAction, MemoryReviewActionItem, MemoryReviewActor, MemoryVersionProvenance,
-    ScanReport, SourceErrorBrief, SourceSetAction, SourceSetting, SourceStatusItem,
+    HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
+    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
+    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistory,
+    MemoryHistoryAnchor, MemoryHistoryOutcome, MemoryImportSummary, MemoryListCursor,
+    MemoryListItem, MemoryListState, MemoryProjectFilter, MemoryReviewAction,
+    MemoryReviewActionItem, MemoryReviewActor, MemoryVersionProvenance, ScanReport,
+    SessionEventCursor, SessionEventItem, SessionEventsOutcome, SessionEventsPage,
+    SessionEventsPosition, SessionListCursor, SessionListItem, SessionMemoriesOutcome,
+    SessionMemoriesPage, SessionMemoryEffectiveBody, SessionMemoryEvidence, SessionMemoryItem,
+    SessionMemoryPlacement, SessionParentFilter, SessionTitleSource, SourceErrorBrief,
+    SourceSetAction, SourceSetting, SourceStatusItem,
 };
 pub use maintenance::{CleanupStepStatus, PurgeCleanupReport, StartupMaintenanceReport};
 pub use memory::{

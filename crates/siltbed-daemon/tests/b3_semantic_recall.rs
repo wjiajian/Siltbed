@@ -1488,10 +1488,11 @@ async fn timed_out_query_does_not_block_switch_disable_or_shutdown_and_unloads_o
 
     // Switch to Qwen WITHOUT releasing E5's query barrier -> reload & Qwen backfill must finish fast.
     write_builtin_config(&paths, MODEL_QWEN);
+    // The barrier is still held, so a blocked reload would hit the client timeout (10 s).
     let reload_started = Instant::now();
     let _ = human.embedding_reload().await.unwrap();
     assert!(
-        reload_started.elapsed() < Duration::from_secs(1),
+        reload_started.elapsed() < Duration::from_secs(5),
         "model switch blocked on timed-out query"
     );
     wait_embedding(&human, |st| {
@@ -1538,7 +1539,7 @@ async fn timed_out_query_does_not_block_switch_disable_or_shutdown_and_unloads_o
     let st_off = human.embedding_reload().await.unwrap();
     assert_eq!(st_off.state, EmbeddingState::Off);
     assert!(
-        off_started.elapsed() < Duration::from_secs(1),
+        off_started.elapsed() < Duration::from_secs(5),
         "disable blocked on timed-out query"
     );
     assert_eq!(ctrl.instance_unload_count(1), 0);

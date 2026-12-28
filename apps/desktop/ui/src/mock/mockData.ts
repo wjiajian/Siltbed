@@ -42,11 +42,342 @@ export const MOCK_PROJECTS: ProjectSummaryView[] = [
   },
 ];
 
+const MOCK_MARKDOWN_PROPOSAL_BODY = `# 晨间报表发布前核对清单
+
+发布前必须完成以下核对，避免空表或错账发到全组邮箱。
+第二行紧跟上一行，核对单个换行是否保留为换行。
+
+## 核心原则
+
+- **「核心指标」**先于明细核对，**加粗**、*斜体*与~~手工拼表~~都要标明。
+- 命令与路径统一用行内代码，例如 \`./scripts/check-report.sh --date=today\`。
+  - 若夜间采集有延迟，等待补采完成再触发导出。
+  - 禁止跳过校验直接重跑邮件任务。
+
+> 发布窗口固定在工作日 09:30 前；一旦发现汇总偏差超过 0.5%，立刻停止外发并通知值班同学。
+
+### 执行步骤（按编号核对）
+
+1. 检查昨日分区文件是否齐全，确认编码为 UTF-8。
+2. 对比近七日均值，确认无异常跳变。
+10. 确认归档目录写入成功后再发送全组邮件。
+
+| 检查项 | 负责方 | 超时上限 |
+| :--- | :---: | ---: |
+| 夜间快照采集 | 数据平台 | 15 分钟 |
+| 汇总指标校验 | 报表服务 | 5 分钟 |
+| 邮件投递回执 | 通知网关 | 3 分钟 |
+
+\`\`\`bash
+./scripts/check-report.sh --date=today --strict
+./scripts/export-report.sh --format=csv --encoding=utf-8
+\`\`\`
+
+---
+
+参考：[发布值班手册](https://example.invalid/morning-report/deploy "晨间报表值班规范") 与 ![流水线拓扑图](https://example.invalid/morning-report/pipeline.png "夜间批量汇总流程")。`;
+
+function buildLongOperationsManual(variant: "old" | "new"): string {
+  const retryLine =
+    variant === "old"
+      ? "- 单个分片拉取失败后最多重试五次，每次退避 30 秒，超时阈值固定为 180 秒。"
+      : "- 单个分片拉取失败后最多重试三次，每次退避 15 秒，超时阈值调整为 120 秒。";
+
+  const extraCheckLines =
+    variant === "old"
+      ? [
+          "3. 核对当日汇总表行数不少于过去七日最小值的 85%，否则标记为待人工复核。",
+          "4. 核对货币字段均保留两位小数，不存在 NaN 或空字符串占位。",
+        ]
+      : [
+          "3. 核对当日汇总表行数不少于过去七日最小值的 90%，否则标记为待人工复核。",
+          "4. 核对货币字段均保留两位小数，不存在 NaN 或空字符串占位。",
+          "5. 核对跨时区订单已按本地自然日切分，不允许零点前后重复计入。",
+          "6. 核对导出文件大小不超过 25 MiB，超过时自动改发只读下载链接。",
+        ];
+
+  const handoffLine =
+    variant === "old"
+      ? "- 值班交接记录写在当日工单评论里，并抄送周报汇总群。"
+      : "- 值班交接记录写在当日工单评论里，并抄送值班交接群与报表负责人。";
+
+  return [
+    "# 夜间汇总流水线运行手册",
+    "",
+    "本手册记录「晨间报表」项目夜间批量汇总与早间发信的完整约定，适用于所有日常运维、值班排障与季度演练场景。",
+    "每一阶段都保留清晰的输入边界、重试策略、质量闸门与回滚手段，避免在无人值守时段静默产出缺漏或错账报表。",
+    "",
+    "## 一、调度时间与上游依赖",
+    "",
+    "1. 每日 01:00 触发上游业务快照归档，等待订单、结算、渠道三个分库全部输出完成标记。",
+    "2. 每日 01:30 启动本地拉取任务，按业务日期校验分区目录是否存在且只读校验和匹配。",
+    "3. 若 02:15 仍未集齐全部上游标记，流水线进入等待状态，每隔十分钟轮询一次直至 03:30。",
+    "4. 超过 03:30 仍缺少任一关键分库标记时，停止自动出表并向值班渠道发送黄色提醒。",
+    retryLine,
+    "- 拉取阶段严格以只读连接访问上游快照，不在上游库创建临时表或写入任何状态记录。",
+    "- 所有网络请求显式配置连接超时与读取超时，防止单个挂起连接拖垮整条夜间批次。",
+    "- 拉取日志只记录分片编号、耗时、行数与校验和，不记录任何原始客户明细字段。",
+    "- 磁盘剩余空间低于 10 GiB 时立刻中止拉取并报警，避免写满磁盘影响同机其他任务。",
+    "- 拉取完成后的原始分区文件保留十四天，超过十四天的旧快照由夜间清理任务按日回收。",
+    "- 上游某分库因维护窗口提前宣告延迟时，由值班同学在调度配置里登记当日顺延上限，不改默认阈值。",
+    "- 拉取并发数按下游存储吞吐上限固定为四路并行，防止突发读取打满共享磁盘带宽。",
+    "- 每个分片落盘后立即计算 SHA-256 摘要，与上游清单文件比对通过才进入下一阶段。",
+    "",
+    "## 二、清洗与标准化规则",
+    "",
+    "原始快照进入汇总引擎前，必须经过统一的字段清洗与编码标准化流程，保证下游计算完全可复现。",
+    "",
+    "- 字符编码统一转为无 BOM 的 UTF-8，遇到非法字节序列直接报错，不允许静默替换成问号。",
+    "- 时间戳统一按本地时区换算为自然日边界，严禁混用 UTC 日期与本地日期导致跨日错账。",
+    "- 渠道标识统一映射到项目维护的静态字典表，未知渠道归入未分类并触发人工核查提醒。",
+    "- 金额字段在计算阶段统一使用定点数或整型分单位，禁止使用二进制浮点数累加。",
+    "- 退款与冲正记录按原订单归属渠道单列展示，同时在净额列自动扣减，保持账目可追溯。",
+    "- 重复拉取同一业务日期时，先写入带批次号的临时目录，全部校验通过后再原子替换目标目录。",
+    "- 清洗阶段产出的中间文件统一采用列式压缩格式，便于后续按渠道与日期快速切片查询。",
+    "- 若清洗脚本版本发生升级，必须在说明里注明兼容范围，并对近三天历史快照做回归比对。",
+    "- 禁止在清洗规则里硬编码临时活动日期，所有节假日与促销窗口一律从配置文件读取。",
+    "- 清洗完成后输出一行摘要指标：输入行数、过滤行数、异常行数、耗时毫秒数与输出文件校验和。",
+    "- 空值字段按列定义显式区分「缺失」与「零值」，不允许在清洗阶段把缺失悄悄填成零。",
+    "- 字符串字段仅清理首尾控制字符，保留用户原始大小写与标点，方便财务复核对账单。",
+    "- 清洗任务保持完全幂等：同一输入快照重跑任意次数，产出的中间列式文件必须逐字节一致。",
+    "",
+    "## 三、指标汇总与质量闸门",
+    "",
+    "汇总引擎按日、按渠道、按品类三个维度生成报表视图，并在导出前依次通过质量闸门检查。",
+    "",
+    "1. 核对总营收等于各渠道营收之和，误差必须严格为零分，不允许任何舍入差额残留。",
+    "2. 核对新增用户、活跃用户与下单用户三项指标满足单调关系，不存在下单大于活跃的矛盾。",
+    ...extraCheckLines,
+    "- 质量闸门任意一条失败时，立即阻断后续导出与邮件投递，并保留现场中间文件以便排查。",
+    "- 质量报告以结构化文本写入当日归档目录，包含每条规则的实测值、基线值与判定结果。",
+    "- 若因业务大促导致指标合法暴涨，由值班人员在复核面板填写原因后手动放行当次批次。",
+    "- 手动放行只对当次业务日期生效，不会永久修改质量闸门的默认阈值与检查逻辑。",
+    "- 每周一自动生成过去七天的质量闸门趋势摘要，帮助团队及时发现缓慢漂移的数据问题。",
+    "- 汇总查询涉及跨月区间时，由程序自动合并对应月份的分区文件，禁止手工拼接历史文件。",
+    "- 单个汇总查询的内存占用上限控制在 512 MiB 以内，大表一律采用分批流式扫描读取。",
+    "- 汇总阶段产出的指标口径变更必须同步更新字段说明文档，并在变更首周附带新旧口径对照。",
+    "- 指标口径文档与代码仓库同版本维护，任何未走评审的临时 SQL 不得直接替换正式汇总脚本。",
+    "- 同比与环比计算统一采用相同的自然日对齐规则，遇到闰年或大小月差异时在脚注里写明。",
+    "- 所有衍生比率指标在分母为零时显式展示为「—」，不允许输出无穷大或除零错误堆栈。",
+    "",
+    "## 四、导出格式与分发约定",
+    "",
+    "通过全部质量闸门后，系统按固定模板生成 CSV 与 Markdown 摘要，并按季度目录归档保存。",
+    "",
+    "- 导出命名规则固定为 `morning-report-YYYY-MM-DD.csv`，日期始终取业务发生日的本地日期。",
+    "- CSV 文件首行固定输出中文表头，逗号分隔，包含引号或换行的单元格严格按 RFC 4180 转义。",
+    "- 邮件正文仅附核心汇总表与异常提示，完整明细作为附件随邮件发送，方便移动端快速浏览。",
+    "- 导出目录按季度建立子目录（例如 2026-Q4），目录内按自然日存放当日成品与校验清单。",
+    "- 邮件发送采用幂等键控制，同一业务日期重跑导出不会向全组重复投递多封相同晨报。",
+    "- 若邮件网关返回临时限流，按指数退避重试，超过五分钟仍未送达则改发值班即时通知。",
+    "- 收件人名单从统一配置读取，人员入离职变动通过配置变更生效，不在脚本里写死邮箱。",
+    "- 节假日停发规则由日历配置统一管理，停发期间仍照常完成后台汇总与归档，仅跳过发信。",
+    "- 历史补发邮件必须在标题前缀标注「补发」与对应业务日期，避免与当日晨报混淆。",
+    "- 导出的 Markdown 摘要同时归档到内部只读站点，便于回顾整月走势与历史异常标注。",
+    "- 若当次批次启用了人工放行，邮件顶部必须附带一行放行说明与审批记录编号。",
+    "",
+    "## 五、监控告警与容量规划",
+    "",
+    "为保证流水线在业务增长后仍能稳定在 09:30 前交付，每晚运行都会上报各阶段耗时与资源指标。",
+    "",
+    "- 单日总耗时连续三天超过四十分钟时自动触发性能回顾提醒，优先排查慢查询与磁盘竞争。",
+    "- 月度归档目录体积每季度统计一次，预测未来半年的磁盘余量并在低于 30% 时提前扩容。",
+    "- 告警分为提示、警告、阻断三个等级：阻断告警必须电话或强提醒值班同学，提示告警仅记日志。",
+    "- 同一批次的同一故障原因在三十分钟内合并告警，避免值班群被重复报错刷屏掩盖新问题。",
+    "- 夜间机器计划重启或系统升级前，先暂停调度触发器，恢复后由值班同学确认补跑窗口。",
+    "",
+    "## 六、常见故障排查与恢复",
+    "",
+    "遇到夜间批次超时或闸门拦截时，按以下顺序定位原因，优先保住数据准确性而非盲目重跑。",
+    "",
+    "1. 查看当日批次日志末尾的阶段状态，确认停在拉取、清洗、汇总还是导出投递环节。",
+    "2. 若停在拉取环节，检查上游快照完成标记的时间戳与文件大小，确认并非上游延迟写完。",
+    "3. 若停在清洗环节，定位首个报错行号与字段名，对照近期上游表结构变更记录核实。",
+    "4. 若停在汇总闸门，优先对比分渠道明细，区分真实业务波动与上游重复推送导致的翻倍。",
+    "5. 确认根因并修复后，使用指定业务日期参数重新触发整条批次，不手动修改中间 CSV 文件。",
+    "6. 补跑完成后重新核对校验清单与文件哈希，确认归档目录与邮件附件完全一致。",
+    "",
+    "```bash",
+    "./scripts/run-nightly.sh --date=2026-12-27 --verify-only",
+    "./scripts/run-nightly.sh --date=2026-12-27 --publish",
+    "```",
+    "",
+    "## 七、权限隔离与审计要求",
+    "",
+    "- 流水线服务账号只持有上游快照只读权限与本地归档目录写入权限，不具备线上业务库写权限。",
+    "- 邮件发送凭证与只读令牌统一存放在受保护的凭据库中，严禁写入脚本仓库、日志或报错消息。",
+    "- 任何人工放行、阈值变更与补发操作均写入不可篡改的审计记录，保留至少十二个月供复查。",
+    "- 外部协作者仅可获取脱敏汇总报表，原始明细导出与排障日志仅限项目核心成员在本机查阅。",
+    "",
+    "## 八、值班交接与变更记录",
+    "",
+    "- 每次手动干预、阈值调整或补发报表都必须留下简要记录，说明触发原因、影响范围与处理人。",
+    handoffLine,
+    "- 连续两周未出现异常的临时兜底开关应及时清理，避免长期积累难以理解的历史分支。",
+    "- 每季度末组织一次演练，验证从零重建近七天快照汇总的耗时与结果一致性。",
+    "- 演练中发现的脚本缺口与文档过时内容在一周内回写到仓库与手册，保持文档与现状一致。",
+    "- 任何涉及收件人范围扩大或外发渠道新增的改动，都必须经过负责人确认后再合入主分支。",
+    "- 本手册作为项目长期规范维护，改动时通过逐行对照核对每一处调整，防止误改关键阈值。",
+    "",
+    "## 九、核心字段口径速查",
+    "",
+    "| 字段名 | 类型 | 口径说明 |",
+    "| :--- | :---: | :--- |",
+    "| `biz_date` | 日期 | 按本地时区切分的自然日，格式 `YYYY-MM-DD` |",
+    "| `gross_cents` | 整数 | 当日成交总额（单位：分），未扣除退款 |",
+    "| `net_cents` | 整数 | 扣除当日退款与冲正后的净营收（单位：分） |",
+    "| `active_users` | 整数 | 当日至少产生一次有效会话的去重用户数 |",
+    "| `paying_users` | 整数 | 当日至少完成一笔已支付订单的去重用户数 |",
+  ].join("\n");
+}
+
+const MOCK_LONG_MANUAL_OLD = buildLongOperationsManual("old");
+const MOCK_LONG_MANUAL_NEW = buildLongOperationsManual("new");
+
+const MOCK_MEMORY_MARKDOWN_BODY = `# 报表存储与校验约定
+
+为避免单文件膨胀和跨月统计缓慢，数据持久化遵循以下规范。
+
+## 分区与命名
+
+- 每个月保存为一个独立数据文件，文件名使用 **「\`YYYY-MM\`」** 格式，例如 \`2026-12.db\`。
+- 跨月查询由程序自动按时间范围合并，~~不要手工拼接导出表~~。
+- 写入前先过编码与字段校验，遇到异常直接中断并写明行号。
+
+> 已锁定的历史月份文件默认只读，订正历史账目必须走补录流程。
+
+| 项目 | 约定值 | 备注 |
+| :--- | :---: | ---: |
+| 字符编码 | UTF-8 | 无 BOM |
+| 分批大小 | 10,000 行 | 防止内存峰值 |
+| 归档粒度 | 按季度 | 如 \`2026-Q4\` |
+
+\`\`\`sql
+SELECT month_key, COUNT(*) AS rows_total
+FROM monthly_summary
+WHERE month_key >= '2026-10'
+GROUP BY month_key;
+\`\`\`
+
+详见 [存储设计说明](https://example.invalid/morning-report/storage "内部架构文档")。`;
+
 /**
  * Strictly sorted newest-first to match real backend ordering (D2).
  */
 export function createMockPendingItems(): PendingReviewItemView[] {
   const items: PendingReviewItemView[] = [
+    {
+      memory_id: "mem-pending-markdown",
+      scope: "project",
+      project_id: "proj-morning-report",
+      lifecycle: "durable",
+      topic_key: "release-checklist-markdown",
+      head_version_id: "ver-md-1",
+      head_state: "proposed",
+      head_category: "workflow",
+      head_stance: "affirmed",
+      head_title: "晨间报表发布前核对清单",
+      head_body: MOCK_MARKDOWN_PROPOSAL_BODY,
+      head_reason: "整理晨间报表发布前需要核对的步骤、表格与脚本命令",
+      head_content_hash: "1212121212121212121212121212121212121212121212121212121212121212",
+      head_recorded_at: todayAt(10, 55),
+      head_valid_from: null,
+      head_valid_to: null,
+      head_expires_at: null,
+      head_supersedes_memory_id: null,
+      head_provider: "claude_code",
+      head_native_session_id: "ses-mock-md",
+      effective_version_id: null,
+      effective_basis: null,
+      effective_detail: null,
+      pinned_at: null,
+      needs_approval: true,
+      pending_archive_proposal: null,
+      pending_supersede: null,
+      head_evidence: [
+        {
+          ord: 0,
+          quote: "发布前按清单把快照、指标、脚本和回执都过一遍，别漏项。",
+          event_id: "evt-mock-md",
+          source_state: "matched",
+          span: { char_start: 0, char_end: 27 },
+          denial_reasons: [
+            {
+              code: "body_does_not_match_quote",
+              label: "正文和你的原话不完全一样",
+            },
+          ],
+          gate_version: 1,
+          checked_at: todayAt(10, 55),
+          hidden_chars: false,
+        },
+      ],
+      effective_evidence_stale: false,
+      hidden_chars: false,
+    },
+    {
+      memory_id: "mem-pending-long-update",
+      scope: "project",
+      project_id: "proj-morning-report",
+      lifecycle: "durable",
+      topic_key: "nightly-pipeline-manual",
+      head_version_id: "ver-long-2",
+      head_state: "proposed",
+      head_category: "workflow",
+      head_stance: "affirmed",
+      head_title: "夜间汇总流水线运行手册",
+      head_body: MOCK_LONG_MANUAL_NEW,
+      head_reason: "收紧拉取重试次数与超时上限，补充跨时区和附件大小两条质量闸门",
+      head_content_hash: "1313131313131313131313131313131313131313131313131313131313131313",
+      head_recorded_at: todayAt(10, 48),
+      head_valid_from: null,
+      head_valid_to: null,
+      head_expires_at: null,
+      head_supersedes_memory_id: null,
+      head_provider: "codex",
+      head_native_session_id: "ses-mock-long",
+      effective_version_id: "ver-long-1",
+      effective_basis: "human_approved",
+      effective_detail: {
+        version_id: "ver-long-1",
+        category: "workflow",
+        stance: "affirmed",
+        title: "夜间汇总流水线运行手册",
+        body: MOCK_LONG_MANUAL_OLD,
+        reason: "初次沉淀夜间汇总流水线运维手册",
+        recorded_at: daysAgoAt(15, 11, 30),
+        valid_from: null,
+        valid_to: null,
+        expires_at: null,
+        content_hash: "1414141414141414141414141414141414141414141414141414141414141414",
+        evidence: [],
+        hidden_chars: false,
+      },
+      pinned_at: null,
+      needs_approval: true,
+      pending_archive_proposal: null,
+      pending_supersede: null,
+      head_evidence: [
+        {
+          ord: 0,
+          quote: "把夜间拉取重试改成三次、阈值提到 90%，再补上跨时区和附件大小检查。",
+          event_id: "evt-mock-long",
+          source_state: "matched",
+          span: { char_start: 0, char_end: 34 },
+          denial_reasons: [
+            {
+              code: "existing_effective_protected",
+              label: "这条记忆已有生效版本，不能自动覆盖",
+            },
+          ],
+          gate_version: 1,
+          checked_at: todayAt(10, 48),
+          hidden_chars: false,
+        },
+      ],
+      effective_evidence_stale: false,
+      hidden_chars: false,
+    },
     {
       memory_id: "mem-pending-update",
       scope: "project",
@@ -718,6 +1049,33 @@ export function createMockPendingItems(): PendingReviewItemView[] {
 export function createMockMemories(): MemoryListItemView[] {
   const items: MemoryListItemView[] = [
     {
+      memory_id: "mem-eff-markdown-guide",
+      version_id: "ver-md-guide-1",
+      scope: "project",
+      project_id: "proj-morning-report",
+      lifecycle: "durable",
+      topic_key: "a-storage-spec",
+      category: "decision",
+      stance: "affirmed",
+      title: "报表存储与校验约定",
+      body_excerpt: "为避免单文件膨胀和跨月统计缓慢，数据持久化遵循按月分文件、UTF-8 无 BOM 与分批读取约定。",
+      body_chars: MOCK_MEMORY_MARKDOWN_BODY.length,
+      head_state: "active",
+      effective_basis: "human_approved",
+      has_pending_update: false,
+      pinned: true,
+      archived_at: null,
+      superseded_by: null,
+      valid_from: null,
+      valid_to: null,
+      expires_at: null,
+      active_now: true,
+      recorded_at: todayAt(9, 40),
+      approved_at: todayAt(9, 45),
+      provider: "claude_code",
+      hidden_chars: false,
+    },
+    {
       memory_id: "mem-eff-filename",
       version_id: "ver-fn-1",
       scope: "project",
@@ -940,6 +1298,93 @@ export function createMockMemories(): MemoryListItemView[] {
 
 export function createMockDetails(): Map<string, MemoryDetailView> {
   const map = new Map<string, MemoryDetailView>();
+
+  map.set("mem-eff-markdown-guide", {
+    memory_id: "mem-eff-markdown-guide",
+    scope: "project",
+    project_id: "proj-morning-report",
+    lifecycle: "durable",
+    topic_key: "a-storage-spec",
+    head_version_id: "ver-md-guide-1",
+    head_state: "active",
+    effective_version_id: "ver-md-guide-1",
+    effective_basis: "human_approved",
+    has_pending_update: false,
+    superseded_by: null,
+    pinned_at: todayAt(9, 50),
+    archived_at: null,
+    unverified: false,
+    pending_archive_proposal: null,
+    pending_supersede: null,
+    version: {
+      version_id: "ver-md-guide-1",
+      category: "decision",
+      stance: "affirmed",
+      author_kind: "agent",
+      recorded_at: todayAt(9, 40),
+      valid_from: null,
+      valid_to: null,
+      expires_at: null,
+      content_hash: "abababababababababababababababababababababababababababababababab",
+      title: "报表存储与校验约定",
+      body: MOCK_MEMORY_MARKDOWN_BODY,
+      reason: "统一汇总存储结构与编码检查口径",
+      provider: "claude_code",
+      native_session_id: "ses-mock-md-guide",
+      session_id: "silt-ses-md-guide",
+      refs: [
+        { kind: "file", value: "src/storage/monthly.rs", hidden_chars: false },
+        { kind: "url", value: "https://example.invalid/morning-report/storage", hidden_chars: false },
+      ],
+      evidence: [
+        {
+          ord: 0,
+          quote: "以后都按月分文件，别再往一个大表里塞了。",
+          event_id: "evt-mock-month",
+          source_state: "matched",
+          hidden_chars: false,
+        },
+      ],
+      hidden_chars: false,
+    },
+    versions: [
+      {
+        version_id: "ver-md-guide-1",
+        author_kind: "agent",
+        provider: "claude_code",
+        native_session_id: "ses-mock-md-guide",
+        session_id: "silt-ses-md-guide",
+        recorded_at: todayAt(9, 40),
+        category: "decision",
+        stance: "affirmed",
+        valid_from: null,
+        valid_to: null,
+        expires_at: null,
+      },
+    ],
+    versions_total: 1,
+    actions: [
+      {
+        action: "pin",
+        actor: "human",
+        version_id: "ver-md-guide-1",
+        reason: null,
+        recorded_at: todayAt(9, 50),
+        hidden_chars: false,
+      },
+      {
+        action: "approve",
+        actor: "human",
+        version_id: "ver-md-guide-1",
+        reason: null,
+        recorded_at: todayAt(9, 45),
+        hidden_chars: false,
+      },
+    ],
+    actions_total: 2,
+    anchor: { session_id: "silt-ses-old-1", event_id: "evt-mock-month" },
+    hidden_chars: false,
+  });
 
   map.set("mem-eff-export-monthly", {
     memory_id: "mem-eff-export-monthly",
@@ -1357,6 +1802,102 @@ export function createMockDetails(): Map<string, MemoryDetailView> {
 export function createMockEventWindows(): Map<string, EventWindowView> {
   const map = new Map<string, EventWindowView>();
 
+  map.set("evt-mock-md", {
+    session_id: "silt-ses-md",
+    provider: "claude_code",
+    native_session_id: "ses-mock-md",
+    project_id: "proj-morning-report",
+    before: [
+      {
+        event_id: "evt-mock-md-b1",
+        ordinal: 1,
+        role: "assistant",
+        author_kind: "agent",
+        occurred_at: todayAt(10, 52),
+        text: "晨间报表的发布脚本和表格核对项已经整理好了，要不要存成一条发布清单？",
+        text_from: 0,
+        total_chars: 34,
+        next_text_from: null,
+        hidden_chars: false,
+      },
+    ],
+    event: {
+      event_id: "evt-mock-md",
+      ordinal: 2,
+      role: "user",
+      author_kind: "human",
+      occurred_at: todayAt(10, 54),
+      text: "好，发布前按清单把快照、指标、脚本和回执都过一遍，别漏项。",
+      text_from: 0,
+      total_chars: 29,
+      next_text_from: null,
+      hidden_chars: false,
+    },
+    after: [
+      {
+        event_id: "evt-mock-md-a1",
+        ordinal: 3,
+        role: "assistant",
+        author_kind: "agent",
+        occurred_at: todayAt(10, 55),
+        text: "已整理成带步骤、表格与命令的发布清单提议，等你批准。",
+        text_from: 0,
+        total_chars: 26,
+        next_text_from: null,
+        hidden_chars: false,
+      },
+    ],
+    hidden_chars: false,
+  });
+
+  map.set("evt-mock-long", {
+    session_id: "silt-ses-long",
+    provider: "codex",
+    native_session_id: "ses-mock-long",
+    project_id: "proj-morning-report",
+    before: [
+      {
+        event_id: "evt-mock-long-b1",
+        ordinal: 3,
+        role: "assistant",
+        author_kind: "agent",
+        occurred_at: todayAt(10, 45),
+        text: "目前夜间流水线运行手册里写的是最多重试五次、行数下限 85%。",
+        text_from: 0,
+        total_chars: 30,
+        next_text_from: null,
+        hidden_chars: false,
+      },
+    ],
+    event: {
+      event_id: "evt-mock-long",
+      ordinal: 4,
+      role: "user",
+      author_kind: "human",
+      occurred_at: todayAt(10, 47),
+      text: "把夜间拉取重试改成三次、阈值提到 90%，再补上跨时区和附件大小检查。",
+      text_from: 0,
+      total_chars: 34,
+      next_text_from: null,
+      hidden_chars: false,
+    },
+    after: [
+      {
+        event_id: "evt-mock-long-a1",
+        ordinal: 5,
+        role: "assistant",
+        author_kind: "agent",
+        occurred_at: todayAt(10, 48),
+        text: "已按要求只改动手册里对应的几处规则，提交新版本等你核对。",
+        text_from: 0,
+        total_chars: 29,
+        next_text_from: null,
+        hidden_chars: false,
+      },
+    ],
+    hidden_chars: false,
+  });
+
   map.set("evt-mock-retry", {
     session_id: "silt-ses-1",
     provider: "claude_code",
@@ -1372,6 +1913,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "会自动重试，最多五次。这是之前定下的，记忆里有。",
         text_from: 0,
         total_chars: 25,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1384,6 +1926,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "失败了要重试，最多三次就停。",
       text_from: 0,
       total_chars: 14,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [
@@ -1396,6 +1939,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "改成三次了，第三次失败后停下并报错。这条会改动你批准过的记忆，所以我只提交，等你批准。",
         text_from: 0,
         total_chars: 42,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1417,6 +1961,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "周报邮件改到周五五点发，六点大家下班了。",
       text_from: 0,
       total_chars: 20,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [
@@ -1429,6 +1974,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "已提交更新为周五 17:00，等你确认。",
         text_from: 0,
         total_chars: 17,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1450,6 +1996,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "收件人还是保持全组列表不变。",
       text_from: 0,
       total_chars: 14,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -1471,6 +2018,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "别在启动时自动迁移数据库了，刚才锁表十分钟。",
       text_from: 0,
       total_chars: 21,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [
@@ -1483,6 +2031,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "明白，我把原来的决定改成「不要采用」并记成教训，等你批准。",
         text_from: 0,
         total_chars: 29,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1504,6 +2053,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "帮我看下这个柱状图比例是不是怪怪的。",
         text_from: 0,
         total_chars: 18,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1516,6 +2066,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "因为纵轴不是从零开始。我已把所有图表的纵轴改成从零开始。",
       text_from: 0,
       total_chars: 28,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -1537,6 +2088,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "报表查询慢的话先加个短缓存。",
         text_from: 0,
         total_chars: 14,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1549,6 +2101,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "已加上五分钟缓存并记录下来。",
       text_from: 0,
       total_chars: 14,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -1570,6 +2123,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "给报表页加一个导出按钮，导出的文件统一用 UTF-8。",
       text_from: 0,
       total_chars: 25,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [
@@ -1582,6 +2136,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "已经加好了。导出走后台任务，编码固定为 UTF-8，带表头。",
         text_from: 0,
         total_chars: 28,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1603,6 +2158,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "窄屏时标题没有换行，已经改成标题在上、按钮在下。",
         text_from: 0,
         total_chars: 24,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1615,6 +2171,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "以后都用简短的中文回我。",
       text_from: 0,
       total_chars: 12,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [
@@ -1627,6 +2184,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "好。这条对所有项目都有用，我按全局偏好提交了，等你批准。",
         text_from: 0,
         total_chars: 28,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1648,6 +2206,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "上线前把图片压一压。",
         text_from: 0,
         total_chars: 10,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],
@@ -1660,6 +2219,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "已把图片都压到 300 KB 以内，并把这个做法提交成一条流程。",
       text_from: 0,
       total_chars: 29,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -1681,6 +2241,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "打包完记得把图片复制过去。",
       text_from: 0,
       total_chars: 13,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -1702,6 +2263,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "导出目录改按季度分吧，按月目录太多了。",
       text_from: 0,
       total_chars: 19,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -1723,6 +2285,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
       text: "以后都按月分文件，别再往一个大表里塞了。",
       text_from: 0,
       total_chars: 20,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [
@@ -1735,6 +2298,7 @@ export function createMockEventWindows(): Map<string, EventWindowView> {
         text: "明白，已改成按月分文件保存，查询时自动合并。",
         text_from: 0,
         total_chars: 22,
+        next_text_from: null,
         hidden_chars: false,
       },
     ],

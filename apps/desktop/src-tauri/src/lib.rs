@@ -130,6 +130,10 @@ pub fn run() {
             commands::list_memories,
             commands::memory_detail,
             commands::event_context,
+            commands::list_sessions,
+            commands::session_events,
+            commands::session_memories,
+            commands::search,
             commands::approve,
             commands::batch_approve,
             commands::edit_and_approve,
@@ -379,7 +383,14 @@ mod tests {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let commands_rs =
             fs::read_to_string(manifest_dir.join("src/commands.rs")).expect("read src/commands.rs");
-        for forbidden in ["state =", "verified =", "title =", "body =", "reason ="] {
+        for forbidden in [
+            "state =",
+            "verified =",
+            "title =",
+            "body =",
+            "reason =",
+            "query =",
+        ] {
             assert!(
                 !commands_rs.contains(forbidden),
                 "src/commands.rs log statements must not include `{forbidden}` (§12.1)"

@@ -1,8 +1,9 @@
 import type { PresenceStatusView } from "../bindings";
 import { formatRemainingPresence } from "../utils/format";
+import type { AppPage } from "../utils/navigation";
 import { Icon } from "./Icon";
 
-export type AppPage = "review" | "memories" | "settings";
+export type { AppPage };
 
 interface SidebarProps {
   activePage: AppPage;
@@ -56,6 +57,28 @@ export function Sidebar({
       >
         <Icon name="book" />
         <span className="nav-label">记忆</span>
+      </button>
+
+      <button
+        type="button"
+        className="nav-item"
+        disabled={navDisabled}
+        aria-current={activePage === "conversations" ? "page" : undefined}
+        onClick={() => onSelectPage("conversations")}
+      >
+        <Icon name="chat" />
+        <span className="nav-label">对话</span>
+      </button>
+
+      <button
+        type="button"
+        className="nav-item"
+        disabled={navDisabled}
+        aria-current={activePage === "search" ? "page" : undefined}
+        onClick={() => onSelectPage("search")}
+      >
+        <Icon name="search" />
+        <span className="nav-label">搜索</span>
       </button>
 
       <div className="sidebar-spacer" />

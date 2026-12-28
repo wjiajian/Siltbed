@@ -4,6 +4,7 @@ import "./styles/tokens.css";
 import "./styles/app.css";
 import { App, type AppInitialOptions } from "./App";
 import type { AppPage } from "./components/Sidebar";
+import type { ConversationTarget } from "./utils/navigation";
 
 function parseMockInitialOptions(): AppInitialOptions | undefined {
   if (!__SILTBED_MOCK_MODE__) {
@@ -14,16 +15,29 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
   const pageParam = params.get("page");
 
   let initialPage: AppPage = "review";
-  if (pageParam === "memories" || pageParam === "settings" || pageParam === "review") {
+  if (
+    pageParam === "memories" ||
+    pageParam === "settings" ||
+    pageParam === "review" ||
+    pageParam === "conversations" ||
+    pageParam === "search"
+  ) {
     initialPage = pageParam;
   } else if (scenario.startsWith("memories") || scenario === "route-not-found") {
     initialPage = "memories";
+  } else if (scenario.startsWith("conv")) {
+    initialPage = "conversations";
+  } else if (scenario.startsWith("search")) {
+    initialPage = "search";
   } else if (scenario.startsWith("settings")) {
     initialPage = "settings";
   }
 
   let initialFocusMemoryId: string | null = null;
-  if (scenario === "review-unmatched") initialFocusMemoryId = "mem-pending-unmatched";
+  if (scenario === "review-markdown") initialFocusMemoryId = "mem-pending-markdown";
+  else if (scenario === "review-long-update") initialFocusMemoryId = "mem-pending-long-update";
+  else if (scenario === "review-update") initialFocusMemoryId = "mem-pending-update";
+  else if (scenario === "review-unmatched") initialFocusMemoryId = "mem-pending-unmatched";
   else if (scenario === "review-supersede") initialFocusMemoryId = "mem-pending-supersede";
   else if (scenario === "review-archive") initialFocusMemoryId = "mem-pending-archive";
   else if (scenario === "review-hidden-chars") initialFocusMemoryId = "mem-pending-hidden";
@@ -38,9 +52,39 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     initialFocusMemoryId = "mem-pending-both";
   }
 
+  let initialConversationTarget: ConversationTarget | null = null;
+  if (scenario === "conv-main") {
+    initialConversationTarget = { sessionId: "silt-ses-1", focusEventId: "evt-mock-utf8" };
+  } else if (scenario === "conv-ev6") {
+    initialConversationTarget = { sessionId: "silt-ses-ev6", focusEventId: "evt-ev6-0" };
+  } else if (scenario === "conv-longmsg") {
+    initialConversationTarget = { sessionId: "silt-ses-longmsg", focusEventId: "evt-longmsg-1" };
+  } else if (scenario === "conv-300") {
+    initialConversationTarget = { sessionId: "silt-ses-300" };
+  } else if (scenario === "conv-top-short") {
+    initialConversationTarget = { sessionId: "silt-ses-top-short" };
+  } else if (scenario === "conv-prepend-short") {
+    initialConversationTarget = { sessionId: "silt-ses-prepend-short" };
+  } else if (scenario === "conv-empty") {
+    initialConversationTarget = { sessionId: "silt-ses-empty" };
+  }
+
+  let initialSearchQuery: string | null = null;
+  if (
+    scenario === "search-results" ||
+    scenario === "search-keyword-only" ||
+    scenario === "search-disabled"
+  ) {
+    initialSearchQuery = "导出 UTF-8";
+  } else if (scenario === "search-empty") {
+    initialSearchQuery = "不存在的检索词xyz";
+  }
+
   return {
     initialPage,
     initialFocusMemoryId,
+    initialConversationTarget,
+    initialSearchQuery,
     initialBatchMode: scenario === "review-batch",
     initialEditMode: scenario === "review-edit",
     initialOutcomeUnknown:

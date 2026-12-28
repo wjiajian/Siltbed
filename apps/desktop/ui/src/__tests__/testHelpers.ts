@@ -12,6 +12,12 @@ import type {
   ProjectSummaryView,
 } from "../bindings";
 
+/**
+ * One clock reading for all fixtures: two rows built a millisecond apart would otherwise sort by
+ * recency in the opposite order from the one the test wrote down.
+ */
+const FIXTURE_NOW = Date.now();
+
 export type MockedTransport = {
   [K in keyof DesktopTransport]: Mock<DesktopTransport[K]>;
 };
@@ -102,7 +108,7 @@ export function makePendingItem(
     head_body: "默认正文内容。",
     head_reason: "测试原因",
     head_content_hash: "11".repeat(32),
-    head_recorded_at: Date.now() - 60_000,
+    head_recorded_at: FIXTURE_NOW - 60_000,
     head_valid_from: null,
     head_valid_to: null,
     head_expires_at: null,
@@ -127,7 +133,7 @@ export function makePendingItem(
           { code: "body_does_not_match_quote", label: "正文和你的原话不完全一样" },
         ],
         gate_version: 1,
-        checked_at: Date.now() - 60_000,
+        checked_at: FIXTURE_NOW - 60_000,
         hidden_chars: false,
       },
     ],
@@ -162,8 +168,8 @@ export function makeMemoryListItem(
     valid_to: null,
     expires_at: null,
     active_now: true,
-    recorded_at: Date.now() - 3_600_000,
-    approved_at: Date.now() - 3_500_000,
+    recorded_at: FIXTURE_NOW - 3_600_000,
+    approved_at: FIXTURE_NOW - 3_500_000,
     provider: "claude_code",
     hidden_chars: false,
     ...overrides,
@@ -171,7 +177,7 @@ export function makeMemoryListItem(
 }
 
 export function makeMemoryDetail(overrides: Partial<MemoryDetailView> = {}): MemoryDetailView {
-  const baseRecorded = Date.now() - 3_600_000;
+  const baseRecorded = FIXTURE_NOW - 3_600_000;
   return {
     memory_id: "mem-eff-1",
     scope: "project",
@@ -262,10 +268,11 @@ export function makeEventWindow(overrides: Partial<EventWindowView> = {}): Event
       ordinal: 1,
       role: "user",
       author_kind: "human",
-      occurred_at: Date.now() - 120_000,
+      occurred_at: FIXTURE_NOW - 120_000,
       text: "前缀文字，这是核对到的原话，后缀文字。",
       text_from: 0,
       total_chars: 19,
+      next_text_from: null,
       hidden_chars: false,
     },
     after: [],
@@ -305,6 +312,25 @@ export function createFakeTransport(
     eventContext: vi.fn(async () => ({
       outcome: "found" as const,
       detail: makeEventWindow(),
+    })),
+    listSessions: vi.fn(async () => ({
+      items: [],
+      total: 0,
+      next_cursor: null,
+    })),
+    sessionEvents: vi.fn(async () => ({
+      outcome: "session_not_found" as const,
+    })),
+    sessionMemories: vi.fn(async () => ({
+      outcome: "session_not_found" as const,
+    })),
+    search: vi.fn(async () => ({
+      hits: [],
+      match_quality: "none" as const,
+      next_cursor: null,
+      semantic_mode: "disabled" as const,
+      index_lagging: false,
+      index_lag: 0,
     })),
     approve: vi.fn(async (input) => ({
       outcome: "approved" as const,

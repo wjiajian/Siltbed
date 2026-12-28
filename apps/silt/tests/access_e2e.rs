@@ -341,6 +341,9 @@ fn open_raw_pty() -> (OwnedFd, OwnedFd) {
     (master, slave)
 }
 
+/// Generous so that a busy machine does not look like a hang.
+const PTY_EXIT_LIMIT: Duration = Duration::from_secs(60);
+
 struct PtyResult {
     status: std::process::ExitStatus,
     stdout: String,
@@ -400,6 +403,7 @@ impl PtySession {
         self.master_writer.flush().expect("flush PTY");
     }
 
+    /// `timeout` only catches a child that hangs forever; it is not a speed requirement.
     fn finish(mut self, timeout: Duration) -> PtyResult {
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -819,7 +823,7 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
     let mut pty = env.spawn_pty(&["access", "set", "human-only"], None);
     pty.wait_for("Apply this access mode change?", Duration::from_secs(5));
     pty.send_line("y");
-    let res = pty.finish(Duration::from_secs(5));
+    let res = pty.finish(PTY_EXIT_LIMIT);
     assert!(res.status.success(), "{}\n{}", res.stdout, res.stderr);
 
     let status_out = env.run_piped(&["status"], None);
@@ -908,7 +912,7 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
         Duration::from_secs(5),
     );
     pty_rt.send_line("y");
-    assert!(pty_rt.finish(Duration::from_secs(5)).status.success());
+    assert!(pty_rt.finish(PTY_EXIT_LIMIT).status.success());
 
     for cmd_args in [
         vec!["recall", "unwrap"],
@@ -934,7 +938,7 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
     // In a real PTY, `recall` succeeds even with `require_terminal = on`.
     let pty_recall = env
         .spawn_pty(&["recall", "unwrap"], None)
-        .finish(Duration::from_secs(5));
+        .finish(PTY_EXIT_LIMIT);
     assert!(
         pty_recall.status.success(),
         "{}\n{}",
@@ -949,7 +953,7 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
     pty_relax.wait_for("Warning:", Duration::from_secs(5));
     pty_relax.wait_for("Apply this access mode change?", Duration::from_secs(5));
     pty_relax.send_line("n");
-    let relax_res = pty_relax.finish(Duration::from_secs(5));
+    let relax_res = pty_relax.finish(PTY_EXIT_LIMIT);
     assert!(!relax_res.status.success());
     assert_eq!(
         human.access().await.unwrap().agent_mode,
@@ -1016,7 +1020,7 @@ fn setup_first_install_prompt_yes_rules_failure_stop_and_human_only_client_remov
     pty1.wait_for("silt setup plan (install):", Duration::from_secs(5));
     pty1.wait_for("Apply these changes?", Duration::from_secs(5));
     pty1.send_line("y");
-    let res1 = pty1.finish(Duration::from_secs(10));
+    let res1 = pty1.finish(PTY_EXIT_LIMIT);
     assert!(res1.status.success(), "{}\n{}", res1.stdout, res1.stderr);
     assert!(
         res1.stdout.contains("set agent_mode:") && res1.stdout.contains("human-only"),
@@ -1055,9 +1059,7 @@ fn setup_first_install_prompt_yes_rules_failure_stop_and_human_only_client_remov
 
     // 2. Existing `store.db` in interactive PTY without `--agent-access`: does NOT prompt for
     //    access mode and does NOT change `human_only`!
-    let res_existing = env
-        .spawn_setup_pty(&["setup"], None)
-        .finish(Duration::from_secs(10));
+    let res_existing = env.spawn_setup_pty(&["setup"], None).finish(PTY_EXIT_LIMIT);
     assert!(
         res_existing.status.success(),
         "{}\n{}",
@@ -1098,7 +1100,7 @@ fn setup_first_install_prompt_yes_rules_failure_stop_and_human_only_client_remov
     pty_full.wait_for("WARNING (relaxing):", Duration::from_secs(5));
     pty_full.wait_for("Apply these changes?", Duration::from_secs(5));
     pty_full.send_line("y");
-    let res_full = pty_full.finish(Duration::from_secs(10));
+    let res_full = pty_full.finish(PTY_EXIT_LIMIT);
     assert!(
         res_full.status.success(),
         "{}\n{}",
