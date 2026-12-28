@@ -62,7 +62,12 @@
 
 ## Phase 3：Rust + Tauri 桌面客户端与后台 `Reflect`
 
-- `apps/desktop`（Rust + Tauri，统一走 `siltbed-api` UDS RPC，绝不独立持 SQLite 写锁）：跨 Agent 统一时间线、父子子 Agent 树、L2 批量审批/冲突合并/一键溯源原文。
+实施方案见 [PHASE_3_PLAN](PHASE_3_PLAN.md)。`apps/desktop`（Rust + Tauri）只走 `/v1/*` UDS RPC，不打开数据库。
+
+- [x] D1 审批与记忆：待审的批准、驳回、改后批准、成批处理；浏览记忆，锁定、撤销、归档、恢复；从记忆看到原话。
+- [ ] D2 对话与搜索：统一时间线、父子会话树、原话与记忆对照。
+- [ ] D3 设置：访问档位、对话来源、向量模型与在线供应商。
+- [ ] D4 硬删除与维护。
 - 后台异步沉淀与 `Reflect` Worker（产物默认 `proposed`，严禁静默覆盖人工编辑与 `pinned` 条目）。
 
 ---

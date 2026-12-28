@@ -23,7 +23,7 @@
   Claude Code / Codex / Antigravity / T3 Code
          │ stdio                    │ Lifecycle Hook (SessionStart / compact)
          v                          v
-     silt mcp                   silt hook            silt CLI / 未来 Tauri 桌面端
+     silt mcp                   silt hook            silt CLI / Tauri 桌面客户端
   (rmcp stdio 协议终止点;         (现场采集 cwd /        (人类管理 / 审批 / 浏览)
    现场采集 cwd/git/env;          git remote / env)
    仅依赖 AgentApi)                     │                          │
@@ -46,7 +46,7 @@
 
 ### 为什么 `memoryd` 只暴露 `/v1/*` 而不直接挂 `/mcp`？
 
-1. **消除双接口维护**：CLI、Hook、未来 Tauri 客户端本来就需要 `/v1/*` RPC，MCP 协议终止在 `silt mcp` 并复用同一套 `/v1/*`，无需两套服务端面。
+1. **消除双接口维护**：CLI、Hook、桌面客户端本来就需要 `/v1/*` RPC，MCP 协议终止在 `silt mcp` 并复用同一套 `/v1/*`，无需两套服务端面。
 2. **冷启动体验无卡顿**：即使 `memoryd` 尚未启动或正在重启，`silt mcp` 仍能立即完成 MCP `initialize` 握手并列出工具，首次工具调用时再按需拉起 `memoryd`。
 3. **规避 macOS TCC 权限拦截**：`cwd`、`git remote` 与会话环境变量必须在 Agent 现场（`silt mcp` / `silt hook`）采集后随请求上报，`memoryd` 常驻进程绝不主动扫描 `~/Desktop` 或 `~/Documents` 下的用户项目目录。
 4. **编译期权限隔离**：`AgentApi`（`siltbed-api`）与 `HumanApi`（`siltbed-human-api`）是两个 crate，共用的连接层在 `siltbed-rpc`；`siltbed-mcp` 只依赖 `siltbed-api`，在编译期无法调用审批、锁定或硬删除接口。
@@ -78,10 +78,17 @@ apps/silt (唯一二进制 `silt`)
  ├── siltbed-human-api  [HumanApi：审批、锁定、硬删除、维护；只供 CLI/Tauri]
  ├── siltbed-daemon     [memoryd 服务、flock、peer_cred、采集与索引编排；不含 MCP]
  └── siltbed-mcp        [rmcp 3.16 stdio 服务；仅依赖 core + api(AgentApi)]
+
+apps/desktop (可选的桌面客户端；独立 Cargo 工作区与锁文件，根工作区排除它)
+ ├── ui/                [React + TypeScript + Vite；只负责显示，不能自己宣布「已验证」]
+ └── src-tauri/         [Tauri 外壳：窗口、命令登记、macOS 系统验证]
+      └── siltbed-app   [客户端的全部逻辑，在根工作区内；依赖 core + rpc + human-api，不依赖 Tauri]
 ```
 
 - **社区扩展模型**：所有外部 Agent 适配器集中放在 `crates/siltbed-adapters/src/`（一个 crate、每家一个模块），静态注册，首期不做动态插件 ABI。
-- **后期扩展目录**：`apps/desktop/`（Phase 3 Rust + Tauri，直接复用 `siltbed-api` 与 `siltbed-human-api` 走 RPC，不独立打开 SQLite 写连接）与 `workers/sync-worker/`（Phase 2 Cloudflare Worker）按阶段创建，当前不留空工程。
+- **桌面客户端可拔插**：`cargo build --workspace` 不编译 Tauri，也不需要 Node；不装客户端时一切照旧。客户端只走 `/v1/*`，不打开数据库；守护进程没在运行时才用已安装的 `silt` 拉起，绝不替换正在运行的守护进程。细节见 [PHASE_3_PLAN](PHASE_3_PLAN.md)。
+- **核对「我看到的状态」**：人类的改动请求可带 `expected_state`（最新版、生效版、锁定、归档提议、取代目标等）。`siltbed-store` 在同一个写事务里、写入之前核对，不符就零写入并返回 `409 memory_changed`。客户端必带，命令行不带时行为不变。
+- **后期扩展目录**：`workers/sync-worker/`（Phase 2 Cloudflare Worker）按阶段创建，当前不留空工程。
 
 ---
 
