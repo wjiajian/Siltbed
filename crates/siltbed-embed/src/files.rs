@@ -3,6 +3,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -70,6 +71,8 @@ pub enum FilesError {
     InsecureRedirect { file: &'static str },
     #[error("another command is already downloading or importing this model")]
     Busy,
+    #[error("model download or import was cancelled")]
+    Cancelled,
     #[error("filesystem error ({reason}): {source}")]
     Io {
         reason: &'static str,
@@ -90,6 +93,7 @@ impl FilesError {
             Self::Http { .. } => "http_error",
             Self::InsecureRedirect { .. } => "insecure_redirect",
             Self::Busy => "model_busy",
+            Self::Cancelled => "cancelled",
             Self::Io { .. } => "io_error",
         }
     }
@@ -160,6 +164,39 @@ pub fn verify(models_dir: &Path, model: &BuiltinModel) -> Result<(), FilesError>
     Ok(())
 }
 
+/// Count completed file bytes plus in-progress `.part` bytes for `model` (§17.1).
+///
+/// Each file contributes at most its pinned `file.size`, and completed regular files are counted
+/// without double-counting any leftover `.part` file. Symlinks and non-regular files are ignored.
+pub fn downloaded_bytes(models_dir: &Path, model: &BuiltinModel) -> u64 {
+    if !matches!(check_dir_metadata(models_dir), DirCheck::Ready) {
+        return 0;
+    }
+    let target_dir = models_dir.join(model.name);
+    if !matches!(check_dir_metadata(&target_dir), DirCheck::Ready) {
+        return 0;
+    }
+
+    let mut total = 0u64;
+    for file in model.files {
+        let dest = target_dir.join(file.name);
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && meta.file_type().is_file()
+            && meta.len() == file.size
+        {
+            total = total.saturating_add(file.size);
+            continue;
+        }
+        let part = part_path(&target_dir, file.name);
+        if let Ok(meta) = fs::symlink_metadata(&part)
+            && meta.file_type().is_file()
+        {
+            total = total.saturating_add(meta.len().min(file.size));
+        }
+    }
+    total.min(model.total_bytes())
+}
+
 /// Download all files for `model` from `ModelScope` into `<models_dir>/<model.name>/` with
 /// resumable `.part` staging and full SHA-256 verification.
 pub fn download(
@@ -167,7 +204,20 @@ pub fn download(
     model: &BuiltinModel,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(), FilesError> {
-    download_from_base(models_dir, model, MODELSCOPE_BASE, false, progress)
+    download_from_base_cancellable(models_dir, model, MODELSCOPE_BASE, false, &mut |p| {
+        progress(p);
+        ControlFlow::Continue(())
+    })
+}
+
+/// Same as [`download`], stopping cleanly and preserving `.part` files when `progress` returns
+/// [`ControlFlow::Break`].
+pub fn download_cancellable(
+    models_dir: &Path,
+    model: &BuiltinModel,
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+) -> Result<(), FilesError> {
+    download_from_base_cancellable(models_dir, model, MODELSCOPE_BASE, false, progress)
 }
 
 /// Import all files for `model` from a local directory `from` into `<models_dir>/<model.name>/`,
@@ -177,6 +227,19 @@ pub fn import(
     model: &BuiltinModel,
     from: &Path,
     progress: &mut dyn FnMut(Progress),
+) -> Result<(), FilesError> {
+    import_cancellable(models_dir, model, from, &mut |p| {
+        progress(p);
+        ControlFlow::Continue(())
+    })
+}
+
+/// Same as [`import`], stopping cleanly when `progress` returns [`ControlFlow::Break`].
+pub fn import_cancellable(
+    models_dir: &Path,
+    model: &BuiltinModel,
+    from: &Path,
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<(), FilesError> {
     verify_existing_dir(from)?;
     let target_dir = ensure_model_dir(models_dir, model)?;
@@ -189,13 +252,17 @@ pub fn import(
         if dest_already_verified(&dest, file)? {
             let _ = remove_regular_if_exists(&part_path(&target_dir, file.name));
             completed_before += file.size;
-            progress(Progress {
+            if progress(Progress {
                 file: file.name,
                 file_done: file.size,
                 file_total: file.size,
                 total_done: completed_before,
                 total_bytes,
-            });
+            })
+            .is_break()
+            {
+                return Err(FilesError::Cancelled);
+            }
             continue;
         }
 
@@ -221,7 +288,7 @@ fn import_one_file(
     file: &ModelFile,
     completed_before: u64,
     total_bytes: u64,
-    progress: &mut dyn FnMut(Progress),
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<(), FilesError> {
     let mut src = open_regular_read(src_path, file.name)?;
     let src_meta = src.metadata().map_err(|source| FilesError::Io {
@@ -283,13 +350,19 @@ fn import_one_file(
             });
         }
         hasher.update(chunk);
-        progress(Progress {
+        if progress(Progress {
             file: file.name,
             file_done: written,
             file_total: file.size,
             total_done: completed_before + written,
             total_bytes,
-        });
+        })
+        .is_break()
+        {
+            drop(out);
+            let _ = remove_regular_if_exists(&part);
+            return Err(FilesError::Cancelled);
+        }
     }
 
     if written != file.size {
@@ -311,12 +384,26 @@ fn import_one_file(
     commit_part_file(out, &part, dest, target_dir)
 }
 
+#[cfg(test)]
 pub(crate) fn download_from_base(
     models_dir: &Path,
     model: &BuiltinModel,
     base_url: &str,
     allow_http: bool,
     progress: &mut dyn FnMut(Progress),
+) -> Result<(), FilesError> {
+    download_from_base_cancellable(models_dir, model, base_url, allow_http, &mut |p| {
+        progress(p);
+        ControlFlow::Continue(())
+    })
+}
+
+pub(crate) fn download_from_base_cancellable(
+    models_dir: &Path,
+    model: &BuiltinModel,
+    base_url: &str,
+    allow_http: bool,
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<(), FilesError> {
     let target_dir = ensure_model_dir(models_dir, model)?;
     let _lock = acquire_model_lock(&target_dir)?;
@@ -332,13 +419,17 @@ pub(crate) fn download_from_base(
         if dest_already_verified(&dest, file)? {
             let _ = remove_regular_if_exists(&part);
             completed_before += file.size;
-            progress(Progress {
+            if progress(Progress {
                 file: file.name,
                 file_done: file.size,
                 file_total: file.size,
                 total_done: completed_before,
                 total_bytes,
-            });
+            })
+            .is_break()
+            {
+                return Err(FilesError::Cancelled);
+            }
             continue;
         }
         // Remove any corrupted or wrong-sized destination before re-downloading.
@@ -395,20 +486,24 @@ fn download_one_file(
     file: &ModelFile,
     completed_before: u64,
     total_bytes: u64,
-    progress: &mut dyn FnMut(Progress),
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<(), FilesError> {
     let mut resume_from = inspect_existing_part(part, file)?;
     if resume_from == file.size {
         if verify_path_hash(part, file.size, file.sha256)? {
             let handle = open_regular_read(part, file.name)?;
             commit_part_file(handle, part, dest, target_dir)?;
-            progress(Progress {
+            if progress(Progress {
                 file: file.name,
                 file_done: file.size,
                 file_total: file.size,
                 total_done: completed_before + file.size,
                 total_bytes,
-            });
+            })
+            .is_break()
+            {
+                return Err(FilesError::Cancelled);
+            }
             return Ok(());
         }
         remove_regular_if_exists(part)?;
@@ -423,14 +518,20 @@ fn download_one_file(
         response = fetch_with_redirects(agent, url, 0, allow_http, file.name)?;
     }
 
-    let (out, written, hasher) = prepare_download_sink(&response, resume_from, part, file)?;
-    progress(Progress {
+    let (mut out, written, hasher) = prepare_download_sink(&response, resume_from, part, file)?;
+    if progress(Progress {
         file: file.name,
         file_done: written,
         file_total: file.size,
         total_done: completed_before + written,
         total_bytes,
-    });
+    })
+    .is_break()
+    {
+        let _ = out.flush();
+        let _ = out.sync_data();
+        return Err(FilesError::Cancelled);
+    }
 
     stream_response_to_part(
         response,
@@ -523,7 +624,7 @@ fn stream_response_to_part(
     file: &ModelFile,
     completed_before: u64,
     total_bytes: u64,
-    progress: &mut dyn FnMut(Progress),
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<(), FilesError> {
     let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; IO_BUF_LEN];
@@ -564,13 +665,20 @@ fn stream_response_to_part(
         hasher.update(chunk);
         written = next_written;
 
-        progress(Progress {
+        if progress(Progress {
             file: file.name,
             file_done: written,
             file_total: file.size,
             total_done: completed_before + written,
             total_bytes,
-        });
+        })
+        .is_break()
+        {
+            // Keep `.part` intact on cancellation so the next run can resume (§17.1).
+            let _ = out.flush();
+            let _ = out.sync_data();
+            return Err(FilesError::Cancelled);
+        }
     }
 
     out.flush().map_err(|source| FilesError::Io {
@@ -1889,5 +1997,94 @@ mod tests {
             ));
             assert_eq!(fs::read(&outside).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn downloaded_bytes_counts_completed_and_clamped_part_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models_dir = tmp.path().join("models");
+        let model = test_model();
+        assert_eq!(downloaded_bytes(&models_dir, &model), 0);
+
+        let target_dir = models_dir.join(model.name);
+        fs::create_dir_all(&target_dir).unwrap();
+        assert_eq!(downloaded_bytes(&models_dir, &model), 0);
+
+        // Partial `.part` for config.json + oversized `.part` for weights.bin (must clamp).
+        fs::write(target_dir.join("config.json.part"), &FILE_A_DATA[..5]).unwrap();
+        fs::write(
+            target_dir.join("weights.bin.part"),
+            vec![0u8; FILE_B_DATA.len() + 100],
+        )
+        .unwrap();
+        assert_eq!(
+            downloaded_bytes(&models_dir, &model),
+            5 + FILE_B_DATA.len() as u64
+        );
+
+        // Completed file must not double-count a leftover `.part`.
+        fs::write(target_dir.join("config.json"), FILE_A_DATA).unwrap();
+        assert_eq!(
+            downloaded_bytes(&models_dir, &model),
+            FILE_A_DATA.len() as u64 + FILE_B_DATA.len() as u64
+        );
+
+        // Wrong-sized dest falls back to `.part` length.
+        fs::write(target_dir.join("weights.bin"), b"short").unwrap();
+        fs::write(target_dir.join("weights.bin.part"), &FILE_B_DATA[..12]).unwrap();
+        assert_eq!(
+            downloaded_bytes(&models_dir, &model),
+            FILE_A_DATA.len() as u64 + 12
+        );
+    }
+
+    #[test]
+    fn download_cancellable_preserves_part_and_allows_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models_dir = tmp.path().join("models");
+        let model = test_model();
+
+        // Cancel on first chunk of weights.bin after config.json completes.
+        let server1 = MockServer::start(ServerMode::Interrupted(20), 2);
+        let mut saw_weights = false;
+        let err = download_from_base_cancellable(
+            &models_dir,
+            &model,
+            &server1.base_url,
+            true,
+            &mut |p| {
+                if p.file == "weights.bin" && p.file_done > 0 {
+                    saw_weights = true;
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
+        .unwrap_err();
+        server1.join();
+
+        assert!(saw_weights);
+        assert!(matches!(err, FilesError::Cancelled));
+        let target_dir = models_dir.join(model.name);
+        assert!(target_dir.join("config.json").is_file());
+        let part_len = fs::metadata(target_dir.join("weights.bin.part"))
+            .unwrap()
+            .len();
+        assert_eq!(part_len, 20);
+        assert_eq!(
+            downloaded_bytes(&models_dir, &model),
+            FILE_A_DATA.len() as u64 + 20
+        );
+
+        // Subsequent download resumes from byte 20 via Range header and completes cleanly.
+        let server2 = MockServer::start(ServerMode::Standard, 1);
+        download_from_base(&models_dir, &model, &server2.base_url, true, &mut |_| {}).unwrap();
+        let reqs = server2.requests.lock().unwrap().clone();
+        server2.join();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].range.as_deref(), Some("bytes=20-"));
+        assert_eq!(state(&models_dir, &model), FileState::Ready);
+        verify(&models_dir, &model).unwrap();
     }
 }

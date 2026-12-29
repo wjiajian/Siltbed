@@ -753,6 +753,7 @@ pub(crate) fn spawn(
             query_state: None,
             remote: Some(EmbeddingRemoteStatus {
                 host: cfg.host.clone(),
+                spec_id: Some(cfg.spec().id()),
                 consented: false,
                 allowed_projects: 0,
                 include_events: false,
@@ -1790,16 +1791,23 @@ impl WorkerState {
     }
 
     fn remote_status(&self, shared: &Shared) -> Option<EmbeddingRemoteStatus> {
-        let (host, grant) = match &self.active {
-            Some(active) => (active.provider.remote_host()?, active.active_grant.as_ref()),
+        let (host, spec_id, grant) = match &self.active {
+            Some(active) => (
+                active.provider.remote_host()?,
+                active.spec_id.clone(),
+                active.active_grant.as_ref(),
+            ),
             None => match &self.choice {
-                EmbeddingChoice::OpenAiCompatible(cfg) => (cfg.host.as_str(), None),
+                EmbeddingChoice::OpenAiCompatible(cfg) => {
+                    (cfg.host.as_str(), cfg.spec().id(), None)
+                }
                 _ => return None,
             },
         };
         let (requests_sent, chars_sent) = shared.remote_counters.snapshot();
         Some(EmbeddingRemoteStatus {
             host: host.to_owned(),
+            spec_id: Some(spec_id),
             consented: grant.is_some(),
             allowed_projects: grant.map_or(0, |g| g.allowed_projects.len()),
             include_events: grant.is_some_and(|g| g.include_events),

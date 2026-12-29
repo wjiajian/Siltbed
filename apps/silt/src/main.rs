@@ -68,13 +68,52 @@ fn finish_runtime(runtime: tokio::runtime::Runtime, is_daemon: bool) {
     }
 }
 
+fn has_embedding_json_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if first.as_ref() != "embedding" {
+        return false;
+    }
+    for arg in iter {
+        let s = arg.as_ref();
+        if s == "--" {
+            break;
+        }
+        if s == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let started_at = std::time::Instant::now();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "hook") {
         hook::run_and_exit(started_at);
     }
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            if has_embedding_json_flag(std::env::args_os()) {
+                return cli::embedding_json::emit_json_error("invalid_arguments");
+            }
+            err.exit();
+        }
+    };
     let paths = match resolve_paths() {
         Ok(p) => p,
         Err(err) => {
@@ -91,7 +130,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    init_stderr_tracing();
+    let suppress_stderr_logs = matches!(
+        cli.command,
+        Commands::Human(cli::HumanCommand::Embedding(ref emb)) if emb.is_json()
+    );
+    if !suppress_stderr_logs {
+        init_stderr_tracing();
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

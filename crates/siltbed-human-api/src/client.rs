@@ -10,11 +10,11 @@ use siltbed_core::api::human::{
     HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanEditRequest, HumanEmbeddingConsentRequest,
-    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanMemoriesRequest,
-    HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
-    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
-    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
-    HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
+    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanEmbeddingProjectsResponse,
+    HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
+    HumanPageRequest, HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse,
+    HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
     HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
     HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
     ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
@@ -320,6 +320,14 @@ impl HumanClient {
     pub async fn embedding_consent_revoke(&self) -> Result<EmbeddingConsentState, ApiError> {
         self.connector
             .post_json(routes::HUMAN_EMBEDDING_CONSENT_REVOKE, &EmptyRequest {})
+            .await
+    }
+
+    /// List canonical projects with merged children and counts for remote embedding consent
+    /// selection via `POST /v1/human/embedding_projects` (§17.3).
+    pub async fn embedding_projects(&self) -> Result<HumanEmbeddingProjectsResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_EMBEDDING_PROJECTS, &EmptyRequest {})
             .await
     }
 

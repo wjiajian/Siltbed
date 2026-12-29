@@ -3,6 +3,7 @@
 pub mod access;
 pub mod approval;
 pub mod embedding;
+pub mod embedding_json;
 pub mod format;
 pub mod ingest;
 pub mod page;

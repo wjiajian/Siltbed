@@ -5,11 +5,13 @@
 //! fail-closed: any missing row, unreadable metadata, unresolved project, or redaction match
 //! prevents egress.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use siltbed_core::api::human::{
-    EgressScopeStats, EmbeddingConsent, EmbeddingConsentState, HumanEmbeddingConsentSetRequest,
+    EgressScopeStats, EmbeddingConsent, EmbeddingConsentState, EmbeddingProjectBlockReason,
+    EmbeddingProjectItem, HumanEmbeddingConsentSetRequest, HumanEmbeddingProjectsResponse,
+    MergedEmbeddingProject,
 };
 use siltbed_core::api::read::ProjectSummary;
 use siltbed_core::api::rpc::ReadProjectSelector;
@@ -495,6 +497,178 @@ pub fn compute_egress_scope_stats(
     Ok(stats)
 }
 
+/// Single source of truth for whether a project itself is blocked from remote embedding egress
+/// (`no_egress` or `unsorted`), shared between [`validate_consent_projects`] and
+/// [`list_embedding_projects`] (§17.3).
+pub(crate) const fn project_self_block_reason(
+    kind: ProjectKind,
+    no_egress: i64,
+) -> Option<EmbeddingProjectBlockReason> {
+    if matches!(kind, ProjectKind::Unsorted) {
+        Some(EmbeddingProjectBlockReason::Unsorted)
+    } else if no_egress != 0 {
+        Some(EmbeddingProjectBlockReason::NoEgress)
+    } else {
+        None
+    }
+}
+
+/// List canonical projects with merged eligible children and memory/event counts for the remote
+/// embedding consent picker (`POST /v1/human/embedding_projects`, §17.3) in a single read snapshot.
+#[allow(clippy::too_many_lines)]
+pub fn list_embedding_projects(
+    truth: &TruthStore,
+) -> Result<HumanEmbeddingProjectsResponse, StoreError> {
+    struct RawProject {
+        id: String,
+        name: String,
+        kind: ProjectKind,
+        no_egress: i64,
+        merged_into: Option<String>,
+    }
+
+    let conn = truth.connection();
+    let _snap = ReadSnapshotGuard::begin(conn)?;
+
+    let mut raw_projects = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT id, name, kind, no_egress, merged_into FROM projects")
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let id: String = row.get(0).map_err(map_sqlite_err)?;
+            let name: String = row.get(1).map_err(map_sqlite_err)?;
+            let kind_s: String = row.get(2).map_err(map_sqlite_err)?;
+            let no_egress: i64 = row.get(3).map_err(map_sqlite_err)?;
+            let merged_into: Option<String> = row.get(4).map_err(map_sqlite_err)?;
+            let kind: ProjectKind = parse_stored(&kind_s, "projects.kind")?;
+            raw_projects.push(RawProject {
+                id,
+                name,
+                kind,
+                no_egress,
+                merged_into,
+            });
+        }
+    }
+
+    let mut projects = Vec::new();
+    let mut canonical_index: HashMap<String, usize> = HashMap::new();
+    for p in &raw_projects {
+        if p.merged_into.is_none() {
+            let idx = projects.len();
+            canonical_index.insert(p.id.clone(), idx);
+            projects.push(EmbeddingProjectItem {
+                project_id: ProjectId::from_raw(p.id.clone()),
+                name: p.name.clone(),
+                merged: Vec::new(),
+                memories: 0,
+                events: 0,
+                blocked: project_self_block_reason(p.kind, p.no_egress),
+            });
+        }
+    }
+
+    // Map each contributing project ID -> canonical index. Canonical projects always count their
+    // own rows; merged projects contribute only when BOTH they themselves AND their canonical
+    // target can be allowed (same eligibility predicate as `validate_consent_projects`, §17.3).
+    let mut contributing_to_canonical: HashMap<String, usize> = canonical_index.clone();
+    for p in &raw_projects {
+        if p.merged_into.is_none() {
+            continue;
+        }
+        if project_self_block_reason(p.kind, p.no_egress).is_some() {
+            continue;
+        }
+        let Ok(canonical_id) = resolve_merged_project(conn, &p.id) else {
+            continue;
+        };
+        if let Some(&idx) = canonical_index.get(&canonical_id)
+            && projects[idx].blocked.is_none()
+        {
+            projects[idx].merged.push(MergedEmbeddingProject {
+                project_id: ProjectId::from_raw(p.id.clone()),
+                name: p.name.clone(),
+            });
+            contributing_to_canonical.insert(p.id.clone(), idx);
+        }
+    }
+
+    // Count active (non-archived, non-superseded) project memories in one grouped query.
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT project_id, COUNT(*)
+                 FROM memories
+                 WHERE archived_at IS NULL
+                   AND superseded_by IS NULL
+                   AND project_id IS NOT NULL
+                 GROUP BY project_id",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let pid: String = row.get(0).map_err(map_sqlite_err)?;
+            let count_i64: i64 = row.get(1).map_err(map_sqlite_err)?;
+            let count = usize::try_from(count_i64).unwrap_or(0);
+            if let Some(&idx) = contributing_to_canonical.get(&pid) {
+                projects[idx].memories = projects[idx].memories.saturating_add(count);
+            }
+        }
+    }
+
+    // Count distinct events per canonical project (deduplicating both across sessions of the same
+    // project and across merged projects belonging to the same canonical project, §17.3).
+    let mut merged_event_sets: HashMap<usize, HashSet<String>> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.merged.is_empty())
+        .map(|(idx, _)| (idx, HashSet::new()))
+        .collect();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT s.project_id, se.event_id
+                 FROM session_events se
+                 JOIN sessions s ON s.id = se.session_id
+                 WHERE s.project_id IS NOT NULL",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let pid: String = row.get(0).map_err(map_sqlite_err)?;
+            let Some(&idx) = contributing_to_canonical.get(&pid) else {
+                continue;
+            };
+            if let Some(set) = merged_event_sets.get_mut(&idx) {
+                let eid: String = row.get(1).map_err(map_sqlite_err)?;
+                set.insert(eid);
+            } else {
+                projects[idx].events = projects[idx].events.saturating_add(1);
+            }
+        }
+    }
+    for (idx, set) in merged_event_sets {
+        projects[idx].events = set.len();
+    }
+
+    for item in &mut projects {
+        item.merged.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.project_id.cmp(&b.project_id))
+        });
+    }
+    projects.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.project_id.cmp(&b.project_id))
+    });
+
+    Ok(HumanEmbeddingProjectsResponse { projects })
+}
+
 /// Validate candidate projects for granting consent and return their summaries.
 pub fn validate_consent_projects(
     truth: &TruthStore,
@@ -941,16 +1115,14 @@ fn validate_single_consent_project(
     };
     let kind: ProjectKind = parse_stored(&kind_s, "projects.kind")
         .map_err(|err| ConsentValidationError::Store(err.to_string()))?;
-    if kind == ProjectKind::Unsorted {
+    if let Some(blocked) = project_self_block_reason(kind, no_egress) {
+        let reason = match blocked {
+            EmbeddingProjectBlockReason::Unsorted => "project_unsorted",
+            EmbeddingProjectBlockReason::NoEgress => "project_no_egress",
+        };
         return Err(ConsentValidationError::ProjectNotEligible {
             project_id: pid.clone(),
-            reason: "project_unsorted",
-        });
-    }
-    if no_egress != 0 {
-        return Err(ConsentValidationError::ProjectNotEligible {
-            project_id: pid.clone(),
-            reason: "project_no_egress",
+            reason,
         });
     }
     if merged_into.is_some() {
@@ -970,21 +1142,21 @@ fn validate_single_consent_project(
             )
             .optional()
             .map_err(|err| ConsentValidationError::Store(err.to_string()))?;
-        let Some((c_kind, c_no_egress)) = c_row else {
+        let Some((c_kind_s, c_no_egress)) = c_row else {
             return Err(ConsentValidationError::ProjectNotFound(
                 ProjectId::from_raw(canonical),
             ));
         };
-        if c_kind == ProjectKind::Unsorted.as_str() {
+        let c_kind: ProjectKind = parse_stored(&c_kind_s, "projects.kind")
+            .map_err(|err| ConsentValidationError::Store(err.to_string()))?;
+        if let Some(blocked) = project_self_block_reason(c_kind, c_no_egress) {
+            let reason = match blocked {
+                EmbeddingProjectBlockReason::Unsorted => "merged_target_unsorted",
+                EmbeddingProjectBlockReason::NoEgress => "merged_target_no_egress",
+            };
             return Err(ConsentValidationError::ProjectNotEligible {
                 project_id: pid.clone(),
-                reason: "merged_target_unsorted",
-            });
-        }
-        if c_no_egress != 0 {
-            return Err(ConsentValidationError::ProjectNotEligible {
-                project_id: pid.clone(),
-                reason: "merged_target_no_egress",
+                reason,
             });
         }
     }

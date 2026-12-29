@@ -111,6 +111,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
             routes::HUMAN_EMBEDDING_CONSENT_REVOKE,
             post(human::handle_embedding_consent_revoke),
         )
+        .route(
+            routes::HUMAN_EMBEDDING_PROJECTS,
+            post(human::handle_embedding_projects),
+        )
         // Human conversation source routes
         .route(routes::HUMAN_SOURCES, post(human::handle_sources))
         .route(routes::HUMAN_SOURCE_SET, post(human::handle_source_set))

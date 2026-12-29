@@ -328,9 +328,9 @@ pub fn with_profile(text: &str, profile_name: &str) -> Result<String, ConfigErro
         .ok_or(ConfigError::InvalidStructure {
             reason: "invalid_retrieval_section",
         })?;
-    retrieval.insert("embedding", value(profile_name));
+    upsert_str_preserving_decor(retrieval, "embedding", profile_name);
 
-    Ok(doc.to_string())
+    Ok(render_doc_preserving_line_endings(text, &doc))
 }
 
 /// Update `config.toml` text to enable a built-in embedding model while preserving unrelated keys
@@ -367,7 +367,7 @@ pub fn with_builtin(text: &str, model: &BuiltinModel) -> Result<String, ConfigEr
         .ok_or(ConfigError::InvalidStructure {
             reason: "invalid_retrieval_section",
         })?;
-    retrieval.insert("embedding", value(profile_name.as_str()));
+    upsert_str_preserving_decor(retrieval, "embedding", profile_name.as_str());
 
     if !doc.contains_key("embedding") {
         // Keep `[embedding]` implicit so formatting emits `[embedding.local]` without a bare header.
@@ -390,10 +390,349 @@ pub fn with_builtin(text: &str, model: &BuiltinModel) -> Result<String, ConfigEr
         .ok_or(ConfigError::InvalidStructure {
             reason: "invalid_embedding_profile",
         })?;
-    profile.insert("kind", value("builtin"));
-    profile.insert("model", value(model.name));
+    upsert_str_preserving_decor(profile, "kind", "builtin");
+    upsert_str_preserving_decor(profile, "model", model.name);
 
-    Ok(doc.to_string())
+    Ok(render_doc_preserving_line_endings(text, &doc))
+}
+
+/// Validate a profile name against `[A-Za-z0-9_-]{1,64}` (§17.2).
+pub fn validate_profile_name(name: &str) -> bool {
+    validate_secret_name(name)
+}
+
+/// Parameters for adding or updating an `openai-compatible` profile in `config.toml` (§17.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsertOpenAiCompatibleInput<'a> {
+    pub name: &'a str,
+    pub base_url: &'a str,
+    pub model: &'a str,
+    pub dimensions: usize,
+    pub min_similarity: f64,
+    pub replace: bool,
+    pub set_api_key: bool,
+}
+
+/// Validated in-memory result produced by [`upsert_openai_compatible`] before touching disk (§17.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertOpenAiCompatibleResult {
+    pub config_text: String,
+    pub profile: OpenAiCompatibleConfig,
+    /// Secret name under `<root>/secrets/` to write when `set_api_key` was requested.
+    pub secret_name: Option<String>,
+}
+
+/// Add or update `[embedding.<name>]` (`kind = "openai-compatible"`) in `config.toml` without
+/// modifying `[retrieval]`, comments, or unrelated sections (§17.2).
+///
+/// The complete updated TOML is produced in memory and validated with [`parse_profile`] before
+/// returning. Callers should write any secret file and then atomically replace `config.toml`.
+pub fn upsert_openai_compatible(
+    text: &str,
+    input: &UpsertOpenAiCompatibleInput<'_>,
+) -> Result<UpsertOpenAiCompatibleResult, ConfigError> {
+    if !validate_profile_name(input.name) {
+        return Err(ConfigError::InvalidStructure {
+            reason: "invalid_profile_name",
+        });
+    }
+    if catalog::find(input.name).is_some() {
+        return Err(ConfigError::InvalidStructure {
+            reason: "name_reserved",
+        });
+    }
+
+    let mut doc = if text.trim().is_empty() {
+        DocumentMut::new()
+    } else {
+        text.parse::<DocumentMut>()
+            .map_err(|_| ConfigError::InvalidToml)?
+    };
+
+    validate_or_insert_version(&mut doc)?;
+
+    if let Some(item) = doc.get("embedding")
+        && !item.is_table_like()
+    {
+        return Err(ConfigError::InvalidStructure {
+            reason: "invalid_embedding_section",
+        });
+    }
+
+    let existing = check_upsert_existing_profile(&doc, input.name, input.replace)?;
+
+    // Validate new base_url first so invalid/insecure URLs report their own errors before
+    // checking whether an existing API key would be silently sent to a different origin (§17.2).
+    let new_url = normalize_base_url(input.base_url)
+        .map_err(|reason| ConfigError::InvalidStructure { reason })?;
+
+    if input.replace && !input.set_api_key && existing.has_api_key {
+        let old_origin = existing
+            .base_url
+            .as_deref()
+            .and_then(|raw| normalize_base_url(raw).ok())
+            .map(|n| (n.scheme, n.host, n.port));
+        let new_origin = (new_url.scheme, new_url.host, new_url.port);
+        if old_origin.as_ref() != Some(&new_origin) {
+            return Err(ConfigError::InvalidStructure {
+                reason: "key_required",
+            });
+        }
+    }
+
+    let target_secret_name = if input.set_api_key {
+        Some(resolve_upsert_secret_name(
+            &doc,
+            input.name,
+            existing.api_key_name,
+        )?)
+    } else {
+        None
+    };
+
+    let dims_i64 = i64::try_from(input.dimensions).map_err(|_| ConfigError::InvalidStructure {
+        reason: "invalid_dimensions",
+    })?;
+    if !input.min_similarity.is_finite() {
+        return Err(ConfigError::InvalidStructure {
+            reason: "invalid_min_similarity",
+        });
+    }
+
+    if !doc.contains_key("embedding") {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        doc.insert("embedding", Item::Table(table));
+    }
+    let embeddings = doc
+        .get_mut("embedding")
+        .and_then(Item::as_table_like_mut)
+        .ok_or(ConfigError::InvalidStructure {
+            reason: "invalid_embedding_section",
+        })?;
+    if !embeddings.contains_key(input.name) {
+        embeddings.insert(input.name, Item::Table(Table::new()));
+    }
+    let profile = embeddings
+        .get_mut(input.name)
+        .and_then(Item::as_table_like_mut)
+        .ok_or(ConfigError::InvalidStructure {
+            reason: "invalid_embedding_profile",
+        })?;
+    upsert_str_preserving_decor(profile, "kind", "openai-compatible");
+    upsert_str_preserving_decor(profile, "base_url", input.base_url);
+    upsert_str_preserving_decor(profile, "model", input.model);
+    upsert_int_preserving_decor(profile, "dimensions", dims_i64);
+    upsert_float_preserving_decor(profile, "min_similarity", input.min_similarity);
+    if let Some(ref secret_name) = target_secret_name {
+        let key_ref = format!("file:{secret_name}");
+        upsert_str_preserving_decor(profile, "api_key", &key_ref);
+    }
+
+    let config_text = render_doc_preserving_line_endings(text, &doc);
+    match parse_profile(&config_text, input.name)? {
+        Some(ConfiguredProfile::OpenAiCompatible(cfg)) => Ok(UpsertOpenAiCompatibleResult {
+            config_text,
+            profile: cfg,
+            secret_name: target_secret_name,
+        }),
+        Some(ConfiguredProfile::Invalid { reason, .. }) => {
+            Err(ConfigError::InvalidStructure { reason })
+        }
+        None | Some(ConfiguredProfile::Builtin { .. }) => Err(ConfigError::InvalidStructure {
+            reason: "invalid_embedding_profile",
+        }),
+    }
+}
+
+fn upsert_str_preserving_decor(table: &mut dyn TableLike, key: &str, new_str: &str) {
+    if let Some(item) = table.get_mut(key) {
+        if let Some(existing) = item.as_value_mut() {
+            if existing.as_str() == Some(new_str) {
+                return;
+            }
+            let decor = existing.decor().clone();
+            let mut updated = toml_edit::Value::from(new_str);
+            *updated.decor_mut() = decor;
+            *existing = updated;
+            return;
+        }
+        *item = value(new_str);
+        return;
+    }
+    table.insert(key, value(new_str));
+}
+
+fn upsert_int_preserving_decor(table: &mut dyn TableLike, key: &str, new_int: i64) {
+    if let Some(item) = table.get_mut(key) {
+        if let Some(existing) = item.as_value_mut() {
+            if existing.as_integer() == Some(new_int) {
+                return;
+            }
+            let decor = existing.decor().clone();
+            let mut updated = toml_edit::Value::from(new_int);
+            *updated.decor_mut() = decor;
+            *existing = updated;
+            return;
+        }
+        *item = value(new_int);
+        return;
+    }
+    table.insert(key, value(new_int));
+}
+
+fn upsert_float_preserving_decor(table: &mut dyn TableLike, key: &str, new_float: f64) {
+    if let Some(item) = table.get_mut(key) {
+        if let Some(existing) = item.as_value_mut() {
+            if existing
+                .as_float()
+                .is_some_and(|v| v.to_bits() == new_float.to_bits())
+            {
+                return;
+            }
+            let decor = existing.decor().clone();
+            let mut updated = toml_edit::Value::from(new_float);
+            *updated.decor_mut() = decor;
+            *existing = updated;
+            return;
+        }
+        *item = value(new_float);
+        return;
+    }
+    table.insert(key, value(new_float));
+}
+
+fn render_doc_preserving_line_endings(original: &str, doc: &DocumentMut) -> String {
+    let mut raw_out = doc.to_string();
+    let has_content = !original.trim().is_empty();
+    let original_ends_with_newline = original.ends_with('\n');
+    let is_crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+
+    if has_content {
+        if !original_ends_with_newline {
+            if raw_out.ends_with("\r\n") {
+                raw_out.truncate(raw_out.len() - 2);
+            } else if raw_out.ends_with('\n') {
+                raw_out.pop();
+            }
+        } else if !raw_out.is_empty() && !raw_out.ends_with('\n') {
+            raw_out.push('\n');
+        }
+    }
+
+    if !is_crlf {
+        return raw_out;
+    }
+    let mut out =
+        String::with_capacity(raw_out.len() + raw_out.bytes().filter(|&b| b == b'\n').count());
+    let mut prev_cr = false;
+    for ch in raw_out.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
+struct ExistingUpsertProfile {
+    api_key_name: Option<String>,
+    has_api_key: bool,
+    base_url: Option<String>,
+}
+
+fn check_upsert_existing_profile(
+    doc: &DocumentMut,
+    name: &str,
+    replace: bool,
+) -> Result<ExistingUpsertProfile, ConfigError> {
+    let is_active = doc
+        .get("retrieval")
+        .and_then(Item::as_table_like)
+        .and_then(|r| r.get("embedding"))
+        .and_then(Item::as_str)
+        == Some(name);
+
+    if let Some(embeddings) = doc.get("embedding").and_then(Item::as_table_like)
+        && let Some(existing_item) = embeddings.get(name)
+    {
+        if !replace {
+            return Err(ConfigError::InvalidStructure {
+                reason: "profile_exists",
+            });
+        }
+        if is_active {
+            return Err(ConfigError::InvalidStructure {
+                reason: "profile_in_use",
+            });
+        }
+        let existing_table =
+            existing_item
+                .as_table_like()
+                .ok_or(ConfigError::InvalidStructure {
+                    reason: "profile_not_remote",
+                })?;
+        if existing_table.get("kind").and_then(Item::as_str) != Some("openai-compatible") {
+            return Err(ConfigError::InvalidStructure {
+                reason: "profile_not_remote",
+            });
+        }
+        let has_api_key = existing_table.get("api_key").is_some();
+        let api_key_name = existing_table
+            .get("api_key")
+            .and_then(Item::as_str)
+            .and_then(|raw| raw.strip_prefix("file:"))
+            .filter(|secret| validate_secret_name(secret))
+            .map(str::to_owned);
+        let base_url = existing_table
+            .get("base_url")
+            .and_then(Item::as_str)
+            .map(str::to_owned);
+        return Ok(ExistingUpsertProfile {
+            api_key_name,
+            has_api_key,
+            base_url,
+        });
+    }
+
+    if is_active {
+        return Err(ConfigError::InvalidStructure {
+            reason: "profile_in_use",
+        });
+    }
+    Ok(ExistingUpsertProfile {
+        api_key_name: None,
+        has_api_key: false,
+        base_url: None,
+    })
+}
+
+fn resolve_upsert_secret_name(
+    doc: &DocumentMut,
+    name: &str,
+    existing_api_key_name: Option<String>,
+) -> Result<String, ConfigError> {
+    let candidate = existing_api_key_name.unwrap_or_else(|| name.to_owned());
+    if let Some(embeddings) = doc.get("embedding").and_then(Item::as_table_like) {
+        let expected_ref = format!("file:{candidate}");
+        for (other_name, other_val) in embeddings.iter() {
+            if other_name == name {
+                continue;
+            }
+            if other_val
+                .as_table_like()
+                .and_then(|t| t.get("api_key"))
+                .and_then(Item::as_str)
+                == Some(expected_ref.as_str())
+            {
+                return Err(ConfigError::InvalidStructure {
+                    reason: "key_in_use",
+                });
+            }
+        }
+    }
+    Ok(candidate)
 }
 
 /// Update `config.toml` text to disable embeddings while preserving profiles, other keys, and
@@ -425,7 +764,7 @@ pub fn with_off(text: &str) -> Result<String, ConfigError> {
         retrieval.remove("embedding");
     }
 
-    Ok(doc.to_string())
+    Ok(render_doc_preserving_line_endings(text, &doc))
 }
 
 fn parse_profile_table(profile_name: &str, profile: &dyn TableLike) -> ConfiguredProfile {
@@ -583,7 +922,9 @@ fn parse_openai_compatible(
 
 struct NormalizedBaseUrl {
     base_url: String,
+    scheme: &'static str,
     host: String,
+    port: u16,
     is_loopback_http: bool,
 }
 
@@ -603,10 +944,10 @@ fn normalize_base_url(raw: &str) -> Result<NormalizedBaseUrl, &'static str> {
     let Some((scheme_raw, rest)) = raw.split_once("://") else {
         return Err("invalid_base_url");
     };
-    let (scheme, is_http) = if scheme_raw.eq_ignore_ascii_case("https") {
-        ("https", false)
+    let (scheme, is_http, default_port) = if scheme_raw.eq_ignore_ascii_case("https") {
+        ("https", false, 443u16)
     } else if scheme_raw.eq_ignore_ascii_case("http") {
-        ("http", true)
+        ("http", true, 80u16)
     } else {
         return Err("invalid_base_url");
     };
@@ -619,22 +960,25 @@ fn normalize_base_url(raw: &str) -> Result<NormalizedBaseUrl, &'static str> {
         return Err("invalid_base_url");
     }
 
-    let (host_lower, port_part) = parse_authority(authority)?;
+    let (host_lower, explicit_port) = parse_authority(authority)?;
     if is_http && !is_loopback_host(&host_lower) {
         return Err("insecure_base_url");
     }
 
+    let port_part = explicit_port.map(|p| format!(":{p}")).unwrap_or_default();
     let trimmed_path = path_raw.trim_end_matches('/');
     let base_url = format!("{scheme}://{host_lower}{port_part}{trimmed_path}");
 
     Ok(NormalizedBaseUrl {
         base_url,
+        scheme,
         host: host_lower,
+        port: explicit_port.unwrap_or(default_port),
         is_loopback_http: is_http,
     })
 }
 
-fn parse_authority(authority: &str) -> Result<(String, String), &'static str> {
+fn parse_authority(authority: &str) -> Result<(String, Option<u16>), &'static str> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_inner, tail)) = after_open.split_once(']') else {
             return Err("invalid_base_url");
@@ -646,8 +990,8 @@ fn parse_authority(authority: &str) -> Result<(String, String), &'static str> {
         {
             return Err("invalid_base_url");
         }
-        let port_part = parse_optional_port(tail)?;
-        return Ok((format!("[{}]", ipv6_inner.to_ascii_lowercase()), port_part));
+        let port = parse_optional_port(tail)?;
+        return Ok((format!("[{}]", ipv6_inner.to_ascii_lowercase()), port));
     }
 
     let (host_raw, port_tail) = match authority.split_once(':') {
@@ -664,16 +1008,16 @@ fn parse_authority(authority: &str) -> Result<(String, String), &'static str> {
     {
         return Err("invalid_base_url");
     }
-    let port_part = match port_tail {
-        None => String::new(),
+    let port = match port_tail {
+        None => None,
         Some(p) => parse_optional_port(&format!(":{p}"))?,
     };
-    Ok((host_raw.to_ascii_lowercase(), port_part))
+    Ok((host_raw.to_ascii_lowercase(), port))
 }
 
-fn parse_optional_port(tail: &str) -> Result<String, &'static str> {
+fn parse_optional_port(tail: &str) -> Result<Option<u16>, &'static str> {
     if tail.is_empty() {
-        return Ok(String::new());
+        return Ok(None);
     }
     let Some(port_str) = tail.strip_prefix(':') else {
         return Err("invalid_base_url");
@@ -685,7 +1029,7 @@ fn parse_optional_port(tail: &str) -> Result<String, &'static str> {
     if port == 0 {
         return Err("invalid_base_url");
     }
-    Ok(format!(":{port}"))
+    Ok(Some(port))
 }
 
 fn is_loopback_host(host_lower: &str) -> bool {
@@ -1139,5 +1483,716 @@ timeout_ms = 5000
 
         let ok = "version = 1\n[retrieval]\nembedding = \"r\"\n[embedding.r]\nkind = \"openai-compatible\"\nbase_url = \"https://api.example.com/v1\"\nmodel = \"m\"\ndimensions = 8\nmin_similarity = 0.5\nquery_prefix = \"query: \"\ndocument_prefix = \"passage: \"\n";
         assert!(matches!(parse(ok), EmbeddingChoice::OpenAiCompatible(_)));
+    }
+
+    #[test]
+    fn upsert_openai_compatible_creates_replaces_and_preserves_comments_and_keys() {
+        let initial = "\
+# header comment
+version = 1
+
+[custom]
+keep = \"yes\"
+
+[retrieval]
+# untouched retrieval
+embedding = \"local\"
+
+[embedding.local]
+kind = \"builtin\"
+model = \"multilingual-e5-small\"
+";
+        let added = upsert_openai_compatible(
+            initial,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "HTTPS://API.Example.COM/v1/",
+                model: "text-embedding-3-small",
+                dimensions: 1536,
+                min_similarity: 0.55,
+                replace: false,
+                set_api_key: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(added.secret_name.as_deref(), Some("online"));
+        assert_eq!(added.profile.base_url, "https://api.example.com/v1");
+        assert_eq!(added.profile.host, "api.example.com");
+        assert_eq!(added.profile.api_key_name.as_deref(), Some("online"));
+        assert!(added.config_text.contains("# header comment"));
+        assert!(added.config_text.contains("keep = \"yes\""));
+        assert!(added.config_text.contains("# untouched retrieval"));
+        assert_eq!(
+            active_profile_name(&added.config_text).as_deref(),
+            Some("local")
+        );
+
+        // Adding custom extra keys and comments inside [embedding.online], then replacing without
+        // `--key-stdin` must preserve them and keep the existing api_key reference.
+        let with_extras = format!(
+            "{}# profile note\nmax_tokens = 4096\nquery_prefix = \"q: \"\ndocument_prefix = \"d: \"\nsend_dimensions = true\n",
+            added.config_text
+        );
+        let replaced = upsert_openai_compatible(
+            &with_extras,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://api.example.com/v2",
+                model: "text-embedding-3-large",
+                dimensions: 3072,
+                min_similarity: 0.6,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(replaced.secret_name, None);
+        assert_eq!(replaced.profile.base_url, "https://api.example.com/v2");
+        assert_eq!(replaced.profile.model, "text-embedding-3-large");
+        assert_eq!(replaced.profile.dimensions, 3072);
+        assert_eq!(replaced.profile.max_tokens, 4096);
+        assert_eq!(replaced.profile.query_prefix, "q: ");
+        assert_eq!(replaced.profile.document_prefix, "d: ");
+        assert!(replaced.profile.send_dimensions);
+        assert_eq!(replaced.profile.api_key_name.as_deref(), Some("online"));
+        assert!(replaced.config_text.contains("# profile note"));
+
+        // Replacing with `--key-stdin` reuses an existing custom secret name.
+        let custom_key_cfg = replaced.config_text.replace(
+            "api_key = \"file:online\"",
+            "api_key = \"file:custom_secret\"",
+        );
+        let replaced_key = upsert_openai_compatible(
+            &custom_key_cfg,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://api2.example.com/v1",
+                model: "text-embedding-3-large",
+                dimensions: 3072,
+                min_similarity: 0.6,
+                replace: true,
+                set_api_key: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(replaced_key.secret_name.as_deref(), Some("custom_secret"));
+        assert_eq!(
+            replaced_key.profile.api_key_name.as_deref(),
+            Some("custom_secret")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upsert_openai_compatible_rejects_reserved_exists_in_use_not_remote_key_in_use_and_bad_fields()
+     {
+        let base_input = UpsertOpenAiCompatibleInput {
+            name: "online",
+            base_url: "https://api.example.com/v1",
+            model: "m",
+            dimensions: 512,
+            min_similarity: 0.5,
+            replace: false,
+            set_api_key: false,
+        };
+
+        // Invalid name / reserved builtin model name.
+        assert_eq!(
+            upsert_openai_compatible(
+                "",
+                &UpsertOpenAiCompatibleInput {
+                    name: "bad name!",
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "invalid_profile_name"
+            })
+        );
+        assert_eq!(
+            upsert_openai_compatible(
+                "",
+                &UpsertOpenAiCompatibleInput {
+                    name: "multilingual-e5-small",
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "name_reserved"
+            })
+        );
+
+        let existing = "\
+version = 1
+
+[retrieval]
+embedding = \"active_remote\"
+
+[embedding.local]
+kind = \"builtin\"
+model = \"multilingual-e5-small\"
+
+[embedding.active_remote]
+kind = \"openai-compatible\"
+base_url = \"https://api.example.com/v1\"
+model = \"m1\"
+dimensions = 512
+min_similarity = 0.5
+api_key = \"file:shared_key\"
+
+[embedding.idle_remote]
+kind = \"openai-compatible\"
+base_url = \"https://api.example.com/v1\"
+model = \"m2\"
+dimensions = 512
+min_similarity = 0.5
+api_key = \"file:shared_key\"
+";
+
+        // Exists without --replace.
+        assert_eq!(
+            upsert_openai_compatible(
+                existing,
+                &UpsertOpenAiCompatibleInput {
+                    name: "idle_remote",
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "profile_exists"
+            })
+        );
+        // Active profile cannot be replaced.
+        assert_eq!(
+            upsert_openai_compatible(
+                existing,
+                &UpsertOpenAiCompatibleInput {
+                    name: "active_remote",
+                    replace: true,
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "profile_in_use"
+            })
+        );
+        // Builtin profile cannot be replaced.
+        assert_eq!(
+            upsert_openai_compatible(
+                existing,
+                &UpsertOpenAiCompatibleInput {
+                    name: "local",
+                    replace: true,
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "profile_not_remote"
+            })
+        );
+        // Shared secret referenced by another profile cannot be overwritten.
+        assert_eq!(
+            upsert_openai_compatible(
+                existing,
+                &UpsertOpenAiCompatibleInput {
+                    name: "idle_remote",
+                    replace: true,
+                    set_api_key: true,
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "key_in_use"
+            })
+        );
+        // New profile whose default secret name is referenced by another profile cannot overwrite it.
+        assert_eq!(
+            upsert_openai_compatible(
+                existing,
+                &UpsertOpenAiCompatibleInput {
+                    name: "shared_key",
+                    replace: false,
+                    set_api_key: true,
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "key_in_use"
+            })
+        );
+        // Invalid URL / dimensions / min_similarity validated through parse_profile.
+        assert_eq!(
+            upsert_openai_compatible(
+                "",
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "http://api.example.com/v1",
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "insecure_base_url"
+            })
+        );
+        assert_eq!(
+            upsert_openai_compatible(
+                "",
+                &UpsertOpenAiCompatibleInput {
+                    dimensions: 0,
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "invalid_dimensions"
+            })
+        );
+        assert_eq!(
+            upsert_openai_compatible(
+                "",
+                &UpsertOpenAiCompatibleInput {
+                    min_similarity: 1.0,
+                    ..base_input
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "invalid_min_similarity"
+            })
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upsert_replace_without_key_rejects_origin_change_and_allows_path_change() {
+        let with_key = r#"version = 1
+
+[embedding.online]
+kind = "openai-compatible"
+base_url = "https://api.example.com:8443/v1"
+model = "embed-v1"
+dimensions = 1536
+min_similarity = 0.55
+api_key = "file:online"
+"#;
+        let base_replace = UpsertOpenAiCompatibleInput {
+            name: "online",
+            base_url: "https://api.example.com:8443/v1",
+            model: "embed-v1",
+            dimensions: 1536,
+            min_similarity: 0.55,
+            replace: true,
+            set_api_key: false,
+        };
+
+        // Host change without --key-stdin -> key_required.
+        assert_eq!(
+            upsert_openai_compatible(
+                with_key,
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "https://evil.example.com:8443/v1",
+                    ..base_replace
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "key_required"
+            })
+        );
+        // Port change without --key-stdin -> key_required.
+        assert_eq!(
+            upsert_openai_compatible(
+                with_key,
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "https://api.example.com:9443/v1",
+                    ..base_replace
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "key_required"
+            })
+        );
+        // Scheme change without --key-stdin -> key_required.
+        let loopback_http = with_key.replace(
+            "https://api.example.com:8443/v1",
+            "http://127.0.0.1:8080/v1",
+        );
+        assert_eq!(
+            upsert_openai_compatible(
+                &loopback_http,
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "https://127.0.0.1:8080/v1",
+                    ..base_replace
+                }
+            ),
+            Err(ConfigError::InvalidStructure {
+                reason: "key_required"
+            })
+        );
+        // Unparseable prior base_url with api_key -> treated as different -> key_required.
+        let broken_url = with_key.replace("https://api.example.com:8443/v1", "not-a-valid-url");
+        assert_eq!(
+            upsert_openai_compatible(&broken_url, &base_replace),
+            Err(ConfigError::InvalidStructure {
+                reason: "key_required"
+            })
+        );
+
+        // Only changing path/model/dimensions/min_similarity preserves key without --key-stdin.
+        let same_origin = upsert_openai_compatible(
+            with_key,
+            &UpsertOpenAiCompatibleInput {
+                base_url: "https://API.EXAMPLE.COM:8443/v2/embed",
+                model: "embed-v2",
+                dimensions: 1024,
+                min_similarity: 0.6,
+                ..base_replace
+            },
+        )
+        .expect("same origin path/model change must succeed without key");
+        assert_eq!(same_origin.profile.api_key_name.as_deref(), Some("online"));
+
+        // Explicit default port (:443 on https) matches omitted port.
+        let default_port = with_key.replace(
+            "https://api.example.com:8443/v1",
+            "https://api.example.com/v1",
+        );
+        assert!(
+            upsert_openai_compatible(
+                &default_port,
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "https://api.example.com:443/v2",
+                    ..base_replace
+                }
+            )
+            .is_ok()
+        );
+
+        // Changing host WITH set_api_key = true succeeds.
+        assert!(
+            upsert_openai_compatible(
+                with_key,
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "https://new-host.example.com/v1",
+                    set_api_key: true,
+                    ..base_replace
+                }
+            )
+            .is_ok()
+        );
+
+        // Profile WITHOUT api_key can change host without set_api_key.
+        let no_key = with_key.replace("api_key = \"file:online\"\n", "");
+        assert!(
+            upsert_openai_compatible(
+                &no_key,
+                &UpsertOpenAiCompatibleInput {
+                    base_url: "https://another.example.com/v1",
+                    ..base_replace
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upsert_replace_preserves_comments_and_unchanged_lines_across_table_inline_dotted_and_crlf() {
+        // 1. Regular table: comments above and at end of changed & unchanged keys, plus exact
+        // byte-for-byte preservation of unchanged lines (single quotes, float formatting).
+        let regular = "\
+version = 1
+
+[embedding.online]
+# keep kind note
+kind = 'openai-compatible' # inline kind note
+# keep url note
+base_url = 'https://example.com/v1' # keep url inline
+# keep rationale
+model = \"old\" # keep model note
+# keep dims note
+dimensions = 1_536 # dims inline
+min_similarity = 0.50 # sim inline
+";
+        let updated = upsert_openai_compatible(
+            regular,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert!(updated.contains("# keep kind note"), "{updated}");
+        assert!(
+            updated.contains("kind = 'openai-compatible' # inline kind note"),
+            "unchanged line must be untouched byte-for-byte:\n{updated}"
+        );
+        assert!(
+            updated.contains("base_url = 'https://example.com/v1' # keep url inline"),
+            "unchanged url line must be untouched byte-for-byte:\n{updated}"
+        );
+        assert!(updated.contains("# keep rationale"), "{updated}");
+        assert!(
+            updated.contains("model = \"new\" # keep model note"),
+            "changed key must preserve surrounding comments:\n{updated}"
+        );
+        assert!(
+            updated.contains("dimensions = 1_536 # dims inline"),
+            "unchanged integer line must be untouched byte-for-byte:\n{updated}"
+        );
+        assert!(
+            updated.contains("min_similarity = 0.50 # sim inline"),
+            "unchanged float line must be untouched byte-for-byte:\n{updated}"
+        );
+
+        // 2. Inline table: preserves surrounding comments & unchanged fields.
+        let inline_cfg = "\
+version = 1
+[embedding]
+# inline profile comment
+online = { kind = \"openai-compatible\", base_url = \"https://example.com/v1\", model = \"old\", dimensions = 1536, min_similarity = 0.50 } # tail
+";
+        let updated_inline = upsert_openai_compatible(
+            inline_cfg,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert!(
+            updated_inline.contains("# inline profile comment"),
+            "{updated_inline}"
+        );
+        assert!(updated_inline.contains("# tail"), "{updated_inline}");
+        assert!(
+            updated_inline.contains("model = \"new\""),
+            "{updated_inline}"
+        );
+        assert!(
+            updated_inline.contains("min_similarity = 0.50"),
+            "unchanged float in inline table preserved:\n{updated_inline}"
+        );
+
+        // 3. Dotted keys: preserves above & trailing comments and unchanged lines.
+        let dotted_cfg = "\
+version = 1
+embedding.online.kind = \"openai-compatible\" # k
+embedding.online.base_url = \"https://example.com/v1\" # u
+# dotted model rationale
+embedding.online.model = \"old\" # dotted model note
+embedding.online.dimensions = 1536 # d
+embedding.online.min_similarity = 0.50 # s
+";
+        let updated_dotted = upsert_openai_compatible(
+            dotted_cfg,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert!(
+            updated_dotted.contains("# dotted model rationale"),
+            "{updated_dotted}"
+        );
+        assert!(
+            updated_dotted.contains("embedding.online.model = \"new\" # dotted model note"),
+            "{updated_dotted}"
+        );
+        assert!(
+            updated_dotted.contains("embedding.online.min_similarity = 0.50 # s"),
+            "{updated_dotted}"
+        );
+
+        // 4. CRLF line endings preserved on both unchanged and changed lines.
+        let crlf_cfg = "version = 1\r\n\r\n[embedding.online]\r\nkind = \"openai-compatible\"\r\nbase_url = \"https://example.com/v1\"\r\n# crlf comment\r\nmodel = \"old\" # crlf tail\r\ndimensions = 1536\r\nmin_similarity = 0.50\r\n";
+        let updated_crlf = upsert_openai_compatible(
+            crlf_cfg,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert!(
+            updated_crlf.contains("# crlf comment\r\nmodel = \"new\" # crlf tail\r\n"),
+            "CRLF and comments must be preserved:\n{updated_crlf:?}"
+        );
+        assert!(
+            updated_crlf.contains("min_similarity = 0.50\r\n"),
+            "CRLF unchanged line must stay untouched:\n{updated_crlf:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn trailing_newline_presence_and_absence_preserved_for_add_replace_use_and_off_across_lf_and_crlf()
+     {
+        let e5 = catalog::find("multilingual-e5-small").unwrap();
+
+        // 1. LF without trailing newline: `add --replace` must NOT append a newline.
+        let lf_no_nl = "version = 1\n[embedding.online]\nkind = \"openai-compatible\"\nbase_url = \"https://example.com/v1\"\n# keep rationale\nmodel = \"old\" # keep model note\ndimensions = 1536\nmin_similarity = 0.5";
+        let lf_replaced = upsert_openai_compatible(
+            lf_no_nl,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert_eq!(
+            lf_replaced,
+            lf_no_nl.replace("\"old\"", "\"new\""),
+            "LF without trailing newline must stay byte-for-byte identical except changed value"
+        );
+
+        // 2. CRLF without trailing newline: `add --replace` must preserve CRLF AND no trailing newline.
+        let crlf_no_nl = lf_no_nl.replace('\n', "\r\n");
+        let crlf_replaced = upsert_openai_compatible(
+            &crlf_no_nl,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert_eq!(
+            crlf_replaced,
+            crlf_no_nl.replace("\"old\"", "\"new\""),
+            "CRLF without trailing newline must stay byte-for-byte identical except changed value"
+        );
+
+        // 3. LF & CRLF WITH trailing newline: `add --replace` keeps trailing newline.
+        let lf_with_nl = format!("{lf_no_nl}\n");
+        let lf_with_nl_replaced = upsert_openai_compatible(
+            &lf_with_nl,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert_eq!(
+            lf_with_nl_replaced,
+            lf_with_nl.replace("\"old\"", "\"new\"")
+        );
+
+        let crlf_with_nl = format!("{crlf_no_nl}\r\n");
+        let crlf_with_nl_replaced = upsert_openai_compatible(
+            &crlf_with_nl,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://example.com/v1",
+                model: "new",
+                dimensions: 1536,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert_eq!(
+            crlf_with_nl_replaced,
+            crlf_with_nl.replace("\"old\"", "\"new\"")
+        );
+
+        // 4. `with_profile`, `with_builtin`, `with_off` preserve trailing newline absence & CRLF!
+        let use_lf_no_nl = "version = 1\n\n[retrieval]\nembedding = \"online\" # active\n\n[embedding.online]\nkind = \"openai-compatible\"\nbase_url = \"https://example.com/v1\"\nmodel = \"m1\"\ndimensions = 512\nmin_similarity = 0.5\n\n[embedding.other]\nkind = \"openai-compatible\"\nbase_url = \"https://other.example.com/v1\"\nmodel = \"m2\"\ndimensions = 512\nmin_similarity = 0.5";
+        let used_lf = with_profile(use_lf_no_nl, "other").unwrap();
+        assert!(
+            !used_lf.ends_with('\n'),
+            "with_profile added trailing LF: {used_lf:?}"
+        );
+        assert!(
+            used_lf.contains("embedding = \"other\" # active"),
+            "{used_lf}"
+        );
+
+        let off_lf = with_off(&used_lf).unwrap();
+        assert!(
+            !off_lf.ends_with('\n'),
+            "with_off added trailing LF: {off_lf:?}"
+        );
+
+        let use_crlf_no_nl = use_lf_no_nl.replace('\n', "\r\n");
+        let used_crlf = with_profile(&use_crlf_no_nl, "other").unwrap();
+        assert!(
+            !used_crlf.ends_with('\n'),
+            "with_profile added trailing CRLF: {used_crlf:?}"
+        );
+        assert!(
+            !used_crlf.replace("\r\n", "").contains('\n'),
+            "with_profile must preserve CRLF: {used_crlf:?}"
+        );
+
+        let off_crlf = with_off(&used_crlf).unwrap();
+        assert!(
+            !off_crlf.ends_with('\n'),
+            "with_off added trailing CRLF: {off_crlf:?}"
+        );
+        assert!(
+            !off_crlf.replace("\r\n", "").contains('\n'),
+            "with_off must preserve CRLF: {off_crlf:?}"
+        );
+
+        let builtin_crlf_no_nl = "version = 1\r\n\r\n[retrieval]\r\n\r\n[embedding.local]\r\nkind = \"builtin\"\r\nmodel = \"qwen3-embedding-0.6b\"";
+        let builtin_updated = with_builtin(builtin_crlf_no_nl, e5).unwrap();
+        assert!(
+            !builtin_updated.ends_with('\n'),
+            "with_builtin added trailing newline: {builtin_updated:?}"
+        );
+        assert!(
+            !builtin_updated.replace("\r\n", "").contains('\n'),
+            "with_builtin must preserve CRLF: {builtin_updated:?}"
+        );
+
+        let builtin_crlf_with_nl = format!("{builtin_crlf_no_nl}\r\n");
+        let builtin_updated_nl = with_builtin(&builtin_crlf_with_nl, e5).unwrap();
+        assert!(
+            builtin_updated_nl.ends_with("\r\n"),
+            "with_builtin must preserve trailing CRLF: {builtin_updated_nl:?}"
+        );
     }
 }

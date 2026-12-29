@@ -882,6 +882,7 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
                     query_state: Some(EmbeddingQueryState::Ready),
                     remote: Some(siltbed_core::api::human::EmbeddingRemoteStatus {
                         host: "127.0.0.1".into(),
+                        spec_id: Some("a".repeat(64)),
                         consented: true,
                         allowed_projects: 1,
                         include_events: false,
@@ -909,6 +910,7 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
                     query_state: Some(EmbeddingQueryState::Ready),
                     remote: Some(siltbed_core::api::human::EmbeddingRemoteStatus {
                         host: "127.0.0.1".into(),
+                        spec_id: Some("a".repeat(64)),
                         consented: true,
                         allowed_projects: 1,
                         include_events: false,
@@ -959,6 +961,7 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
                         query_state: Some(EmbeddingQueryState::Ready),
                         remote: Some(siltbed_core::api::human::EmbeddingRemoteStatus {
                             host: "127.0.0.1".into(),
+                            spec_id: Some("a".repeat(64)),
                             consented: true,
                             allowed_projects: 1,
                             include_events: false,
@@ -1022,11 +1025,19 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
     let status_str = String::from_utf8_lossy(&status_out.stdout);
     assert!(status_str.contains("内容会发到 127.0.0.1"), "{status_str}");
     assert!(!status_str.contains(&demo_key));
+    assert!(
+        !status_str.contains(&"a".repeat(64)),
+        "non-JSON silt status text must not print spec_id: {status_str}"
+    );
 
     let doctor_out = run_silt(vec!["doctor".into()]).await.unwrap();
     let doctor_str = String::from_utf8_lossy(&doctor_out.stdout);
     assert!(doctor_str.contains("内容会发到 127.0.0.1"), "{doctor_str}");
     assert!(!doctor_str.contains(&demo_key));
+    assert!(
+        !doctor_str.contains(&"a".repeat(64)),
+        "non-JSON silt doctor text must not print spec_id: {doctor_str}"
+    );
 
     // 6d. `silt embedding revoke` works without a terminal!
     let rev_out = run_silt(vec!["embedding".into(), "revoke".into()])

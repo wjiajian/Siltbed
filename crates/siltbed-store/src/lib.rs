@@ -35,7 +35,8 @@ pub use egress::{
     AuthorizedDocumentGroup, AuthorizedQueryBatch, ConsentValidationError, DocumentGroupItem,
     EgressDecision, EgressGrant, EgressGroupAbort, QueryProjectCheck, WithholdReason,
     authorize_document_group, authorize_query_batch, check_entity_egress_in_truth,
-    compute_egress_scope_stats, is_egress_text_secret_free, validate_consent_projects,
+    compute_egress_scope_stats, is_egress_text_secret_free, list_embedding_projects,
+    validate_consent_projects,
 };
 pub use imports::{ImportOutcome, ImportRequest};
 pub use index::{

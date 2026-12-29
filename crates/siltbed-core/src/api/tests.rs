@@ -815,6 +815,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         query_state: None,
         remote: Some(EmbeddingRemoteStatus {
             host: "api.example.com".to_string(),
+            spec_id: Some("a".repeat(64)),
             consented: false,
             allowed_projects: 0,
             include_events: false,
@@ -825,6 +826,27 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         }),
         ..embedding_status.clone()
     });
+    // `spec_id: None` must be omitted from JSON, and older daemon JSON without `spec_id` must
+    // deserialize cleanly to `None` (§17.3).
+    let remote_no_spec = EmbeddingRemoteStatus {
+        host: "api.example.com".to_string(),
+        spec_id: None,
+        consented: true,
+        allowed_projects: 1,
+        include_events: false,
+        withheld_unapproved: 0,
+        withheld_secret: 0,
+        requests_sent: 2,
+        chars_sent: 100,
+    };
+    let remote_no_spec_json = serde_json::to_string(&remote_no_spec).unwrap();
+    assert!(
+        !remote_no_spec_json.contains("spec_id"),
+        "None spec_id must be omitted from JSON: {remote_no_spec_json}"
+    );
+    let parsed_old_remote: EmbeddingRemoteStatus =
+        serde_json::from_str(&remote_no_spec_json).unwrap();
+    assert_eq!(parsed_old_remote, remote_no_spec);
     let consent = EmbeddingConsent {
         spec_id: "a".repeat(64),
         endpoint: "https://api.example.com/v1".to_string(),

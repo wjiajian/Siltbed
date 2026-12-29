@@ -1,6 +1,5 @@
 //! Local embedding management CLI (`silt embedding`, `docs/MODULES_AND_ACCESS.md` §4.5).
 
-use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,21 +16,19 @@ use siltbed_core::embedding::{EmbedKind, check_and_normalize};
 use siltbed_core::ids::ProjectId;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_embed::catalog;
-use siltbed_embed::config::{
-    self, ConfigError, ConfiguredProfile, EmbeddingChoice, OpenAiCompatibleConfig,
-};
+use siltbed_embed::config::{self, ConfiguredProfile, EmbeddingChoice, OpenAiCompatibleConfig};
 use siltbed_embed::files::{self, FileState, FilesError, Progress};
 use siltbed_embed::secrets::{self, SecretError};
 use siltbed_embed::{Embedder, HttpEmbedder, LocalEmbedder};
-use siltbed_human_api::HumanClient;
 use siltbed_store::probe_embedding_consent;
 
+use crate::cli::embedding_json::{
+    AddRemoteArgs, collect_list_snapshot, read_config_text_strict_typed, run_add_cmd,
+    run_download_json, run_list_json, run_off_cmd, run_use_cmd,
+};
 use crate::cli::format::{format_ts, human_client, is_route_not_found, report_api_error};
 use crate::cli::terminal;
-use crate::setup::ledger::{ensure_private_dir, fsync_dir, write_sibling_temp_file};
 
-const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
-const CONFIG_FILE_MODE: u32 = 0o600;
 const TTY_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const TEST_EMBED_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -45,6 +42,20 @@ const SAMPLE_UNRELATED: &str =
 pub struct EmbeddingArgs {
     #[command(subcommand)]
     pub command: EmbeddingSubcommand,
+}
+
+impl EmbeddingArgs {
+    /// Returns `true` when the invocation requests `--json` structured stdout with silent stderr.
+    pub const fn is_json(&self) -> bool {
+        matches!(
+            self.command,
+            EmbeddingSubcommand::List { json: true }
+                | EmbeddingSubcommand::Download { json: true, .. }
+                | EmbeddingSubcommand::Use { json: true, .. }
+                | EmbeddingSubcommand::Off { json: true }
+                | EmbeddingSubcommand::Add { json: true, .. }
+        )
+    }
 }
 
 #[derive(Debug, Args)]
@@ -70,7 +81,11 @@ pub enum EmbeddingKeySubcommand {
 #[derive(Debug, Subcommand)]
 pub enum EmbeddingSubcommand {
     /// 列出内置本地嵌入模型与配置中的在线供应商。
-    List,
+    List {
+        /// 以 JSON 行输出（给客户端使用，stderr 不输出任何内容）。
+        #[arg(long)]
+        json: bool,
+    },
     /// 下载内置模型文件，或从本地目录导入并核对 SHA-256。
     Download {
         /// 内置模型名称（见 `silt embedding list`）。
@@ -78,6 +93,9 @@ pub enum EmbeddingSubcommand {
         /// 从本地目录导入模型文件而非联网下载。
         #[arg(long)]
         from: Option<PathBuf>,
+        /// 以 JSON 行输出进度与结果（stderr 不输出任何内容）。
+        #[arg(long)]
+        json: bool,
     },
     /// 不经守护进程：用内置写死样例测试本地模型或在线供应商配置。
     Test {
@@ -88,9 +106,48 @@ pub enum EmbeddingSubcommand {
     Use {
         /// 内置模型名或 config.toml 中的配置名（见 `silt embedding list`）。
         model: String,
+        /// 仅当目标配置的 `spec_id` 与该值一致时才切换，否则返回 `config_changed`。
+        #[arg(long = "expect-spec", allow_hyphen_values = true)]
+        expect_spec: Option<String>,
+        /// 仅当现有外发同意的修订号与该值一致时才切换，否则返回 `config_changed`。
+        #[arg(long = "expect-consent-revision", allow_hyphen_values = true)]
+        expect_consent_revision: Option<i64>,
+        /// 以 JSON 行输出结果（stderr 不输出任何内容）。
+        #[arg(long)]
+        json: bool,
     },
     /// 关闭向量补算（保留已有向量库文件，下次开启可继续使用）。
-    Off,
+    Off {
+        /// 以 JSON 行输出结果（stderr 不输出任何内容）。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 添加或更新在线供应商配置（只写配置，不启用、不联网）。
+    Add {
+        /// 配置名称（仅允许 [A-Za-z0-9_-]{1,64}，不能与内置模型同名）。
+        name: String,
+        /// `OpenAI` 兼容接口地址（例如 `<https://api.example.com/v1>`）。
+        #[arg(long = "base-url", allow_hyphen_values = true)]
+        base_url: String,
+        /// 远端模型名称。
+        #[arg(long, allow_hyphen_values = true)]
+        model: String,
+        /// 向量维度（1–4096）。
+        #[arg(long, allow_hyphen_values = true)]
+        dimensions: i64,
+        /// 余弦相似度门槛（0 到 1 之间）。
+        #[arg(long = "min-similarity", allow_hyphen_values = true)]
+        min_similarity: f64,
+        /// 从标准输入读取一行 API 密钥并保存到 `<root>/secrets/`。
+        #[arg(long = "key-stdin")]
+        key_stdin: bool,
+        /// 允许覆盖已有的非启用在线供应商配置（保留其他键与注释）。
+        #[arg(long)]
+        replace: bool,
+        /// 以 JSON 行输出结果（stderr 不输出任何内容）。
+        #[arg(long)]
+        json: bool,
+    },
     /// 查看守护进程的向量补算状态、进度与占用空间。
     Status,
     /// 管理在线供应商使用的本地 API 密钥文件（`<root>/secrets/<name>`）。
@@ -112,13 +169,57 @@ pub enum EmbeddingSubcommand {
 
 pub async fn run_embedding(paths: &SiltbedPaths, args: EmbeddingArgs) -> ExitCode {
     match args.command {
-        EmbeddingSubcommand::List => run_list(paths),
-        EmbeddingSubcommand::Download { model, from } => {
-            run_download(paths, &model, from.as_deref())
-        }
+        EmbeddingSubcommand::List { json: true } => run_list_json(paths),
+        EmbeddingSubcommand::List { json: false } => run_list(paths),
+        EmbeddingSubcommand::Download {
+            model,
+            from,
+            json: true,
+        } => run_download_json(paths, &model, from.as_deref()),
+        EmbeddingSubcommand::Download {
+            model,
+            from,
+            json: false,
+        } => run_download(paths, &model, from.as_deref()),
         EmbeddingSubcommand::Test { model } => run_test(paths, model.as_deref()),
-        EmbeddingSubcommand::Use { model } => run_use(paths, &model).await,
-        EmbeddingSubcommand::Off => run_off(paths).await,
+        EmbeddingSubcommand::Use {
+            model,
+            expect_spec,
+            expect_consent_revision,
+            json,
+        } => {
+            run_use_cmd(
+                paths,
+                &model,
+                expect_spec.as_deref(),
+                expect_consent_revision,
+                json,
+            )
+            .await
+        }
+        EmbeddingSubcommand::Off { json } => run_off_cmd(paths, json).await,
+        EmbeddingSubcommand::Add {
+            name,
+            base_url,
+            model,
+            dimensions,
+            min_similarity,
+            key_stdin,
+            replace,
+            json,
+        } => run_add_cmd(
+            paths,
+            &AddRemoteArgs {
+                name: &name,
+                base_url: &base_url,
+                model: &model,
+                dimensions,
+                min_similarity,
+                key_stdin,
+                replace,
+                json,
+            },
+        ),
         EmbeddingSubcommand::Status => run_status(paths).await,
         EmbeddingSubcommand::Key(key_args) => run_key(paths, key_args),
         EmbeddingSubcommand::Allow {
@@ -131,91 +232,52 @@ pub async fn run_embedding(paths: &SiltbedPaths, args: EmbeddingArgs) -> ExitCod
 }
 
 fn run_list(paths: &SiltbedPaths) -> ExitCode {
-    let raw_text = read_config_text_strict(paths);
-    let current = match &raw_text {
-        Ok(None) => ConfigRead::Absent,
-        Ok(Some(text)) => ConfigRead::Parsed(config::parse(text)),
-        Err(msg) => ConfigRead::Error(msg.clone()),
-    };
-    let active_model = match &current {
-        ConfigRead::Parsed(EmbeddingChoice::Builtin(m)) => Some(m.name),
-        ConfigRead::Absent
-        | ConfigRead::Parsed(
-            EmbeddingChoice::Off
-            | EmbeddingChoice::OpenAiCompatible(_)
-            | EmbeddingChoice::Invalid { .. },
-        )
-        | ConfigRead::Error(_) => None,
-    };
-    let active_profile = match &raw_text {
-        Ok(Some(text)) => config::active_profile_name(text),
-        _ => None,
-    };
+    let snapshot = collect_list_snapshot(paths);
 
     terminal::println("内置嵌入模型：");
-    for model in catalog::all() {
-        let dl = match files::state(&paths.models_dir(), model) {
-            FileState::Ready => "已下载",
-            FileState::Incomplete => "未完成",
-            FileState::Missing => "未下载",
+    for model in &snapshot.models {
+        let dl = match model.state {
+            "ready" => "已下载",
+            "incomplete" => "未完成",
+            _ => "未下载",
         };
-        let in_use = if active_model == Some(model.name) {
-            "使用中"
-        } else {
-            "-"
-        };
+        let in_use = if model.in_use { "使用中" } else { "-" };
         terminal::println(&format!(
             "  {:<24} {:>4} 维  {:>9}  {:<4}  {}",
             model.name,
             model.dimensions,
-            format_bytes(model.total_bytes()),
+            format_bytes(model.total_bytes),
             dl,
             in_use
         ));
     }
 
-    if let Ok(Some(ref text)) = raw_text
-        && let Ok(profiles) = config::list_profiles(text)
-    {
-        let remote_profiles: Vec<&OpenAiCompatibleConfig> = profiles
-            .iter()
-            .filter_map(|p| match p {
-                ConfiguredProfile::OpenAiCompatible(cfg) => Some(cfg),
-                _ => None,
-            })
-            .collect();
-        if !remote_profiles.is_empty() {
-            terminal::println("在线向量供应商（config.toml）：");
-            for cfg in remote_profiles {
-                let in_use = if active_profile.as_deref() == Some(cfg.profile_name.as_str()) {
-                    "使用中"
-                } else {
-                    "-"
-                };
-                terminal::println(&format!(
-                    "  {:<20} {:>4} 维  门槛={:<4.2}  主机={}  模型={}  {}",
-                    cfg.profile_name,
-                    cfg.dimensions,
-                    cfg.min_similarity,
-                    cfg.host,
-                    cfg.model,
-                    in_use
-                ));
-            }
+    if !snapshot.remotes.is_empty() {
+        terminal::println("在线向量供应商（config.toml）：");
+        for cfg in &snapshot.remotes {
+            let in_use = if cfg.in_use { "使用中" } else { "-" };
+            terminal::println(&format!(
+                "  {:<20} {:>4} 维  门槛={:<4.2}  主机={}  模型={}  {}",
+                cfg.profile, cfg.dimensions, cfg.min_similarity, cfg.host, cfg.model, in_use
+            ));
         }
     }
 
-    match current {
-        ConfigRead::Parsed(EmbeddingChoice::Invalid { reason }) => {
-            terminal::eprintln(&format!(
-                "提示：当前 config.toml 里的向量配置无效（{}），视为未开启。",
-                describe_config_reason(reason)
-            ));
+    match snapshot.config.state {
+        "invalid" => {
+            if let Some(reason) = snapshot.config.reason {
+                terminal::eprintln(&format!(
+                    "提示：当前 config.toml 里的向量配置无效（{}），视为未开启。",
+                    describe_config_reason(reason)
+                ));
+            }
         }
-        ConfigRead::Error(msg) => {
-            terminal::eprintln(&format!("提示：无法读取 config.toml（{msg}）。"));
+        "unreadable" => {
+            if let Some(msg) = snapshot.unreadable_message {
+                terminal::eprintln(&format!("提示：无法读取 config.toml（{msg}）。"));
+            }
         }
-        ConfigRead::Absent | ConfigRead::Parsed(_) => {}
+        _ => {}
     }
 
     ExitCode::SUCCESS
@@ -469,105 +531,6 @@ fn run_test_builtin(paths: &SiltbedPaths, model: &'static catalog::BuiltinModel)
     }
 }
 
-async fn run_use(paths: &SiltbedPaths, target_name: &str) -> ExitCode {
-    if let Some(model) = catalog::find(target_name) {
-        return run_use_builtin(paths, model, None).await;
-    }
-
-    match resolve_profile_from_config(paths, target_name) {
-        Ok(ConfiguredProfile::Builtin { name, model }) => {
-            run_use_builtin(paths, model, Some(&name)).await
-        }
-        Ok(ConfiguredProfile::OpenAiCompatible(cfg)) => run_use_remote(paths, cfg).await,
-        Ok(ConfiguredProfile::Invalid { reason, .. }) => {
-            terminal::eprintln(&format!(
-                "错误：配置 `{target_name}` 无效（{}），配置未修改。",
-                describe_config_reason(reason)
-            ));
-            ExitCode::FAILURE
-        }
-        Err(msg) => {
-            terminal::eprintln(&format!("错误：{msg}"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn run_use_builtin(
-    paths: &SiltbedPaths,
-    model: &'static catalog::BuiltinModel,
-    explicit_profile: Option<&str>,
-) -> ExitCode {
-    match files::state(&paths.models_dir(), model) {
-        FileState::Ready => {}
-        FileState::Missing => {
-            terminal::eprintln(&format!(
-                "错误：模型 {} 尚未下载，配置未修改。请先运行 `silt embedding download {}`。",
-                model.name, model.name
-            ));
-            return ExitCode::FAILURE;
-        }
-        FileState::Incomplete => {
-            terminal::eprintln(&format!(
-                "错误：模型 {} 文件不完整，配置未修改。请先运行 `silt embedding download {}` 补全文件。",
-                model.name, model.name
-            ));
-            return ExitCode::FAILURE;
-        }
-    }
-
-    let edit_res = match explicit_profile {
-        Some(profile) => update_config_file(paths, |text| config::with_profile(text, profile)),
-        None => update_config_file(paths, |text| config::with_builtin(text, model)),
-    };
-    if let Err(msg) = edit_res {
-        terminal::eprintln(&format!("错误：{msg}"));
-        return ExitCode::FAILURE;
-    }
-
-    terminal::println(&format!("已将向量模型配置为 {}。", model.name));
-    notify_daemon_reload_if_running(paths).await;
-    ExitCode::SUCCESS
-}
-
-async fn run_use_remote(paths: &SiltbedPaths, cfg: OpenAiCompatibleConfig) -> ExitCode {
-    let expected_spec_id = cfg.spec().id();
-    let client = human_client(paths);
-    let resp = match client
-        .embedding_consent(&HumanEmbeddingConsentRequest::default())
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => return report_embedding_route_error(&err),
-    };
-
-    let matched = resp
-        .consent
-        .as_ref()
-        .is_some_and(|c| c.spec_id == expected_spec_id);
-    if !matched {
-        terminal::eprintln(&format!(
-            "错误：尚未同意向主机 {}（配置 `{}`，模型 {}）外发内容，配置未修改。请先运行 `silt embedding allow {}`。",
-            cfg.host, cfg.profile_name, cfg.model, cfg.profile_name
-        ));
-        return ExitCode::FAILURE;
-    }
-
-    if let Err(msg) =
-        update_config_file(paths, |text| config::with_profile(text, &cfg.profile_name))
-    {
-        terminal::eprintln(&format!("错误：{msg}"));
-        return ExitCode::FAILURE;
-    }
-
-    terminal::println(&format!(
-        "已将向量配置切换为 `{}`（内容会发到 {}，模型 {}）。",
-        cfg.profile_name, cfg.host, cfg.model
-    ));
-    notify_daemon_reload_if_running(paths).await;
-    ExitCode::SUCCESS
-}
-
 fn run_key(paths: &SiltbedPaths, args: EmbeddingKeyArgs) -> ExitCode {
     match args.command {
         EmbeddingKeySubcommand::Set { name } => {
@@ -805,41 +768,6 @@ fn resolve_profile_from_config(
     parsed.ok_or_else(|| format!("未找到内置模型或配置 `{profile_name}`"))
 }
 
-async fn run_off(paths: &SiltbedPaths) -> ExitCode {
-    let cfg_path = paths.config_file();
-    let exists = match fs::symlink_metadata(&cfg_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                terminal::eprintln(
-                    "错误：config.toml 是符号链接或非常规文件，拒绝修改以保护本机文件。",
-                );
-                return ExitCode::FAILURE;
-            }
-            true
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => {
-            terminal::eprintln(&format!("错误：无法检查 config.toml（{}）。", err.kind()));
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if exists {
-        if let Err(msg) = update_config_file(paths, config::with_off) {
-            terminal::eprintln(&format!("错误：{msg}"));
-            return ExitCode::FAILURE;
-        }
-        terminal::println(
-            "已关闭向量补算（已算好的向量库文件仍保留，再次开启可继续使用；下次硬删除时会被清理）。",
-        );
-    } else {
-        terminal::println("向量补算已处于关闭状态。");
-    }
-
-    notify_daemon_reload_if_running(paths).await;
-    ExitCode::SUCCESS
-}
-
 async fn run_status(paths: &SiltbedPaths) -> ExitCode {
     let client = human_client(paths);
     let status = match client.embedding().await {
@@ -851,38 +779,7 @@ async fn run_status(paths: &SiltbedPaths) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn notify_daemon_reload_if_running(paths: &SiltbedPaths) {
-    if !paths.daemon_socket().exists() {
-        terminal::println("守护进程当前未运行，配置将在下次启动守护进程时生效。");
-        return;
-    }
-
-    // Never auto-spawn a daemon just to notify a config reload (§4.5).
-    let client = HumanClient::new(paths.clone());
-    match client.embedding_reload().await {
-        Ok(status) => {
-            terminal::println(&format!(
-                "已通知运行中的守护进程重新加载：{}",
-                format_status_summary(&status)
-            ));
-        }
-        Err(ApiError::DaemonUnavailable { .. }) => {
-            terminal::println("守护进程当前未运行，配置将在下次启动守护进程时生效。");
-        }
-        Err(err) if is_route_not_found(&err) => {
-            terminal::eprintln(
-                "提示：配置已保存，但运行中的旧版 memoryd 不支持向量重新加载接口；请运行 `silt stop` 重启守护进程或通过 `silt setup` 更新后生效。",
-            );
-        }
-        Err(err) => {
-            terminal::eprintln(&format!(
-                "提示：配置已保存，但通知守护进程重新加载失败（{err}）；配置将在重启守护进程后生效。"
-            ));
-        }
-    }
-}
-
-fn report_embedding_route_error(err: &ApiError) -> ExitCode {
+pub(crate) fn report_embedding_route_error(err: &ApiError) -> ExitCode {
     if is_route_not_found(err) {
         terminal::eprintln(
             "错误：运行中的旧版 memoryd 不支持向量状态接口；请运行 `silt stop` 重启守护进程或通过 `silt setup` 更新。",
@@ -961,7 +858,7 @@ pub fn format_status_line(status: Option<&EmbeddingStatus>) -> String {
     }
 }
 
-fn format_status_summary(status: &EmbeddingStatus) -> String {
+pub(crate) fn format_status_summary(status: &EmbeddingStatus) -> String {
     let mut line = match &status.state {
         EmbeddingState::Off => return "未开启".to_owned(),
         EmbeddingState::ConfigInvalid { reason } => {
@@ -1120,68 +1017,7 @@ fn inspect_config_file(paths: &SiltbedPaths) -> ConfigRead {
 
 /// Read `<root>/config.toml` strictly without creating files or following symlinks.
 fn read_config_text_strict(paths: &SiltbedPaths) -> Result<Option<String>, String> {
-    let path = paths.config_file();
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("无法访问 config.toml（{}）", err.kind())),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err("config.toml 必须是常规文件，不能是符号链接或目录".to_owned());
-    }
-    if meta.len() > MAX_CONFIG_FILE_BYTES {
-        return Err("config.toml 超过大小上限".to_owned());
-    }
-    let bytes =
-        fs::read(&path).map_err(|err| format!("读取 config.toml 失败（{}）", err.kind()))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| "config.toml 不是有效的 UTF-8 文本".to_owned())
-}
-
-/// Safely read, transform, and atomically replace `<root>/config.toml` (0600, no symlinks).
-fn update_config_file(
-    paths: &SiltbedPaths,
-    edit: impl FnOnce(&str) -> Result<String, ConfigError>,
-) -> Result<(), String> {
-    let existing = read_config_text_strict(paths)?.unwrap_or_default();
-    let updated = edit(&existing).map_err(|err| {
-        format!(
-            "config.toml 无法解析（{}），原文件未被修改",
-            describe_config_reason(err.code())
-        )
-    })?;
-
-    ensure_private_dir(paths.root()).map_err(|err| format!("准备配置目录失败：{err}"))?;
-
-    let cfg_path = paths.config_file();
-    ensure_not_symlink_or_dir(&cfg_path)?;
-
-    let tmp_path = write_sibling_temp_file(paths.root(), updated.as_bytes(), CONFIG_FILE_MODE)
-        .map_err(|err| format!("写入临时配置文件失败：{err}"))?;
-
-    if let Err(msg) = ensure_not_symlink_or_dir(&cfg_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(msg);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, &cfg_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("替换 config.toml 失败（{}）", err.kind()));
-    }
-    fsync_dir(paths.root()).map_err(|err| format!("同步配置目录失败：{err}"))?;
-    Ok(())
-}
-
-fn ensure_not_symlink_or_dir(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("检查 config.toml 失败（{}）", err.kind())),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-            Err("config.toml 是符号链接或非常规文件，拒绝覆盖".to_owned())
-        }
-        Ok(_) => Ok(()),
-    }
+    read_config_text_strict_typed(paths).map_err(|err| err.message)
 }
 
 fn describe_query_state(state: &EmbeddingQueryState) -> String {
@@ -1232,7 +1068,7 @@ fn describe_state(state: &EmbeddingState) -> String {
     }
 }
 
-fn describe_config_reason(code: &str) -> &'static str {
+pub(crate) fn describe_config_reason(code: &str) -> &'static str {
     match code {
         "invalid_toml" => "TOML 语法错误",
         "unsupported_version" => "不支持的配置版本",
@@ -1260,15 +1096,26 @@ fn describe_config_reason(code: &str) -> &'static str {
         "invalid_prefix_length" => "前缀长度不能接近或超过 max_tokens",
         "invalid_send_dimensions" => "send_dimensions 必须是布尔值",
         "invalid_api_key" => "api_key 只允许 `file:<名称>` 引用，禁止直接写密钥",
+        "invalid_profile_name" => "配置名称只能包含字母、数字、下划线和短横线（1–64 字符）",
+        "name_reserved" => "配置名称不能与内置模型同名",
+        "profile_exists" => "已存在同名配置（如需覆盖请加 --replace）",
+        "profile_in_use" => "该配置正在使用中，不能直接修改",
+        "profile_not_remote" => "同名配置不是在线供应商，不能修改",
+        "key_required" => "接口地址的协议、主机或端口已变更，请通过 --key-stdin 重新提供密钥",
+        "key_in_use" => "该密钥名称同时被其他配置引用，拒绝覆盖",
+        "no_available_profile_name" => "没有可用的内置模型配置名称",
         "unsafe_config_path" => "配置文件路径不安全（符号链接或非常规文件）",
         "config_too_large" => "配置文件过大",
         "config_unreadable" => "配置文件不可读",
+        "config_write_failed" => "写入配置文件失败",
+        "write_unconfirmed" => "文件已替换但目录同步失败，结果未知",
+        "invalid_arguments" => "命令参数格式无效",
         "invalid_utf8" => "配置文件不是有效 UTF-8",
         _ => "配置格式无效",
     }
 }
 
-fn format_secret_error(err: &SecretError) -> &'static str {
+pub(crate) fn format_secret_error(err: &SecretError) -> &'static str {
     match err {
         SecretError::InvalidName => "密钥名称不合法（只允许 [A-Za-z0-9_-]{1,64}）",
         SecretError::Missing => "密钥文件不存在",
@@ -1276,11 +1123,12 @@ fn format_secret_error(err: &SecretError) -> &'static str {
         SecretError::UnsafePermissions => "目录或文件权限不安全（要求目录 0700、文件 0600）",
         SecretError::InvalidContent => "密钥内容为空或包含非法控制字符",
         SecretError::TooLarge => "密钥文件过大",
+        SecretError::WriteUnconfirmed { .. } => "密钥文件已替换但目录同步失败，结果未知",
         SecretError::Io { .. } => "文件系统读写失败",
     }
 }
 
-fn format_files_error(err: &FilesError) -> String {
+pub(crate) fn format_files_error(err: &FilesError) -> String {
     match err {
         FilesError::Missing { file } => format!("缺少必要文件 {file}"),
         FilesError::SizeMismatch {
@@ -1305,6 +1153,7 @@ fn format_files_error(err: &FilesError) -> String {
         } => format!("下载 {file} 失败（{reason}）"),
         FilesError::InsecureRedirect { file } => format!("拒绝下载 {file} 时的非 HTTPS 重定向"),
         FilesError::Busy => "另一个命令正在下载或导入这个模型".to_owned(),
+        FilesError::Cancelled => "下载或导入已取消".to_owned(),
         FilesError::Io { reason, source } => format!("读写失败（{reason}：{}）", source.kind()),
     }
 }

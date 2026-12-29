@@ -713,9 +713,10 @@ async fn tracks_add_edit_archive_delete_and_resumes_after_restart_without_recomp
             && st.entities_stored == 1
             && st.pending_memories == 0
             && st.pending_events == 0
+            // The other conditions already held before the edit, so also wait for new work.
+            && ctrl1.embed_texts_count.load(Ordering::SeqCst) > rev_before
     })
     .await;
-    assert!(ctrl1.embed_texts_count.load(Ordering::SeqCst) > rev_before);
 
     daemon1.stop().await;
 

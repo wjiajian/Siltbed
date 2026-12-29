@@ -434,6 +434,8 @@ pub enum EmbeddingQueryState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingRemoteStatus {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
     pub consented: bool,
     pub allowed_projects: usize,
     pub include_events: bool,
@@ -574,6 +576,39 @@ pub struct HumanEmbeddingConsentSetRequest {
     pub project_ids: Vec<ProjectId>,
     #[serde(default)]
     pub include_events: bool,
+}
+
+/// Why a project cannot be selected for remote embedding egress (§17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingProjectBlockReason {
+    NoEgress,
+    Unsorted,
+}
+
+/// One eligible source project that has been merged into a canonical project (§17.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedEmbeddingProject {
+    pub project_id: ProjectId,
+    pub name: String,
+}
+
+/// One canonical project entry returned by `POST /v1/human/embedding_projects` (§17.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingProjectItem {
+    pub project_id: ProjectId,
+    pub name: String,
+    pub merged: Vec<MergedEmbeddingProject>,
+    pub memories: usize,
+    pub events: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<EmbeddingProjectBlockReason>,
+}
+
+/// Response payload for `POST /v1/human/embedding_projects` (§17.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanEmbeddingProjectsResponse {
+    pub projects: Vec<EmbeddingProjectItem>,
 }
 
 /// Response payload for `POST /v1/human/status`.

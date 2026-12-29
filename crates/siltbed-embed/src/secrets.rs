@@ -72,6 +72,11 @@ pub enum SecretError {
     InvalidContent,
     #[error("secret file exceeds size limit")]
     TooLarge,
+    #[error("secret file replaced, but directory sync failed: {source}")]
+    WriteUnconfirmed {
+        #[source]
+        source: io::Error,
+    },
     #[error("secret filesystem error ({reason}): {source}")]
     Io {
         reason: &'static str,
@@ -89,8 +94,15 @@ impl SecretError {
             Self::UnsafePermissions => "secret_unsafe_permissions",
             Self::InvalidContent => "secret_invalid_content",
             Self::TooLarge => "secret_too_large",
+            Self::WriteUnconfirmed { .. } => "write_unconfirmed",
             Self::Io { .. } => "secret_io_error",
         }
+    }
+
+    /// Returns `true` when the destination secret file was already replaced on disk before
+    /// an error occurred (e.g. parent directory `fsync` failed after `rename`).
+    pub const fn is_after_replace(&self) -> bool {
+        matches!(self, Self::WriteUnconfirmed { .. })
     }
 }
 
@@ -101,6 +113,170 @@ pub fn validate_secret_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Metadata-only status of an API key file under `<root>/secrets/<name>` (§17.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretFileStatus {
+    Ready,
+    Missing,
+    Unsafe,
+}
+
+/// Inspect `<secrets_dir>/<name>` using file attributes only (never opens or reads secret bytes).
+pub fn inspect_secret_status(secrets_dir: &Path, name: &str) -> SecretFileStatus {
+    match check_secret_file(secrets_dir, name) {
+        Ok(()) => SecretFileStatus::Ready,
+        Err(SecretError::Missing) => SecretFileStatus::Missing,
+        Err(_) => SecretFileStatus::Unsafe,
+    }
+}
+
+/// In-memory snapshot of a prior secret file used exclusively to roll back if a subsequent
+/// `config.toml` update fails (§17.2). Redacts `Debug` and zeroes its buffer on drop.
+pub struct SecretRollback {
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+impl fmt::Debug for SecretRollback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretRollback([REDACTED])")
+    }
+}
+
+impl Drop for SecretRollback {
+    fn drop(&mut self) {
+        for byte in &mut self.bytes {
+            #[allow(unsafe_code)]
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        self.bytes.clear();
+    }
+}
+
+/// Snapshot an existing secret file before overwriting it so failed config writes can restore
+/// the exact previous state (returns `Ok(None)` if the file did not exist).
+pub fn snapshot_secret_for_rollback(
+    secrets_dir: &Path,
+    name: &str,
+) -> Result<Option<SecretRollback>, SecretError> {
+    if !validate_secret_name(name) {
+        return Err(SecretError::InvalidName);
+    }
+    match fs::symlink_metadata(secrets_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(SecretError::Io {
+                reason: "stat_secrets_dir",
+                source,
+            });
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(SecretError::Symlink);
+            }
+        }
+    }
+
+    let path = secrets_dir.join(name);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_open_err(err)),
+    };
+    let meta = file.metadata().map_err(|source| SecretError::Io {
+        reason: "stat_secret_file",
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(SecretError::Symlink);
+    }
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        return Err(SecretError::TooLarge);
+    }
+    // Preallocate exact capacity inside `SecretRollback` before reading so `read_to_end` never
+    // reallocates unzeroed copies on the heap and any partial read is wiped on error.
+    let cap = usize::try_from(meta.len().saturating_add(1))
+        .unwrap_or(usize::try_from(MAX_SECRET_FILE_BYTES + 1).unwrap_or(16 * 1024 + 1));
+    let mut rollback = SecretRollback {
+        bytes: Vec::with_capacity(cap),
+        #[cfg(unix)]
+        mode: meta.permissions().mode() & 0o777,
+    };
+    Read::take(file, MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut rollback.bytes)
+        .map_err(|source| SecretError::Io {
+            reason: "read_secret_file",
+            source,
+        })?;
+    if rollback.bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(SecretError::TooLarge);
+    }
+    Ok(Some(rollback))
+}
+
+/// Restore a secret file to the state captured by [`snapshot_secret_for_rollback`], removing it
+/// when `snapshot` is `None`.
+pub fn restore_secret_from_rollback(
+    secrets_dir: &Path,
+    name: &str,
+    snapshot: Option<SecretRollback>,
+) -> Result<(), SecretError> {
+    let Some(backup) = snapshot else {
+        let _ = remove_secret(secrets_dir, name)?;
+        return Ok(());
+    };
+    if !validate_secret_name(name) {
+        return Err(SecretError::InvalidName);
+    }
+    ensure_private_secrets_dir(secrets_dir)?;
+    let dest = secrets_dir.join(name);
+    let (tmp_path, mut tmp_file) = create_temp_secret_file(secrets_dir, name)?;
+    let res = (|| -> Result<(), SecretError> {
+        tmp_file
+            .write_all(&backup.bytes)
+            .map_err(|source| SecretError::Io {
+                reason: "restore_secret_temp",
+                source,
+            })?;
+        #[cfg(unix)]
+        tmp_file
+            .set_permissions(fs::Permissions::from_mode(backup.mode))
+            .map_err(|source| SecretError::Io {
+                reason: "restore_secret_chmod",
+                source,
+            })?;
+        tmp_file.sync_all().map_err(|source| SecretError::Io {
+            reason: "restore_secret_sync",
+            source,
+        })?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, &dest).map_err(|source| SecretError::Io {
+            reason: "restore_secret_rename",
+            source,
+        })?;
+        fsync_dir(secrets_dir)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// Validate a secret value without touching disk (used to pre-validate before writing files).
+pub fn validate_secret_input(value: &str) -> Result<(), SecretError> {
+    let trimmed = value.trim_end_matches(['\r', '\n']);
+    validate_secret_value(trimmed)
 }
 
 /// Verify that `<secrets_dir>/<name>` exists, is not a symlink, and has safe private permissions,
@@ -166,6 +342,15 @@ pub fn read_secret(secrets_dir: &Path, name: &str) -> Result<SecretValue, Secret
 
 /// Write `<secrets_dir>/<name>` atomically with `0700` directory and `0600` file permissions (§4.7).
 pub fn write_secret(secrets_dir: &Path, name: &str, value: &str) -> Result<(), SecretError> {
+    write_secret_with_sync(secrets_dir, name, value, fsync_dir_io)
+}
+
+fn write_secret_with_sync(
+    secrets_dir: &Path,
+    name: &str,
+    value: &str,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), SecretError> {
     if !validate_secret_name(name) {
         return Err(SecretError::InvalidName);
     }
@@ -190,7 +375,7 @@ pub fn write_secret(secrets_dir: &Path, name: &str, value: &str) -> Result<(), S
     }
 
     let (tmp_path, mut tmp_file) = create_temp_secret_file(secrets_dir, name)?;
-    let write_res = (|| -> Result<(), SecretError> {
+    let rename_res = (|| -> Result<(), SecretError> {
         tmp_file
             .write_all(trimmed.as_bytes())
             .map_err(|source| SecretError::Io {
@@ -221,14 +406,17 @@ pub fn write_secret(secrets_dir: &Path, name: &str, value: &str) -> Result<(), S
             reason: "rename_secret_file",
             source,
         })?;
-        fsync_dir(secrets_dir)?;
         Ok(())
     })();
 
-    if write_res.is_err() {
+    if let Err(err) = rename_res {
         let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    write_res
+
+    // Destination file has ALREADY been replaced on disk; a subsequent directory sync failure
+    // must be surfaced distinctly as `WriteUnconfirmed` so callers can roll back or warn (§17.2).
+    sync_dir(secrets_dir).map_err(|source| SecretError::WriteUnconfirmed { source })
 }
 
 /// Remove `<secrets_dir>/<name>`. Returns `Ok(true)` if removed, `Ok(false)` if already absent.
@@ -458,21 +646,22 @@ fn create_temp_secret_file(dir: &Path, name: &str) -> Result<(PathBuf, File), Se
     })
 }
 
-fn fsync_dir(dir: &Path) -> Result<(), SecretError> {
+fn fsync_dir_io(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let file = File::open(dir).map_err(|source| SecretError::Io {
-            reason: "open_secrets_dir",
-            source,
-        })?;
-        file.sync_all().map_err(|source| SecretError::Io {
-            reason: "fsync_secrets_dir",
-            source,
-        })?;
+        let file = File::open(dir)?;
+        file.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+fn fsync_dir(dir: &Path) -> Result<(), SecretError> {
+    fsync_dir_io(dir).map_err(|source| SecretError::Io {
+        reason: "fsync_secrets_dir",
+        source,
+    })
 }
 
 #[cfg(test)]
@@ -555,5 +744,55 @@ mod tests {
             write_secret(&secrets, "link", &demo_key),
             Err(SecretError::Symlink)
         ));
+    }
+
+    #[test]
+    fn inspect_status_and_rollback_restore_or_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = tmp.path().join("secrets");
+        assert_eq!(
+            inspect_secret_status(&secrets, "k"),
+            SecretFileStatus::Missing
+        );
+
+        // Absent prior secret -> rollback removes the newly written secret.
+        let snap_absent = snapshot_secret_for_rollback(&secrets, "k").unwrap();
+        assert!(snap_absent.is_none());
+        let key_new = ["sk-", "demo-key-", "new1234567890abcdef"].concat();
+        write_secret(&secrets, "k", &key_new).unwrap();
+        assert_eq!(
+            inspect_secret_status(&secrets, "k"),
+            SecretFileStatus::Ready
+        );
+        restore_secret_from_rollback(&secrets, "k", snap_absent).unwrap();
+        assert_eq!(
+            inspect_secret_status(&secrets, "k"),
+            SecretFileStatus::Missing
+        );
+
+        // Existing prior secret -> rollback restores original bytes.
+        let key_old = ["sk-", "demo-key-", "old1234567890abcdef"].concat();
+        write_secret(&secrets, "k", &key_old).unwrap();
+        let snap_old = snapshot_secret_for_rollback(&secrets, "k").unwrap();
+        assert!(format!("{snap_old:?}").contains("REDACTED"));
+        write_secret(&secrets, "k", &key_new).unwrap();
+        assert_eq!(read_secret(&secrets, "k").unwrap().as_str(), key_new);
+        restore_secret_from_rollback(&secrets, "k", snap_old).unwrap();
+        assert_eq!(read_secret(&secrets, "k").unwrap().as_str(), key_old);
+    }
+
+    #[test]
+    fn write_secret_reports_write_unconfirmed_when_sync_fails_after_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = tmp.path().join("secrets");
+        let key_val = ["sk-", "demo-key-", "syncfail12345678"].concat();
+        let err = write_secret_with_sync(&secrets, "k", &key_val, |_| {
+            Err(io::Error::other("injected fsync failure"))
+        })
+        .unwrap_err();
+        assert!(err.is_after_replace());
+        assert_eq!(err.code(), "write_unconfirmed");
+        // File was already replaced on disk despite sync failure.
+        assert_eq!(read_secret(&secrets, "k").unwrap().as_str(), key_val);
     }
 }

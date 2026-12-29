@@ -3,11 +3,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use siltbed_adapters::{SOURCES, VendorHomes};
 use siltbed_core::api::agent::{AgentBootstrapRequest, AgentRecallRequest, CallerIdentity};
 use siltbed_core::api::human::{
@@ -16,14 +18,14 @@ use siltbed_core::api::human::{
     HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
     HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
     HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest,
-    HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
-    HumanPageRequest, HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse,
-    HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
-    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
-    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
-    ReviewCursor, ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceSetAction,
-    SourceSetting, SourceStatusItem,
+    HumanEmbeddingProjectsResponse, HumanMemoriesRequest, HumanMemoriesResponse,
+    HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRevokeRequest, HumanSessionEventsRequest, HumanSessionMemoriesRequest,
+    HumanSessionsRequest, HumanSessionsResponse, HumanSourceSetRequest, HumanSourcesResponse,
+    HumanUnpinRequest, MemoryHistoryOutcome, ReviewCursor, ScanReport, SessionEventsOutcome,
+    SessionMemoriesOutcome, SourceSetAction, SourceSetting, SourceStatusItem,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
 use siltbed_core::api::memory::{
@@ -49,9 +51,10 @@ use siltbed_core::page::render_page_human;
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::trust::WriteActor;
 use siltbed_rpc::RPC_VERSION;
+use siltbed_rpc::routes::error_codes;
 use siltbed_store::{
     ConsentValidationError, ProjectIdentity, SourceProviderStats, compute_egress_scope_stats,
-    count_events_sharing_text, finish_purge, validate_consent_projects,
+    count_events_sharing_text, finish_purge, list_embedding_projects, validate_consent_projects,
 };
 use tracing::warn;
 
@@ -822,6 +825,18 @@ pub(crate) async fn handle_embedding_consent_revoke(
     Ok(Json(revoked))
 }
 
+pub(crate) async fn handle_embedding_projects(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<HumanEmbeddingProjectsResponse>, HttpError> {
+    let resp = state
+        .readers
+        .with_truth(list_embedding_projects)
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+    Ok(Json(resp))
+}
+
 fn map_consent_validation_error(err: &ConsentValidationError) -> HttpError {
     match err {
         ConsentValidationError::InvalidSpecId => HttpError::bad_request("invalid spec_id"),
@@ -913,7 +928,7 @@ pub(crate) async fn handle_source_set(
 
     let (updated, all_settings) = match res {
         Ok(pair) => pair,
-        Err(msg) => return Err(HttpError::bad_request(msg)),
+        Err((code, msg)) => return Err(HttpError::new(StatusCode::BAD_REQUEST, code, msg)),
     };
 
     let trigger_round = match action {
@@ -975,7 +990,7 @@ fn compute_next_source_setting(
     paths: &SiltbedPaths,
     homes: &VendorHomes,
     current: &[SourceSetting],
-) -> Result<SourceSetting, &'static str> {
+) -> Result<SourceSetting, (&'static str, &'static str)> {
     let existing = current
         .iter()
         .find(|s| s.provider == provider.as_str())
@@ -993,7 +1008,10 @@ fn compute_next_source_setting(
             ..existing
         }),
         SourceSetAction::SetDir => {
-            let raw = raw_dir.ok_or("root_dir is required for set_dir action")?;
+            let raw = raw_dir.ok_or((
+                error_codes::SOURCE_DIR_INVALID,
+                "root_dir is required for set_dir action",
+            ))?;
             let canon = validate_source_root_dir(provider, raw, home, paths, homes, current)?;
             Ok(SourceSetting {
                 root_dir: Some(canon),
@@ -1050,7 +1068,8 @@ fn build_source_status_item(
     }
 }
 
-/// Validate a custom `root_dir` against every §8.4 rejection rule and return its canonical path.
+/// Validate a custom `root_dir` against every §8.4 rejection rule and return its canonical path,
+/// with granular §17.3 error codes and unchanged human-readable messages.
 fn validate_source_root_dir(
     provider: SourceProvider,
     raw: &str,
@@ -1058,34 +1077,70 @@ fn validate_source_root_dir(
     paths: &SiltbedPaths,
     homes: &VendorHomes,
     current_settings: &[SourceSetting],
-) -> Result<String, &'static str> {
+) -> Result<String, (&'static str, &'static str)> {
     if raw.is_empty() || raw.contains('\0') {
-        return Err("root_dir must be a non-empty absolute path");
+        return Err((
+            error_codes::SOURCE_DIR_INVALID,
+            "root_dir must be a non-empty absolute path",
+        ));
     }
     let path = Path::new(raw);
     if !path.is_absolute() {
-        return Err("root_dir must be an absolute path");
+        return Err((
+            error_codes::SOURCE_DIR_NOT_ABSOLUTE,
+            "root_dir must be an absolute path",
+        ));
     }
-    let canon =
-        fs::canonicalize(path).map_err(|_| "root_dir does not exist or cannot be canonicalized")?;
-    let meta = fs::metadata(&canon).map_err(|_| "root_dir cannot be inspected")?;
+    let canon = fs::canonicalize(path).map_err(|err| {
+        let code = if err.kind() == io::ErrorKind::PermissionDenied {
+            error_codes::SOURCE_DIR_UNREADABLE
+        } else {
+            error_codes::SOURCE_DIR_NOT_FOUND
+        };
+        (code, "root_dir does not exist or cannot be canonicalized")
+    })?;
+    let meta = fs::metadata(&canon).map_err(|err| {
+        let code = if err.kind() == io::ErrorKind::PermissionDenied {
+            error_codes::SOURCE_DIR_UNREADABLE
+        } else {
+            error_codes::SOURCE_DIR_NOT_FOUND
+        };
+        (code, "root_dir cannot be inspected")
+    })?;
     if !meta.is_dir() {
-        return Err("root_dir must be an existing directory");
+        return Err((
+            error_codes::SOURCE_DIR_NOT_FOUND,
+            "root_dir must be an existing directory",
+        ));
     }
-    fs::read_dir(&canon).map_err(|_| "root_dir must be a readable directory")?;
+    fs::read_dir(&canon).map_err(|_| {
+        (
+            error_codes::SOURCE_DIR_UNREADABLE,
+            "root_dir must be a readable directory",
+        )
+    })?;
 
     let canon_str = canon
         .to_str()
-        .ok_or("root_dir path must be valid UTF-8")?
+        .ok_or((
+            error_codes::SOURCE_DIR_INVALID,
+            "root_dir path must be valid UTF-8",
+        ))?
         .to_owned();
 
     if canon.parent().is_none() {
-        return Err("root_dir cannot be the filesystem root '/'");
+        return Err((
+            error_codes::SOURCE_DIR_TOO_BROAD,
+            "root_dir cannot be the filesystem root '/'",
+        ));
     }
     if let Some(home_dir) = home {
         let canon_home = normalize_path_with_existing_prefix(home_dir);
         if canon == canon_home {
-            return Err("root_dir cannot be the user home directory");
+            return Err((
+                error_codes::SOURCE_DIR_TOO_BROAD,
+                "root_dir cannot be the user home directory",
+            ));
         }
     }
     let canon_siltbed = normalize_path_with_existing_prefix(paths.root());
@@ -1093,7 +1148,10 @@ fn validate_source_root_dir(
         || canon.starts_with(&canon_siltbed)
         || canon_siltbed.starts_with(&canon)
     {
-        return Err("root_dir cannot be SILTBED_HOME or any ancestor or descendant of it");
+        return Err((
+            error_codes::SOURCE_DIR_TOO_BROAD,
+            "root_dir cannot be SILTBED_HOME or any ancestor or descendant of it",
+        ));
     }
 
     check_no_source_overlap(provider, &canon, homes, current_settings)?;
@@ -1105,7 +1163,7 @@ fn check_no_source_overlap(
     candidate: &Path,
     homes: &VendorHomes,
     current_settings: &[SourceSetting],
-) -> Result<(), &'static str> {
+) -> Result<(), (&'static str, &'static str)> {
     for desc in SOURCES {
         if desc.provider_id == target.as_str() {
             continue;
@@ -1121,7 +1179,10 @@ fn check_no_source_overlap(
         };
         let other = normalize_path_with_existing_prefix(&other_raw);
         if candidate == other || candidate.starts_with(&other) || other.starts_with(candidate) {
-            return Err("root_dir cannot match or overlap another source's directory");
+            return Err((
+                error_codes::SOURCE_DIR_OVERLAP,
+                "root_dir cannot match or overlap another source's directory",
+            ));
         }
     }
     Ok(())
