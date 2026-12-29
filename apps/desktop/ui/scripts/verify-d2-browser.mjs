@@ -20,6 +20,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uiDir = path.resolve(__dirname, "..");
 const repoDir = path.resolve(uiDir, "..", "..", "..");
 const shotsDir = path.join(repoDir, "shots");
+const ownWordsShotsDir = path.join(shotsDir, "own-words");
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_BIN,
@@ -238,13 +239,13 @@ async function navigateAndWait(cdp, sessionId, url, readyExpr, readyLabel) {
   await settleFrames(cdp, sessionId, 320);
 }
 
-async function takeShot(cdp, sessionId, filename) {
+async function takeShot(cdp, sessionId, filename, dir = shotsDir) {
   const { data } = await cdp.send(
     "Page.captureScreenshot",
     { format: "png", fromSurface: true },
     sessionId,
   );
-  const outPath = path.join(shotsDir, filename);
+  const outPath = path.join(dir, filename);
   fs.writeFileSync(outPath, Buffer.from(data, "base64"));
   return outPath;
 }
@@ -1671,6 +1672,715 @@ async function runReviewFixBrowserChecks(cdp, sessionId, baseUrl) {
   return checks;
 }
 
+async function runSection15BrowserChecks(cdp, sessionId, baseUrl) {
+  const checks = [];
+
+  // -------------------------------------------------------------------------
+  // §15.1 & §15.4: Toggling own words <-> full raw keeps anchor drift <= 2px
+  // (tested both when expanding the viewed message itself AND when expanding
+  // a T3-wrapped message above the currently viewed anchor message).
+  // -------------------------------------------------------------------------
+  await setViewportAndTheme(cdp, sessionId, { width: 1440, height: 900, theme: "light" });
+  await navigateAndWait(
+    cdp,
+    sessionId,
+    `${baseUrl}/?scenario=conv-own-words&theme=light`,
+    `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn')) && Boolean(document.querySelector('[data-msg-id="evt-ow-slash"]'))`,
+    "§15.1 conv-own-words loaded",
+  );
+  await settleFrames(cdp, sessionId, 380);
+
+  // Case 1: Viewed message is evt-ow-t3-wrap at top of scroll container
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const scroller = document.querySelector(".conv-scroll");
+      if (scroller) scroller.scrollTop = 0;
+    })()`,
+  );
+  await settleFrames(cdp, sessionId, 320);
+  const owTopAnchor = await evalInPage(cdp, sessionId, FIND_ANCHOR_JS);
+  if (!owTopAnchor) throw new Error("§15.1: could not find top anchor on conv-own-words");
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn');
+      if (!btn) throw new Error("§15.1: missing T3 collapse bar on evt-ow-t3-wrap");
+      btn.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `Array.from(document.querySelectorAll('[data-msg-id="evt-ow-t3-wrap"] button')).some((b) => b.textContent?.trim() === "只看原话")`,
+    "§15.1 evt-ow-t3-wrap expanded to full raw",
+  );
+  await settleFrames(cdp, sessionId, 420);
+  const owTopAfterExpand = await measureEventTop(cdp, sessionId, owTopAnchor.eventId);
+  const owTopExpandDrift =
+    owTopAfterExpand === null ? 999 : Math.abs(owTopAfterExpand - owTopAnchor.top);
+  checks.push({
+    name: "§15.1: 切换完整原文（展开当前条）位置变化 <= 2px",
+    ok: owTopExpandDrift <= 2.0,
+    detail: `anchor=${owTopAnchor.eventId} before=${owTopAnchor.top.toFixed(2)}px after=${(owTopAfterExpand ?? -1).toFixed(2)}px drift=${owTopExpandDrift.toFixed(2)}px`,
+  });
+
+  // Collapse back to "只看原话"
+  const owBackAnchor = await evalInPage(cdp, sessionId, FIND_ANCHOR_JS);
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('[data-msg-id="evt-ow-t3-wrap"] button')).find(
+        (b) => b.textContent?.trim() === "只看原话",
+      );
+      if (!btn) throw new Error("§15.1: missing 只看原话 button");
+      btn.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn'))`,
+    "§15.1 evt-ow-t3-wrap collapsed back to own words",
+  );
+  await settleFrames(cdp, sessionId, 420);
+  const owBackAfter = await measureEventTop(cdp, sessionId, owBackAnchor.eventId);
+  const owBackDrift = owBackAfter === null ? 999 : Math.abs(owBackAfter - owBackAnchor.top);
+  checks.push({
+    name: "§15.1: 切换「只看原话」（收起当前条）位置变化 <= 2px",
+    ok: owBackDrift <= 2.0,
+    detail: `anchor=${owBackAnchor.eventId} before=${owBackAnchor.top.toFixed(2)}px after=${(owBackAfter ?? -1).toFixed(2)}px drift=${owBackDrift.toFixed(2)}px`,
+  });
+
+  // Case 2: Scroll down so a lower message (below evt-ow-t3-wrap) is the viewed anchor,
+  // then toggle evt-ow-t3-wrap above it -> viewed anchor MUST NOT jump (> 2px)!
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const scroller = document.querySelector(".conv-scroll");
+      const slash = document.querySelector('[data-msg-id="evt-ow-slash"]');
+      if (scroller && slash) {
+        const sRect = scroller.getBoundingClientRect();
+        const mRect = slash.getBoundingClientRect();
+        scroller.scrollTop += mRect.top - sRect.top - 40;
+      }
+    })()`,
+  );
+  await settleFrames(cdp, sessionId, 380);
+  const owBelowAnchor = await evalInPage(cdp, sessionId, FIND_ANCHOR_JS);
+  if (!owBelowAnchor || owBelowAnchor.eventId === "evt-ow-t3-wrap") {
+    throw new Error(`§15.1: expected lower anchor below evt-ow-t3-wrap, got ${JSON.stringify(owBelowAnchor)}`);
+  }
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn');
+      if (!btn) throw new Error("§15.1: missing T3 collapse bar for above-anchor test");
+      btn.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `Array.from(document.querySelectorAll('[data-msg-id="evt-ow-t3-wrap"] button')).some((b) => b.textContent?.trim() === "只看原话")`,
+    "§15.1 above-anchor evt-ow-t3-wrap expanded",
+  );
+  await settleFrames(cdp, sessionId, 420);
+  const owBelowAfterExpand = await measureEventTop(cdp, sessionId, owBelowAnchor.eventId);
+  const owBelowExpandDrift =
+    owBelowAfterExpand === null ? 999 : Math.abs(owBelowAfterExpand - owBelowAnchor.top);
+  checks.push({
+    name: "§15.1: 展开上方消息完整原文时，正在看的那条位置变化 <= 2px",
+    ok: owBelowExpandDrift <= 2.0,
+    detail: `anchor=${owBelowAnchor.eventId} before=${owBelowAnchor.top.toFixed(2)}px after=${(owBelowAfterExpand ?? -1).toFixed(2)}px drift=${owBelowExpandDrift.toFixed(2)}px`,
+  });
+
+  // Collapse back evt-ow-t3-wrap above the anchor
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('[data-msg-id="evt-ow-t3-wrap"] button')).find(
+        (b) => b.textContent?.trim() === "只看原话",
+      );
+      btn?.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn'))`,
+    "§15.1 above-anchor evt-ow-t3-wrap collapsed",
+  );
+  await settleFrames(cdp, sessionId, 420);
+  const owBelowAfterCollapse = await measureEventTop(cdp, sessionId, owBelowAnchor.eventId);
+  const owBelowCollapseDrift =
+    owBelowAfterCollapse === null ? 999 : Math.abs(owBelowAfterCollapse - owBelowAnchor.top);
+  checks.push({
+    name: "§15.1: 收起上方消息回到原话时，正在看的那条位置变化 <= 2px",
+    ok: owBelowCollapseDrift <= 2.0,
+    detail: `anchor=${owBelowAnchor.eventId} before=${owBelowAnchor.top.toFixed(2)}px after=${(owBelowAfterCollapse ?? -1).toFixed(2)}px drift=${owBelowCollapseDrift.toFixed(2)}px`,
+  });
+
+  // -------------------------------------------------------------------------
+  // §15.2: Highlight strictly on human messages, transparent on non-human,
+  // no left vertical bar / gradient / shadow.
+  // -------------------------------------------------------------------------
+  const highlightAudit = await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const inspect = (id) => {
+        const msg = document.querySelector('[data-msg-id="' + id + '"] .conv-msg-box');
+        if (!msg) return null;
+        const st = getComputedStyle(msg);
+        return {
+          bg: st.backgroundColor,
+          bgImage: st.backgroundImage,
+          boxShadow: st.boxShadow,
+          borderLeftWidth: st.borderLeftWidth,
+          borderTopWidth: st.borderTopWidth,
+          classes: msg.className,
+        };
+      };
+      return {
+        humanTiedActive: inspect("evt-ow-t3-wrap"),
+        humanFocused: inspect("evt-ow-slash"),
+        humanPlain: inspect("evt-ow-plain-human"),
+        agent: inspect("evt-ow-agent-1"),
+        unknown: inspect("evt-ow-unknown-t3"),
+        otherAgent: inspect("evt-ow-other-agent-t3"),
+      };
+    })()`,
+  );
+  const isTransparent = (bg) => bg === "rgba(0, 0, 0, 0)" || bg === "transparent";
+  const highlightOk =
+    Boolean(highlightAudit.humanPlain) &&
+    !isTransparent(highlightAudit.humanPlain.bg) &&
+    !isTransparent(highlightAudit.humanTiedActive.bg) &&
+    !isTransparent(highlightAudit.humanFocused.bg) &&
+    highlightAudit.humanPlain.bg === highlightAudit.humanTiedActive.bg &&
+    highlightAudit.humanPlain.bg === highlightAudit.humanFocused.bg &&
+    highlightAudit.humanPlain.bgImage === "none" &&
+    highlightAudit.humanPlain.boxShadow === "none" &&
+    highlightAudit.humanPlain.borderLeftWidth === highlightAudit.humanPlain.borderTopWidth &&
+    isTransparent(highlightAudit.agent.bg) &&
+    isTransparent(highlightAudit.unknown.bg) &&
+    isTransparent(highlightAudit.otherAgent.bg);
+  checks.push({
+    name: "§15.2: 仅「你」有淡蓝底与同色细边，无竖条/渐变/阴影，叠加状态保留底色，非本人全透明",
+    ok: highlightOk,
+    detail: `humanBg=${highlightAudit.humanPlain?.bg} agentBg=${highlightAudit.agent?.bg} unknownBg=${highlightAudit.unknown?.bg} otherAgentBg=${highlightAudit.otherAgent?.bg}`,
+  });
+
+  // -------------------------------------------------------------------------
+  // §15.3 & §15.4: Side-by-side diff at 1440x900 (default split, exact row
+  // top & height alignment including wrapped lines, no horizontal scroll)
+  // and at 960x640 (auto unified, disabled split button, zero horizontal scroll,
+  // auto-restore when widened back to 1440x900).
+  // -------------------------------------------------------------------------
+  await setViewportAndTheme(cdp, sessionId, { width: 1440, height: 900, theme: "light" });
+  await navigateAndWait(
+    cdp,
+    sessionId,
+    `${baseUrl}/?scenario=review-long-update&theme=light`,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'split' && document.querySelectorAll('.diff-sbs-row').length > 0`,
+    "§15.3 review-long-update loaded in split mode at 1440x900",
+  );
+  await settleFrames(cdp, sessionId, 320);
+
+  // Expand all folded unchanged sections so we check EVERY line including wrapped long lines (§15.5)!
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.diff-card button')).find(
+        (b) => b.textContent?.trim() === '全部展开',
+      );
+      if (!btn) {
+        throw new Error("§15.5: missing '全部展开' button on review-long-update");
+      }
+      btn.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `document.querySelectorAll('.diff-card .diff-fold-row').length === 0`,
+    "§15.5 all fold bars removed after clicking 全部展开",
+  );
+  await settleFrames(cdp, sessionId, 360);
+
+  const splitAudit1440 = await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const card = document.querySelector('.diff-card');
+      const scroller = document.querySelector('.detail-scroll');
+      const splitBtn = Array.from(card?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === '左右对照',
+      );
+      const headLeft = card?.querySelector('.diff-sbs-head-left')?.textContent?.trim() ?? '';
+      const headRight = card?.querySelector('.diff-sbs-head-right')?.textContent?.trim() ?? '';
+      const rows = Array.from(card?.querySelectorAll('.diff-sbs-row') ?? []);
+      const remainingFolds = card?.querySelectorAll('.diff-fold-row').length ?? -1;
+      let maxTopDiff = 0;
+      let maxHeightDiff = 0;
+      let wrappedRows = 0;
+      for (const row of rows) {
+        const left = row.querySelector('.diff-sbs-cell-left');
+        const right = row.querySelector('.diff-sbs-cell-right');
+        if (!left || !right) {
+          return { ok: false, reason: 'missing left/right cell' };
+        }
+        const lr = left.getBoundingClientRect();
+        const rr = right.getBoundingClientRect();
+        maxTopDiff = Math.max(maxTopDiff, Math.abs(lr.top - rr.top));
+        maxHeightDiff = Math.max(maxHeightDiff, Math.abs(lr.height - rr.height));
+        if (lr.height > 32) wrappedRows++;
+      }
+      return {
+        mode: card?.getAttribute('data-diff-mode'),
+        splitPressed: splitBtn?.getAttribute('aria-pressed'),
+        headLeft,
+        headRight,
+        remainingFolds,
+        rowCount: rows.length,
+        wrappedRows,
+        maxTopDiff,
+        maxHeightDiff,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        cardOverflow: card ? card.scrollWidth - card.clientWidth : 999,
+        scrollerOverflow: scroller ? scroller.scrollWidth - scroller.clientWidth : 999,
+        cardWidth: card ? Math.round(card.getBoundingClientRect().width) : 0,
+      };
+    })()`,
+  );
+  const split1440Ok =
+    splitAudit1440.mode === "split" &&
+    splitAudit1440.splitPressed === "true" &&
+    splitAudit1440.headLeft === "改前" &&
+    splitAudit1440.headRight === "改后" &&
+    splitAudit1440.remainingFolds === 0 &&
+    splitAudit1440.rowCount >= 100 &&
+    splitAudit1440.wrappedRows >= 1 &&
+    splitAudit1440.maxTopDiff <= 0.5 &&
+    splitAudit1440.maxHeightDiff <= 0.5 &&
+    splitAudit1440.docOverflow <= 0 &&
+    splitAudit1440.cardOverflow <= 1 &&
+    splitAudit1440.scrollerOverflow <= 1;
+  checks.push({
+    name: "§15.3/§15.5: 1440×900 默认左右对照，「全部展开」清零折叠条后全部行（含长行折行）顶边与高度对齐",
+    ok: split1440Ok,
+    detail: `rows=${splitAudit1440.rowCount} folds=${splitAudit1440.remainingFolds} wrapped=${splitAudit1440.wrappedRows} cardW=${splitAudit1440.cardWidth}px maxTopDiff=${splitAudit1440.maxTopDiff?.toFixed(2)}px maxHeightDiff=${splitAudit1440.maxHeightDiff?.toFixed(2)}px overflow=${splitAudit1440.docOverflow}/${splitAudit1440.cardOverflow}`,
+  });
+
+  // Shrink SAME page to 960x640 -> MUST auto-switch to unified, disable 左右对照, ZERO horizontal scroll!
+  await setViewportAndTheme(cdp, sessionId, { width: 960, height: 640, theme: "light" });
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'unified'`,
+    "§15.3 auto-switched to unified at 960x640",
+  );
+  await settleFrames(cdp, sessionId, 320);
+
+  const narrowAudit960 = await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const card = document.querySelector('.diff-card');
+      const scroller = document.querySelector('.detail-scroll');
+      const splitBtn = Array.from(card?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === '左右对照',
+      );
+      const unifiedBtn = Array.from(card?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === '上下对照',
+      );
+      return {
+        mode: card?.getAttribute('data-diff-mode'),
+        splitDisabled: Boolean(splitBtn?.disabled),
+        unifiedPressed: unifiedBtn?.getAttribute('aria-pressed'),
+        hasNarrowHint: Boolean(card?.textContent?.includes('窗口太窄')),
+        hasSbsHead: Boolean(card?.querySelector('.diff-sbs-head')),
+        unifiedRowCount: card?.querySelectorAll('.diff-row').length ?? 0,
+        cardWidth: card ? Math.round(card.getBoundingClientRect().width) : 0,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+        scrollerOverflow: scroller ? scroller.scrollWidth - scroller.clientWidth : 999,
+        cardOverflow: card ? card.scrollWidth - card.clientWidth : 999,
+      };
+    })()`,
+  );
+  const narrow960Ok =
+    narrowAudit960.mode === "unified" &&
+    narrowAudit960.splitDisabled &&
+    narrowAudit960.unifiedPressed === "true" &&
+    narrowAudit960.hasNarrowHint &&
+    !narrowAudit960.hasSbsHead &&
+    narrowAudit960.unifiedRowCount > 0 &&
+    narrowAudit960.cardWidth < 640 &&
+    narrowAudit960.docOverflow <= 0 &&
+    narrowAudit960.bodyOverflow <= 0 &&
+    narrowAudit960.scrollerOverflow <= 1 &&
+    narrowAudit960.cardOverflow <= 1;
+  checks.push({
+    name: "§15.3: 960×640 自动退回上下对照、禁用左右对照并提示窗口太窄，且无横向滚动",
+    ok: narrow960Ok,
+    detail: `cardW=${narrowAudit960.cardWidth}px docOverflow=${narrowAudit960.docOverflow}px scrollerOverflow=${narrowAudit960.scrollerOverflow}px cardOverflow=${narrowAudit960.cardOverflow}px`,
+  });
+
+  // Widen back to 1440x900 on same page -> MUST automatically restore split mode!
+  await setViewportAndTheme(cdp, sessionId, { width: 1440, height: 900, theme: "light" });
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'split'`,
+    "§15.3 restored split mode after widening to 1440x900",
+  );
+  await settleFrames(cdp, sessionId, 240);
+  const restoredMode = await evalInPage(
+    cdp,
+    sessionId,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode')`,
+  );
+  checks.push({
+    name: "§15.3: 窗口拉宽回 1440×900 后自动恢复用户选择的左右对照",
+    ok: restoredMode === "split",
+    detail: `restored mode=${restoredMode}`,
+  });
+
+  // -------------------------------------------------------------------------
+  // §15.5 Blocker 1 (Real Browser):
+  // (a) Narrow initial open (960x900, cardW < 640) of a "fits in split,
+  //     overflows in unified" update MUST NOT allow Approve until scrolled to end.
+  // (b) Wide-to-narrow resize (1440x640 -> 960x900) on the SAME update MUST NOT
+  //     mark seen during the transient frame before unified paints.
+  // -------------------------------------------------------------------------
+  await setViewportAndTheme(cdp, sessionId, { width: 960, height: 900, theme: "light" });
+  await navigateAndWait(
+    cdp,
+    sessionId,
+    `${baseUrl}/?scenario=review-narrow-fit&theme=light`,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'unified' && document.body.textContent?.includes('窄屏放不下的阈值清单')`,
+    "§15.5 Blocker 1a narrow direct open loaded",
+  );
+  await settleFrames(cdp, sessionId, 320);
+
+  const b1aGeom = await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const scroller = document.querySelector('.detail-scroll');
+      const sent = document.querySelector('.body-end-sentinel');
+      const card = document.querySelector('.diff-card');
+      const sr = scroller?.getBoundingClientRect();
+      const er = sent?.getBoundingClientRect();
+      return {
+        cardW: card ? Math.round(card.getBoundingClientRect().width) : 0,
+        scrollerBottom: sr ? Math.round(sr.bottom) : 0,
+        sentinelBottom: er ? Math.round(er.bottom) : 0,
+      };
+    })()`,
+  );
+  if (b1aGeom.cardW >= 640 || b1aGeom.sentinelBottom <= b1aGeom.scrollerBottom) {
+    throw new Error(`§15.5 Blocker 1a geometry invalid: ${JSON.stringify(b1aGeom)}`);
+  }
+
+  // Attempt Approve before scrolling -> MUST be blocked with unseen toast!
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.action-bar button')).find(
+        (b) => b.textContent?.trim() === '批准',
+      );
+      if (!btn) throw new Error('Blocker 1a: missing 批准 button');
+      btn.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `document.body.textContent?.includes('请先看完正文末尾后再批准。')`,
+    "§15.5 Blocker 1a blocked unseen Approve",
+  );
+  const b1aStillPending = await evalInPage(
+    cdp,
+    sessionId,
+    `Boolean(document.querySelector('h2')?.textContent?.includes('窄屏放不下的阈值清单'))`,
+  );
+  if (!b1aStillPending) {
+    throw new Error("§15.5 Blocker 1a: item was approved without scrolling to bottom!");
+  }
+
+  // Scroll to bottom -> Approve MUST now succeed!
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const s = document.querySelector('.detail-scroll');
+      if (s) s.scrollTop = s.scrollHeight;
+    })()`,
+  );
+  await settleFrames(cdp, sessionId, 280);
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.action-bar button')).find(
+        (b) => b.textContent?.trim() === '批准',
+      );
+      btn?.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `!document.querySelector('h2')?.textContent?.includes('窄屏放不下的阈值清单')`,
+    "§15.5 Blocker 1a approved after scrolling to bottom",
+  );
+  checks.push({
+    name: "§15.5 阻塞 1a: 960×900 窄屏直接打开「左右放得下、上下放不下」的更新不误记看过，滚到底后才可批准",
+    ok: true,
+    detail: `cardW=${b1aGeom.cardW}px sentinelBottom=${b1aGeom.sentinelBottom}px > scrollerBottom=${b1aGeom.scrollerBottom}px -> blocked -> scrolled -> approved`,
+  });
+
+  // (b) Wide-to-narrow resize on the SAME update (1440x640 split unseen -> 960x900 unified unseen)
+  await setViewportAndTheme(cdp, sessionId, { width: 1440, height: 640, theme: "light" });
+  await navigateAndWait(
+    cdp,
+    sessionId,
+    `${baseUrl}/?scenario=review-narrow-fit&theme=light`,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'split' && document.body.textContent?.includes('窄屏放不下的阈值清单')`,
+    "§15.5 Blocker 1b wide-short open loaded in split mode",
+  );
+  await settleFrames(cdp, sessionId, 320);
+
+  const b1bWideGeom = await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const scroller = document.querySelector('.detail-scroll');
+      const sent = document.querySelector('.body-end-sentinel');
+      const card = document.querySelector('.diff-card');
+      const sr = scroller?.getBoundingClientRect();
+      const er = sent?.getBoundingClientRect();
+      return {
+        cardW: card ? Math.round(card.getBoundingClientRect().width) : 0,
+        scrollerBottom: sr ? Math.round(sr.bottom) : 0,
+        sentinelBottom: er ? Math.round(er.bottom) : 0,
+      };
+    })()`,
+  );
+  if (b1bWideGeom.cardW < 640 || b1bWideGeom.sentinelBottom <= b1bWideGeom.scrollerBottom) {
+    throw new Error(`§15.5 Blocker 1b wide geometry invalid: ${JSON.stringify(b1bWideGeom)}`);
+  }
+
+  // Drag window from wide-short (1440x640) to narrow-tall (960x900):
+  await setViewportAndTheme(cdp, sessionId, { width: 960, height: 900, theme: "light" });
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'unified'`,
+    "§15.5 Blocker 1b settled to unified after wide->narrow resize",
+  );
+  await settleFrames(cdp, sessionId, 320);
+
+  // Attempt Approve before scrolling -> MUST STILL be blocked!
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.action-bar button')).find(
+        (b) => b.textContent?.trim() === '批准',
+      );
+      if (!btn) throw new Error('Blocker 1b: missing 批准 button');
+      btn.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `document.body.textContent?.includes('请先看完正文末尾后再批准。')`,
+    "§15.5 Blocker 1b blocked unseen Approve after wide->narrow resize",
+  );
+  const b1bStillPending = await evalInPage(
+    cdp,
+    sessionId,
+    `Boolean(document.querySelector('h2')?.textContent?.includes('窄屏放不下的阈值清单'))`,
+  );
+  if (!b1bStillPending) {
+    throw new Error("§15.5 Blocker 1b: item was approved without scrolling after wide->narrow resize!");
+  }
+
+  // Scroll to bottom -> Approve MUST succeed!
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const s = document.querySelector('.detail-scroll');
+      if (s) s.scrollTop = s.scrollHeight;
+    })()`,
+  );
+  await settleFrames(cdp, sessionId, 280);
+  await evalInPage(
+    cdp,
+    sessionId,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.action-bar button')).find(
+        (b) => b.textContent?.trim() === '批准',
+      );
+      btn?.click();
+    })()`,
+  );
+  await waitForPredicate(
+    cdp,
+    sessionId,
+    `!document.querySelector('h2')?.textContent?.includes('窄屏放不下的阈值清单')`,
+    "§15.5 Blocker 1b approved after scrolling to bottom",
+  );
+  checks.push({
+    name: "§15.5 阻塞 1b: 同一条目从宽拖到窄（1440×640 -> 960×900）不误记看过，滚到底后才可批准",
+    ok: true,
+    detail: `wide cardW=${b1bWideGeom.cardW}px sentinelBottom=${b1bWideGeom.sentinelBottom}px > ${b1bWideGeom.scrollerBottom}px -> narrow unified blocked -> scrolled -> approved`,
+  });
+
+  return checks;
+}
+
+async function captureOwnWordsScreenshots(cdp, sessionId, baseUrl) {
+  fs.mkdirSync(ownWordsShotsDir, { recursive: true });
+  const captured = [];
+
+  const shots = [
+    // Conversations page (light & dark, 1440x900): 你 + Agent + 有依据 + 正在看的 + 定位到的
+    {
+      file: "conv-states-light-1440.png",
+      url: `${baseUrl}/?scenario=conv-own-words`,
+      width: 1440,
+      height: 900,
+      theme: "light",
+      ready: `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn')) && Boolean(document.querySelector('[data-msg-id="evt-ow-slash"] .conv-msg-focused'))`,
+      afterLoad: `(() => {
+        const s = document.querySelector('.conv-scroll');
+        if (s) s.scrollTop = 0;
+      })()`,
+    },
+    {
+      file: "conv-states-dark-1440.png",
+      url: `${baseUrl}/?scenario=conv-own-words`,
+      width: 1440,
+      height: 900,
+      theme: "dark",
+      ready: `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn')) && Boolean(document.querySelector('[data-msg-id="evt-ow-slash"] .conv-msg-focused'))`,
+      afterLoad: `(() => {
+        const s = document.querySelector('.conv-scroll');
+        if (s) s.scrollTop = 0;
+      })()`,
+    },
+    // Same message collapsed vs expanded (evt-ow-t3-wrap)
+    {
+      file: "conv-toggle-collapsed-light-1440.png",
+      url: `${baseUrl}/?scenario=conv-own-words`,
+      width: 1440,
+      height: 900,
+      theme: "light",
+      ready: `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn'))`,
+      afterLoad: `(() => {
+        const s = document.querySelector('.conv-scroll');
+        if (s) s.scrollTop = 0;
+      })()`,
+    },
+    {
+      file: "conv-toggle-expanded-light-1440.png",
+      url: `${baseUrl}/?scenario=conv-own-words`,
+      width: 1440,
+      height: 900,
+      theme: "light",
+      ready: `Boolean(document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn'))`,
+      afterLoad: `(() => {
+        const s = document.querySelector('.conv-scroll');
+        if (s) s.scrollTop = 0;
+        const btn = document.querySelector('[data-msg-id="evt-ow-t3-wrap"] .conv-own-t3-btn');
+        btn?.click();
+      })()`,
+      afterReady: `Array.from(document.querySelectorAll('[data-msg-id="evt-ow-t3-wrap"] button')).some((b) => b.textContent?.trim() === '只看原话')`,
+    },
+    // Pending reviews side-by-side diff (light 1440, dark 1440, narrow 960x640) & unified (light 1440)
+    {
+      file: "review-diff-split-light-1440.png",
+      url: `${baseUrl}/?scenario=review-long-update`,
+      width: 1440,
+      height: 900,
+      theme: "light",
+      ready: `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'split' && document.querySelectorAll('.diff-sbs-row').length > 0`,
+    },
+    {
+      file: "review-diff-split-dark-1440.png",
+      url: `${baseUrl}/?scenario=review-long-update`,
+      width: 1440,
+      height: 900,
+      theme: "dark",
+      ready: `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'split' && document.querySelectorAll('.diff-sbs-row').length > 0`,
+    },
+    {
+      file: "review-diff-narrow-960.png",
+      url: `${baseUrl}/?scenario=review-long-update`,
+      width: 960,
+      height: 640,
+      theme: "light",
+      ready: `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'unified' && Boolean(document.querySelector('.diff-card')?.textContent?.includes('窗口太窄'))`,
+    },
+    {
+      file: "review-diff-unified-light-1440.png",
+      url: `${baseUrl}/?scenario=review-long-update`,
+      width: 1440,
+      height: 900,
+      theme: "light",
+      ready: `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'split'`,
+      afterLoad: `(() => {
+        const btn = Array.from(document.querySelectorAll('.diff-card button')).find(
+          (b) => b.textContent?.trim() === '上下对照',
+        );
+        btn?.click();
+      })()`,
+      afterReady: `document.querySelector('.diff-card')?.getAttribute('data-diff-mode') === 'unified'`,
+    },
+  ];
+
+  for (const shot of shots) {
+    await setViewportAndTheme(cdp, sessionId, {
+      width: shot.width,
+      height: shot.height,
+      theme: shot.theme,
+    });
+    const sep = shot.url.includes("?") ? "&" : "?";
+    await navigateAndWait(
+      cdp,
+      sessionId,
+      `${shot.url}${sep}theme=${shot.theme}`,
+      shot.ready,
+      shot.file,
+    );
+    if (shot.afterLoad) {
+      await evalInPage(cdp, sessionId, shot.afterLoad);
+      if (shot.afterReady) {
+        await waitForPredicate(cdp, sessionId, shot.afterReady, `${shot.file} post-action`);
+      }
+      await settleFrames(cdp, sessionId, 320);
+    }
+    const outPath = await takeShot(cdp, sessionId, shot.file, ownWordsShotsDir);
+    captured.push(outPath);
+  }
+  return captured;
+}
+
 async function main() {
   const t0 = Date.now();
   const chromeBin = findChrome();
@@ -1733,10 +2443,21 @@ async function main() {
       console.log(`  [${c.ok ? "PASS" : "FAIL"}] ${c.name}: ${c.detail}`);
     }
 
+    console.log("Running §15.4 real-browser checks (own words toggle drift, highlight, side-by-side alignment & narrow fallback)...");
+    const sec15Checks = await runSection15BrowserChecks(cdp, sessionId, baseUrl);
+    for (const c of sec15Checks) {
+      if (!c.ok) failed = true;
+      console.log(`  [${c.ok ? "PASS" : "FAIL"}] ${c.name}: ${c.detail}`);
+    }
+
     console.log("Capturing §14.7 screenshots into shots/...");
     const captured = await captureAllScreenshots(cdp, sessionId, baseUrl);
+    console.log("Capturing §15.4 screenshots into shots/own-words/...");
+    const capturedOwnWords = await captureOwnWordsScreenshots(cdp, sessionId, baseUrl);
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
-    console.log(`Captured ${captured.length} screenshots in ${elapsedSec}s -> ${shotsDir}`);
+    console.log(
+      `Captured ${captured.length} §14.7 screenshots -> ${shotsDir} and ${capturedOwnWords.length} §15.4 screenshots -> ${ownWordsShotsDir} in ${elapsedSec}s`,
+    );
 
     if (failed) {
       process.exitCode = 1;

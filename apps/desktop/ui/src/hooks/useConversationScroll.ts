@@ -37,6 +37,26 @@ function estimateMessageHeight(item: TranscriptDisplayItem): number {
   if (item.kind === "harness_group") {
     return item.expanded ? 44 + item.events.length * 64 : 44;
   }
+  const ow = item.event.own_words;
+  if (ow) {
+    let lines = 0;
+    let chips = 0;
+    let hasT3 = false;
+    for (const part of ow.parts) {
+      if (part.type === "text") {
+        lines += Math.max(
+          1,
+          Math.min(28, Math.ceil(part.text.length / 52) + (part.text.match(/\n/g)?.length ?? 0)),
+        );
+      } else if (part.kind === "t3") {
+        hasT3 = true;
+      } else {
+        chips += 1;
+      }
+    }
+    const extra = chips * 34 + (hasT3 ? 28 : 0) + (ow.truncated ? 34 : 0);
+    return 44 + Math.max(1, lines) * 22 + extra;
+  }
   const len = item.event.text.length;
   const lines = Math.max(
     1,

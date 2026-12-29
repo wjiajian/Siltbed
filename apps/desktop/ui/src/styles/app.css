@@ -1087,6 +1087,7 @@ button:disabled {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   user-select: none;
+  -webkit-user-select: none;
   border-right: 1px solid var(--line);
 }
 
@@ -1095,6 +1096,7 @@ button:disabled {
   font-weight: 700;
   padding: 1px 0;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .diff-sign-del {
@@ -1105,11 +1107,104 @@ button:disabled {
   color: var(--diff-add-sign);
 }
 
+.diff-sr-label {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .diff-code {
   padding: 1px 12px 1px 6px;
   min-height: 21px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.diff-narrow-hint {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* Side-by-side two-column diff (§15.3) */
+.diff-sbs-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border-bottom: 1px solid var(--line);
+  background: var(--md-surface);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ink2);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.diff-sbs-head-cell {
+  padding: 4px 12px;
+}
+
+.diff-sbs-head-left {
+  border-right: 1px solid var(--line);
+}
+
+.diff-sbs-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.diff-sbs-row:last-child {
+  border-bottom-left-radius: calc(var(--radius-card) - 1px);
+  border-bottom-right-radius: calc(var(--radius-card) - 1px);
+  overflow: hidden;
+}
+
+.diff-sbs-cell {
+  display: grid;
+  grid-template-columns: 44px 18px minmax(0, 1fr);
+  align-items: stretch;
+  min-width: 0;
+}
+
+.diff-body-wide .diff-sbs-cell {
+  grid-template-columns: 56px 18px minmax(0, 1fr);
+}
+
+.diff-sbs-cell-left {
+  border-right: 1px solid var(--line);
+}
+
+.diff-sbs-cell-del {
+  background: var(--diff-del-row);
+}
+
+.diff-sbs-cell-add {
+  background: var(--diff-add-row);
+}
+
+.diff-sbs-cell-empty {
+  background-color: var(--diff-empty-bg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    var(--diff-empty-stripe) 6px,
+    var(--diff-empty-stripe) 7px
+  );
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.diff-sbs-select-left .diff-sbs-cell-right,
+.diff-sbs-select-left .diff-sbs-cell-right * {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.diff-sbs-select-right .diff-sbs-cell-left,
+.diff-sbs-select-right .diff-sbs-cell-left * {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .diff-word-del {
@@ -1135,6 +1230,8 @@ button:disabled {
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   background: var(--diff-fold-bg);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .diff-fold-row:first-child {
@@ -1973,7 +2070,7 @@ button:disabled {
   stroke-width: 2;
 }
 
-/* Conversation messages */
+/* Conversation messages (§14.3, §15.2) */
 .conv-msg-box {
   border-radius: var(--radius-card);
   padding: 12px 16px;
@@ -1984,8 +2081,8 @@ button:disabled {
 }
 
 .conv-msg-human {
-  border-color: var(--line);
-  background: transparent;
+  border-color: var(--human-edge);
+  background: var(--human-bg);
 }
 
 .conv-msg-agent {
@@ -1996,23 +2093,34 @@ button:disabled {
 .conv-msg-unknown {
   border-color: var(--warn-edge);
   border-style: dashed;
-  background: var(--warn-bg);
+  background: transparent;
 }
 
 .conv-msg-tied {
   border-style: solid;
   border-color: var(--edge);
-  background: var(--card);
+}
+
+.conv-msg-human.conv-msg-tied {
+  border-color: var(--human-edge-tied);
 }
 
 .conv-msg-active {
   border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
 }
 
 .conv-msg-focused {
   border-color: var(--accent);
-  background: var(--card);
+  outline: 2px solid var(--human-focus-ring);
+  outline-offset: 2px;
+}
+
+.conv-msg-active.conv-msg-focused {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .conv-msg-head {
@@ -2030,6 +2138,11 @@ button:disabled {
   color: var(--ink2);
   font-size: 13px;
   line-height: 18px;
+}
+
+.conv-msg-human .conv-msg-speaker-human {
+  color: var(--human-speaker);
+  font-weight: 600;
 }
 
 .conv-msg-tag {
@@ -2082,6 +2195,59 @@ button:disabled {
   align-items: center;
   gap: 8px;
   padding-top: 2px;
+}
+
+/* Own-words attached-block controls (§15.1) */
+.conv-own-chip-row {
+  display: flex;
+  align-items: center;
+}
+
+.conv-own-chip {
+  font-size: 12px;
+  line-height: 18px;
+  min-height: 26px;
+  padding: 2px 10px;
+  border-color: var(--line);
+  background: var(--md-surface);
+  color: var(--ink2);
+}
+
+.conv-own-chip:hover {
+  color: var(--ink);
+  border-color: var(--edge);
+}
+
+.conv-own-truncated {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding-top: 2px;
+}
+
+.conv-own-t3-row {
+  display: flex;
+  align-items: center;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.conv-own-t3-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border-radius: var(--radius-control);
+  color: var(--ink2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.conv-own-t3-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
 }
 
 /* Program-inserted collapsible group */

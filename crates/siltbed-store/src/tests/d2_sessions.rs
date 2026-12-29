@@ -2707,3 +2707,543 @@ fn d2_perf_2000_sessions_50k_events_500_memories_under_100ms() {
         fmt_ms(mems_times[2])
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn seed_event_with_spans(
+    store: &TruthStore,
+    session_id: &str,
+    event_id: &str,
+    provider: &str,
+    ordinal: i64,
+    role: TranscriptRole,
+    author_kind: AuthorKind,
+    text: &str,
+    quoted_spans: &[siltbed_core::model::QuotedSpan],
+    t3_quoted_spans: &[siltbed_core::model::QuotedSpan],
+    occurred_at: Option<i64>,
+) {
+    let conn = store.connection();
+    let hash = sha256_bytes(text);
+    let q_json = serde_json::to_string(quoted_spans).unwrap();
+    let t3_json = serde_json::to_string(t3_quoted_spans).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO events(
+            id, provider, dedupe_key, role, author_kind, author_basis,
+            origin_kind, text, quoted_spans, t3_quoted_spans, vendor_meta,
+            content_hash, occurred_at, recorded_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, 'direct',
+            'direct', ?6, ?7, ?8, '{}',
+            ?9, ?10, 1000
+         )",
+        params![
+            event_id,
+            provider,
+            format!("dk-{event_id}"),
+            role.as_str(),
+            author_kind.as_str(),
+            text,
+            q_json,
+            t3_json,
+            hash,
+            occurred_at,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_events(
+            session_id, event_id, ordinal, inherited,
+            parser_version, author_rule_version, redactor_version
+         ) VALUES (?1, ?2, ?3, 0, 1, 1, 2)",
+        params![session_id, event_id, ordinal],
+    )
+    .unwrap();
+}
+
+#[test]
+fn session_events_own_words_t3_6000_prefix_and_role_author_filter() {
+    use siltbed_core::model::QuotedSpan;
+    use siltbed_core::own_words::{AddedKind, OwnWords, OwnWordsPart};
+
+    let store = TruthStore::open_in_memory().unwrap();
+    seed_session(
+        &store,
+        "s-ow",
+        "claude_code",
+        "nat-ow",
+        None,
+        None,
+        Some("own_words 测试"),
+        Some(1_000),
+        Some(9_000),
+    );
+
+    let t3_prefix = "T".repeat(6_000);
+    let user_tail = "请把导出的报表固定为 UTF-8，不带 BOM。";
+    let full_human = format!("{t3_prefix}\n{user_tail}");
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-human-6k",
+        "claude_code",
+        0,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        &full_human,
+        &[],
+        &[QuotedSpan::new(0, 6_000)],
+        Some(1_000),
+    );
+
+    let agent_user_raw = "<t3_code_instructions>agent rules</t3_code_instructions>\n请执行集成测试";
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-agent-user",
+        "claude_code",
+        1,
+        TranscriptRole::User,
+        AuthorKind::Agent,
+        agent_user_raw,
+        &[],
+        &[QuotedSpan::new(
+            0,
+            "<t3_code_instructions>agent rules</t3_code_instructions>"
+                .chars()
+                .count(),
+        )],
+        Some(2_000),
+    );
+
+    let unknown_user_raw = "<t3_code_instructions>fallback rules</t3_code_instructions>\n<user_request>\n未知作者的正文\n</user_request><runtime_info>x</runtime_info>";
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-unknown-user",
+        "claude_code",
+        2,
+        TranscriptRole::User,
+        AuthorKind::Unknown,
+        unknown_user_raw,
+        &[],
+        &[],
+        Some(3_000),
+    );
+
+    // Non-user / harness / compaction / assistant events MUST have own_words = None even with spans.
+    let quoted_sample = "<pasted_content>x</pasted_content> body";
+    let q_span = [QuotedSpan::new(
+        0,
+        "<pasted_content>x</pasted_content>".chars().count(),
+    )];
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-assistant",
+        "claude_code",
+        3,
+        TranscriptRole::Assistant,
+        AuthorKind::Agent,
+        quoted_sample,
+        &q_span,
+        &[],
+        Some(4_000),
+    );
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-harness",
+        "claude_code",
+        4,
+        TranscriptRole::User,
+        AuthorKind::Harness,
+        quoted_sample,
+        &q_span,
+        &[],
+        Some(5_000),
+    );
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-compaction",
+        "claude_code",
+        5,
+        TranscriptRole::User,
+        AuthorKind::Compaction,
+        quoted_sample,
+        &q_span,
+        &[],
+        Some(6_000),
+    );
+    seed_event_with_spans(
+        &store,
+        "s-ow",
+        "ev-system",
+        "claude_code",
+        6,
+        TranscriptRole::System,
+        AuthorKind::Human,
+        quoted_sample,
+        &q_span,
+        &[],
+        Some(7_000),
+    );
+
+    let SessionEventsOutcome::Found(page) = store
+        .session_events(&HumanSessionEventsRequest {
+            session_id: SessionId::from_raw("s-ow"),
+            position: SessionEventsPosition::Start,
+            only_human: false,
+            limit: Some(50),
+        })
+        .unwrap()
+    else {
+        panic!("expected Found");
+    };
+    assert_eq!(page.items.len(), 7);
+
+    // 1. Human with 6000-char T3 prefix: `text` stays first 4000 chars, `own_words` already has user_tail!
+    let ev0 = &page.items[0];
+    assert_eq!(ev0.text.chars().count(), MAX_SESSION_EVENT_CHARS);
+    assert_eq!(ev0.text_from, 0);
+    assert_eq!(ev0.total_chars, full_human.chars().count());
+    assert_eq!(
+        ev0.own_words,
+        Some(OwnWords {
+            parts: vec![
+                OwnWordsPart::Added {
+                    kind: AddedKind::T3,
+                    chars: 6_000,
+                },
+                OwnWordsPart::Text {
+                    text: user_tail.to_string(),
+                    char_start: Some(6_001),
+                    char_end: Some(6_001 + user_tail.chars().count()),
+                },
+            ],
+            truncated: false,
+        })
+    );
+
+    // 2. role=user, author=agent gets own_words.
+    assert!(page.items[1].own_words.is_some());
+    // 3. role=user, author=unknown gets fallback own_words while author_kind stays Unknown.
+    assert_eq!(page.items[2].author_kind, AuthorKind::Unknown);
+    let unk_ow = page.items[2]
+        .own_words
+        .as_ref()
+        .expect("unknown fallback own_words");
+    assert!(unk_ow.parts.iter().any(|p| matches!(
+        p,
+        OwnWordsPart::Text { text, char_start: Some(_), char_end: Some(_) } if text == "未知作者的正文"
+    )));
+
+    // 4..7. assistant, harness, compaction, system MUST stay None.
+    for ev in &page.items[3..] {
+        assert_eq!(
+            ev.own_words,
+            None,
+            "event {} ({:?}/{:?}) must not compute own_words",
+            ev.event_id.as_str(),
+            ev.role,
+            ev.author_kind
+        );
+    }
+
+    // `open_events` EventText remains unchanged.
+    let OpenEventsOutcome::Found(win) = store
+        .open_events(&OpenEventsRequest {
+            event_id: EventId::from_raw("ev-human-6k"),
+            session_id: Some(SessionId::from_raw("s-ow")),
+            before: 0,
+            after: 0,
+            text_from: 0,
+        })
+        .unwrap()
+    else {
+        panic!("expected open_events Found");
+    };
+    assert_eq!(win.event.total_chars, full_human.chars().count());
+    assert_eq!(win.event.text, full_human);
+}
+
+#[test]
+fn session_events_page_budget_counts_own_words() {
+    use siltbed_core::model::QuotedSpan;
+
+    let store = TruthStore::open_in_memory().unwrap();
+    seed_session(
+        &store,
+        "s-ow-budget",
+        "claude_code",
+        "nat-ow-budget",
+        None,
+        None,
+        Some("budget"),
+        Some(1_000),
+        Some(5_000),
+    );
+
+    let prefix = "A".repeat(4_500);
+    let user_part = "中".repeat(3_000); // ~9 KB UTF-8 inside own_words
+    let full = format!("{prefix}{user_part}");
+    for i in 0..6i64 {
+        seed_event_with_spans(
+            &store,
+            "s-ow-budget",
+            &format!("ev-b-{i}"),
+            "claude_code",
+            i,
+            TranscriptRole::User,
+            AuthorKind::Human,
+            &full,
+            &[],
+            &[QuotedSpan::new(0, 4_500)],
+            Some(1_000 + i * 100),
+        );
+    }
+
+    // Tight budget (~25 KiB) that fits ~1 event (text 4KB + own_words 9KB ≈ 13.5KB each),
+    // verifying `own_words` serialized size is enforced by the page byte cap.
+    let budget = 25_000usize;
+    let out = store
+        .session_events_with_page_bytes(
+            &HumanSessionEventsRequest {
+                session_id: SessionId::from_raw("s-ow-budget"),
+                position: SessionEventsPosition::Start,
+                only_human: false,
+                limit: Some(50),
+            },
+            budget,
+        )
+        .unwrap();
+    let encoded_len = serde_json::to_vec(&out).unwrap().len();
+    assert!(
+        encoded_len <= budget,
+        "encoded response {encoded_len} exceeded budget {budget}"
+    );
+    let SessionEventsOutcome::Found(page) = out else {
+        panic!("expected Found");
+    };
+    // Without `own_words`, 5 items (~4.2 KiB each) would fit in 25 KiB; with `own_words`
+    // (~9 KiB UTF-8 each -> ~13.5 KiB total per item), only 1 item fits.
+    assert_eq!(page.items.len(), 1);
+    assert!(page.items[0].own_words.is_some());
+    assert!(page.has_after);
+}
+
+#[test]
+fn session_title_uses_own_words_skips_only_added_and_handles_commands_and_4000_plus() {
+    use siltbed_core::model::QuotedSpan;
+
+    let store = TruthStore::open_in_memory().unwrap();
+
+    // 1. T3 6000-char prefix -> title comes from user's own words.
+    seed_session(
+        &store,
+        "s-t1",
+        "claude_code",
+        "nt1",
+        None,
+        None,
+        None,
+        Some(100),
+        Some(100),
+    );
+    let raw1 = format!("{}修复登录超时的问题", "X".repeat(6_000));
+    seed_event_with_spans(
+        &store,
+        "s-t1",
+        "ev-t1-0",
+        "claude_code",
+        0,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        &raw1,
+        &[],
+        &[QuotedSpan::new(0, 6_000)],
+        Some(100),
+    );
+
+    // 2. First message only pasted, second message normal -> skips first, uses second!
+    seed_session(
+        &store,
+        "s-t2",
+        "claude_code",
+        "nt2",
+        None,
+        None,
+        None,
+        Some(200),
+        Some(200),
+    );
+    let pasted_only = "<pasted_content>第一条全是粘贴日志</pasted_content>";
+    seed_event_with_spans(
+        &store,
+        "s-t2",
+        "ev-t2-0",
+        "claude_code",
+        0,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        pasted_only,
+        &[QuotedSpan::new(0, pasted_only.chars().count())],
+        &[],
+        Some(200),
+    );
+    seed_event_with_spans(
+        &store,
+        "s-t2",
+        "ev-t2-1",
+        "claude_code",
+        1,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        "帮我分析上面的报错",
+        &[],
+        &[],
+        Some(201),
+    );
+
+    // 3. ALL messages only pasted/tool -> falls back to first message's raw text.
+    seed_session(
+        &store,
+        "s-t3",
+        "claude_code",
+        "nt3",
+        None,
+        None,
+        None,
+        Some(300),
+        Some(300),
+    );
+    let only1 = "<pasted_content>第一条原始粘贴</pasted_content>";
+    let only2 = "<system-reminder>第二条工具提示</system-reminder>";
+    seed_event_with_spans(
+        &store,
+        "s-t3",
+        "ev-t3-0",
+        "claude_code",
+        0,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        only1,
+        &[QuotedSpan::new(0, only1.chars().count())],
+        &[],
+        Some(300),
+    );
+    seed_event_with_spans(
+        &store,
+        "s-t3",
+        "ev-t3-1",
+        "claude_code",
+        1,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        only2,
+        &[QuotedSpan::new(0, only2.chars().count())],
+        &[],
+        Some(301),
+    );
+
+    // 4. First message is a slash command -> uses command name + args (NOT skipped).
+    seed_session(
+        &store,
+        "s-t4",
+        "claude_code",
+        "nt4",
+        None,
+        None,
+        None,
+        Some(400),
+        Some(400),
+    );
+    let cmd = "<command-name>/review</command-name><command-args>pr 88</command-args>";
+    seed_event_with_spans(
+        &store,
+        "s-t4",
+        "ev-t4-0",
+        "claude_code",
+        0,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        cmd,
+        &[QuotedSpan::new(0, cmd.chars().count())],
+        &[],
+        Some(400),
+    );
+
+    // 5. Title not affected by 4,000-char own_words truncation cap.
+    seed_session(
+        &store,
+        "s-t5",
+        "claude_code",
+        "nt5",
+        None,
+        None,
+        None,
+        Some(500),
+        Some(500),
+    );
+    let spaced = format!(
+        "{}开头{}结尾",
+        "Z".repeat(500),
+        " ".repeat(MAX_SESSION_EVENT_CHARS + 20)
+    );
+    seed_event_with_spans(
+        &store,
+        "s-t5",
+        "ev-t5-0",
+        "claude_code",
+        0,
+        TranscriptRole::User,
+        AuthorKind::Human,
+        &spaced,
+        &[],
+        &[QuotedSpan::new(0, 500)],
+        Some(500),
+    );
+
+    let res = store
+        .list_sessions(&HumanSessionsRequest {
+            session_ids: Some(vec![
+                SessionId::from_raw("s-t1"),
+                SessionId::from_raw("s-t2"),
+                SessionId::from_raw("s-t3"),
+                SessionId::from_raw("s-t4"),
+                SessionId::from_raw("s-t5"),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(res.items.len(), 5);
+    assert_eq!(res.items[0].title.as_deref(), Some("修复登录超时的问题"));
+    assert_eq!(res.items[0].title_source, SessionTitleSource::FirstHuman);
+    assert_eq!(res.items[1].title.as_deref(), Some("帮我分析上面的报错"));
+    assert_eq!(res.items[1].title_source, SessionTitleSource::FirstHuman);
+    assert_eq!(res.items[2].title.as_deref(), Some(only1));
+    assert_eq!(res.items[2].title_source, SessionTitleSource::FirstHuman);
+    assert_eq!(res.items[3].title.as_deref(), Some("/review pr 88"));
+    assert_eq!(res.items[3].title_source, SessionTitleSource::FirstHuman);
+    assert_eq!(res.items[4].title.as_deref(), Some("开头 结尾"));
+    assert_eq!(res.items[4].title_source, SessionTitleSource::FirstHuman);
+}
+
+#[test]
+fn session_event_item_deserializes_legacy_json_without_own_words() {
+    let legacy = serde_json::json!({
+        "event_id": "ev-legacy",
+        "ordinal": 3,
+        "role": "user",
+        "author_kind": "human",
+        "occurred_at": 1_700_000_000_000_i64,
+        "text": "旧守护进程返回的消息",
+        "text_from": 0,
+        "total_chars": 10,
+        "inherited": false
+    });
+    let parsed: siltbed_core::api::human::SessionEventItem =
+        serde_json::from_value(legacy).expect("legacy JSON without own_words must deserialize");
+    assert_eq!(parsed.own_words, None);
+    assert_eq!(parsed.text, "旧守护进程返回的消息");
+}

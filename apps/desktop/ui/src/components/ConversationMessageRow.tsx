@@ -1,17 +1,28 @@
 import { Fragment, useLayoutEffect, useRef } from "react";
-import type { SessionEventItemView } from "../bindings";
+import type { QuotedSpanView, SessionEventItemView } from "../bindings";
 import type { TranscriptDisplayItem } from "../utils/conversationLayout";
 import { formatClockOnly, providerLabel } from "../utils/format";
-import { splitQuoteHighlight } from "../utils/highlight";
 import {
+  applyPieceHighlightSpan,
+  highlightQuoteAcrossPieces,
+  type HighlightSegment,
+} from "../utils/highlight";
+import {
+  chunksToDisplayPieces,
   getContiguousRunEnd,
   getSliceGap,
   getTrailingRemaining,
   initLongMessageChunks,
+  ownWordsToDisplayPieces,
+  resolveMessageDisplayMode,
   type LongMessageChunks,
+  type OwnWordsDisplayMode,
+  type SearchHitLocation,
 } from "../utils/longMessage";
 import { Icon } from "./Icon";
 import { MarkdownView } from "./MarkdownView";
+
+export type { OwnWordsDisplayMode };
 
 export interface MessageSliceControl {
   chunks: LongMessageChunks;
@@ -28,9 +39,16 @@ interface ConversationMessageRowProps {
   focused: boolean;
   /** Non-null ONLY when matched-in-session evidence highlights a quote in this message. */
   highlightQuote: string | null;
+  /** Raw char span of the matched-in-session evidence quote, if available (§15.5). */
+  highlightSpan?: QuotedSpanView | null;
   rawEnabled: boolean;
+  /** Manual user choice for messages carrying `own_words` (§15.1). */
+  ownWordsOverride?: OwnWordsDisplayMode;
+  /** Active search focus location when opened from Search (§15.5). */
+  searchFocus?: SearchHitLocation | null;
   sliceMap: ReadonlyMap<string, MessageSliceControl>;
   onToggleRaw(eventId: string): void;
+  onSetOwnWordsMode?(eventId: string, mode: OwnWordsDisplayMode): void;
   onToggleHarnessGroup(groupId: string): void;
   onLoadMoreText(eventId: string, nextTextFrom: number): void;
   onFillTextGap(
@@ -41,6 +59,10 @@ interface ConversationMessageRowProps {
     targetEndOffset: number | null,
   ): void;
   onHeightChange(id: string, height: number): void;
+}
+
+function formatCharCount(n: number): string {
+  return n.toLocaleString("en-US");
 }
 
 /**
@@ -73,8 +95,7 @@ export function conversationSpeakerLabel(
   return "程序插入";
 }
 
-function renderRawWithOptionalQuote(text: string, quote: string | null, muted = false) {
-  const segments = quote ? splitQuoteHighlight(text, quote) : [{ text, highlighted: false }];
+function renderHighlightedParagraph(segments: readonly HighlightSegment[], muted = false) {
   return (
     <p
       className={
@@ -102,9 +123,13 @@ export function ConversationMessageRow({
   active,
   focused,
   highlightQuote,
+  highlightSpan = null,
   rawEnabled,
+  ownWordsOverride,
+  searchFocus = null,
   sliceMap,
   onToggleRaw,
+  onSetOwnWordsMode,
   onToggleHarnessGroup,
   onLoadMoreText,
   onFillTextGap,
@@ -183,7 +208,7 @@ export function ConversationMessageRow({
                     </div>
                     {evChunks.slices.map((slice) => (
                       <Fragment key={slice.textFrom}>
-                        {renderRawWithOptionalQuote(slice.text, null, true)}
+                        {renderHighlightedParagraph([{ text: slice.text, highlighted: false }], true)}
                       </Fragment>
                     ))}
                     {evSliceCtrl?.error && <p className="tone-error">{evSliceCtrl.error}</p>}
@@ -220,15 +245,69 @@ export function ConversationMessageRow({
   const isUnknown = ev.author_kind === "unknown";
   const isOtherAgentUser = isAgent && ev.role === "user";
 
+  const ownWords = ev.own_words;
+  const hasOwnWords = ownWords !== null;
+  const displayMode = resolveMessageDisplayMode({
+    event: ev,
+    chunks,
+    manualMode: ownWordsOverride,
+    evidenceQuote: highlightQuote,
+    evidenceSpan: highlightSpan,
+    searchFocus,
+  });
+  const showOwnWordsView = hasOwnWords && displayMode === "own";
+  const showFullFromOwnWords = hasOwnWords && displayMode === "full";
+
+  // Precompute contiguous-run position-aware quote highlights for whichever view is rendered (§15.6.2).
+  const chunkPieces = chunksToDisplayPieces(chunks);
+  const ownTextPieces = ownWordsToDisplayPieces(ownWords);
+
+  const ownHighlightResult =
+    showOwnWordsView && ownWords
+      ? highlightQuoteAcrossPieces({
+          pieces: ownTextPieces,
+          quote: highlightQuote,
+          span: highlightSpan,
+          extraLoadedPieces: chunkPieces,
+        })
+      : null;
+  const ownPartHighlights = (() => {
+    if (!showOwnWordsView || !ownWords || !ownHighlightResult) return [];
+    let textIdx = 0;
+    return ownWords.parts.map((part) => {
+      if (part.type !== "text") return null;
+      const pieceSpan = ownHighlightResult.spansByPiece[textIdx] ?? null;
+      textIdx += 1;
+      return applyPieceHighlightSpan(part.text, pieceSpan);
+    });
+  })();
+  const hasQuoteInOwn = ownHighlightResult?.matched === true;
+
+  const rawHighlightResult = !showOwnWordsView
+    ? highlightQuoteAcrossPieces({
+        pieces: chunkPieces,
+        quote: highlightQuote,
+        span: highlightSpan,
+        extraLoadedPieces: ownTextPieces,
+      })
+    : null;
+  const rawSliceHighlights = !showOwnWordsView && rawHighlightResult
+    ? chunks.slices.map((slice, idx) =>
+        applyPieceHighlightSpan(slice.text, rawHighlightResult.spansByPiece[idx] ?? null),
+      )
+    : [];
+  const hasQuoteHighlight = rawHighlightResult?.matched === true;
+
   // §14.3: Agent messages render Markdown (with raw toggle) UNLESS a quote must be highlighted,
   // in which case raw text is required so highlighted offsets are guaranteed accurate.
-  const hasQuoteHighlight = Boolean(
-    highlightQuote &&
-      chunks.slices.some((s) =>
-        splitQuoteHighlight(s.text, highlightQuote).some((seg) => seg.highlighted),
-      ),
-  );
-  const useMarkdown = isAgent && !hasQuoteHighlight && !rawEnabled;
+  const useMarkdown = isAgent && !hasOwnWords && !hasQuoteHighlight && !rawEnabled;
+
+  const totalT3Chars = ownWords
+    ? ownWords.parts.reduce(
+        (sum, part) => (part.type === "added" && part.kind === "t3" ? sum + part.chars : sum),
+        0,
+      )
+    : 0;
 
   const boxClasses = [
     "conv-msg-box",
@@ -249,19 +328,30 @@ export function ConversationMessageRow({
       className="conv-msg-slot"
       data-msg-id={ev.event_id}
       data-tied={tied ? "true" : "false"}
+      data-own-words-view={showOwnWordsView ? "own" : hasOwnWords ? "full" : "none"}
       data-testid={`conv-msg-${ev.event_id}`}
     >
       <div className={boxClasses}>
         <div className="conv-msg-head">
           <span className="conv-msg-speaker">
             {isUnknown && <Icon name="warning" size={16} className="notice-icon-warn" />}
-            <span>{speaker}</span>
+            <span className={isHuman ? "conv-msg-speaker-human" : undefined}>{speaker}</span>
             {clock && <span>{clock}</span>}
             {isOtherAgentUser && <span className="conv-msg-tag">非本人消息</span>}
             {ev.inherited && <span className="conv-msg-tag">来自父会话</span>}
           </span>
 
-          {isAgent && !hasQuoteHighlight && (
+          {hasOwnWords && showFullFromOwnWords && (
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              onClick={() => onSetOwnWordsMode?.(ev.event_id, "own")}
+            >
+              只看原话
+            </button>
+          )}
+
+          {isAgent && !hasOwnWords && !hasQuoteHighlight && (
             <button
               type="button"
               className={rawEnabled ? "btn btn-compact btn-selected" : "btn btn-compact btn-subtle"}
@@ -274,58 +364,128 @@ export function ConversationMessageRow({
         </div>
 
         <div className="conv-msg-body">
-          {chunks.slices.map((slice, idx) => {
-            const prev = idx > 0 ? chunks.slices[idx - 1]! : null;
-            const gapChars = prev ? getSliceGap(prev, slice) : 0;
-
-            return (
-              <Fragment key={slice.textFrom}>
-                {prev && gapChars > 0 && prev.nextTextFrom !== null && (
-                  <div className="conv-gap-bar">
-                    <span className="muted">跳过了 {gapChars} 字</span>
+          {showOwnWordsView && ownWords ? (
+            <>
+              {ownWords.parts.map((part, idx) => {
+                if (part.type === "text") {
+                  const hl = ownPartHighlights[idx];
+                  return (
+                    <Fragment key={`t-${idx}`}>
+                      {isAgent && !hasQuoteInOwn ? (
+                        <MarkdownView content={part.text} raw={false} />
+                      ) : (
+                        renderHighlightedParagraph(
+                          hl ?? [{ text: part.text, highlighted: false }],
+                        )
+                      )}
+                    </Fragment>
+                  );
+                }
+                if (part.kind === "t3") {
+                  return null;
+                }
+                const chipLabel =
+                  part.kind === "pasted"
+                    ? `粘贴的内容 ${formatCharCount(part.chars)} 字`
+                    : `工具附加的内容 ${formatCharCount(part.chars)} 字`;
+                return (
+                  <div key={`a-${idx}`} className="conv-own-chip-row">
                     <button
                       type="button"
-                      className="link-btn"
-                      disabled={sliceControl?.loading === true}
-                      onClick={() =>
-                        onFillTextGap(
-                          ev.event_id,
-                          idx - 1,
-                          prev.nextTextFrom!,
-                          slice.textFrom,
-                          getContiguousRunEnd(chunks, idx),
-                        )
-                      }
+                      className="btn btn-compact btn-subtle conv-own-chip"
+                      onClick={() => onSetOwnWordsMode?.(ev.event_id, "full")}
                     >
-                      {sliceControl?.loading ? "正在补齐…" : "补齐跳过的文字"}
+                      {chipLabel}
                     </button>
                   </div>
-                )}
+                );
+              })}
 
-                {useMarkdown ? (
-                  <MarkdownView content={slice.text} raw={false} />
-                ) : (
-                  renderRawWithOptionalQuote(slice.text, hasQuoteHighlight ? highlightQuote : null)
-                )}
-              </Fragment>
-            );
-          })}
+              {ownWords.truncated && (
+                <div className="conv-own-truncated">
+                  <span className="muted">还有没显示完的</span>
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    onClick={() => onSetOwnWordsMode?.(ev.event_id, "full")}
+                  >
+                    看完整原文
+                  </button>
+                </div>
+              )}
 
-          {sliceControl?.error && <p className="tone-error">{sliceControl.error}</p>}
+              {totalT3Chars > 0 && (
+                <div className="conv-own-t3-row">
+                  <button
+                    type="button"
+                    className="conv-own-t3-btn"
+                    onClick={() => onSetOwnWordsMode?.(ev.event_id, "full")}
+                  >
+                    T3 Code 附加的说明 {formatCharCount(totalT3Chars)} 字，已收起
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {chunks.slices.map((slice, idx) => {
+                const prev = idx > 0 ? chunks.slices[idx - 1]! : null;
+                const gapChars = prev ? getSliceGap(prev, slice) : 0;
 
-          {trailing && (
-            <div className="conv-continue-bar">
-              <button
-                type="button"
-                className="btn btn-compact"
-                disabled={sliceControl?.loading === true}
-                onClick={() => onLoadMoreText(ev.event_id, trailing.nextTextFrom)}
-              >
-                {sliceControl?.loading
-                  ? "正在继续读取…"
-                  : `继续显示（还有 ${trailing.remainingChars} 字）`}
-              </button>
-            </div>
+                return (
+                  <Fragment key={slice.textFrom}>
+                    {prev && gapChars > 0 && prev.nextTextFrom !== null && (
+                      <div className="conv-gap-bar">
+                        <span className="muted">跳过了 {gapChars} 字</span>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          disabled={sliceControl?.loading === true}
+                          onClick={() =>
+                            onFillTextGap(
+                              ev.event_id,
+                              idx - 1,
+                              prev.nextTextFrom!,
+                              slice.textFrom,
+                              getContiguousRunEnd(chunks, idx),
+                            )
+                          }
+                        >
+                          {sliceControl?.loading ? "正在补齐…" : "补齐跳过的文字"}
+                        </button>
+                      </div>
+                    )}
+
+                    {useMarkdown ? (
+                      <MarkdownView content={slice.text} raw={false} />
+                    ) : (
+                      renderHighlightedParagraph(
+                        rawSliceHighlights[idx] ?? [
+                          { text: slice.text, highlighted: false },
+                        ],
+                      )
+                    )}
+                  </Fragment>
+                );
+              })}
+
+              {sliceControl?.error && <p className="tone-error">{sliceControl.error}</p>}
+
+              {trailing && (
+                <div className="conv-continue-bar">
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    disabled={sliceControl?.loading === true}
+                    onClick={() => onLoadMoreText(ev.event_id, trailing.nextTextFrom)}
+                  >
+                    {sliceControl?.loading
+                      ? "正在继续读取…"
+                      : `继续显示（还有 ${trailing.remainingChars} 字）`}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

@@ -53,6 +53,8 @@ function makeSesEvent(overrides: Partial<SessionEventItemView> = {}): SessionEve
     total_chars: 6,
     next_text_from: null,
     inherited: false,
+    own_words: null,
+    text_hidden_chars: false,
     hidden_chars: false,
     ...overrides,
   };

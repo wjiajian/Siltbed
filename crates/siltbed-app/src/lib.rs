@@ -34,14 +34,15 @@ mod tests;
 
 pub use app::{AppConfig, SiltbedApp};
 pub use d2_types::{
-    ListSessionsInput, SearchEventHitView, SearchEventSessionView, SearchHighlightSpanView,
-    SearchHitView, SearchInput, SearchLayerInput, SearchMatchQualityView,
-    SearchMemoryDestinationView, SearchMemoryHitView, SearchResultView, SearchSemanticModeView,
-    SessionEventCursorView, SessionEventItemView, SessionEventsInput, SessionEventsOutcomeView,
-    SessionEventsPageView, SessionEventsPositionInput, SessionListCursorView, SessionListItemView,
-    SessionMemoriesInput, SessionMemoriesOutcomeView, SessionMemoriesPageView,
-    SessionMemoryEffectiveBodyView, SessionMemoryEvidenceView, SessionMemoryItemView,
-    SessionMemoryPlacementView, SessionParentFilterInput, SessionTitleSourceView, SessionsPageView,
+    AddedKindView, ListSessionsInput, OwnWordsPartView, OwnWordsView, SearchEventHitView,
+    SearchEventSessionView, SearchHighlightSpanView, SearchHitView, SearchInput, SearchLayerInput,
+    SearchMatchQualityView, SearchMemoryDestinationView, SearchMemoryHitView, SearchResultView,
+    SearchSemanticModeView, SessionEventCursorView, SessionEventItemView, SessionEventsInput,
+    SessionEventsOutcomeView, SessionEventsPageView, SessionEventsPositionInput,
+    SessionListCursorView, SessionListItemView, SessionMemoriesInput, SessionMemoriesOutcomeView,
+    SessionMemoriesPageView, SessionMemoryEffectiveBodyView, SessionMemoryEvidenceView,
+    SessionMemoryItemView, SessionMemoryPlacementView, SessionParentFilterInput,
+    SessionTitleSourceView, SessionsPageView,
 };
 pub use error::{AppError, AppErrorKind};
 pub use gate::{

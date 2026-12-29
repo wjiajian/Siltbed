@@ -35,6 +35,7 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
 
   let initialFocusMemoryId: string | null = null;
   if (scenario === "review-markdown") initialFocusMemoryId = "mem-pending-markdown";
+  else if (scenario === "review-narrow-fit") initialFocusMemoryId = "mem-pending-narrow-fit";
   else if (scenario === "review-long-update") initialFocusMemoryId = "mem-pending-long-update";
   else if (scenario === "review-update") initialFocusMemoryId = "mem-pending-update";
   else if (scenario === "review-unmatched") initialFocusMemoryId = "mem-pending-unmatched";
@@ -67,6 +68,11 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     initialConversationTarget = { sessionId: "silt-ses-prepend-short" };
   } else if (scenario === "conv-empty") {
     initialConversationTarget = { sessionId: "silt-ses-empty" };
+  } else if (scenario === "conv-own-words") {
+    initialConversationTarget = {
+      sessionId: "silt-ses-own-words",
+      focusEventId: "evt-ow-slash",
+    };
   }
 
   let initialSearchQuery: string | null = null;

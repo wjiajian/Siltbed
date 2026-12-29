@@ -14,14 +14,15 @@ use std::path::{Path, PathBuf};
 use ts_rs::{Config, TS};
 
 use crate::d2_types::{
-    ListSessionsInput, SearchEventHitView, SearchEventSessionView, SearchHighlightSpanView,
-    SearchHitView, SearchInput, SearchLayerInput, SearchMatchQualityView,
-    SearchMemoryDestinationView, SearchMemoryHitView, SearchResultView, SearchSemanticModeView,
-    SessionEventCursorView, SessionEventItemView, SessionEventsInput, SessionEventsOutcomeView,
-    SessionEventsPageView, SessionEventsPositionInput, SessionListCursorView, SessionListItemView,
-    SessionMemoriesInput, SessionMemoriesOutcomeView, SessionMemoriesPageView,
-    SessionMemoryEffectiveBodyView, SessionMemoryEvidenceView, SessionMemoryItemView,
-    SessionMemoryPlacementView, SessionParentFilterInput, SessionTitleSourceView, SessionsPageView,
+    AddedKindView, ListSessionsInput, OwnWordsPartView, OwnWordsView, SearchEventHitView,
+    SearchEventSessionView, SearchHighlightSpanView, SearchHitView, SearchInput, SearchLayerInput,
+    SearchMatchQualityView, SearchMemoryDestinationView, SearchMemoryHitView, SearchResultView,
+    SearchSemanticModeView, SessionEventCursorView, SessionEventItemView, SessionEventsInput,
+    SessionEventsOutcomeView, SessionEventsPageView, SessionEventsPositionInput,
+    SessionListCursorView, SessionListItemView, SessionMemoriesInput, SessionMemoriesOutcomeView,
+    SessionMemoriesPageView, SessionMemoryEffectiveBodyView, SessionMemoryEvidenceView,
+    SessionMemoryItemView, SessionMemoryPlacementView, SessionParentFilterInput,
+    SessionTitleSourceView, SessionsPageView,
 };
 use crate::error::{AppError, AppErrorKind};
 use crate::gate::PresenceStatusView;
@@ -87,6 +88,7 @@ fn collect_expected_bindings() -> BTreeMap<String, String> {
 
     register!(
         AccessPolicyView,
+        AddedKindView,
         AgentAccessModeView,
         AnchorView,
         AppError,
@@ -142,6 +144,8 @@ fn collect_expected_bindings() -> BTreeMap<String, String> {
         MemoryScopeView,
         MemoryStanceView,
         OpenedVersionView,
+        OwnWordsPartView,
+        OwnWordsView,
         PendingArchiveProposalView,
         PendingReviewItemView,
         PendingReviewsPageView,

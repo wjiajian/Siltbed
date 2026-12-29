@@ -22,6 +22,7 @@ use crate::model::{
     AgentAccessMode, AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, ParseEnumError,
     Scope, Stance, TranscriptRole,
 };
+pub use crate::own_words::{AddedKind, OwnWords, OwnWordsPart};
 use crate::recall::{ExcludeSession, RecallLayer, RecallProjectFilter};
 
 const fn default_human_recall_layer() -> RecallLayer {
@@ -1164,9 +1165,11 @@ pub struct HumanSessionEventsRequest {
     pub limit: Option<usize>,
 }
 
-/// Single transcript message returned by `POST /v1/human/session_events` (§13.2).
+/// Single transcript message returned by `POST /v1/human/session_events` (§13.2, §15.1).
 ///
-/// Matches [`crate::api::read::EventText`] (truncated to at most 4,000 Unicode chars) plus `inherited`.
+/// Matches [`crate::api::read::EventText`] (truncated to at most 4,000 Unicode chars) plus
+/// `inherited` and optional `own_words` (omitted when absent; defaults to `None` when talking
+/// to an older daemon).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEventItem {
     pub event_id: EventId,
@@ -1178,6 +1181,8 @@ pub struct SessionEventItem {
     pub text_from: usize,
     pub total_chars: usize,
     pub inherited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_words: Option<OwnWords>,
 }
 
 /// Successful page payload for `POST /v1/human/session_events` (§13.2).

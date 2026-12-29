@@ -25,7 +25,8 @@ use siltbed_core::api::limits::{
 };
 use siltbed_core::api::memory::{PendingReviewFilter, PendingReviewItem};
 use siltbed_core::ids::{EventId, ProjectId, SessionId, VersionId};
-use siltbed_core::model::{AuthorKind, SourceState, TranscriptRole};
+use siltbed_core::model::{AuthorKind, QuotedSpan, SourceState, TranscriptRole};
+use siltbed_core::own_words::{TitleSource, extract_own_words, extract_title_source};
 
 use crate::open::slice_event_text;
 use crate::queries::{
@@ -33,7 +34,7 @@ use crate::queries::{
     load_all_pending_targets_in_snapshot, load_review_item_if_pending, load_version_evidence,
 };
 use crate::truth::{ReadSnapshotGuard, TruthStore};
-use crate::{StoreError, parse_stored};
+use crate::{StoreError, parse_json, parse_stored};
 
 pub(crate) const SESSION_BY_ID_SQL: &str = "
 SELECT id, provider, native_session_id, project_id, parent_session_id,
@@ -77,7 +78,7 @@ WHERE se.session_id = ?1
 ";
 
 pub(crate) const SESSION_FIRST_HUMAN_TEXT_SQL: &str = "
-SELECT e.text
+SELECT e.text, e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -101,14 +102,16 @@ WHERE se.session_id = ?1
 ";
 
 pub(crate) const SESSION_EVENT_SINGLE_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1 AND se.event_id = ?2
 ";
 
 pub(crate) const SESSION_EVENTS_START_ALL_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -117,7 +120,8 @@ LIMIT ?2
 ";
 
 pub(crate) const SESSION_EVENTS_START_HUMAN_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -128,7 +132,8 @@ LIMIT ?2
 ";
 
 pub(crate) const SESSION_EVENTS_END_ALL_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -137,7 +142,8 @@ LIMIT ?2
 ";
 
 pub(crate) const SESSION_EVENTS_END_HUMAN_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -148,7 +154,8 @@ LIMIT ?2
 ";
 
 pub(crate) const SESSION_EVENTS_AFTER_ALL_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -158,7 +165,8 @@ LIMIT ?4
 ";
 
 pub(crate) const SESSION_EVENTS_AFTER_HUMAN_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -170,7 +178,8 @@ LIMIT ?4
 ";
 
 pub(crate) const SESSION_EVENTS_BEFORE_ALL_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -180,7 +189,8 @@ LIMIT ?4
 ";
 
 pub(crate) const SESSION_EVENTS_BEFORE_HUMAN_SQL: &str = "
-SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited
+SELECT e.id, se.ordinal, e.role, e.author_kind, e.occurred_at, e.text, se.inherited,
+       e.quoted_spans, e.t3_quoted_spans
 FROM session_events se
 JOIN events e ON e.id = se.event_id
 WHERE se.session_id = ?1
@@ -989,6 +999,13 @@ fn load_session_event_counts(
     Ok((total, human))
 }
 
+fn parse_span_list(raw: &str, context: &'static str) -> Result<Vec<QuotedSpan>, StoreError> {
+    if raw == "[]" {
+        return Ok(Vec::new());
+    }
+    parse_json(raw, context)
+}
+
 fn resolve_session_title(
     conn: &Connection,
     raw: &RawSessionRow,
@@ -1001,11 +1018,41 @@ fn resolve_session_title(
 
     let mut stmt = conn.prepare_cached(SESSION_FIRST_HUMAN_TEXT_SQL)?;
     let mut rows = stmt.query(params![raw.id])?;
+    let mut fallback_raw_excerpt: Option<String> = None;
+
     while let Some(row) = rows.next()? {
         let text: String = row.get(0)?;
-        if let Some(excerpt) = fold_whitespace_excerpt(&text, MAX_SESSION_TITLE_FALLBACK_CHARS) {
-            return Ok((Some(excerpt), SessionTitleSource::FirstHuman));
+        let quoted_raw: String = row.get(1)?;
+        let t3_quoted_raw: String = row.get(2)?;
+        let quoted = parse_span_list(&quoted_raw, "events.quoted_spans")?;
+        let t3_quoted = parse_span_list(&t3_quoted_raw, "events.t3_quoted_spans")?;
+
+        match extract_title_source(&text, &quoted, &t3_quoted) {
+            TitleSource::OwnText(own_text) => {
+                if let Some(excerpt) =
+                    fold_whitespace_excerpt(&own_text, MAX_SESSION_TITLE_FALLBACK_CHARS)
+                {
+                    return Ok((Some(excerpt), SessionTitleSource::FirstHuman));
+                }
+            }
+            TitleSource::Raw => {
+                if let Some(excerpt) =
+                    fold_whitespace_excerpt(&text, MAX_SESSION_TITLE_FALLBACK_CHARS)
+                {
+                    return Ok((Some(excerpt), SessionTitleSource::FirstHuman));
+                }
+            }
+            TitleSource::OnlyAdded => {
+                if fallback_raw_excerpt.is_none() {
+                    fallback_raw_excerpt =
+                        fold_whitespace_excerpt(&text, MAX_SESSION_TITLE_FALLBACK_CHARS);
+                }
+            }
         }
+    }
+
+    if let Some(excerpt) = fallback_raw_excerpt {
+        return Ok((Some(excerpt), SessionTitleSource::FirstHuman));
     }
 
     Ok((None, SessionTitleSource::None))
@@ -1146,17 +1193,33 @@ fn parse_session_event_item(row: &Row<'_>) -> Result<SessionEventItem, StoreErro
     let occurred_at: Option<i64> = row.get(4)?;
     let raw_text: String = row.get(5)?;
     let inherited_i: i64 = row.get(6)?;
+    let role = parse_stored::<TranscriptRole>(&role_s, "events.role")?;
+    let author_kind = parse_stored::<AuthorKind>(&author_s, "events.author_kind")?;
+    let own_words = if role == TranscriptRole::User
+        && matches!(
+            author_kind,
+            AuthorKind::Human | AuthorKind::Agent | AuthorKind::Unknown
+        ) {
+        let quoted_raw: String = row.get(7)?;
+        let t3_quoted_raw: String = row.get(8)?;
+        let quoted = parse_span_list(&quoted_raw, "events.quoted_spans")?;
+        let t3_quoted = parse_span_list(&t3_quoted_raw, "events.t3_quoted_spans")?;
+        extract_own_words(&raw_text, &quoted, &t3_quoted)
+    } else {
+        None
+    };
     let (text, text_from, total_chars) = slice_event_text(&raw_text, 0, MAX_SESSION_EVENT_CHARS);
     Ok(SessionEventItem {
         event_id: EventId::from_raw(eid),
         ordinal,
-        role: parse_stored::<TranscriptRole>(&role_s, "events.role")?,
-        author_kind: parse_stored::<AuthorKind>(&author_s, "events.author_kind")?,
+        role,
+        author_kind,
         occurred_at,
         text,
         text_from,
         total_chars,
         inherited: inherited_i != 0,
+        own_words,
     })
 }
 

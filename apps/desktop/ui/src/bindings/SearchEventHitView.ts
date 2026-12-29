@@ -4,4 +4,8 @@ import type { SearchEventSessionView } from "./SearchEventSessionView";
 import type { SearchHighlightSpanView } from "./SearchHighlightSpanView";
 import type { TranscriptRoleView } from "./TranscriptRoleView";
 
-export type SearchEventHitView = { event_id: string, sessions: Array<SearchEventSessionView>, role: TranscriptRoleView, author_kind: AuthorKindView, occurred_at: number | null, recorded_at: number, snippet: string, highlights: Array<SearchHighlightSpanView>, hidden_chars: boolean, };
+export type SearchEventHitView = { event_id: string, sessions: Array<SearchEventSessionView>, role: TranscriptRoleView, author_kind: AuthorKindView, occurred_at: number | null, recorded_at: number, snippet: string, char_start: number, char_end: number, highlights: Array<SearchHighlightSpanView>, 
+/**
+ * Whether `snippet` itself had invisible characters stripped, independent of session titles (§15.6.1).
+ */
+snippet_hidden_chars: boolean, hidden_chars: boolean, };

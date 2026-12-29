@@ -1252,6 +1252,7 @@ fn next_text_from_counts_raw_characters_even_when_display_text_is_shorter() {
         text_from: 4000,
         total_chars: 9000,
         inherited: false,
+        own_words: None,
     };
     let view = crate::SessionEventItemView::from(item.clone());
     assert!(view.text.chars().count() < raw.chars().count());
@@ -1262,4 +1263,389 @@ fn next_text_from_counts_raw_characters_even_when_display_text_is_shorter() {
         ..item
     };
     assert_eq!(crate::SessionEventItemView::from(last).next_text_from, None);
+}
+
+#[test]
+fn session_event_item_view_sanitizes_own_words_and_propagates_hidden_chars() {
+    use crate::{
+        AddedKindView, OwnWordsPartView, OwnWordsView, SessionEventItemView, SessionEventsPageView,
+    };
+    use siltbed_core::api::human::{
+        AddedKind, OwnWords, OwnWordsPart, SessionEventItem, SessionEventsPage,
+    };
+
+    let item = SessionEventItem {
+        event_id: EventId::from_raw("ev-ow-hide"),
+        ordinal: 0,
+        role: siltbed_core::model::TranscriptRole::User,
+        author_kind: siltbed_core::model::AuthorKind::Human,
+        occurred_at: Some(1_700_000_000_000),
+        // Clean prefix in first 4000 chars, while hidden char appears ONLY in own_words!
+        text: "T".repeat(4_000),
+        text_from: 0,
+        total_chars: 6_050,
+        inherited: false,
+        own_words: Some(OwnWords {
+            parts: vec![
+                OwnWordsPart::Added {
+                    kind: AddedKind::T3,
+                    chars: 6_000,
+                },
+                OwnWordsPart::Text {
+                    text: "请保留\u{200b}UTF-8\n和制表\t符".into(),
+                    char_start: Some(6_000),
+                    char_end: Some(6_014),
+                },
+                OwnWordsPart::Added {
+                    kind: AddedKind::Pasted,
+                    chars: 32,
+                },
+                OwnWordsPart::Text {
+                    text: "第二段干净文字".into(),
+                    char_start: Some(6_046),
+                    char_end: Some(6_053),
+                },
+                OwnWordsPart::Added {
+                    kind: AddedKind::Tool,
+                    chars: 18,
+                },
+            ],
+            truncated: true,
+        }),
+    };
+
+    let view = SessionEventItemView::from(item.clone());
+    assert!(
+        view.hidden_chars,
+        "hidden_chars in own_words must set item.hidden_chars"
+    );
+    assert_eq!(
+        view.own_words,
+        Some(OwnWordsView {
+            parts: vec![
+                OwnWordsPartView::Added {
+                    kind: AddedKindView::T3,
+                    chars: 6_000,
+                },
+                OwnWordsPartView::Text {
+                    text: "请保留UTF-8\n和制表 符".into(),
+                    char_start: Some(6_000),
+                    char_end: Some(6_014),
+                    hidden_chars: true,
+                },
+                OwnWordsPartView::Added {
+                    kind: AddedKindView::Pasted,
+                    chars: 32,
+                },
+                OwnWordsPartView::Text {
+                    text: "第二段干净文字".into(),
+                    char_start: Some(6_046),
+                    char_end: Some(6_053),
+                    hidden_chars: false,
+                },
+                OwnWordsPartView::Added {
+                    kind: AddedKindView::Tool,
+                    chars: 18,
+                },
+            ],
+            truncated: true,
+        })
+    );
+
+    // Newlines and tabs alone in own_words must NOT set hidden_chars (§11.3).
+    let clean_item = SessionEventItem {
+        own_words: Some(OwnWords {
+            parts: vec![
+                OwnWordsPart::Added {
+                    kind: AddedKind::T3,
+                    chars: 100,
+                },
+                OwnWordsPart::Text {
+                    text: "第一行\n\t第二行".into(),
+                    char_start: Some(100),
+                    char_end: Some(108),
+                },
+            ],
+            truncated: false,
+        }),
+        ..item.clone()
+    };
+    let clean_view = SessionEventItemView::from(clean_item);
+    assert!(!clean_view.hidden_chars);
+    assert_eq!(
+        clean_view.own_words.as_ref().unwrap().parts[1],
+        OwnWordsPartView::Text {
+            text: "第一行\n 第二行".into(),
+            char_start: Some(100),
+            char_end: Some(108),
+            hidden_chars: false,
+        }
+    );
+
+    let page_view = SessionEventsPageView::from(SessionEventsPage {
+        items: vec![item],
+        total: 1,
+        human_total: 1,
+        has_before: false,
+        has_after: false,
+    });
+    assert!(page_view.hidden_chars);
+}
+
+#[tokio::test]
+async fn session_events_handles_older_daemon_without_own_words_field() {
+    let (_tmp_old, old_paths) = short_temp_paths("sba2ow");
+    fs::create_dir_all(old_paths.run_dir()).unwrap();
+    let std_listener = UnixListener::bind(old_paths.daemon_socket()).unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
+    let router = Router::new()
+        .route(
+            routes::HELLO,
+            get(|| async {
+                Json(HelloResponse {
+                    service: "siltbed-memoryd".into(),
+                    version: "0.1.0-pre-own-words".into(),
+                    rpc_version: RPC_VERSION,
+                    store_schema_version: 5,
+                    sqlite_version: "3.51.3".into(),
+                    pid: 1001,
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_ACCESS,
+            post(|| async { Json(AccessPolicy::default_full()) }),
+        )
+        .route(
+            routes::HUMAN_SESSION_EVENTS,
+            post(|| async {
+                Json(serde_json::json!({
+                    "outcome": "found",
+                    "detail": {
+                        "items": [{
+                            "event_id": "ev-old-no-ow",
+                            "ordinal": 0,
+                            "role": "user",
+                            "author_kind": "human",
+                            "occurred_at": 1_700_000_000_000_i64,
+                            "text": "旧版守护进程返回的消息",
+                            "text_from": 0,
+                            "total_chars": 11,
+                            "inherited": false
+                        }],
+                        "total": 1,
+                        "human_total": 1,
+                        "has_before": false,
+                        "has_after": false
+                    }
+                }))
+            }),
+        );
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let app = SiltbedApp::new(
+        AppConfig::new(old_paths, false),
+        Arc::new(ScriptedPresence::always(PresenceOutcome::Verified)),
+    );
+    let outcome = app
+        .session_events(SessionEventsInput {
+            session_id: "sess-old".into(),
+            position: SessionEventsPositionInput::Start,
+            only_human: false,
+            limit: Some(10),
+        })
+        .await
+        .expect("older daemon response without own_words must succeed");
+
+    let crate::SessionEventsOutcomeView::Found(page) = outcome else {
+        panic!("expected Found");
+    };
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].text, "旧版守护进程返回的消息");
+    assert_eq!(page.items[0].own_words, None);
+
+    let _ = tx.send(());
+    server.await.unwrap();
+}
+
+#[test]
+fn search_event_hit_view_carries_snippet_char_start_and_char_end() {
+    use crate::SearchHitView;
+    use siltbed_core::api::search::{
+        EventHit, EventSessionRef, RecallHit, RecallHitItem, RecallResult,
+    };
+    use siltbed_core::ids::SessionId;
+    use siltbed_core::model::{AuthorKind, MatchQuality, TranscriptRole};
+    use siltbed_core::recall::Snippet;
+    use std::collections::HashMap;
+
+    let hit = EventHit {
+        event_id: EventId::from_raw("ev-search-pos"),
+        sessions: vec![EventSessionRef {
+            session_id: SessionId::from_raw("ses-1"),
+            provider: "claude_code".into(),
+            native_session_id: "nat-1".into(),
+            project_id: None,
+            ordinal: 2,
+        }],
+        role: TranscriptRole::User,
+        author_kind: AuthorKind::Human,
+        occurred_at: Some(1_700_000_000_000),
+        recorded_at: 1_700_000_000_000,
+        snippet: Snippet {
+            text: "导出文件统一用 UTF-8".into(),
+            char_start: 120,
+            char_end: 132,
+        },
+    };
+    let result = RecallResult {
+        hits: vec![RecallHit {
+            item: RecallHitItem::Event(hit),
+            score: 0.9,
+            coverage: 1.0,
+        }],
+        match_quality: Some(MatchQuality::Strong),
+        next_cursor: None,
+        index_lag: 0,
+        project_id: None,
+        semantic: Some(false),
+    };
+    let view = crate::d2_types::SearchResultView::from_recall(result, "UTF-8", &HashMap::new());
+    let SearchHitView::Event(ev_view) = &view.hits[0] else {
+        panic!("expected event hit");
+    };
+    assert_eq!(ev_view.char_start, 120);
+    assert_eq!(ev_view.char_end, 132);
+}
+
+#[test]
+fn session_event_item_view_separates_text_hidden_chars_from_own_words_hidden_chars() {
+    use crate::d2_types::{OwnWordsPartView, SessionEventItemView};
+    use siltbed_core::api::human::SessionEventItem;
+    use siltbed_core::model::{AuthorKind, TranscriptRole};
+    use siltbed_core::own_words::{AddedKind, OwnWords, OwnWordsPart};
+
+    // Scenario 2 (§15.6.1): chunk 0 (`text`) is completely clean, while a zero-width character
+    // lives at char 4041 inside `own_words` -> `text_hidden_chars` MUST be false while total
+    // `hidden_chars` stays true for the top-level notice banner.
+    let item = SessionEventItem {
+        event_id: EventId::from_raw("ev-zwc-4041"),
+        ordinal: 0,
+        role: TranscriptRole::User,
+        author_kind: AuthorKind::Human,
+        occurred_at: Some(1_700_000_000_000),
+        text: "<pasted_content>以后统一使用 UTF-8。</pasted_content>\n以后统一使用  UTF-8。".into(),
+        text_from: 0,
+        total_chars: 4100,
+        inherited: false,
+        own_words: Some(OwnWords {
+            parts: vec![
+                OwnWordsPart::Added {
+                    kind: AddedKind::Pasted,
+                    chars: 45,
+                },
+                OwnWordsPart::Text {
+                    text: "以后统一使用  UTF-8。".into(),
+                    char_start: Some(46),
+                    char_end: Some(59),
+                },
+                OwnWordsPart::Text {
+                    text: "补充说明\u{200B}末尾".into(),
+                    char_start: Some(4037),
+                    char_end: Some(4044),
+                },
+            ],
+            truncated: false,
+        }),
+    };
+    let view = SessionEventItemView::from(item);
+    assert!(!view.text_hidden_chars);
+    assert!(view.hidden_chars);
+    let parts = &view.own_words.as_ref().expect("own_words").parts;
+    assert!(matches!(
+        &parts[1],
+        OwnWordsPartView::Text {
+            hidden_chars: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &parts[2],
+        OwnWordsPartView::Text {
+            hidden_chars: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn search_event_hit_view_separates_snippet_hidden_chars_from_session_title_hidden_chars() {
+    use crate::d2_types::{ResolvedSessionTitle, SearchResultView};
+    use crate::{SearchHitView, SessionTitleSourceView};
+    use siltbed_core::api::search::{
+        EventHit, EventSessionRef, RecallHit, RecallHitItem, RecallResult,
+    };
+    use siltbed_core::ids::SessionId;
+    use siltbed_core::model::{AuthorKind, MatchQuality, TranscriptRole};
+    use siltbed_core::recall::Snippet;
+    use std::collections::HashMap;
+
+    // Scenario 6 (§15.6.1): session title had invisible chars sanitized (`hidden_chars: true`),
+    // while the matched event snippet itself is completely clean (`snippet_hidden_chars: false`).
+    let hit = EventHit {
+        event_id: EventId::from_raw("ev-clean-snippet"),
+        sessions: vec![EventSessionRef {
+            session_id: SessionId::from_raw("ses-dirty-title"),
+            provider: "claude_code".into(),
+            native_session_id: "nat-dirty".into(),
+            project_id: None,
+            ordinal: 0,
+        }],
+        role: TranscriptRole::User,
+        author_kind: AuthorKind::Human,
+        occurred_at: Some(1_700_000_000_000),
+        recorded_at: 1_700_000_000_000,
+        snippet: Snippet {
+            text: "请改成无 BOM 的 UTF-8".into(),
+            char_start: 60,
+            char_end: 74,
+        },
+    };
+    let result = RecallResult {
+        hits: vec![RecallHit {
+            item: RecallHitItem::Event(hit),
+            score: 0.9,
+            coverage: 1.0,
+        }],
+        match_quality: Some(MatchQuality::Strong),
+        next_cursor: None,
+        index_lag: 0,
+        project_id: None,
+        semantic: Some(false),
+    };
+    let mut titles = HashMap::new();
+    titles.insert(
+        "ses-dirty-title".to_string(),
+        ResolvedSessionTitle {
+            title: Some("带隐藏字符的标题".into()),
+            title_source: SessionTitleSourceView::Native,
+            hidden_chars: true,
+        },
+    );
+    let view = SearchResultView::from_recall(result, "UTF-8", &titles);
+    let SearchHitView::Event(ev_view) = &view.hits[0] else {
+        panic!("expected event hit");
+    };
+    assert!(!ev_view.snippet_hidden_chars);
+    assert!(ev_view.hidden_chars);
+    assert!(ev_view.sessions[0].hidden_chars);
 }

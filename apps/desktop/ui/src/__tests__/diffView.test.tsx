@@ -253,10 +253,10 @@ describe("DiffBodyView component (§12.6)", () => {
     expect(screen.getByText(/12 月 7 日生效的版本/)).toBeInTheDocument();
 
     // Diff compares raw text (not rendered Markdown), shows -/+ and screen-reader labels.
-    expect(container.querySelector(".diff-row-del .diff-sign")?.textContent).toBe("-");
-    expect(container.querySelector(".diff-row-add .diff-sign")?.textContent).toBe("+");
-    expect(container.querySelector(".diff-row-del .sr-only")?.textContent).toBe("删除：");
-    expect(container.querySelector(".diff-row-add .sr-only")?.textContent).toBe("新增：");
+    expect(container.querySelector(".diff-sbs-cell-del .diff-sign")?.textContent).toBe("-");
+    expect(container.querySelector(".diff-sbs-cell-add .diff-sign")?.textContent).toBe("+");
+    expect(container.querySelector(".diff-sbs-cell-del .sr-only")?.textContent).toBe("删除：");
+    expect(container.querySelector(".diff-sbs-cell-add .sr-only")?.textContent).toBe("新增：");
     expect(container.querySelector(".diff-body strong")).toBeNull();
     expect(container.querySelector(".diff-body")?.textContent).toContain("**最多重试");
     expect(container.querySelector("del.diff-word-del")?.textContent).toContain("五");
@@ -268,11 +268,11 @@ describe("DiffBodyView component (§12.6)", () => {
     expect(screen.queryByText("第 1 行：保留内容")).toBeNull();
 
     await user.click(foldBtns[0]!);
-    expect(screen.getByText("第 1 行：保留内容")).toBeInTheDocument();
+    expect(screen.getAllByText("第 1 行：保留内容").length).toBeGreaterThan(0);
     expect(screen.queryByText("第 24 行：保留内容")).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "全部展开" }));
-    expect(screen.getByText("第 24 行：保留内容")).toBeInTheDocument();
+    expect(screen.getAllByText("第 24 行：保留内容").length).toBeGreaterThan(0);
 
     // Switch to 改后全文 -> renders Markdown, offers 原文 toggle.
     await user.click(screen.getByRole("button", { name: "改后全文" }));
@@ -300,7 +300,7 @@ describe("DiffBodyView component (§12.6)", () => {
     expect(container.textContent).toContain("**完全相同的正文**");
   });
 
-  it("resets DiffBodyView back to '改动' mode when switching between pending update items", async () => {
+  it("keeps DiffBodyView display mode across pending update items while resetting raw toggle (§15.3)", async () => {
     const upd1 = makePendingItem({
       memory_id: "mem-u1",
       head_version_id: "v2",
@@ -358,13 +358,20 @@ describe("DiffBodyView component (§12.6)", () => {
 
     await user.click(screen.getByRole("button", { name: "改后全文" }));
     expect(screen.getByRole("button", { name: "改后全文" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "原文" }));
+    expect(screen.getByRole("button", { name: "原文" })).toHaveAttribute("aria-pressed", "true");
 
     await user.click(screen.getByRole("button", { name: /更新二/ }));
     await screen.findByRole("heading", { level: 2, name: "更新二" });
-    const diffCard = screen.getByRole("region", { name: "正文逐行对照" }).closest(".diff-card") as HTMLElement;
-    expect(within(diffCard).getByRole("button", { name: "改动" })).toHaveAttribute(
+    const diffCard = screen.getByRole("button", { name: "改后全文" }).closest(".diff-card") as HTMLElement;
+    expect(within(diffCard).getByRole("button", { name: "改后全文" })).toHaveAttribute(
       "aria-pressed",
       "true",
+    );
+    // Raw toggle inside 改后全文 resets per item (§12.6), while display mode persists (§15.3).
+    expect(within(diffCard).getByRole("button", { name: "原文" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
     );
   });
 });

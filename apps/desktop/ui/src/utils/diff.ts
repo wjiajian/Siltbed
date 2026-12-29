@@ -39,6 +39,8 @@ export interface DiffLine {
   segments?: InlineDiffSegment[];
   /** True when a paired change modifies only whitespace or line endings. */
   whitespaceOnly?: boolean;
+  /** Explicit pairing identifier shared by word-paired removed/added lines (§15.3). */
+  pairId?: number;
 }
 
 export type DiffBlock =
@@ -543,6 +545,7 @@ function computeInlinePairDiff(
 function annotateInlineDiffs(lines: DiffLine[]): boolean {
   let remainingBudget = INLINE_CHAR_BUDGET;
   let budgetExceeded = false;
+  let nextPairId = 1;
 
   let i = 0;
   while (i < lines.length) {
@@ -594,10 +597,13 @@ function annotateInlineDiffs(lines: DiffLine[]): boolean {
       remainingBudget -= cost;
       const inline = computeInlinePairDiff(oldLine, newLine);
       if (inline) {
+        const pairId = nextPairId++;
         oldLine.segments = inline.oldSegments;
         oldLine.whitespaceOnly = inline.whitespaceOnly;
+        oldLine.pairId = pairId;
         newLine.segments = inline.newSegments;
         newLine.whitespaceOnly = inline.whitespaceOnly;
+        newLine.pairId = pairId;
       } else if (cost > 0) {
         budgetExceeded = true;
       }

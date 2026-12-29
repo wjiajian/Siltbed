@@ -62,6 +62,7 @@ import type {
   ConversationReturnState,
   ConversationTarget,
   MemoryTarget,
+  SearchGoneTarget,
 } from "../utils/navigation";
 import { copyDraftText } from "../utils/copyDraft";
 import { draftFromDisplayed, resolveDisplayedVersion } from "../utils/pendingView";
@@ -189,6 +190,8 @@ interface ConversationsPageProps {
   ): void;
   onOpenPendingMemory(memoryId: string, returnState: ConversationReturnState): void;
   onOpenMemoryDetail(target: MemoryTarget, returnState: ConversationReturnState): void;
+  /** §15.6.7: App-level hook called whenever a session or event is confirmed missing/deleted. */
+  onTargetConfirmedGone?: (target: SearchGoneTarget) => void;
 }
 
 function formatSessionHeaderTime(s: SessionListItemView): string {
@@ -232,6 +235,7 @@ export function ConversationsPage({
   onToast,
   onOpenPendingMemory,
   onOpenMemoryDetail,
+  onTargetConfirmedGone,
 }: ConversationsPageProps) {
   // Left session list state
   const [projectFilter, setProjectFilter] = useState<string>(
@@ -405,8 +409,9 @@ export function ConversationsPage({
       setSeenEditorBodies(new Set());
       setVisibleEditorMemoryId(null);
       clearSessionDeletedRef.current(sessionId);
+      onTargetConfirmedGone?.({ kind: "session", sessionId });
     },
-    [resetRebaseState],
+    [onTargetConfirmedGone, resetRebaseState],
   );
 
   const handleRefreshAfterError = useCallback(async () => {
@@ -603,6 +608,10 @@ export function ConversationsPage({
     setExpandedHarnessIds,
     rawMessageIds,
     setRawMessageIds,
+    ownWordsModeByEvent,
+    setOwnWordsModeByEvent,
+    searchFocusContext,
+    setSearchFocusContext,
     sliceMap,
     focusedEventId,
     activePendingMemoryId,
@@ -644,6 +653,7 @@ export function ConversationsPage({
     onUpdateSavedDraft: updateSavedDraft,
     onDeferredListRefresh: handleDeferredListRefresh,
     onSessionDeleted: handleConfirmedSessionDeleted,
+    onTargetConfirmedGone,
     onRouteMissing: handleMarkRouteMissing,
     onPresenceRequiredCleanup: handlePresenceRequiredCleanup,
     onPresenceRequired,
@@ -765,17 +775,30 @@ export function ConversationsPage({
     return map;
   }, [resolvedAnchors]);
 
-  // Trigger non-canceling quote auto-seek for long messages (A7).
+  // Trigger non-canceling quote auto-seek for long messages (A7, §15.1, §15.5).
   useEffect(() => {
     if (!activeSession) return;
-    triggerQuoteAutoSeek(resolvedAnchors);
-  }, [activeSession, events, refreshToken, resolvedAnchors, triggerQuoteAutoSeek]);
+    triggerQuoteAutoSeek(resolvedAnchors, ownWordsModeByEvent, searchFocusContext);
+  }, [
+    activeSession,
+    events,
+    ownWordsModeByEvent,
+    refreshToken,
+    resolvedAnchors,
+    searchFocusContext,
+    triggerQuoteAutoSeek,
+  ]);
 
-  // Map message display index -> matched quote & active flag (STRICTLY tied cards only!)
+  // Map message display index -> matched quote, span & active flag (STRICTLY tied cards only!)
   const tiedMessageInfo = useMemo(() => {
     const map = new Map<
       number,
-      { quote: string | null; active: boolean; matchedEventId: string | null }
+      {
+        quote: string | null;
+        span: ResolvedCardAnchor["matchedSpan"];
+        active: boolean;
+        matchedEventId: string | null;
+      }
     >();
     const activeMemId = activePendingItem?.memory_id ?? null;
     for (const a of resolvedAnchors) {
@@ -785,6 +808,7 @@ export function ConversationsPage({
       if (!existing || isActive) {
         map.set(a.messageIndex, {
           quote: a.matchedQuote ?? existing?.quote ?? null,
+          span: a.matchedQuote ? a.matchedSpan : (existing?.span ?? null),
           active: isActive || existing?.active === true,
           matchedEventId: a.matchedEventId ?? existing?.matchedEventId ?? null,
         });
@@ -1035,7 +1059,10 @@ export function ConversationsPage({
           setEventsLoading(false);
           activeSessionRef.current = null;
           setActiveSession(null);
+          setOwnWordsModeByEvent(new Map());
+          setSearchFocusContext(null);
           setMissingSessionNotice("这条对话已不存在或已删除。");
+          onTargetConfirmedGone?.({ kind: "session", sessionId });
           return;
         }
         setSeenCards(new Set());
@@ -1067,12 +1094,15 @@ export function ConversationsPage({
       mountedRef,
       onConnectionIssue,
       onPresenceRequired,
+      onTargetConfirmedGone,
       onToast,
       openSessionRaw,
       resetRebaseState,
       setActiveSession,
       setEventsLoading,
       setMissingSessionNotice,
+      setOwnWordsModeByEvent,
+      setSearchFocusContext,
       transport,
     ],
   );
@@ -1171,6 +1201,9 @@ export function ConversationsPage({
           });
 
           if (confirmedDeleted.size > 0) {
+            for (const id of confirmedDeleted) {
+              onTargetConfirmedGone?.({ kind: "session", sessionId: id });
+            }
             setExpandedIds((prev) => {
               let changed = false;
               const next = new Set(prev);
@@ -1275,6 +1308,11 @@ export function ConversationsPage({
                     }
                   }
                   if (!mountedRef.current || reqId !== listReqRef.current) return;
+                  if (deletedChildren.size > 0) {
+                    for (const childId of deletedChildren) {
+                      onTargetConfirmedGone?.({ kind: "session", sessionId: childId });
+                    }
+                  }
                   setChildrenByParent((prev) => {
                     const next = new Map(prev);
                     const old = prev.get(parentId);
@@ -1334,6 +1372,7 @@ export function ConversationsPage({
             focusEventId: target.focusEventId ?? null,
             focusMemoryId: target.focusMemoryId ?? null,
             locationNote: target.locationNote ?? null,
+            searchHit: target.searchHit ?? null,
             onlyHumanOverride: target.focusEventId ? false : undefined,
           });
           return;
@@ -1435,6 +1474,7 @@ export function ConversationsPage({
       onConnectionIssue,
       onConsumeTarget,
       onPresenceRequired,
+      onTargetConfirmedGone,
       openSession,
       openSessionById,
       projectFilterInput,
@@ -1481,6 +1521,7 @@ export function ConversationsPage({
             focusEventId: t.focusEventId ?? null,
             focusMemoryId: t.focusMemoryId ?? null,
             locationNote: t.locationNote ?? null,
+            searchHit: t.searchHit ?? null,
             onlyHumanOverride: t.focusEventId ? false : undefined,
           });
         }
@@ -2605,9 +2646,16 @@ export function ConversationsPage({
                           active={tiedInfo?.active === true}
                           focused={isFocused}
                           highlightQuote={tiedInfo?.quote ?? null}
+                          highlightSpan={tiedInfo?.span ?? null}
                           rawEnabled={
                             dItem.kind === "message" && rawMessageIds.has(dItem.event.event_id)
                           }
+                          ownWordsOverride={
+                            dItem.kind === "message"
+                              ? ownWordsModeByEvent.get(dItem.event.event_id)
+                              : undefined
+                          }
+                          searchFocus={searchFocusContext}
                           sliceMap={sliceMap}
                           onToggleRaw={(eid) => {
                             lockAnchorNow();
@@ -2615,6 +2663,14 @@ export function ConversationsPage({
                               const next = new Set(prev);
                               if (next.has(eid)) next.delete(eid);
                               else next.add(eid);
+                              return next;
+                            });
+                          }}
+                          onSetOwnWordsMode={(eid, mode) => {
+                            lockAnchorNow();
+                            setOwnWordsModeByEvent((prev) => {
+                              const next = new Map(prev);
+                              next.set(eid, mode);
                               return next;
                             });
                           }}

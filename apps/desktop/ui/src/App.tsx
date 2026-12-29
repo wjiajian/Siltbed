@@ -11,6 +11,7 @@ import type {
 } from "./bindings";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionView } from "./components/ConnectionView";
+import type { DiffDisplayMode } from "./components/DiffBodyView";
 import { Icon } from "./components/Icon";
 import { isDraftDirty, type SavedEditDraft } from "./components/InlineEditor";
 import { PresenceGateView } from "./components/PresenceGateView";
@@ -29,12 +30,14 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { isConnectionOrProtocolError, presentAppError, toReadError } from "./utils/error";
 import {
   createInitialSearchState,
+  pruneGoneFromSearchState,
   type BackEntry,
   type ConversationReturnState,
   type ConversationTarget,
   type MemoryReturnState,
   type MemoryTarget,
   type ReviewReturnState,
+  type SearchGoneTarget,
   type SearchPageState,
 } from "./utils/navigation";
 
@@ -168,6 +171,9 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     () => new Map(),
   );
 
+  // In-memory-only diff display mode preserved during this app session without writing to disk (§15.3).
+  const [diffViewMode, setDiffViewMode] = useState<DiffDisplayMode>("split");
+
   const lastSeqRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef<number>(1);
@@ -177,6 +183,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const presenceRef = useRef<PresenceStatusView>(presence);
   const accessPolicyRef = useRef<AccessPolicyView | null>(accessPolicy);
   const presenceGatedRef = useRef<boolean>(presenceGated);
+  const pageRef = useRef<AppPage>(page);
   // Monotonic masking epoch: incremented whenever masking activates or verification is ended so
   // in-flight metadata/read responses from before masking are discarded (Blocking #6).
   const maskEpochRef = useRef<number>(0);
@@ -198,6 +205,10 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   useLayoutEffect(() => {
     presenceGatedRef.current = presenceGated;
   }, [presenceGated]);
+
+  useLayoutEffect(() => {
+    pageRef.current = page;
+  }, [page]);
 
   const resolvedTheme = resolveTheme(themePref, systemDark);
 
@@ -730,6 +741,22 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     setUnknownBanner(msg);
   }, []);
 
+  // §15.6.7: Single App-level entry point to drop confirmed-missing events/sessions from the
+  // preserved search result cache, and ignore late updates after leaving SearchPage.
+  const handleTargetConfirmedGone = useCallback((target: SearchGoneTarget) => {
+    setSearchState((prev) => pruneGoneFromSearchState(prev, target));
+  }, []);
+
+  const handleSearchStateChange = useCallback(
+    (updater: SearchPageState | ((prev: SearchPageState) => SearchPageState)) => {
+      if (presenceGatedRef.current || pageRef.current !== "search") {
+        return;
+      }
+      setSearchState(updater);
+    },
+    [],
+  );
+
   const pushBackEntry = useCallback((entry: BackEntry) => {
     setBackStack((prev) => [...prev, entry]);
   }, []);
@@ -1141,6 +1168,8 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 batchResult={batchResult}
                 batchResultTitles={batchResultTitles}
                 onBatchResultChange={handleBatchResultChange}
+                diffViewMode={diffViewMode}
+                onDiffViewModeChange={setDiffViewMode}
                 initialBatchMode={initialOptions?.initialBatchMode}
                 initialEditMode={initialOptions?.initialEditMode}
               />
@@ -1185,13 +1214,14 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 onToast={showToast}
                 onOpenPendingMemory={handleJumpToPendingFromConversations}
                 onOpenMemoryDetail={handleJumpToMemoryFromConversations}
+                onTargetConfirmedGone={handleTargetConfirmedGone}
               />
             ) : (
               <SearchPage
                 transport={guardedTransport}
                 projects={projects}
                 state={searchState}
-                onStateChange={setSearchState}
+                onStateChange={handleSearchStateChange}
                 onPresenceRequired={handlePresenceRequired}
                 onConnectionIssue={handleConnectionIssue}
                 onToast={showToast}

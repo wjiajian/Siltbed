@@ -79,6 +79,8 @@ function makeEvent(
     total_chars: 12,
     next_text_from: null,
     inherited: false,
+    own_words: null,
+    text_hidden_chars: false,
     hidden_chars: false,
     ...overrides,
   };
@@ -1267,7 +1269,10 @@ describe("D2 review fixes (A1-A11)", () => {
         occurred_at: Date.now() - idx * 1000,
         recorded_at: Date.now() - idx * 1000,
         snippet: `命中片段 #${idx}`,
+        char_start: 0,
+        char_end: Array.from(`命中片段 #${idx}`).length,
         highlights: [],
+        snippet_hidden_chars: false,
         hidden_chars: false,
       },
     });

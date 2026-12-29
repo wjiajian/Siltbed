@@ -19,6 +19,7 @@ import type {
 import type { LocalCardProcessedState } from "../components/ConversationMemoryCard";
 import type { MessageSliceControl } from "../components/ConversationMessageRow";
 import type { SavedEditDraft } from "../components/InlineEditor";
+import type { SearchGoneTarget } from "../utils/navigation";
 import {
   classifySessionMemoryEvidence,
   type ResolvedCardAnchor,
@@ -38,8 +39,12 @@ import {
   hasQuoteInChunks,
   initLongMessageChunks,
   mergeTextSlice,
+  resolveMessageDisplayMode,
   sliceFromEventText,
   stitchGapFill,
+  type LongMessageChunks,
+  type OwnWordsDisplayMode,
+  type SearchHitLocation,
 } from "../utils/longMessage";
 import type { AnchorLock, PendingScrollGoal } from "./useConversationScroll";
 
@@ -422,10 +427,13 @@ function settleSliceMap(
   return changed ? next : prev;
 }
 
+export type SearchFocusContext = SearchHitLocation;
+
 export interface OpenSessionOptions {
   focusEventId?: string | null;
   focusMemoryId?: string | null;
   locationNote?: string | null;
+  searchHit?: SearchHitLocation | null;
   onlyHumanOverride?: boolean;
   restoreAnchor?: {
     eventId: string;
@@ -437,8 +445,17 @@ export interface OpenSessionOptions {
 }
 
 interface QuoteSeekRecord {
+  eventId: string;
   status: "in_flight" | "done" | "failed";
   attempts: number;
+  /** Signature of loaded slices when this seek was recorded, so slice removal invalidates it (§15.6.3). */
+  chunksSig: string;
+  /** `sliceEpochRef.current` when this seek was launched (§15.6.8). */
+  sliceEpoch: number;
+}
+
+function chunksSignature(chunks: LongMessageChunks): string {
+  return chunks.slices.map((s) => `${s.textFrom}:${s.nextTextFrom ?? "eof"}`).join(",");
 }
 
 interface UseConversationEventsOptions {
@@ -464,6 +481,7 @@ interface UseConversationEventsOptions {
   onUpdateSavedDraft(next: SavedEditDraft | null): void;
   onDeferredListRefresh(): void;
   onSessionDeleted(sessionId: string): void;
+  onTargetConfirmedGone?: (target: SearchGoneTarget) => void;
   onRouteMissing(): void;
   onPresenceRequiredCleanup(): void;
   onPresenceRequired(): void;
@@ -500,6 +518,7 @@ export function useConversationEvents({
   onUpdateSavedDraft,
   onDeferredListRefresh,
   onSessionDeleted,
+  onTargetConfirmedGone,
   onRouteMissing,
   onPresenceRequiredCleanup,
   onPresenceRequired,
@@ -546,6 +565,10 @@ export function useConversationEvents({
 
   const [expandedHarnessIds, setExpandedHarnessIds] = useState<Set<string>>(() => new Set());
   const [rawMessageIds, setRawMessageIds] = useState<Set<string>>(() => new Set());
+  const [ownWordsModeByEvent, setOwnWordsModeByEvent] = useState<
+    Map<string, OwnWordsDisplayMode>
+  >(() => new Map());
+  const [searchFocusContext, setSearchFocusContext] = useState<SearchFocusContext | null>(null);
   const [sliceMap, setSliceMap] = useState<Map<string, MessageSliceControl>>(() => new Map());
   const [focusedEventId, setFocusedEventId] = useState<string | null>(initialFocusEventId);
   const [activePendingMemoryId, setActivePendingMemoryId] = useState<string | null>(
@@ -589,25 +612,67 @@ export function useConversationEvents({
   const openingReqRef = useRef<number>(0);
   const seekEpochRef = useRef<number>(0);
   const quoteSeekStateRef = useRef<Map<string, QuoteSeekRecord>>(new Map());
+  /** Tracks the last committed `(sessionId, textPurged)` so `text_purged` clears manual choices ONLY on `false -> true` (§15.6.5). */
+  const lastSessionPurgedRef = useRef<{ sessionId: string; textPurged: boolean } | null>(null);
+
+  const pruneQuoteSeekState = useCallback((keep: (rec: QuoteSeekRecord) => boolean) => {
+    for (const [key, rec] of quoteSeekStateRef.current) {
+      if (!keep(rec)) {
+        quoteSeekStateRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const resetAllSlicesAndSeeks = useCallback(() => {
+    seekEpochRef.current += 1;
+    sliceEpochRef.current += 1;
+    quoteSeekStateRef.current.clear();
+    sliceMapRef.current = new Map();
+    setSliceMap(new Map());
+  }, []);
 
   useLayoutEffect(() => {
     activeSessionRef.current = activeSession;
+    if (!activeSession) {
+      lastSessionPurgedRef.current = null;
+      return;
+    }
+    const prev = lastSessionPurgedRef.current;
+    if (
+      prev &&
+      prev.sessionId === activeSession.session_id &&
+      !prev.textPurged &&
+      activeSession.text_purged
+    ) {
+      setOwnWordsModeByEvent(new Map());
+      setSearchFocusContext(null);
+    }
+    lastSessionPurgedRef.current = {
+      sessionId: activeSession.session_id,
+      textPurged: activeSession.text_purged,
+    };
   }, [activeSession]);
 
   useLayoutEffect(() => {
     eventWindowRef.current = eventWindow;
     eventsRef.current = eventWindow.events;
 
-    // Blocking #3c: Whenever the event window epoch advances (reset, replacement, removal, purge),
-    // immediately bump `sliceEpochRef` to reject pre-purge slice responses AND prune `sliceMap`
-    // entries whose events no longer exist in the live window.
+    // Blocking #3c + §15.6.3 + §15.6.8: Whenever the event window epoch advances (reset,
+    // replacement, removal, purge), bump `sliceEpochRef`, prune `sliceMap` entries outside the
+    // live window, drop quote-seek records for removed events, AND invalidate any `in_flight`
+    // seek from an earlier slice epoch so the new window can seek immediately!
     if (eventWindow.epoch !== lastSyncedWindowEpochRef.current) {
       lastSyncedWindowEpochRef.current = eventWindow.epoch;
-      sliceEpochRef.current += 1;
+      const nextSliceEpoch = ++sliceEpochRef.current;
       const liveIds = new Set(eventWindow.events.map((e) => e.event_id));
       setSliceMap((prev) => settleSliceMap(prev, (id) => liveIds.has(id)));
+      pruneQuoteSeekState(
+        (rec) =>
+          liveIds.has(rec.eventId) &&
+          (rec.status !== "in_flight" || rec.sliceEpoch === nextSliceEpoch),
+      );
     }
-  }, [eventWindow]);
+  }, [eventWindow, pruneQuoteSeekState]);
 
   useLayoutEffect(() => {
     memoriesRef.current = memories;
@@ -689,20 +754,26 @@ export function useConversationEvents({
     };
   }, [activeSessionId, clearDeferredRefresh]);
 
-  const invalidateEventWindow = useCallback((opts: { clearEvents?: boolean } = {}) => {
-    clientEpochRef.current += 1;
-    sliceEpochRef.current += 1;
-    beforeReqRef.current += 1;
-    afterReqRef.current += 1;
-    bgEventsReqRef.current += 1;
-    setLoadingBefore(false);
-    setLoadingAfter(false);
-    setSliceMap((prev) => settleSliceMap(prev, () => true));
-    if (opts.clearEvents) {
-      eventsRef.current = [];
-      dispatchEventWindow({ type: "reset" });
-    }
-  }, []);
+  const invalidateEventWindow = useCallback(
+    (opts: { clearEvents?: boolean } = {}) => {
+      clientEpochRef.current += 1;
+      const nextSliceEpoch = ++sliceEpochRef.current;
+      beforeReqRef.current += 1;
+      afterReqRef.current += 1;
+      bgEventsReqRef.current += 1;
+      setLoadingBefore(false);
+      setLoadingAfter(false);
+      setSliceMap((prev) => settleSliceMap(prev, () => true));
+      pruneQuoteSeekState(
+        (rec) => rec.status !== "in_flight" || rec.sliceEpoch === nextSliceEpoch,
+      );
+      if (opts.clearEvents) {
+        eventsRef.current = [];
+        dispatchEventWindow({ type: "reset" });
+      }
+    },
+    [pruneQuoteSeekState],
+  );
 
   const clearAllForMask = useCallback(() => {
     detailReqRef.current += 1;
@@ -732,6 +803,8 @@ export function useConversationEvents({
     setLocalProcessedStates({});
     setExpandedHarnessIds(new Set());
     setRawMessageIds(new Set());
+    setOwnWordsModeByEvent(new Map());
+    setSearchFocusContext(null);
     setSliceMap(new Map());
     setFocusedEventId(null);
     setActivePendingMemoryId(null);
@@ -741,6 +814,7 @@ export function useConversationEvents({
   // showing "这条对话已不存在或已删除。" while leaving any App-held unsaved draft intact (A4).
   const clearActiveSessionAsDeleted = useCallback(
     (sessionId: string) => {
+      onTargetConfirmedGone?.({ kind: "session", sessionId });
       if (activeSessionRef.current?.session_id !== sessionId) {
         return;
       }
@@ -770,12 +844,14 @@ export function useConversationEvents({
       setLocalProcessedStates({});
       setExpandedHarnessIds(new Set());
       setRawMessageIds(new Set());
+      setOwnWordsModeByEvent(new Map());
+      setSearchFocusContext(null);
       setSliceMap(new Map());
       setFocusedEventId(null);
       setActivePendingMemoryId(null);
       setMissingSessionNotice("这条对话已不存在或已删除。");
     },
-    [clearDeferredRefresh, invalidateEventWindow],
+    [clearDeferredRefresh, invalidateEventWindow, onTargetConfirmedGone],
   );
 
   // Fetch session memories paginated cleanly up to MAX_MEMORIES_PAGES, noting truncation (B14).
@@ -1086,7 +1162,7 @@ export function useConversationEvents({
   const handleEventGone = useCallback(
     (eventId: string, expectedEpoch?: number) => {
       const targetEpoch = expectedEpoch ?? eventWindowRef.current.epoch;
-      sliceEpochRef.current += 1;
+      const nextSliceEpoch = ++sliceEpochRef.current;
       beforeReqRef.current += 1;
       afterReqRef.current += 1;
       setLoadingBefore(false);
@@ -1098,6 +1174,19 @@ export function useConversationEvents({
         eventIds: [eventId],
       });
       setSliceMap((prev) => settleSliceMap(prev, (id) => id !== eventId));
+      pruneQuoteSeekState(
+        (rec) =>
+          rec.eventId !== eventId &&
+          (rec.status !== "in_flight" || rec.sliceEpoch === nextSliceEpoch),
+      );
+      setOwnWordsModeByEvent((prev) => {
+        if (!prev.has(eventId)) return prev;
+        const next = new Map(prev);
+        next.delete(eventId);
+        return next;
+      });
+      setSearchFocusContext((prev) => (prev && prev.eventId === eventId ? null : prev));
+      onTargetConfirmedGone?.({ kind: "event", eventId });
 
       const curMemories = memoriesRef.current;
       const affectedPendingIds: string[] = [];
@@ -1143,7 +1232,7 @@ export function useConversationEvents({
       memReqRef.current += 1;
       void reloadActiveSessionMemories({ background: true });
     },
-    [onUpdateSavedDraft, reloadActiveSessionMemories, savedDraftRef],
+    [onTargetConfirmedGone, onUpdateSavedDraft, pruneQuoteSeekState, reloadActiveSessionMemories, savedDraftRef],
   );
 
   // A5 + Blocking #3a/#3c + Round 4 Blocker #4/#5 + Round 5 Rule 4: Refresh the currently
@@ -1433,7 +1522,9 @@ export function useConversationEvents({
       const reqId = ++detailReqRef.current;
       const memId = ++memReqRef.current;
       openingReqRef.current = reqId;
-      const switchingSession = activeSessionRef.current?.session_id !== session.session_id;
+      const prevSession = activeSessionRef.current;
+      const switchingSession = prevSession?.session_id !== session.session_id;
+      const becamePurged = !switchingSession && !prevSession?.text_purged && session.text_purged;
       invalidateEventWindow({ clearEvents: switchingSession });
       resetScrollForNewSession();
       if (switchingSession) {
@@ -1452,6 +1543,10 @@ export function useConversationEvents({
 
       const nextOnlyHuman = opts.onlyHumanOverride ?? onlyHumanRef.current;
       activeSessionRef.current = session;
+      lastSessionPurgedRef.current = {
+        sessionId: session.session_id,
+        textPurged: session.text_purged,
+      };
       setActiveSession(session);
       setMissingSessionNotice(null);
       setLocationNotice(opts.locationNote ?? null);
@@ -1462,7 +1557,19 @@ export function useConversationEvents({
       setLocalProcessedStates({});
       setExpandedHarnessIds(new Set());
       setRawMessageIds(new Set());
-      setSliceMap(new Map());
+      // §15.5 + §15.6.5: Preserve manual own_words choices on same-session reopen, even when the
+      // session already had `text_purged: true`; only clear on session switch or `false -> true`.
+      if (switchingSession || becamePurged) {
+        setOwnWordsModeByEvent(new Map());
+      }
+      setSearchFocusContext(
+        opts.focusEventId && opts.searchHit && opts.searchHit.eventId === opts.focusEventId
+          ? opts.searchHit
+          : null,
+      );
+      // §15.6.3: Clearing slices on session open/reopen MUST also clear quote-seek records so
+      // long messages re-seek cleanly when re-opening the same session.
+      resetAllSlicesAndSeeks();
       setMemoriesTruncated(false);
       setFocusedEventId(opts.focusEventId ?? null);
       setActivePendingMemoryId(opts.focusMemoryId ?? null);
@@ -1472,7 +1579,22 @@ export function useConversationEvents({
       }
 
       try {
-        const memPromise = fetchAllSessionMemories(session.session_id);
+        // §15.6.6: Clear searchFocusContext immediately upon confirmed missing target without
+        // waiting for sibling requests (even if they delay or reject), guarded by `detailReqRef`.
+        const clearSearchIfCurrent = () => {
+          if (mountedRef.current && reqId === detailReqRef.current) {
+            setSearchFocusContext(null);
+          }
+        };
+        const memPromise = fetchAllSessionMemories(session.session_id).then((res) => {
+          if (!res.found) {
+            clearSearchIfCurrent();
+            if (mountedRef.current) {
+              onTargetConfirmedGone?.({ kind: "session", sessionId: session.session_id });
+            }
+          }
+          return res;
+        });
 
         let targetEventId = opts.focusEventId ?? opts.restoreAnchor?.eventId ?? null;
         let useStartPosition = false;
@@ -1488,6 +1610,8 @@ export function useConversationEvents({
             invalidateEventWindow({ clearEvents: true });
             setMemories([]);
             setMemoriesLoadStatus("idle");
+            setOwnWordsModeByEvent(new Map());
+            setSearchFocusContext(null);
             return;
           }
           const foundMem = memResult.items.find(
@@ -1513,13 +1637,30 @@ export function useConversationEvents({
             ? ({ kind: "start" } as const)
             : ({ kind: "end" } as const);
 
-        const [evOutcome, resolvedMem] = await Promise.all([
-          transport.sessionEvents({
+        const evPromise = transport
+          .sessionEvents({
             session_id: session.session_id,
             position,
             only_human: nextOnlyHuman,
             limit: EVENTS_PAGE_LIMIT,
-          }),
+          })
+          .then((res) => {
+            if (res.outcome === "session_not_found") {
+              clearSearchIfCurrent();
+              if (mountedRef.current) {
+                onTargetConfirmedGone?.({ kind: "session", sessionId: session.session_id });
+              }
+            } else if (res.outcome === "event_not_in_session") {
+              clearSearchIfCurrent();
+              if (targetEventId && mountedRef.current) {
+                onTargetConfirmedGone?.({ kind: "event", eventId: targetEventId });
+              }
+            }
+            return res;
+          });
+
+        const [evOutcome, resolvedMem] = await Promise.all([
+          evPromise,
           memResult ? Promise.resolve(memResult) : memPromise,
         ]);
 
@@ -1532,11 +1673,15 @@ export function useConversationEvents({
           invalidateEventWindow({ clearEvents: true });
           setMemories([]);
           setMemoriesLoadStatus("idle");
+          setOwnWordsModeByEvent(new Map());
+          setSearchFocusContext(null);
           return;
         }
 
         let finalPage = evOutcome.outcome === "found" ? evOutcome.detail : null;
         if (evOutcome.outcome === "event_not_in_session") {
+          // §15.5: Drop search snippet immediately when the targeted event is gone from the session.
+          setSearchFocusContext(null);
           setMissingItemNotice("未在这段对话里找到对应的消息（可能已被删除）。");
           const fallback = await transport.sessionEvents({
             session_id: session.session_id,
@@ -1546,12 +1691,15 @@ export function useConversationEvents({
           });
           if (reqId !== detailReqRef.current) return;
           if (fallback.outcome === "session_not_found") {
+            onTargetConfirmedGone?.({ kind: "session", sessionId: session.session_id });
             setMissingSessionNotice("这条对话已不存在或已删除。");
             activeSessionRef.current = null;
             setActiveSession(null);
             invalidateEventWindow({ clearEvents: true });
             setMemories([]);
             setMemoriesLoadStatus("idle");
+            setOwnWordsModeByEvent(new Map());
+            setSearchFocusContext(null);
             return;
           }
           if (fallback.outcome === "found") {
@@ -1627,10 +1775,13 @@ export function useConversationEvents({
       commitSessionMemories,
       fetchAllSessionMemories,
       invalidateEventWindow,
+      mountedRef,
       onConnectionIssue,
       onPresenceRequired,
       onPresenceRequiredCleanup,
       onRouteMissing,
+      onTargetConfirmedGone,
+      resetAllSlicesAndSeeks,
       resetScrollForNewSession,
       setScrollGoal,
       transport,
@@ -1844,9 +1995,9 @@ export function useConversationEvents({
       let fellBackToEnd = false;
 
       if (res.outcome === "event_not_in_session") {
-        // Round 4 Blocker #5 + NB #5: Immediately remove the confirmed-missing anchor via
-        // `handleEventGone` BEFORE attempting the `end` fallback so a failing fallback never
-        // leaves the deleted message on screen!
+        // Round 4 Blocker #5 + NB #5 + §15.5: Immediately remove the confirmed-missing anchor and
+        // drop any search focus context BEFORE attempting the `end` fallback!
+        setSearchFocusContext(null);
         if (anchor) {
           handleEventGone(anchor.eventId);
         }
@@ -2174,7 +2325,11 @@ export function useConversationEvents({
   // Never cancels sibling in-flight seeks on unrelated state updates; catches all rejections,
   // allows one retry on subsequent refresh, and routes `event_gone` to unified `handleEventGone`.
   const triggerQuoteAutoSeek = useCallback(
-    (resolvedAnchors: readonly ResolvedCardAnchor[]) => {
+    (
+      resolvedAnchors: readonly ResolvedCardAnchor[],
+      ownWordsOverrides?: ReadonlyMap<string, OwnWordsDisplayMode>,
+      searchFocus?: SearchHitLocation | null,
+    ) => {
       const session = activeSessionRef.current;
       if (!session) return;
       const sessionId = session.session_id;
@@ -2185,27 +2340,59 @@ export function useConversationEvents({
         const ev = eventsRef.current.find((e) => e.event_id === anchor.matchedEventId);
         if (!ev || ev.next_text_from === null) continue;
 
-        const seekKey = `${sessionId}:${ev.event_id}:${anchor.matchedQuote}`;
-        const prevRec = quoteSeekStateRef.current.get(seekKey);
-        if (prevRec) {
-          if (prevRec.status === "in_flight" || prevRec.status === "done") continue;
-          // Allow exactly one automatic retry after an earlier error (attempts < 2).
-          if (prevRec.status === "failed" && prevRec.attempts >= 2) continue;
-        }
-
         const existing = sliceMapRef.current.get(ev.event_id)?.chunks ?? initLongMessageChunks(ev);
-        if (hasQuoteInChunks(existing, anchor.matchedQuote)) {
-          quoteSeekStateRef.current.set(seekKey, { status: "done", attempts: prevRec?.attempts ?? 0 });
+        // §15.5: Use the single shared display-mode resolver so Search auto-expand, manual toggle,
+        // and evidence auto-expand all drive quote-slice fetching identically.
+        const displayMode = resolveMessageDisplayMode({
+          event: ev,
+          chunks: existing,
+          manualMode: ownWordsOverrides?.get(ev.event_id),
+          evidenceQuote: anchor.matchedQuote,
+          evidenceSpan: anchor.matchedSpan,
+          searchFocus,
+        });
+        if (displayMode === "own") {
           continue;
         }
 
-        const attempts = (prevRec?.attempts ?? 0) + 1;
-        quoteSeekStateRef.current.set(seekKey, { status: "in_flight", attempts });
+        if (hasQuoteInChunks(existing, anchor.matchedQuote, anchor.matchedSpan, ev.own_words)) {
+          continue;
+        }
+
+        const curSig = chunksSignature(existing);
+        const curSliceEpoch = sliceEpochRef.current;
+        const seekKey = `${sessionId}:${ev.event_id}:${anchor.matchedQuote}:${anchor.matchedSpan ? `${anchor.matchedSpan.char_start}-${anchor.matchedSpan.char_end}` : "nospan"}`;
+        const prevRec = quoteSeekStateRef.current.get(seekKey);
+        if (prevRec) {
+          // §15.6.8: Only an `in_flight` record from the CURRENT slice epoch blocks a new seek.
+          if (prevRec.status === "in_flight") {
+            if (prevRec.sliceEpoch === curSliceEpoch) continue;
+          } else if (prevRec.chunksSig === curSig) {
+            if (prevRec.status === "done") continue;
+            // Allow exactly one automatic retry after an earlier error (attempts < 2).
+            if (prevRec.status === "failed" && prevRec.attempts >= 2) continue;
+          }
+        }
+
+        const attempts =
+          prevRec && prevRec.status !== "in_flight" && prevRec.chunksSig === curSig
+            ? prevRec.attempts + 1
+            : 1;
         const targetEventId = ev.event_id;
         const targetQuote = anchor.matchedQuote;
         const targetSpan = anchor.matchedSpan;
-        const sliceEpochAtStart = sliceEpochRef.current;
+        const targetOwnWords = ev.own_words;
+        const sliceEpochAtStart = curSliceEpoch;
+        const myRec: QuoteSeekRecord = {
+          eventId: ev.event_id,
+          status: "in_flight",
+          attempts,
+          chunksSig: curSig,
+          sliceEpoch: sliceEpochAtStart,
+        };
+        quoteSeekStateRef.current.set(seekKey, myRec);
 
+        const isOwnRecord = () => quoteSeekStateRef.current.get(seekKey) === myRec;
         const isCurrent = () =>
           mountedRef.current &&
           seekEpochRef.current === epochAtStart &&
@@ -2219,40 +2406,69 @@ export function useConversationEvents({
           initial: existing,
           quote: targetQuote,
           span: targetSpan,
+          ownWords: targetOwnWords,
           isCurrent,
         })
           .then((result) => {
             if (!isCurrent()) {
-              // Session switched, event purged, or unmounted while in flight: clear record rather than poisoning it.
-              quoteSeekStateRef.current.delete(seekKey);
+              // §15.6.8: Only touch our own record so a stale request never removes a newer seek!
+              if (isOwnRecord()) {
+                quoteSeekStateRef.current.delete(seekKey);
+              }
               return;
             }
             if (result.status === "event_gone") {
               // Round 4 Blocker #5 (P6): Auto quote seek confirmed event missing -> unified removal!
-              quoteSeekStateRef.current.delete(seekKey);
+              if (isOwnRecord()) {
+                quoteSeekStateRef.current.delete(seekKey);
+              }
               handleEventGone(targetEventId);
               return;
             }
-            quoteSeekStateRef.current.set(seekKey, { status: "done", attempts });
-            if (result.status !== "found") return;
+            if (result.status !== "found") {
+              if (isOwnRecord()) {
+                quoteSeekStateRef.current.set(seekKey, {
+                  ...myRec,
+                  status: "done",
+                });
+              }
+              return;
+            }
             lockAnchorNow();
+            let mergedSig = curSig;
             setSliceMap((prev) => {
               const next = new Map(prev);
               const cur = next.get(targetEventId)?.chunks ?? existing;
+              const merged = mergeTextSlice(cur, result.slice, result.totalChars);
+              mergedSig = chunksSignature(merged);
               next.set(targetEventId, {
-                chunks: mergeTextSlice(cur, result.slice, result.totalChars),
+                chunks: merged,
                 loading: false,
                 error: null,
               });
               return next;
             });
+            if (isOwnRecord()) {
+              quoteSeekStateRef.current.set(seekKey, {
+                ...myRec,
+                status: "done",
+                chunksSig: mergedSig,
+              });
+            }
           })
           .catch((rawErr) => {
             if (!isCurrent()) {
-              quoteSeekStateRef.current.delete(seekKey);
+              if (isOwnRecord()) {
+                quoteSeekStateRef.current.delete(seekKey);
+              }
               return;
             }
-            quoteSeekStateRef.current.set(seekKey, { status: "failed", attempts });
+            if (isOwnRecord()) {
+              quoteSeekStateRef.current.set(seekKey, {
+                ...myRec,
+                status: "failed",
+              });
+            }
             const err = toReadError(rawErr);
             if (err.kind === "presence_required") {
               onPresenceRequiredCleanup();
@@ -2304,6 +2520,10 @@ export function useConversationEvents({
     setExpandedHarnessIds,
     rawMessageIds,
     setRawMessageIds,
+    ownWordsModeByEvent,
+    setOwnWordsModeByEvent,
+    searchFocusContext,
+    setSearchFocusContext,
     sliceMap,
     focusedEventId,
     setFocusedEventId,

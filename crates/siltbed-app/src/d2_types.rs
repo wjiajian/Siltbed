@@ -9,12 +9,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use siltbed_core::api::human::{
-    HumanSessionEventsRequest, HumanSessionMemoriesRequest, HumanSessionsRequest,
-    HumanSessionsResponse, MemoryListCursor, SessionEventCursor, SessionEventItem,
-    SessionEventsOutcome, SessionEventsPage, SessionEventsPosition, SessionListCursor,
-    SessionListItem, SessionMemoriesOutcome, SessionMemoriesPage, SessionMemoryEffectiveBody,
-    SessionMemoryEvidence, SessionMemoryItem, SessionMemoryPlacement, SessionParentFilter,
-    SessionTitleSource,
+    AddedKind, HumanSessionEventsRequest, HumanSessionMemoriesRequest, HumanSessionsRequest,
+    HumanSessionsResponse, MemoryListCursor, OwnWords, OwnWordsPart, SessionEventCursor,
+    SessionEventItem, SessionEventsOutcome, SessionEventsPage, SessionEventsPosition,
+    SessionListCursor, SessionListItem, SessionMemoriesOutcome, SessionMemoriesPage,
+    SessionMemoryEffectiveBody, SessionMemoryEvidence, SessionMemoryItem, SessionMemoryPlacement,
+    SessionParentFilter, SessionTitleSource,
 };
 use siltbed_core::api::search::{
     EventHit, EventSessionRef, MemoryHit, RecallHitItem, RecallResult,
@@ -293,6 +293,48 @@ impl From<SessionEventsInput> for HumanSessionEventsRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum AddedKindView {
+    T3,
+    Pasted,
+    Tool,
+}
+
+impl From<AddedKind> for AddedKindView {
+    fn from(kind: AddedKind) -> Self {
+        match kind {
+            AddedKind::T3 => Self::T3,
+            AddedKind::Pasted => Self::Pasted,
+            AddedKind::Tool => Self::Tool,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OwnWordsPartView {
+    Text {
+        text: String,
+        char_start: Option<usize>,
+        char_end: Option<usize>,
+        hidden_chars: bool,
+    },
+    Added {
+        kind: AddedKindView,
+        chars: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct OwnWordsView {
+    pub parts: Vec<OwnWordsPartView>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct SessionEventItemView {
@@ -310,12 +352,75 @@ pub struct SessionEventItemView {
     /// can shorten `text`, so the UI must not derive this from the displayed length.
     pub next_text_from: Option<usize>,
     pub inherited: bool,
+    pub own_words: Option<OwnWordsView>,
+    /// Whether the first-chunk `text` field itself had invisible characters stripped (§15.6.1).
+    pub text_hidden_chars: bool,
     pub hidden_chars: bool,
+}
+
+fn sanitize_own_words(own_words: OwnWords) -> (Option<OwnWordsView>, bool) {
+    let mut hidden_chars = false;
+    let mut parts: Vec<OwnWordsPartView> = Vec::with_capacity(own_words.parts.len());
+    let mut has_text = false;
+
+    for part in own_words.parts {
+        match part {
+            OwnWordsPart::Text {
+                text,
+                char_start,
+                char_end,
+            } => {
+                let cleaned = sanitize_for_display(&text);
+                hidden_chars |= cleaned.hidden_chars;
+                if !cleaned.text.trim().is_empty() {
+                    has_text = true;
+                    parts.push(OwnWordsPartView::Text {
+                        text: cleaned.text,
+                        char_start,
+                        char_end,
+                        hidden_chars: cleaned.hidden_chars,
+                    });
+                }
+            }
+            OwnWordsPart::Added { kind, chars } => {
+                let view_kind = AddedKindView::from(kind);
+                if let Some(OwnWordsPartView::Added {
+                    kind: prev_kind,
+                    chars: prev_chars,
+                }) = parts.last_mut()
+                    && *prev_kind == view_kind
+                {
+                    *prev_chars += chars;
+                } else {
+                    parts.push(OwnWordsPartView::Added {
+                        kind: view_kind,
+                        chars,
+                    });
+                }
+            }
+        }
+    }
+
+    if !has_text {
+        return (None, hidden_chars);
+    }
+
+    (
+        Some(OwnWordsView {
+            parts,
+            truncated: own_words.truncated,
+        }),
+        hidden_chars,
+    )
 }
 
 impl From<SessionEventItem> for SessionEventItemView {
     fn from(item: SessionEventItem) -> Self {
         let text = sanitize_for_display(&item.text);
+        let (own_words, own_words_hidden) = match item.own_words {
+            Some(ow) => sanitize_own_words(ow),
+            None => (None, false),
+        };
         Self {
             event_id: item.event_id.as_str().to_string(),
             ordinal: item.ordinal,
@@ -327,7 +432,9 @@ impl From<SessionEventItem> for SessionEventItemView {
             total_chars: item.total_chars,
             next_text_from: next_text_from(&item.text, item.text_from, item.total_chars),
             inherited: item.inherited,
-            hidden_chars: text.hidden_chars,
+            own_words,
+            text_hidden_chars: text.hidden_chars,
+            hidden_chars: text.hidden_chars || own_words_hidden,
         }
     }
 }
@@ -689,7 +796,11 @@ pub struct SearchEventHitView {
     #[cfg_attr(test, ts(type = "number"))]
     pub recorded_at: i64,
     pub snippet: String,
+    pub char_start: usize,
+    pub char_end: usize,
     pub highlights: Vec<SearchHighlightSpanView>,
+    /// Whether `snippet` itself had invisible characters stripped, independent of session titles (§15.6.1).
+    pub snippet_hidden_chars: bool,
     pub hidden_chars: bool,
 }
 
@@ -823,7 +934,10 @@ fn build_event_hit_view(
         occurred_at: ev.occurred_at,
         recorded_at: ev.recorded_at,
         snippet: snippet.text,
+        char_start: ev.snippet.char_start,
+        char_end: ev.snippet.char_end,
         highlights,
+        snippet_hidden_chars: snippet.hidden_chars,
         hidden_chars,
     }
 }

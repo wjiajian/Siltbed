@@ -5,6 +5,7 @@ import type {
   SearchMemoryHitView,
   SearchResultView,
 } from "../bindings";
+import type { SearchHitLocation } from "./longMessage";
 
 export type AppPage = "review" | "memories" | "conversations" | "search" | "settings";
 
@@ -26,6 +27,8 @@ export interface ConversationTarget {
   focusMemoryId?: string | null;
   /** Shown when jumping via placement/anchor without a matched source quote (§14.1). */
   locationNote?: string | null;
+  /** Search hit location that opened this event, for §15.5 position-based own_words auto-expand. */
+  searchHit?: SearchHitLocation | null;
 }
 
 export interface ReviewReturnState {
@@ -115,4 +118,83 @@ export function inferMemoryListStateFromSearchHit(
   if (hit.effective_basis !== null) return "effective";
   if (hit.head_state === "proposed") return "proposed";
   return "dismissed";
+}
+
+export type SearchGoneTarget =
+  | { kind: "event"; eventId: string }
+  | { kind: "session"; sessionId: string };
+
+/**
+ * Removes confirmed-missing events or sessions from the App-held search results while preserving
+ * query text, filters, other hits, and scroll position (§15.6.7).
+ * - Confirmed missing event: drops that event hit.
+ * - Confirmed missing session: strips that session (and its title) from every event hit, dropping
+ *   an event hit completely only when zero sessions remain on it.
+ */
+export function pruneGoneFromSearchState(
+  state: SearchPageState,
+  target: SearchGoneTarget,
+): SearchPageState {
+  const result = state.result;
+  if (!result || result.hits.length === 0) {
+    return state;
+  }
+
+  let changed = false;
+  const nextHits: SearchResultView["hits"] = [];
+
+  for (const hit of result.hits) {
+    if (hit.kind !== "event") {
+      nextHits.push(hit);
+      continue;
+    }
+
+    if (target.kind === "event") {
+      if (hit.detail.event_id === target.eventId) {
+        changed = true;
+        continue;
+      }
+      nextHits.push(hit);
+      continue;
+    }
+
+    const keptSessions = hit.detail.sessions.filter((s) => s.session_id !== target.sessionId);
+    if (keptSessions.length === hit.detail.sessions.length) {
+      nextHits.push(hit);
+      continue;
+    }
+    changed = true;
+    if (keptSessions.length === 0) {
+      continue;
+    }
+    nextHits.push({
+      kind: "event",
+      detail: {
+        ...hit.detail,
+        sessions: keptSessions,
+        hidden_chars:
+          hit.detail.snippet_hidden_chars || keptSessions.some((s) => s.hidden_chars),
+      },
+    });
+  }
+
+  if (!changed) {
+    return state;
+  }
+
+  const nextSelectedIndex =
+    nextHits.length === 0
+      ? -1
+      : state.selectedIndex >= 0
+        ? Math.min(state.selectedIndex, nextHits.length - 1)
+        : -1;
+
+  return {
+    ...state,
+    result: {
+      ...result,
+      hits: nextHits,
+    },
+    selectedIndex: nextSelectedIndex,
+  };
 }

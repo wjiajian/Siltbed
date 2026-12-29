@@ -408,6 +408,10 @@ export function SearchPage({
 
   const openHit = useCallback(
     (hit: SearchHitView) => {
+      // §15.6.7: Invalidate any in-flight search request immediately on navigation so a late
+      // pre-navigation response can never restore hits pruned while away.
+      cancelPendingDebounce();
+      requestSeqRef.current += 1;
       const currentScroll = scrollRef.current?.scrollTop ?? 0;
       onStateChange((prev) => ({ ...prev, scrollTop: currentScroll }));
 
@@ -439,11 +443,26 @@ export function SearchPage({
           sessionId: primarySession.session_id,
           focusEventId: ev.event_id,
           locationNote: null,
+          searchHit: {
+            eventId: ev.event_id,
+            snippet: ev.snippet,
+            charStart: ev.char_start,
+            charEnd: ev.char_end,
+            highlights: ev.highlights,
+            hiddenChars: ev.snippet_hidden_chars,
+          },
         },
         currentScroll,
       );
     },
-    [onOpenConversation, onOpenMemoryDetail, onOpenPendingMemory, onStateChange, onToast],
+    [
+      cancelPendingDebounce,
+      onOpenConversation,
+      onOpenMemoryDetail,
+      onOpenPendingMemory,
+      onStateChange,
+      onToast,
+    ],
   );
 
   const hits = state.result?.hits ?? [];

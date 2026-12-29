@@ -14,6 +14,7 @@ import {
   createMockDetails,
   createMockEventWindows,
   createMockMemories,
+  createMockNarrowFitUpdateItem,
   createMockPendingItems,
 } from "./mockData";
 import {
@@ -57,7 +58,11 @@ function createMockTransport(): DesktopTransport {
   let mockLatestSeq = 1204;
 
   let pendingItems: PendingReviewItemView[] =
-    scenario === "review-empty" ? [] : createMockPendingItems();
+    scenario === "review-empty"
+      ? []
+      : scenario === "review-narrow-fit"
+        ? [createMockNarrowFitUpdateItem(), ...createMockPendingItems()]
+        : createMockPendingItems();
 
   let memories: MemoryListItemView[] =
     scenario === "memories-empty" ? [] : createMockMemories();

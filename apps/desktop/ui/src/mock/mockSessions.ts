@@ -1,5 +1,6 @@
 import type {
   EventWindowView,
+  OwnWordsView,
   PendingReviewItemView,
   SearchHitView,
   SearchInput,
@@ -33,6 +34,8 @@ export interface MockRawEvent {
   /** Raw text BEFORE invisible-character stripping (so `next_text_from` reflects raw chars). */
   rawText: string;
   inherited: boolean;
+  /** Optional precomputed own_words separation for mock showcase scenarios (§15.1). */
+  own_words?: OwnWordsView | null;
 }
 
 export interface MockSessionBundle {
@@ -57,6 +60,9 @@ export function sliceMockRawEvent(ev: MockRawEvent, textFrom: number): SessionEv
   const hiddenChars = cleaned.length !== rawSlice.length;
   const nextTextFrom = end < totalChars && rawSlice.length > 0 ? end : null;
 
+  const ownWordsHidden =
+    ev.own_words?.parts.some((p) => p.type === "text" && p.hidden_chars) ?? false;
+
   return {
     event_id: ev.event_id,
     ordinal: ev.ordinal,
@@ -68,7 +74,9 @@ export function sliceMockRawEvent(ev: MockRawEvent, textFrom: number): SessionEv
     total_chars: totalChars,
     next_text_from: nextTextFrom,
     inherited: ev.inherited,
-    hidden_chars: hiddenChars,
+    own_words: ev.own_words ?? null,
+    text_hidden_chars: hiddenChars,
+    hidden_chars: hiddenChars || ownWordsHidden,
   };
 }
 
@@ -267,6 +275,407 @@ function build300EventsBundle(): MockSessionBundle {
       parent_session_id: null,
       memory_count: memories.length,
       pending_count: memories.filter((m) => m.pending !== null).length,
+      text_purged: false,
+      hidden_chars: false,
+    },
+    events,
+    memories,
+  };
+}
+
+function buildOwnWordsShowcaseBundle(): MockSessionBundle {
+  const sessionId = "silt-ses-own-words";
+  const baseTime = todayAt(10, 0);
+
+  // 1. T3 instructions BOTH before and after user's own words (~5,812 chars total T3)
+  const t3LeadUnit = "示例工具上下文说明：工作区路径与自动化规则仅供界面样例展示，非真实配置。\n";
+  const t3LeadBody = t3LeadUnit.repeat(115);
+  const t3Lead = `<t3_code_instructions>\n${t3LeadBody}</t3_code_instructions>\n\n<user_request>\n`;
+  const ownWords0 = "导出的月度汇总文件统一使用无 BOM 的 UTF-8，文件名带上年份和月份。";
+  const t3TailBody = "运行环境样例说明：本地时区与只读测试沙箱元数据。\n".repeat(65);
+  const t3Tail = `\n</user_request><runtime_info>\n${t3TailBody}</runtime_info>`;
+  const raw0 = `${t3Lead}${ownWords0}${t3Tail}`;
+  const t3LeadChars = countUnicodeChars(t3Lead);
+  const t3TailChars = countUnicodeChars(t3Tail);
+
+  // 2. Inline pasted block in the middle + tool-attached block at the end
+  const pastedBody = "2026-12-28 08:12:04 [WARN] 样例任务第 N 步等待响应超过 15 秒，准备重连。\n".repeat(28);
+  const pastedBlock = `<pasted_content id="1">\n${pastedBody}</pasted_content>`;
+  const toolBlock = `<system-reminder>\n样例工具附加提示：已检测到测试目录变更，仅作展示用途。\n${"补充检查项：校验本地构建产物格式。\n".repeat(12)}</system-reminder>`;
+  const own2a = "先看这段构建日志里的超时记录：";
+  const own2b = "帮我把单次超时限制调成 30 秒，别静默吞掉错误。";
+  const raw2 = `${own2a}\n${pastedBlock}\n${own2b}\n${toolBlock}`;
+
+  // 3. Slash command with args
+  const raw3 = "<command-name>/review</command-name><command-args>export-pipeline</command-args>";
+
+  // 4. Plain human message without attached wrappers
+  const raw4 = "顺便把异常退出码也补进集成测试里，避免回归时漏检。";
+
+  // 5. Unknown-author message carrying fallback `<t3_code_instructions>` wrapper
+  const unkLead = `<t3_code_instructions>\n${"样例外部工具附加说明：无区间标注时的回退识别样例。\n".repeat(42)}</t3_code_instructions>\n<user_request>\n`;
+  const unkOwn = "请复核定时任务队列的并发上限配置。";
+  const unkTail = "\n</user_request><runtime_info>sandbox=mock</runtime_info>";
+  const raw5 = `${unkLead}${unkOwn}${unkTail}`;
+
+  // 6. Other-agent user message carrying T3 instructions
+  const otherLead = `<t3_code_instructions>\n${"样例委派代理上下文：子任务汇总与格式约定。\n".repeat(30)}</t3_code_instructions>\n`;
+  const otherOwn = "子代理回传：月度导出与超时测试已全部通过。";
+  const raw6 = `${otherLead}${otherOwn}`;
+
+  // 7. Very long user own words truncated past 4,000 chars
+  const longT3 = `<t3_code_instructions>\n${"样例前导说明：用于展示截断后的用户长原话。\n".repeat(25)}</t3_code_instructions>\n`;
+  const longUserUnit = "第 1 项核对要点：确认月度归档目录按年份分片且每批校验和完整写入清单元数据。";
+  const fullLongUser = longUserUnit.repeat(120); // > 4,500 chars
+  const truncatedOwnText = Array.from(fullLongUser).slice(0, 4000).join("");
+  const raw7 = `${longT3}${fullLongUser}`;
+
+  const ownWords0Start = t3LeadChars;
+  const ownWords0End = ownWords0Start + countUnicodeChars(ownWords0);
+  const own2aChars = countUnicodeChars(own2a);
+  const pastedBlockChars = countUnicodeChars(pastedBlock);
+  const own2bStart = own2aChars + 1 + pastedBlockChars + 1;
+  const own2bEnd = own2bStart + countUnicodeChars(own2b);
+  const unkLeadChars = countUnicodeChars(unkLead);
+  const unkOwnEnd = unkLeadChars + countUnicodeChars(unkOwn);
+  const otherLeadChars = countUnicodeChars(otherLead);
+  const otherOwnEnd = otherLeadChars + countUnicodeChars(otherOwn);
+  const longT3Chars = countUnicodeChars(longT3);
+  const truncOwnEnd = longT3Chars + countUnicodeChars(truncatedOwnText);
+
+  const events: MockRawEvent[] = [
+    {
+      event_id: "evt-ow-t3-wrap",
+      ordinal: 0,
+      role: "user",
+      author_kind: "human",
+      occurred_at: baseTime,
+      rawText: raw0,
+      inherited: false,
+      own_words: {
+        parts: [
+          { type: "added", kind: "t3", chars: t3LeadChars },
+          {
+            type: "text",
+            text: ownWords0,
+            char_start: ownWords0Start,
+            char_end: ownWords0End,
+            hidden_chars: false,
+          },
+          { type: "added", kind: "t3", chars: t3TailChars },
+        ],
+        truncated: false,
+      },
+    },
+    {
+      event_id: "evt-ow-agent-1",
+      ordinal: 1,
+      role: "assistant",
+      author_kind: "agent",
+      occurred_at: baseTime + 30_000,
+      rawText: "已确认月度汇总导出默认使用无 BOM 的 **UTF-8**，命名规则为 `report-YYYY-MM.csv`。",
+      inherited: false,
+    },
+    {
+      event_id: "evt-ow-pasted-mid",
+      ordinal: 2,
+      role: "user",
+      author_kind: "human",
+      occurred_at: baseTime + 60_000,
+      rawText: raw2,
+      inherited: false,
+      own_words: {
+        parts: [
+          {
+            type: "text",
+            text: own2a,
+            char_start: 0,
+            char_end: own2aChars,
+            hidden_chars: false,
+          },
+          { type: "added", kind: "pasted", chars: pastedBlockChars },
+          {
+            type: "text",
+            text: own2b,
+            char_start: own2bStart,
+            char_end: own2bEnd,
+            hidden_chars: false,
+          },
+          { type: "added", kind: "tool", chars: countUnicodeChars(toolBlock) },
+        ],
+        truncated: false,
+      },
+    },
+    {
+      event_id: "evt-ow-slash",
+      ordinal: 3,
+      role: "user",
+      author_kind: "human",
+      occurred_at: baseTime + 90_000,
+      rawText: raw3,
+      inherited: false,
+      own_words: {
+        parts: [
+          {
+            type: "text",
+            text: "/review export-pipeline",
+            char_start: null,
+            char_end: null,
+            hidden_chars: false,
+          },
+          { type: "added", kind: "tool", chars: countUnicodeChars(raw3) },
+        ],
+        truncated: false,
+      },
+    },
+    {
+      event_id: "evt-ow-plain-human",
+      ordinal: 4,
+      role: "user",
+      author_kind: "human",
+      occurred_at: baseTime + 120_000,
+      rawText: raw4,
+      inherited: false,
+    },
+    {
+      event_id: "evt-ow-unknown-t3",
+      ordinal: 5,
+      role: "user",
+      author_kind: "unknown",
+      occurred_at: baseTime + 150_000,
+      rawText: raw5,
+      inherited: false,
+      own_words: {
+        parts: [
+          { type: "added", kind: "t3", chars: unkLeadChars },
+          {
+            type: "text",
+            text: unkOwn,
+            char_start: unkLeadChars,
+            char_end: unkOwnEnd,
+            hidden_chars: false,
+          },
+          { type: "added", kind: "t3", chars: countUnicodeChars(unkTail) },
+        ],
+        truncated: false,
+      },
+    },
+    {
+      event_id: "evt-ow-other-agent-t3",
+      ordinal: 6,
+      role: "user",
+      author_kind: "agent",
+      occurred_at: baseTime + 180_000,
+      rawText: raw6,
+      inherited: false,
+      own_words: {
+        parts: [
+          { type: "added", kind: "t3", chars: otherLeadChars },
+          {
+            type: "text",
+            text: otherOwn,
+            char_start: otherLeadChars,
+            char_end: otherOwnEnd,
+            hidden_chars: false,
+          },
+        ],
+        truncated: false,
+      },
+    },
+    {
+      event_id: "evt-ow-truncated",
+      ordinal: 7,
+      role: "user",
+      author_kind: "human",
+      occurred_at: baseTime + 210_000,
+      rawText: raw7,
+      inherited: false,
+      own_words: {
+        parts: [
+          { type: "added", kind: "t3", chars: longT3Chars },
+          {
+            type: "text",
+            text: truncatedOwnText,
+            char_start: longT3Chars,
+            char_end: truncOwnEnd,
+            hidden_chars: false,
+          },
+        ],
+        truncated: true,
+      },
+    },
+  ];
+
+  const pendingItem0: PendingReviewItemView = {
+    memory_id: "mem-ow-pending-utf8",
+    scope: "project",
+    project_id: "proj-morning-report",
+    lifecycle: "durable",
+    topic_key: "monthly-export-utf8-bom",
+    head_version_id: "ver-ow-p1",
+    head_state: "proposed",
+    head_category: "preference",
+    head_stance: "affirmed",
+    head_title: "月度汇总统一无 BOM UTF-8",
+    head_body: "月度汇总导出文件统一使用无 BOM 的 UTF-8 编码，文件名带年份和月份。",
+    head_reason: "整理用户关于月度汇总文件编码与命名的要求",
+    head_content_hash: "7a".repeat(32),
+    head_recorded_at: baseTime + 35_000,
+    head_valid_from: null,
+    head_valid_to: null,
+    head_expires_at: null,
+    head_supersedes_memory_id: null,
+    head_provider: "claude_code",
+    head_native_session_id: "ses-mock-own-words",
+    effective_version_id: null,
+    effective_basis: null,
+    effective_detail: null,
+    pinned_at: null,
+    needs_approval: true,
+    pending_archive_proposal: null,
+    pending_supersede: null,
+    head_evidence: [
+      {
+        ord: 0,
+        quote: ownWords0,
+        event_id: "evt-ow-t3-wrap",
+        source_state: "matched",
+        span: { char_start: t3LeadChars, char_end: t3LeadChars + countUnicodeChars(ownWords0) },
+        denial_reasons: [
+          { code: "body_does_not_match_quote", label: "正文和你的原话不完全一样" },
+        ],
+        gate_version: 1,
+        checked_at: baseTime + 35_000,
+        hidden_chars: false,
+      },
+    ],
+    effective_evidence_stale: false,
+    hidden_chars: false,
+  };
+
+  const memories: SessionMemoryItemView[] = [
+    {
+      memory: {
+        memory_id: "mem-ow-pending-utf8",
+        version_id: "ver-ow-p1",
+        scope: "project",
+        project_id: "proj-morning-report",
+        lifecycle: "durable",
+        topic_key: "monthly-export-utf8-bom",
+        category: "preference",
+        stance: "affirmed",
+        title: "月度汇总统一无 BOM UTF-8",
+        body_excerpt: pendingItem0.head_body,
+        body_chars: countUnicodeChars(pendingItem0.head_body),
+        head_state: "proposed",
+        effective_basis: null,
+        has_pending_update: false,
+        pinned: false,
+        archived_at: null,
+        superseded_by: null,
+        valid_from: null,
+        valid_to: null,
+        expires_at: null,
+        active_now: true,
+        recorded_at: baseTime + 35_000,
+        approved_at: null,
+        provider: "claude_code",
+        hidden_chars: false,
+      },
+      body: pendingItem0.head_body,
+      is_head: true,
+      is_effective: false,
+      head_state: "proposed",
+      submitted_here: true,
+      submitted_provider: "claude_code",
+      submitted_native_session_id: "ses-mock-own-words",
+      effective_body: null,
+      evidence: [
+        {
+          evidence: pendingItem0.head_evidence[0]!,
+          in_session: true,
+          ordinal: 0,
+        },
+      ],
+      placement: null,
+      pending: pendingItem0,
+      hidden_chars: false,
+    },
+    {
+      memory: {
+        memory_id: "mem-ow-eff-timeout",
+        version_id: "ver-ow-e1",
+        scope: "project",
+        project_id: "proj-morning-report",
+        lifecycle: "durable",
+        topic_key: "export-timeout-30s",
+        category: "decision",
+        stance: "affirmed",
+        title: "单次超时上限 30 秒且不吞错",
+        body_excerpt: "单次导出请求超时设为 30 秒，失败时显式报错，禁止静默吞掉错误。",
+        body_chars: 32,
+        head_state: "active",
+        effective_basis: "human_approved",
+        has_pending_update: false,
+        pinned: false,
+        archived_at: null,
+        superseded_by: null,
+        valid_from: null,
+        valid_to: null,
+        expires_at: null,
+        active_now: true,
+        recorded_at: baseTime + 75_000,
+        approved_at: baseTime + 80_000,
+        provider: "claude_code",
+        hidden_chars: false,
+      },
+      body: "单次导出请求超时设为 30 秒，失败时显式报错，禁止静默吞掉错误。",
+      is_head: true,
+      is_effective: true,
+      head_state: "active",
+      submitted_here: true,
+      submitted_provider: "claude_code",
+      submitted_native_session_id: "ses-mock-own-words",
+      effective_body: null,
+      evidence: [
+        {
+          evidence: {
+            ord: 0,
+            quote: own2b,
+            event_id: "evt-ow-pasted-mid",
+            source_state: "matched",
+            span: { char_start: own2bStart, char_end: own2bEnd },
+            denial_reasons: [],
+            gate_version: 1,
+            checked_at: baseTime + 75_000,
+            hidden_chars: false,
+          },
+          in_session: true,
+          ordinal: 2,
+        },
+      ],
+      placement: null,
+      pending: null,
+      hidden_chars: false,
+    },
+  ];
+
+  return {
+    session: {
+      session_id: sessionId,
+      provider: "claude_code",
+      native_session_id: "ses-mock-own-words",
+      title: "分离原话与工具附加内容样例",
+      title_source: "native",
+      project_id: "proj-morning-report",
+      started_at: baseTime,
+      last_event_at: baseTime + 210_000,
+      event_count: events.length,
+      human_count: events.filter((e) => e.author_kind === "human" && e.role === "user").length,
+      child_count: 0,
+      parent_session_id: null,
+      memory_count: memories.length,
+      pending_count: 1,
       text_purged: false,
       hidden_chars: false,
     },
@@ -1455,6 +1864,7 @@ export function createMockSessionBundles(
     sesEmpty,
     sesTopShort,
     sesPrependShort,
+    buildOwnWordsShowcaseBundle(),
   ];
 }
 
@@ -1696,8 +2106,11 @@ export function runMockSearch(
         if (input.after !== null && ts < input.after) continue;
         if (input.before !== null && ts > input.before) continue;
 
-        const cleanText = ev.rawText.replace(/\u200B|\uFEFF/g, "");
-        const snippet = cleanText.length > 200 ? cleanText.slice(0, 200) : cleanText;
+        const rawChars = Array.from(ev.rawText);
+        const rawSliceLen = Math.min(200, rawChars.length);
+        const rawSlice = rawChars.slice(0, rawSliceLen).join("");
+        const snippet = rawSlice.replace(/\u200B|\uFEFF/g, "");
+        const snippetHidden = snippet !== rawSlice;
         if (!terms.some((t) => snippet.toLowerCase().includes(t))) continue;
 
         hits.push({
@@ -1721,8 +2134,11 @@ export function runMockSearch(
             occurred_at: ev.occurred_at,
             recorded_at: ts,
             snippet,
+            char_start: 0,
+            char_end: rawSliceLen,
             highlights: computeMockHighlights(snippet, terms),
-            hidden_chars: false,
+            snippet_hidden_chars: snippetHidden,
+            hidden_chars: snippetHidden || b.session.hidden_chars,
           },
         });
         if (hits.length >= 25) break;

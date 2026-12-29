@@ -1,6 +1,37 @@
 import type { DesktopTransport } from "../api/types";
-import type { EventTextView, QuotedSpanView, SessionEventItemView } from "../bindings";
-import { splitQuoteHighlight } from "./highlight";
+import type {
+  EventTextView,
+  OwnWordsView,
+  QuotedSpanView,
+  SearchHighlightSpanView,
+  SessionEventItemView,
+} from "../bindings";
+import {
+  countQuoteOccurrencesInAllLoadedRuns,
+  countUnicodeChars,
+  highlightQuoteAcrossPieces,
+  type DisplayTextPiece,
+} from "./highlight";
+
+export type OwnWordsDisplayMode = "own" | "full";
+
+export interface SearchHitLocation {
+  eventId: string;
+  snippet: string;
+  charStart: number;
+  charEnd: number;
+  highlights: readonly SearchHighlightSpanView[];
+  hiddenChars: boolean;
+}
+
+export interface ResolveMessageDisplayModeParams {
+  event: Pick<SessionEventItemView, "event_id" | "own_words">;
+  chunks: LongMessageChunks;
+  manualMode?: OwnWordsDisplayMode;
+  evidenceQuote?: string | null;
+  evidenceSpan?: QuotedSpanView | null;
+  searchFocus?: SearchHitLocation | null;
+}
 
 export interface TextSlice {
   textFrom: number;
@@ -19,7 +50,7 @@ export function initLongMessageChunks(
   ev: Pick<
     SessionEventItemView | EventTextView,
     "text" | "text_from" | "total_chars" | "next_text_from" | "hidden_chars"
-  >,
+  > & { text_hidden_chars?: boolean },
 ): LongMessageChunks {
   return {
     slices: [
@@ -27,7 +58,9 @@ export function initLongMessageChunks(
         textFrom: ev.text_from,
         text: ev.text,
         nextTextFrom: ev.next_text_from,
-        hiddenChars: ev.hidden_chars,
+        // §15.6.1: Position-based logic uses ONLY this chunk's own sanitization flag.
+        hiddenChars:
+          ev.text_hidden_chars !== undefined ? ev.text_hidden_chars : ev.hidden_chars,
       },
     ],
     totalChars: ev.total_chars,
@@ -283,9 +316,213 @@ export function concatenateSlices(state: LongMessageChunks): string {
   return state.slices.map((s) => s.text).join("");
 }
 
-export function hasQuoteInChunks(state: LongMessageChunks, quote: string): boolean {
+export function chunksToDisplayPieces(state: LongMessageChunks): DisplayTextPiece[] {
+  return state.slices.map((s) => ({
+    text: s.text,
+    rawRange: {
+      charStart: s.textFrom,
+      charEnd: s.nextTextFrom ?? state.totalChars,
+    },
+    hiddenChars: s.hiddenChars,
+  }));
+}
+
+export function ownWordsToDisplayPieces(ownWords: OwnWordsView | null): DisplayTextPiece[] {
+  if (!ownWords) return [];
+  const pieces: DisplayTextPiece[] = [];
+  for (const part of ownWords.parts) {
+    if (part.type !== "text") continue;
+    pieces.push({
+      text: part.text,
+      rawRange:
+        part.char_start !== null && part.char_end !== null
+          ? { charStart: part.char_start, charEnd: part.char_end }
+          : null,
+      hiddenChars: part.hidden_chars,
+    });
+  }
+  return pieces;
+}
+
+export function countQuoteOccurrencesInLoadedEvent(
+  chunks: LongMessageChunks,
+  ownWords: OwnWordsView | null,
+  quote: string | null | undefined,
+): number {
+  return countQuoteOccurrencesInAllLoadedRuns(
+    chunksToDisplayPieces(chunks),
+    ownWordsToDisplayPieces(ownWords),
+    quote,
+  );
+}
+
+export function hasQuoteInChunks(
+  state: LongMessageChunks,
+  quote: string | null | undefined,
+  span?: QuotedSpanView | null,
+  ownWords?: OwnWordsView | null,
+): boolean {
   if (!quote) return false;
-  return state.slices.some((s) => splitQuoteHighlight(s.text, quote).some((seg) => seg.highlighted));
+  return highlightQuoteAcrossPieces({
+    pieces: chunksToDisplayPieces(state),
+    quote,
+    span: span ?? null,
+    extraLoadedPieces: ownWords ? ownWordsToDisplayPieces(ownWords) : undefined,
+  }).matched;
+}
+
+export function hasQuoteInOwnWords(
+  ownWords: OwnWordsView | null,
+  quote: string | null | undefined,
+  span?: QuotedSpanView | null,
+  chunks?: LongMessageChunks,
+): boolean {
+  if (!ownWords || !quote) return false;
+  return highlightQuoteAcrossPieces({
+    pieces: ownWordsToDisplayPieces(ownWords),
+    quote,
+    span: span ?? null,
+    extraLoadedPieces: chunks ? chunksToDisplayPieces(chunks) : undefined,
+  }).matched;
+}
+
+function isSpanCoveredByLoadedChunks(state: LongMessageChunks, span: QuotedSpanView): boolean {
+  if (span.char_start < 0 || span.char_start >= span.char_end) {
+    return true;
+  }
+  let runStart = -1;
+  let runEnd = -1;
+  for (const s of state.slices) {
+    const sStart = s.textFrom;
+    const sEnd = s.nextTextFrom ?? state.totalChars;
+    if (runStart === -1 || sStart > runEnd) {
+      runStart = sStart;
+      runEnd = sEnd;
+    } else if (sEnd > runEnd) {
+      runEnd = sEnd;
+    }
+    if (runStart <= span.char_start && span.char_end <= runEnd) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnreadRawText(state: LongMessageChunks): boolean {
+  if (getTrailingRemaining(state) !== null) {
+    return true;
+  }
+  for (let i = 0; i < state.slices.length - 1; i++) {
+    if (getSliceGap(state.slices[i]!, state.slices[i + 1]!) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Determines strictly by raw character positions whether a search hit lands inside the user's
+ * own-words `text` parts (§15.5):
+ * - If the snippet was sanitized (`hiddenChars`) or its display char count disagrees with
+ *   `charEnd - charStart`, offsets cannot be mapped reliably -> returns `false` (show full raw).
+ * - With keyword highlights: converts each highlight to `[charStart + h.char_start, charStart + h.char_end)`
+ *   and returns `true` iff ANY highlight falls inside a `text` part's `[char_start, char_end)`.
+ * - Without highlights (semantic hit): returns `true` iff `[charStart, charEnd)` overlaps any
+ *   `text` part's `[char_start, char_end)`.
+ */
+export function isSearchHitInOwnWords(
+  ownWords: OwnWordsView | null,
+  hit: Pick<
+    SearchHitLocation,
+    "snippet" | "charStart" | "charEnd" | "highlights" | "hiddenChars"
+  > | null,
+): boolean {
+  if (!ownWords || !hit) return false;
+  if (hit.hiddenChars || hit.charStart < 0 || hit.charEnd < hit.charStart) {
+    return false;
+  }
+  if (countUnicodeChars(hit.snippet) !== hit.charEnd - hit.charStart) {
+    return false;
+  }
+
+  const textRanges: Array<{ charStart: number; charEnd: number }> = [];
+  for (const part of ownWords.parts) {
+    if (
+      part.type === "text" &&
+      part.char_start !== null &&
+      part.char_end !== null &&
+      part.char_start < part.char_end
+    ) {
+      textRanges.push({ charStart: part.char_start, charEnd: part.char_end });
+    }
+  }
+  if (textRanges.length === 0) {
+    return false;
+  }
+
+  const validHighlights = hit.highlights.filter(
+    (h) => h.char_start >= 0 && h.char_start < h.char_end,
+  );
+  if (validHighlights.length > 0) {
+    return validHighlights.some((h) => {
+      const rawStart = hit.charStart + h.char_start;
+      const rawEnd = hit.charStart + h.char_end;
+      return textRanges.some((r) => rawStart >= r.charStart && rawEnd <= r.charEnd);
+    });
+  }
+
+  if (hit.charStart === hit.charEnd) {
+    return false;
+  }
+  return textRanges.some((r) => hit.charStart < r.charEnd && hit.charEnd > r.charStart);
+}
+
+/**
+ * Single source of truth for whether a message displays in `"own"` (collapsed own-words) mode or
+ * `"full"` (full raw slices) mode (§15.1, §15.5). Shared by `ConversationMessageRow` and
+ * `useConversationEvents`'s quote auto-seek so rendering and fetching never disagree.
+ */
+export function resolveMessageDisplayMode(
+  params: ResolveMessageDisplayModeParams,
+): OwnWordsDisplayMode {
+  const { event, chunks, manualMode, evidenceQuote, evidenceSpan, searchFocus } = params;
+  const ownWords = event.own_words;
+  if (!ownWords) {
+    return "full";
+  }
+
+  if (manualMode !== undefined) {
+    return manualMode;
+  }
+
+  if (searchFocus && searchFocus.eventId === event.event_id) {
+    if (!isSearchHitInOwnWords(ownWords, searchFocus)) {
+      return "full";
+    }
+  }
+
+  if (evidenceQuote) {
+    const inOwn = hasQuoteInOwnWords(ownWords, evidenceQuote, evidenceSpan ?? null, chunks);
+    if (!inOwn) {
+      if (hasQuoteInChunks(chunks, evidenceQuote, evidenceSpan ?? null, ownWords)) {
+        return "full";
+      }
+      if (evidenceSpan && evidenceSpan.char_start < evidenceSpan.char_end) {
+        if (hasUnreadRawText(chunks) && !isSpanCoveredByLoadedChunks(chunks, evidenceSpan)) {
+          return "full";
+        }
+      } else if (
+        hasUnreadRawText(chunks) &&
+        countQuoteOccurrencesInLoadedEvent(chunks, ownWords, evidenceQuote) <= 1
+      ) {
+        // §15.6.3: Spanless quote absent from own_words while raw text is still truncated ->
+        // expand & allow bounded quote seek to locate it.
+        return "full";
+      }
+    }
+  }
+
+  return "own";
 }
 
 const MAX_QUOTE_SEEK_STEPS = 32;
@@ -312,10 +549,11 @@ export async function fetchLongEventQuoteSlice(
     initial: LongMessageChunks;
     quote: string;
     span: QuotedSpanView | null;
+    ownWords?: OwnWordsView | null;
     isCurrent?: () => boolean;
   },
 ): Promise<QuoteSliceFetchResult> {
-  if (!params.quote || hasQuoteInChunks(params.initial, params.quote)) {
+  if (!params.quote || hasQuoteInChunks(params.initial, params.quote, params.span, params.ownWords)) {
     return { status: "not_found" };
   }
 
@@ -324,19 +562,36 @@ export async function fetchLongEventQuoteSlice(
     return { status: "not_found" };
   }
 
-  // 1. Try direct hint from `span.char_start` when the span reaches past chunk 0 (including
-  //    quotes that start slightly before `firstSlice.nextTextFrom` and cross the 4000 boundary!).
+  const sliceMatchesQuote = (ev: EventTextView): boolean => {
+    const merged = mergeTextSlice(params.initial, sliceFromEventText(ev), ev.total_chars);
+    if (hasQuoteInChunks(merged, params.quote, params.span, params.ownWords)) {
+      return true;
+    }
+    const sliceEnd = ev.next_text_from ?? ev.total_chars;
+    // Even if sanitization or synthetic fixtures prevent exact highlighting, loading the exact
+    // slice covering `span` still brings the evidence region into view (rendering stays gated by
+    // `highlightQuoteAcrossPieces`, §15.6.2).
+    return Boolean(
+      params.span &&
+        ev.text_from <= params.span.char_start &&
+        params.span.char_end <= sliceEnd &&
+        ev.text.includes(params.quote),
+    );
+  };
+
+  // 1. Try direct hint from `span.char_start` when `span` is not yet covered by loaded slices.
   if (
     params.span &&
-    (params.span.char_start > firstSlice.nextTextFrom ||
-      params.span.char_end > firstSlice.nextTextFrom)
+    params.span.char_start < params.span.char_end &&
+    !isSpanCoveredByLoadedChunks(params.initial, params.span)
   ) {
     const rawHint = Math.max(firstSlice.textFrom + 1, params.span.char_start - 120);
-    // Avoid gratuitous overlap when `span.char_start` is comfortably past chunk 0.
+    // Avoid gratuitous overlap when `span.char_start` is comfortably past chunk 0, while ensuring
+    // `hintStart <= span.char_start` so the fetched slice completely contains `span`.
     const hintStart =
       params.span.char_start > firstSlice.nextTextFrom
         ? Math.max(firstSlice.nextTextFrom, rawHint)
-        : rawHint;
+        : Math.min(params.span.char_start, rawHint);
     const hintRes = await transport.eventContext({
       event_id: params.eventId,
       session_id: params.sessionId,
@@ -352,7 +607,7 @@ export async function fetchLongEventQuoteSlice(
     }
     if (hintRes.outcome === "found") {
       const ev = hintRes.detail.event;
-      if (splitQuoteHighlight(ev.text, params.quote).some((seg) => seg.highlighted)) {
+      if (sliceMatchesQuote(ev)) {
         return { status: "found", slice: sliceFromEventText(ev), totalChars: ev.total_chars };
       }
     }
@@ -387,7 +642,7 @@ export async function fetchLongEventQuoteSlice(
       return { status: "not_found" };
     }
     const ev = res.detail.event;
-    if (splitQuoteHighlight(ev.text, params.quote).some((seg) => seg.highlighted)) {
+    if (sliceMatchesQuote(ev)) {
       return { status: "found", slice: sliceFromEventText(ev), totalChars: ev.total_chars };
     }
     if (ev.next_text_from === null || ev.next_text_from <= reqOffset) {

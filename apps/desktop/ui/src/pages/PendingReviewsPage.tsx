@@ -14,7 +14,11 @@ import type {
 import { BatchResultPanel } from "../components/BatchResultPanel";
 import { RouteMissingView } from "../components/ConnectionView";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { DiffBodyView } from "../components/DiffBodyView";
+import {
+  DiffBodyView,
+  isBodyDiffLayoutSettled,
+  type DiffDisplayMode,
+} from "../components/DiffBodyView";
 import { EventContextBlock } from "../components/EventContextBlock";
 import { Icon } from "../components/Icon";
 import { MarkdownView } from "../components/MarkdownView";
@@ -94,6 +98,8 @@ interface PendingReviewsPageProps {
     result: BatchApproveResultView | null,
     titles?: ReadonlyMap<string, string>,
   ): void;
+  diffViewMode?: DiffDisplayMode;
+  onDiffViewModeChange?(mode: DiffDisplayMode): void;
   initialBatchMode?: boolean;
   initialEditMode?: boolean;
   restoreState?: ReviewReturnState | null;
@@ -120,6 +126,8 @@ export function PendingReviewsPage({
   batchResult,
   batchResultTitles,
   onBatchResultChange,
+  diffViewMode,
+  onDiffViewModeChange,
   initialBatchMode = false,
   initialEditMode = false,
   restoreState = null,
@@ -149,6 +157,10 @@ export function PendingReviewsPage({
   // and per-edit-session editor body-seen tracking keyed by `${memoryId}:${expectedVersion}:${editSessionId}` (Blocking #1b/#1c).
   const [seenVersions, setSeenVersions] = useState<Set<string>>(() => new Set());
   const [seenEditorBodies, setSeenEditorBodies] = useState<Set<string>>(() => new Set());
+  const [diffLayoutTick, setDiffLayoutTick] = useState<number>(0);
+  const handleDiffLayoutSettled = useCallback(() => {
+    setDiffLayoutTick((n) => n + 1);
+  }, []);
 
   // Multi-select batch approval state (mutually exclusive with editing — Blocking #7).
   const [batchMode, setBatchMode] = useState<boolean>(initialBatchMode);
@@ -678,8 +690,12 @@ export function PendingReviewsPage({
 
     const memId = displayedItem.memory_id;
     const verId = displayedVersion.versionId;
+    const wrap = sentinel.parentElement;
 
     const checkNow = () => {
+      if (!isBodyDiffLayoutSettled(wrap)) {
+        return;
+      }
       if (checkBodyEndVisible(root, sentinel)) {
         markVersionSeen(memId, verId);
       }
@@ -694,7 +710,7 @@ export function PendingReviewsPage({
       observer = new IntersectionObserver(
         (entries) => {
           if (entries.some((e) => e.isIntersecting)) {
-            markVersionSeen(memId, verId);
+            checkNow();
           }
         },
         { root, threshold: 0.1 },
@@ -703,7 +719,6 @@ export function PendingReviewsPage({
     }
 
     let resizeObserver: ResizeObserver | null = null;
-    const wrap = sentinel.parentElement;
     if (wrap && typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(checkNow);
       resizeObserver.observe(wrap);
@@ -715,7 +730,15 @@ export function PendingReviewsPage({
       observer?.disconnect();
       resizeObserver?.disconnect();
     };
-  }, [bodyRaw, displayedItem, displayedVersion, editing, markVersionSeen]);
+  }, [
+    bodyRaw,
+    diffLayoutTick,
+    diffViewMode,
+    displayedItem,
+    displayedVersion,
+    editing,
+    markVersionSeen,
+  ]);
 
   const guardDirtyAction = useCallback(
     (proceed: () => void) => {
@@ -1692,6 +1715,9 @@ export function PendingReviewsPage({
                     oldBody={displayedItem.effective_detail.body}
                     newBody={displayedVersion.body}
                     oldCaption={`${formatLocalDate(displayedItem.effective_detail.recorded_at)}生效的版本`}
+                    mode={diffViewMode}
+                    onModeChange={onDiffViewModeChange}
+                    onLayoutSettled={handleDiffLayoutSettled}
                   />
                 ) : (
                   <div className="body-card">

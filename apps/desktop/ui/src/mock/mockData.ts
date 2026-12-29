@@ -262,6 +262,63 @@ GROUP BY month_key;
 详见 [存储设计说明](https://example.invalid/morning-report/storage "内部架构文档")。`;
 
 /**
+ * Dedicated fabricated update item for §15.5 Blocker 1 real-browser verification:
+ * 22 short changed lines fit on one screen in split mode at 900px height (and overflow at 640px
+ * height), while overflowing below the fold once switched to 44 stacked lines in unified mode at
+ * 960x900 (cardW < 640).
+ */
+export function createMockNarrowFitUpdateItem(): PendingReviewItemView {
+  const oldLines = Array.from({ length: 22 }, (_, i) => `规则 ${String(i + 1).padStart(2, "0")}：旧 ${10 + i} 秒`).join("\n");
+  const newLines = Array.from({ length: 22 }, (_, i) => `规则 ${String(i + 1).padStart(2, "0")}：新 ${30 + i} 秒`).join("\n");
+  return {
+    memory_id: "mem-pending-narrow-fit",
+    scope: "project",
+    project_id: "proj-morning-report",
+    lifecycle: "durable",
+    topic_key: "narrow-fit-thresholds",
+    head_version_id: "ver-nf-2",
+    head_state: "proposed",
+    head_category: "decision",
+    head_stance: "affirmed",
+    head_title: "窄屏放不下的阈值清单",
+    head_body: newLines,
+    head_reason: "按阶段放宽十项定时任务的单次超时上限",
+    head_content_hash: "15".repeat(32),
+    head_recorded_at: todayAt(10, 58),
+    head_valid_from: null,
+    head_valid_to: null,
+    head_expires_at: null,
+    head_supersedes_memory_id: null,
+    head_provider: "codex",
+    head_native_session_id: "ses-mock-narrow-fit",
+    effective_version_id: "ver-nf-1",
+    effective_basis: "human_approved",
+    effective_detail: {
+      version_id: "ver-nf-1",
+      category: "decision",
+      stance: "affirmed",
+      title: "窄屏放不下的阈值清单",
+      body: oldLines,
+      reason: "初次约定的十项超时阈值",
+      recorded_at: daysAgoAt(7, 10, 0),
+      valid_from: null,
+      valid_to: null,
+      expires_at: null,
+      content_hash: "16".repeat(32),
+      evidence: [],
+      hidden_chars: false,
+    },
+    pinned_at: null,
+    needs_approval: true,
+    pending_archive_proposal: null,
+    pending_supersede: null,
+    head_evidence: [],
+    effective_evidence_stale: false,
+    hidden_chars: false,
+  };
+}
+
+/**
  * Strictly sorted newest-first to match real backend ordering (D2).
  */
 export function createMockPendingItems(): PendingReviewItemView[] {

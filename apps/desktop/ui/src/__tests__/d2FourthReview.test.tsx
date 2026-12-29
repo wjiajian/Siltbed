@@ -81,6 +81,8 @@ function makeEvent(
     total_chars: 12,
     next_text_from: null,
     inherited: false,
+    own_words: null,
+    text_hidden_chars: false,
     hidden_chars: false,
     ...overrides,
   };
