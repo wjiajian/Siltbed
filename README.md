@@ -2,8 +2,8 @@
 
 > **Status: Pre-alpha，作者自用中，接口与数据格式仍可能变。**
 >
-> 已有：三家对话的采集、关键词与可选的本地向量检索、MCP 工具与 Hook、记忆审批、硬删除、备份，都可以用 `silt` 命令操作；macOS 桌面客户端的审批、记忆、对话与搜索。  
-> 正在做：桌面客户端的设置与维护，见 [docs/PHASE_3_PLAN.md](docs/PHASE_3_PLAN.md)。  
+> 已有：三家对话的采集、关键词与可选的本地向量检索、MCP 工具与 Hook、记忆审批、硬删除、备份，都可以用 `silt` 命令操作；macOS 桌面客户端的审批、记忆、对话、搜索与设置。  
+> 正在做：桌面客户端的硬删除与维护，见 [docs/PHASE_3_PLAN.md](docs/PHASE_3_PLAN.md)。  
 > 还没有：多设备同步、Windows 与 Linux 的客户端。
 
 **Siltbed** 是一个面向多 AI Coding Agent 交错对话与主控调度场景的 **Local-first 个人统一记忆系统**。  

@@ -219,13 +219,15 @@ pub trait Embedder: Send + Sync {
 
 | 命令 | 作用 |
 | :--- | :--- |
-| `silt embedding list` | 列出内置模型：大小、维度、有没有下载、是否在用 |
+| `silt embedding list` | 列出内置模型：大小、维度、有没有下载、是否在用；也列出在线供应商（§4.7） |
 | `silt embedding download <模型> [--from <目录>]` | 下载或从本地目录导入，核对哈希，显示进度 |
 | `silt embedding test [<模型>]` | 不经守护进程：核对哈希，用写死的样例算一遍，看相关的一对是否比不相关的更近，报告耗时 |
 | `silt embedding use <模型>` | 文件齐全才改配置，保留文件里的其他内容；守护进程在运行就让它重新加载 |
 | `silt embedding off` | 关闭并停止补算。向量库留着，再开启时接着用；下次硬删除会清掉 |
+| `silt embedding add <名称> --base-url … --model … --dimensions … --min-similarity … [--key-stdin] [--replace]` | 写入一份在线供应商的配置。只写配置，不启用、不联网；正在用的不能改 |
 | `silt embedding status` | 在用的模型、已算与待算与跳过的数量、占用空间、当前状态与暂停原因 |
 
+- `list`、`download`、`use`、`off`、`add` 都可以加 `--json`，给桌面客户端用：标准输出每行一个 JSON，最后一行是结果。`use` 还可以加 `--expect-spec`、`--expect-consent-revision`，与现状不同就不改。细则见 [PHASE_3_PLAN](PHASE_3_PLAN.md) §17.1、§17.2。
 - 新增 `/v1/human/embedding`（读状态）与 `/v1/human/embedding_reload`。旧守护进程不认识时，提示更新或重启。
 - `silt status` 与 `silt doctor` 各加一行；没开启时只说「未开启」。
 
