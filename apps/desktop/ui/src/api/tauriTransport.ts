@@ -10,26 +10,42 @@ import type {
   BatchDismissOutcomeView,
   ConnectionStatusView,
   DaemonStatusView,
+  DisableEmbeddingInput,
   DismissArchiveOutcomeView,
   DismissInput,
   DismissOutcomeView,
   DismissSessionInput,
   EditAndApproveInput,
   EditAndApproveOutcomeView,
+  EmbeddingActionResultView,
+  EmbeddingCatalogView,
+  EmbeddingConsentPreviewInput,
+  EmbeddingConsentPreviewView,
+  EmbeddingConsentStateView,
+  EmbeddingConsentSummaryView,
+  EmbeddingProjectsView,
+  EmbeddingStatusView,
   EventContextInput,
   EventContextOutcomeView,
+  GrantRemoteConsentInput,
   ListMemoriesInput,
   ListSessionsInput,
   MemoriesPageView,
   MemoryDetailInput,
   MemoryDetailOutcomeView,
   MemoryIdReasonInput,
+  ModelDownloadStatusView,
   PendingReviewsPageView,
   PinOutcomeView,
   PresenceStatusView,
+  RemoteProfileView,
+  ResetSourceDirInput,
   RestoreOutcomeView,
   ReviewFilterInput,
   RevokeOutcomeView,
+  RevokeRemoteConsentInput,
+  RevokeRemoteConsentResultView,
+  SaveRemoteProviderInput,
   SearchInput,
   SearchResultView,
   SessionEventsInput,
@@ -37,7 +53,16 @@ import type {
   SessionMemoriesInput,
   SessionMemoriesOutcomeView,
   SessionsPageView,
+  SetAccessPolicyInput,
+  SetSourceDirInput,
+  SetSourceDirOutcomeView,
+  SetSourceEnabledInput,
+  SourceStatusView,
+  SourcesView,
+  StartModelDownloadInput,
   UnpinOutcomeView,
+  UseBuiltinModelInput,
+  UseRemoteProviderInput,
 } from "../bindings";
 import type { DesktopTransport, ThemePreference } from "./types";
 
@@ -78,6 +103,38 @@ export const desktopTransport: DesktopTransport = {
   restore: (input: MemoryIdReasonInput) => invoke<RestoreOutcomeView>("restore", { input }),
   pin: (input: MemoryIdReasonInput) => invoke<PinOutcomeView>("pin", { input }),
   unpin: (input: MemoryIdReasonInput) => invoke<UnpinOutcomeView>("unpin", { input }),
+  sources: () => invoke<SourcesView>("sources"),
+  embeddingStatus: () => invoke<EmbeddingStatusView>("embedding_status"),
+  embeddingCatalog: () => invoke<EmbeddingCatalogView>("embedding_catalog"),
+  embeddingConsentSummary: () =>
+    invoke<EmbeddingConsentStateView>("embedding_consent_summary"),
+  downloadStatus: () => invoke<ModelDownloadStatusView>("download_status"),
+  embeddingProjects: () => invoke<EmbeddingProjectsView>("embedding_projects"),
+  embeddingConsentPreview: (input: EmbeddingConsentPreviewInput) =>
+    invoke<EmbeddingConsentPreviewView>("embedding_consent_preview", { input }),
+  setAccessPolicy: (input: SetAccessPolicyInput) =>
+    invoke<AccessPolicyView>("set_access_policy", { input }),
+  setSourceEnabled: (input: SetSourceEnabledInput) =>
+    invoke<SourceStatusView>("set_source_enabled", { input }),
+  pickAndSetSourceDir: (input: SetSourceDirInput) =>
+    invoke<SetSourceDirOutcomeView>("pick_and_set_source_dir", { input }),
+  resetSourceDir: (input: ResetSourceDirInput) =>
+    invoke<SourceStatusView>("reset_source_dir", { input }),
+  startModelDownload: (input: StartModelDownloadInput) =>
+    invoke<ModelDownloadStatusView>("start_model_download", { input }),
+  pauseModelDownload: () => invoke<ModelDownloadStatusView>("pause_model_download"),
+  useBuiltinModel: (input: UseBuiltinModelInput) =>
+    invoke<EmbeddingActionResultView>("use_builtin_model", { input }),
+  disableEmbedding: (input: DisableEmbeddingInput) =>
+    invoke<EmbeddingActionResultView>("disable_embedding", { input }),
+  saveRemoteProvider: (input: SaveRemoteProviderInput) =>
+    invoke<RemoteProfileView>("save_remote_provider", { input }),
+  grantRemoteConsent: (input: GrantRemoteConsentInput) =>
+    invoke<EmbeddingConsentSummaryView>("grant_remote_consent", { input }),
+  useRemoteProvider: (input: UseRemoteProviderInput) =>
+    invoke<EmbeddingActionResultView>("use_remote_provider", { input }),
+  revokeRemoteConsent: (input: RevokeRemoteConsentInput) =>
+    invoke<RevokeRemoteConsentResultView>("revoke_remote_consent", { input }),
   getThemePreference: () => invoke<ThemePreference>("get_theme_preference"),
   setThemePreference: (theme: ThemePreference) =>
     invoke<ThemePreference>("set_theme_preference", { theme }),

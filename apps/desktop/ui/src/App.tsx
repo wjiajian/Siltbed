@@ -40,6 +40,14 @@ import {
   type SearchGoneTarget,
   type SearchPageState,
 } from "./utils/navigation";
+import {
+  clearRemoteDraft,
+  createEmptyRemoteDraftStore,
+  setRemoteDraft,
+  type RemoteProviderDraftStore,
+  type RemoteProviderFormDraft,
+  type SettingsSectionId,
+} from "./utils/settingsDraft";
 
 const POLL_INTERVAL_MS = 15_000;
 const PRESENCE_TICK_MS = 10_000;
@@ -55,6 +63,7 @@ export interface ToastOptions {
 
 export interface AppInitialOptions {
   initialPage?: AppPage;
+  initialSettingsSection?: SettingsSectionId;
   initialFocusMemoryId?: string | null;
   initialConversationTarget?: ConversationTarget | null;
   initialSearchQuery?: string | null;
@@ -132,6 +141,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const [reconnectingBusy, setReconnectingBusy] = useState<boolean>(false);
 
   const [accessPolicy, setAccessPolicy] = useState<AccessPolicyView | null>(null);
+  const [accessPolicyFailed, setAccessPolicyFailed] = useState<boolean>(false);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatusView | null>(null);
   const [presence, setPresence] = useState<PresenceStatusView>({
     verified: false,
@@ -141,7 +151,32 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const [presenceBusy, setPresenceBusy] = useState<boolean>(false);
   const [presenceGateError, setPresenceGateError] = useState<string | null>(null);
   const [presenceGated, setPresenceGated] = useState<boolean>(false);
+  const [maskActivationSeq, setMaskActivationSeq] = useState<number>(0);
   const [pendingTotal, setPendingTotal] = useState<number>(0);
+
+  // D3 Settings section memory & per-provider in-memory-only unsaved online provider drafts (no API key, §18.1, §18.3).
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>(
+    initialOptions?.initialSettingsSection ?? "access",
+  );
+  const [remoteProviderDrafts, setRemoteProviderDrafts] = useState<RemoteProviderDraftStore>(() =>
+    createEmptyRemoteDraftStore(),
+  );
+  const [remoteStep1Profile, setRemoteStep1Profile] = useState<string | null | undefined>(
+    undefined,
+  );
+  const [settingsPollTick, setSettingsPollTick] = useState<number>(0);
+  const [settingsFocusTick, setSettingsFocusTick] = useState<number>(0);
+
+  const handleSetRemoteDraft = useCallback(
+    (profile: string | null, draft: RemoteProviderFormDraft) => {
+      setRemoteProviderDrafts((prev) => setRemoteDraft(prev, profile, draft));
+    },
+    [],
+  );
+
+  const handleClearRemoteDraft = useCallback((profile: string | null) => {
+    setRemoteProviderDrafts((prev) => clearRemoteDraft(prev, profile));
+  }, []);
 
   const [refreshToken, setRefreshToken] = useState<number>(0);
   const [reconnectToken, setReconnectToken] = useState<number>(0);
@@ -269,6 +304,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const activateMask = useCallback(
     (opts: { clearPresence?: boolean; preserveNeutralToast?: boolean } = {}) => {
       maskEpochRef.current += 1;
+      setMaskActivationSeq((n) => n + 1);
       presenceGatedRef.current = true;
       setPresenceGated(true);
       if (opts.clearPresence) {
@@ -353,6 +389,9 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
         nextPolicy = policyRes.value;
         accessPolicyRef.current = policyRes.value;
         setAccessPolicy(policyRes.value);
+        setAccessPolicyFailed(false);
+      } else {
+        setAccessPolicyFailed(true);
       }
 
       let nextPresence = presenceRef.current;
@@ -582,6 +621,9 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
       if (document.visibilityState === "visible") {
         checkExpiryBeforeReveal();
         void syncMetadata({ emitSeqRefresh: true });
+        if (pageRef.current === "settings") {
+          setSettingsPollTick((n) => n + 1);
+        }
       }
     };
 
@@ -602,12 +644,18 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
           checkExpiryBeforeReveal();
         }
         void syncMetadata({ emitSeqRefresh: true });
+        if (pageRef.current === "settings") {
+          setSettingsFocusTick((n) => n + 1);
+        }
       }
     };
     const onFocus = () => {
       if (document.visibilityState === "visible") {
         checkExpiryBeforeReveal();
         void syncMetadata({ emitSeqRefresh: true });
+        if (pageRef.current === "settings") {
+          setSettingsFocusTick((n) => n + 1);
+        }
       }
     };
 
@@ -1045,6 +1093,22 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     }
   };
 
+  // §18.2: Turning on "看正文前先验证" while unverified immediately masks other pages.
+  const handleAccessPolicyUpdated = useCallback(
+    (updated: AccessPolicyView) => {
+      accessPolicyRef.current = updated;
+      setAccessPolicy(updated);
+      setAccessPolicyFailed(false);
+      if (updated.require_terminal && !presenceRef.current.verified) {
+        activateMask();
+      } else if (!updated.require_terminal && presenceGatedRef.current) {
+        presenceGatedRef.current = false;
+        setPresenceGated(false);
+      }
+    },
+    [activateMask],
+  );
+
   const isConnected = connection?.state === "connected";
   const projects = daemonStatus?.projects ?? [];
 
@@ -1130,14 +1194,37 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
               />
             ) : page === "settings" && connection ? (
               <SettingsPage
+                transport={guardedTransport}
+                activeSection={settingsSection}
+                onSelectSection={setSettingsSection}
                 themePreference={themePref}
                 themeBusy={themeBusy}
                 connectionStatus={connection}
                 daemonStatus={daemonStatus}
                 accessPolicy={accessPolicy}
+                accessPolicyFailed={accessPolicyFailed}
                 refreshing={statusRefreshing}
+                presenceGated={presenceGated}
+                presenceBusy={presenceBusy}
+                presenceGateError={presenceGateError}
+                maskActivationSeq={maskActivationSeq}
+                pollTick={settingsPollTick}
+                focusTick={settingsFocusTick}
+                reconnectToken={reconnectToken}
+                remoteDrafts={remoteProviderDrafts}
+                onSetRemoteDraft={handleSetRemoteDraft}
+                onClearRemoteDraft={handleClearRemoteDraft}
+                remoteStep1Profile={remoteStep1Profile}
+                onRemoteStep1ProfileChange={setRemoteStep1Profile}
                 onChangeTheme={(pref) => void handleChangeTheme(pref)}
                 onRefreshStatus={() => void handleRefreshStatus()}
+                onAccessPolicyUpdated={handleAccessPolicyUpdated}
+                onMutationBusyChange={setMutationBusy}
+                onSettingsMutationComplete={handleMutationComplete}
+                onVerifyPresence={() => void handleVerifyPresence()}
+                onConnectionIssue={handleConnectionIssue}
+                onOutcomeUnknown={handleOutcomeUnknown}
+                onToast={showToast}
               />
             ) : presenceGated ? (
               <PresenceGateView

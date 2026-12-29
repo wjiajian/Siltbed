@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::error::AppError;
-use crate::sanitize::sanitize_prompt_title;
+use crate::sanitize::{
+    format_bytes_human, sanitize_prompt_inline, sanitize_prompt_middle_ellipsis,
+    sanitize_prompt_title,
+};
 
 /// Idle validity window for `Mutate`-tier presence verification (5 minutes, wall clock, §2.3).
 pub const PRESENCE_WINDOW_MS: i64 = 5 * 60 * 1_000;
@@ -78,7 +81,7 @@ pub enum ActionTier {
     Critical,
 }
 
-/// Typed action kind used by Rust to synthesize the system prompt text (§2.3, §11.3).
+/// Typed action kind used by Rust to synthesize the system prompt text (§2.3, §11.3, §17.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAction {
     Approve,
@@ -93,6 +96,11 @@ pub enum PromptAction {
     Pin,
     Unpin,
     UnlockRead,
+    EnableSource,
+    SetSourceDir,
+    ResetSourceDir,
+    DownloadBuiltinModel,
+    UseBuiltinModel,
     CriticalHardDelete,
     CriticalRelaxAccess,
     CriticalDisableRequireTerminal,
@@ -115,7 +123,12 @@ impl PromptAction {
             | Self::Restore
             | Self::Pin
             | Self::Unpin
-            | Self::UnlockRead => ActionTier::Mutate,
+            | Self::UnlockRead
+            | Self::EnableSource
+            | Self::SetSourceDir
+            | Self::ResetSourceDir
+            | Self::DownloadBuiltinModel
+            | Self::UseBuiltinModel => ActionTier::Mutate,
             Self::CriticalHardDelete
             | Self::CriticalRelaxAccess
             | Self::CriticalDisableRequireTerminal
@@ -126,7 +139,42 @@ impl PromptAction {
     }
 }
 
-/// Structured input from which Rust renders the presence dialog prompt (§11.3).
+/// Structured detail carried by D3 settings prompts so Rust formats every word (§17.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PromptDetail {
+    None,
+    AccessRelax {
+        target_mode_label: &'static str,
+        also_disable_terminal: bool,
+    },
+    SourceEnable {
+        source_name: String,
+    },
+    SourceSetDir {
+        source_name: String,
+        canonical_dir: String,
+    },
+    SourceResetDir {
+        source_name: String,
+    },
+    BuiltinModel {
+        model_name: String,
+        total_bytes: u64,
+    },
+    RemoteProvider {
+        host: String,
+        model_name: String,
+        is_replace: bool,
+    },
+    RemoteConsent {
+        host: String,
+        model_name: String,
+        project_count: usize,
+        include_events: bool,
+    },
+}
+
+/// Structured input from which Rust renders the presence dialog prompt (§11.3, §17.4).
 ///
 /// Callers outside `siltbed-app` cannot supply arbitrary prompt text; any `stored_title` must
 /// originate from the truth store (never from caller request text, body, or reason) and is
@@ -136,6 +184,7 @@ pub(crate) struct PromptSpec {
     action: PromptAction,
     count: Option<usize>,
     stored_title: Option<String>,
+    detail: PromptDetail,
 }
 
 impl PromptSpec {
@@ -144,6 +193,7 @@ impl PromptSpec {
             action,
             count: Some(1),
             stored_title,
+            detail: PromptDetail::None,
         }
     }
 
@@ -152,6 +202,7 @@ impl PromptSpec {
             action,
             count: Some(count),
             stored_title: None,
+            detail: PromptDetail::None,
         }
     }
 
@@ -160,10 +211,237 @@ impl PromptSpec {
             action,
             count: None,
             stored_title: None,
+            detail: PromptDetail::None,
         }
     }
 
+    pub(crate) fn relax_access(
+        target_mode_label: &'static str,
+        also_disable_terminal: bool,
+    ) -> Self {
+        Self {
+            action: PromptAction::CriticalRelaxAccess,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::AccessRelax {
+                target_mode_label,
+                also_disable_terminal,
+            },
+        }
+    }
+
+    pub(crate) fn enable_source(source_name: String) -> Self {
+        Self {
+            action: PromptAction::EnableSource,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::SourceEnable { source_name },
+        }
+    }
+
+    pub(crate) fn set_source_dir(source_name: String, canonical_dir: String) -> Self {
+        Self {
+            action: PromptAction::SetSourceDir,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::SourceSetDir {
+                source_name,
+                canonical_dir,
+            },
+        }
+    }
+
+    pub(crate) fn reset_source_dir(source_name: String) -> Self {
+        Self {
+            action: PromptAction::ResetSourceDir,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::SourceResetDir { source_name },
+        }
+    }
+
+    pub(crate) fn download_builtin_model(model_name: String, total_bytes: u64) -> Self {
+        Self {
+            action: PromptAction::DownloadBuiltinModel,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::BuiltinModel {
+                model_name,
+                total_bytes,
+            },
+        }
+    }
+
+    pub(crate) fn use_builtin_model(model_name: String, total_bytes: u64) -> Self {
+        Self {
+            action: PromptAction::UseBuiltinModel,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::BuiltinModel {
+                model_name,
+                total_bytes,
+            },
+        }
+    }
+
+    pub(crate) fn save_remote_provider(host: String, model_name: String, is_replace: bool) -> Self {
+        Self {
+            action: PromptAction::CriticalSaveSecret,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::RemoteProvider {
+                host,
+                model_name,
+                is_replace,
+            },
+        }
+    }
+
+    pub(crate) fn grant_remote_consent(
+        host: String,
+        model_name: String,
+        project_count: usize,
+        include_events: bool,
+    ) -> Self {
+        Self {
+            action: PromptAction::CriticalGrantRemoteConsent,
+            count: Some(project_count),
+            stored_title: None,
+            detail: PromptDetail::RemoteConsent {
+                host,
+                model_name,
+                project_count,
+                include_events,
+            },
+        }
+    }
+
+    pub(crate) fn enable_remote_provider(host: String, model_name: String) -> Self {
+        Self {
+            action: PromptAction::CriticalEnableRemoteProvider,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::RemoteProvider {
+                host,
+                model_name,
+                is_replace: false,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn render(&self) -> String {
+        const MAX_PROMPT_DIR_CHARS: usize = 48;
+
+        match (&self.action, &self.detail) {
+            (
+                PromptAction::CriticalRelaxAccess,
+                PromptDetail::AccessRelax {
+                    target_mode_label,
+                    also_disable_terminal: true,
+                },
+            ) => {
+                return format!(
+                    "放宽 Agent 访问档位为「{target_mode_label}」并关闭「看正文前先验证」保护（命令行读取不再要求在终端里，客户端看正文不再先验证）"
+                );
+            }
+            (
+                PromptAction::CriticalRelaxAccess,
+                PromptDetail::AccessRelax {
+                    target_mode_label,
+                    also_disable_terminal: false,
+                },
+            ) => return format!("放宽 Agent 访问档位为「{target_mode_label}」"),
+            (PromptAction::EnableSource, PromptDetail::SourceEnable { source_name }) => {
+                let name = sanitize_prompt_inline(source_name);
+                return format!("启用对话来源「{name}」（会补上停用期间的对话）");
+            }
+            (
+                PromptAction::SetSourceDir,
+                PromptDetail::SourceSetDir {
+                    source_name,
+                    canonical_dir,
+                },
+            ) => {
+                let name = sanitize_prompt_inline(source_name);
+                let dir = sanitize_prompt_middle_ellipsis(canonical_dir, MAX_PROMPT_DIR_CHARS);
+                return format!("修改对话来源「{name}」的目录为 {dir}");
+            }
+            (PromptAction::ResetSourceDir, PromptDetail::SourceResetDir { source_name }) => {
+                let name = sanitize_prompt_inline(source_name);
+                return format!("将对话来源「{name}」恢复为默认目录");
+            }
+            (
+                PromptAction::DownloadBuiltinModel,
+                PromptDetail::BuiltinModel {
+                    model_name,
+                    total_bytes,
+                },
+            ) => {
+                let name = sanitize_prompt_inline(model_name);
+                let size = format_bytes_human(*total_bytes);
+                return format!("下载内置向量模型 {name}（{size}）");
+            }
+            (
+                PromptAction::UseBuiltinModel,
+                PromptDetail::BuiltinModel {
+                    model_name,
+                    total_bytes,
+                },
+            ) => {
+                let name = sanitize_prompt_inline(model_name);
+                let size = format_bytes_human(*total_bytes);
+                return format!("启用内置向量模型 {name}（{size}）");
+            }
+            (
+                PromptAction::CriticalSaveSecret,
+                PromptDetail::RemoteProvider {
+                    host,
+                    model_name,
+                    is_replace,
+                },
+            ) => {
+                // Hostname is NEVER elided (§17.4).
+                let safe_host = sanitize_prompt_inline(host);
+                let safe_model = sanitize_prompt_inline(model_name);
+                let verb = if *is_replace { "修改" } else { "保存" };
+                return format!(
+                    "{verb}在线向量供应商配置（主机：{safe_host}，模型：{safe_model}）"
+                );
+            }
+            (
+                PromptAction::CriticalGrantRemoteConsent,
+                PromptDetail::RemoteConsent {
+                    host,
+                    model_name,
+                    project_count,
+                    include_events,
+                },
+            ) => {
+                let safe_host = sanitize_prompt_inline(host);
+                let safe_model = sanitize_prompt_inline(model_name);
+                let scope = if *include_events {
+                    "记忆与对话"
+                } else {
+                    "记忆"
+                };
+                return format!(
+                    "同意向主机 {safe_host}（模型：{safe_model}）外发 {project_count} 个项目的{scope}"
+                );
+            }
+            (
+                PromptAction::CriticalEnableRemoteProvider,
+                PromptDetail::RemoteProvider {
+                    host, model_name, ..
+                },
+            ) => {
+                let safe_host = sanitize_prompt_inline(host);
+                let safe_model = sanitize_prompt_inline(model_name);
+                return format!("切换到在线向量供应商（主机：{safe_host}，模型：{safe_model}）");
+            }
+            _ => {}
+        }
+
         let base = match self.action {
             PromptAction::Approve => format!("批准 {} 条记忆", self.count.unwrap_or(1)),
             PromptAction::BatchApprove => format!("批量批准 {} 条记忆", self.count.unwrap_or(1)),
@@ -181,6 +459,11 @@ impl PromptSpec {
             PromptAction::Pin => format!("锁定 {} 条记忆", self.count.unwrap_or(1)),
             PromptAction::Unpin => format!("解除锁定 {} 条记忆", self.count.unwrap_or(1)),
             PromptAction::UnlockRead => "查看记忆与对话内容".to_string(),
+            PromptAction::EnableSource => "启用对话来源".to_string(),
+            PromptAction::SetSourceDir => "修改对话来源目录".to_string(),
+            PromptAction::ResetSourceDir => "恢复对话来源默认目录".to_string(),
+            PromptAction::DownloadBuiltinModel => "下载内置向量模型".to_string(),
+            PromptAction::UseBuiltinModel => "启用内置向量模型".to_string(),
             PromptAction::CriticalHardDelete => {
                 if let Some(n) = self.count {
                     format!("永久删除 {n} 项内容")
@@ -190,7 +473,8 @@ impl PromptSpec {
             }
             PromptAction::CriticalRelaxAccess => "放宽 Agent 访问档位".to_string(),
             PromptAction::CriticalDisableRequireTerminal => {
-                "关闭「读取要在终端里」保护".to_string()
+                "关闭「看正文前先验证」保护（命令行读取不再要求在终端里，客户端看正文不再先验证）"
+                    .to_string()
             }
             PromptAction::CriticalGrantRemoteConsent => "同意向在线向量服务外发内容".to_string(),
             PromptAction::CriticalEnableRemoteProvider => "切换到在线向量供应商".to_string(),
@@ -465,7 +749,6 @@ impl PresenceGate {
 
     /// Authorize a `Critical`-tier operation: ALWAYS runs a fresh verification, never reads or
     /// updates the 5-minute window, and fails if `end_verification()` runs mid-check (§2.3, §11.3).
-    #[allow(dead_code)] // Exercised by gate tests in D1; consumed by D3/D4 critical operations (§11.3).
     pub(crate) async fn authorize_critical(
         &self,
         prompt: PromptSpec,

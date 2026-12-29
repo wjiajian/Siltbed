@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-use-builtin-model"
+description = "Enables the use_builtin_model command without any pre-configured scope."
+commands.allow = ["use_builtin_model"]
+
+[[permission]]
+identifier = "deny-use-builtin-model"
+description = "Denies the use_builtin_model command without any pre-configured scope."
+commands.deny = ["use_builtin_model"]

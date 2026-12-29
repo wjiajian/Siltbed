@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-embedding-projects"
+description = "Enables the embedding_projects command without any pre-configured scope."
+commands.allow = ["embedding_projects"]
+
+[[permission]]
+identifier = "deny-embedding-projects"
+description = "Denies the embedding_projects command without any pre-configured scope."
+commands.deny = ["embedding_projects"]

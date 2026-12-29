@@ -511,7 +511,11 @@ async fn d2_sessions_events_memories_and_search_end_to_end_and_older_daemon_fall
     ));
 
     let presence = Arc::new(ScriptedPresence::always(PresenceOutcome::Verified));
-    let app = SiltbedApp::new(AppConfig::new(paths.clone(), false), presence);
+    let app = SiltbedApp::new(
+        AppConfig::new(paths.clone(), false),
+        presence,
+        Arc::new(crate::UnavailableDirectoryPicker),
+    );
 
     // `list_sessions` sanitizes fallback title & flags `hidden_chars`.
     let sessions = app
@@ -779,6 +783,7 @@ async fn d2_sessions_events_memories_and_search_end_to_end_and_older_daemon_fall
     let old_app = SiltbedApp::new(
         AppConfig::new(old_paths.clone(), false),
         Arc::new(ScriptedPresence::always(PresenceOutcome::Verified)),
+        Arc::new(crate::UnavailableDirectoryPicker),
     );
 
     // Missing D2 routes return `RouteNotFound`!
@@ -1167,6 +1172,7 @@ min_similarity = 0.5
     let app = SiltbedApp::new(
         AppConfig::new(paths.clone(), false),
         Arc::new(ScriptedPresence::always(PresenceOutcome::Verified)),
+        Arc::new(crate::UnavailableDirectoryPicker),
     );
 
     // Search with both a direct keyword query (must return hits!) and a query carrying a unique
@@ -1455,6 +1461,7 @@ async fn session_events_handles_older_daemon_without_own_words_field() {
     let app = SiltbedApp::new(
         AppConfig::new(old_paths, false),
         Arc::new(ScriptedPresence::always(PresenceOutcome::Verified)),
+        Arc::new(crate::UnavailableDirectoryPicker),
     );
     let outcome = app
         .session_events(SessionEventsInput {

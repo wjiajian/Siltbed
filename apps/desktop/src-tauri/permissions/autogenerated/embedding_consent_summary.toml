@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-embedding-consent-summary"
+description = "Enables the embedding_consent_summary command without any pre-configured scope."
+commands.allow = ["embedding_consent_summary"]
+
+[[permission]]
+identifier = "deny-embedding-consent-summary"
+description = "Denies the embedding_consent_summary command without any pre-configured scope."
+commands.deny = ["embedding_consent_summary"]

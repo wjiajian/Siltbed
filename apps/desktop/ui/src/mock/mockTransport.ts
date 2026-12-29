@@ -5,6 +5,7 @@ import type {
   MemoryListItemView,
   PendingReviewItemView,
   PresenceStatusView,
+  RemoteProfileView,
 } from "../bindings";
 import {
   MOCK_BUILD_SENTINEL,
@@ -23,6 +24,15 @@ import {
   runMockSearch,
   sliceMockRawEvent,
 } from "./mockSessions";
+import {
+  buildMockConsentPreview,
+  createMockDownloadStatus,
+  createMockEmbeddingCatalog,
+  createMockEmbeddingProjects,
+  createMockEmbeddingStatus,
+  createMockSettingsAccessPolicy,
+  createMockSources,
+} from "./mockSettings";
 
 function readSearchParams(): URLSearchParams {
   if (typeof window === "undefined") {
@@ -70,7 +80,16 @@ function createMockTransport(): DesktopTransport {
   const details: Map<string, MemoryDetailView> = createMockDetails();
   const eventWindows = createMockEventWindows();
   const sessionBundles = createMockSessionBundles(pendingItems);
-  const accessPolicy = createMockAccessPolicy(scenario);
+  let accessPolicy = scenario.startsWith("settings")
+    ? createMockSettingsAccessPolicy(scenario)
+    : createMockAccessPolicy(scenario);
+
+  // D3 mock state (all fabricated, never stores API keys).
+  let mockSources = createMockSources(scenario);
+  let mockCatalog = createMockEmbeddingCatalog(scenario);
+  let mockEmbeddingStatus = createMockEmbeddingStatus(scenario);
+  let mockDownloadStatus = createMockDownloadStatus(scenario);
+  const mockEmbeddingProjects = createMockEmbeddingProjects();
 
   function syncSessionMemoryState(
     memoryId: string,
@@ -229,10 +248,16 @@ function createMockTransport(): DesktopTransport {
     },
 
     async accessPolicy() {
+      if (scenario === "settings-access-error") {
+        throw makeMockError("daemon_error", "读取访问策略失败。", "daemon_error");
+      }
       return accessPolicy;
     },
 
     async daemonStatus() {
+      if (scenario === "settings-status-error") {
+        throw makeMockError("daemon_error", "读取后台服务状态失败。", "daemon_error");
+      }
       if (scenario === "reconnect-recovery" && reconnectPhase === "disconnected") {
         throw makeMockError("daemon_unavailable", "后台守护进程暂时断开连接。");
       }
@@ -707,6 +732,424 @@ function createMockTransport(): DesktopTransport {
       const det = details.get(input.memory_id);
       if (det) det.pinned_at = null;
       return { outcome: "unpinned", detail: { memory_id: input.memory_id } };
+    },
+
+    async sources() {
+      if (scenario === "settings-sources-outdated") {
+        throw makeMockError("route_not_found", "当前守护进程缺少来源管理接口。", "not_found");
+      }
+      if (scenario === "settings-sources-error") {
+        throw makeMockError("daemon_error", "读取对话来源失败。", "daemon_error");
+      }
+      return { sources: mockSources.sources.map((s) => ({ ...s })) };
+    },
+
+    async embeddingStatus() {
+      if (scenario === "settings-search-outdated") {
+        throw makeMockError("route_not_found", "当前守护进程缺少向量状态接口。", "not_found");
+      }
+      return { ...mockEmbeddingStatus };
+    },
+
+    async embeddingCatalog() {
+      if (scenario === "settings-search-outdated") {
+        throw makeMockError(
+          "route_not_found",
+          "当前安装的 silt 版本较旧，不支持该功能。",
+          "silt_outdated",
+        );
+      }
+      if (
+        scenario === "settings-search-error" ||
+        scenario === "settings-search-list-error-with-consent"
+      ) {
+        throw makeMockError("daemon_error", "读取向量配置失败。", "silt_read_failed");
+      }
+      return {
+        config: { ...mockCatalog.config },
+        models: mockCatalog.models.map((m) => ({ ...m })),
+        remotes: mockCatalog.remotes.map((r) => ({ ...r })),
+        invalid_profiles: mockCatalog.invalid_profiles.map((i) => ({ ...i })),
+        consent: mockCatalog.consent ? { ...mockCatalog.consent } : null,
+        consent_revision: mockCatalog.consent_revision,
+      };
+    },
+
+    async embeddingConsentSummary() {
+      if (scenario === "settings-search-list-error-with-consent") {
+        return {
+          consent: mockCatalog.consent
+            ? { ...mockCatalog.consent, matched_profile: null }
+            : {
+                spec_id: "spec-online-v1",
+                endpoint: "https://api.example.com/v1",
+                model: "example-embedding-v2",
+                allowed_project_count: 2,
+                include_events: false,
+                revision: 3,
+                granted_at: Date.now() - 86_400_000,
+                matched_profile: null,
+              },
+          consent_revision: mockCatalog.consent_revision,
+        };
+      }
+      return {
+        consent: mockCatalog.consent ? { ...mockCatalog.consent, matched_profile: null } : null,
+        consent_revision: mockCatalog.consent_revision,
+      };
+    },
+
+    async downloadStatus() {
+      if (mockDownloadStatus.state === "downloading") {
+        const nextDone = Math.min(
+          mockDownloadStatus.total_bytes,
+          mockDownloadStatus.downloaded_bytes + 12 * 1024 * 1024,
+        );
+        mockDownloadStatus = { ...mockDownloadStatus, downloaded_bytes: nextDone };
+      }
+      return { ...mockDownloadStatus };
+    },
+
+    async embeddingProjects() {
+      ensureReadable();
+      return {
+        projects: mockEmbeddingProjects.projects.map((p) => ({
+          ...p,
+          merged: p.merged.map((m) => ({ ...m })),
+        })),
+      };
+    },
+
+    async embeddingConsentPreview(input) {
+      ensureReadable();
+      const remote = mockCatalog.remotes.find((r) => r.profile === input.profile);
+      if (!remote) {
+        throw makeMockError("daemon_error", "设置在别处发生了变化。", "settings_changed");
+      }
+      return buildMockConsentPreview(
+        remote,
+        mockEmbeddingProjects,
+        input.project_ids,
+        input.include_events,
+      );
+    },
+
+    async setAccessPolicy(input) {
+      if (input.agent_mode === null && input.require_terminal === null) {
+        throw makeMockError("invalid_request", "至少指定一项访问设置。", "invalid_arguments");
+      }
+      const nextMode = input.agent_mode ?? accessPolicy.agent_mode;
+      const nextReqTerm = input.require_terminal ?? accessPolicy.require_terminal;
+      const rank = { human_only: 0, write_only: 1, full: 2 } as const;
+      const relaxing =
+        rank[nextMode] > rank[accessPolicy.agent_mode] ||
+        (accessPolicy.require_terminal && !nextReqTerm);
+      if (
+        relaxing &&
+        (input.expected.agent_mode !== accessPolicy.agent_mode ||
+          input.expected.require_terminal !== accessPolicy.require_terminal)
+      ) {
+        throw makeMockError("daemon_error", "设置在别处发生了变化。", "settings_changed");
+      }
+      accessPolicy = {
+        agent_mode: nextMode,
+        require_terminal: nextReqTerm,
+        updated_at: Date.now(),
+      };
+      return { ...accessPolicy };
+    },
+
+    async setSourceEnabled(input) {
+      const idx = mockSources.sources.findIndex((s) => s.provider === input.provider);
+      if (idx < 0) {
+        throw makeMockError("invalid_request", "未知的对话来源。");
+      }
+      const cur = mockSources.sources[idx]!;
+      if (input.enabled) {
+        ensureVerifiedForMutation();
+      }
+      const updated = { ...cur, enabled: input.enabled, updated_at: Date.now() };
+      mockSources = {
+        sources: mockSources.sources.map((s, i) => (i === idx ? updated : s)),
+      };
+      return { ...updated };
+    },
+
+    async pickAndSetSourceDir(input) {
+      ensureVerifiedForMutation();
+      const idx = mockSources.sources.findIndex((s) => s.provider === input.provider);
+      if (idx < 0) {
+        throw makeMockError("invalid_request", "未知的对话来源。");
+      }
+      const cur = mockSources.sources[idx]!;
+      const updated = {
+        ...cur,
+        root_dir: `/Volumes/Work/${cur.provider}`,
+        is_default_dir: false,
+        dir_exists: true,
+        updated_at: Date.now(),
+      };
+      mockSources = {
+        sources: mockSources.sources.map((s, i) => (i === idx ? updated : s)),
+      };
+      return { outcome: "updated", source: { ...updated } };
+    },
+
+    async resetSourceDir(input) {
+      ensureVerifiedForMutation();
+      const idx = mockSources.sources.findIndex((s) => s.provider === input.provider);
+      if (idx < 0) {
+        throw makeMockError("invalid_request", "未知的对话来源。");
+      }
+      const cur = mockSources.sources[idx]!;
+      const updated = {
+        ...cur,
+        root_dir: `/Users/example/.${cur.provider}`,
+        is_default_dir: true,
+        dir_exists: true,
+        updated_at: Date.now(),
+      };
+      mockSources = {
+        sources: mockSources.sources.map((s, i) => (i === idx ? updated : s)),
+      };
+      return { ...updated };
+    },
+
+    async startModelDownload(input) {
+      ensureVerifiedForMutation();
+      const target = mockCatalog.models.find((m) => m.name === input.model);
+      if (!target) {
+        throw makeMockError("invalid_request", "未知的内置模型名称。", "unknown_model");
+      }
+      mockDownloadStatus = {
+        state: "downloading",
+        model: target.name,
+        downloaded_bytes: target.downloaded_bytes,
+        total_bytes: target.total_bytes,
+      };
+      return { ...mockDownloadStatus };
+    },
+
+    async pauseModelDownload() {
+      if (mockDownloadStatus.state === "downloading") {
+        const pausedModel = mockDownloadStatus.model;
+        const done = mockDownloadStatus.downloaded_bytes;
+        mockCatalog = {
+          ...mockCatalog,
+          models: mockCatalog.models.map((m) =>
+            m.name === pausedModel
+              ? { ...m, downloaded_bytes: done, state: done > 0 ? "incomplete" : "missing" }
+              : m,
+          ),
+        };
+      }
+      mockDownloadStatus = { state: "idle" };
+      return { ...mockDownloadStatus };
+    },
+
+    async useBuiltinModel(input) {
+      ensureVerifiedForMutation();
+      const target = mockCatalog.models.find((m) => m.name === input.model);
+      if (!target) {
+        throw makeMockError("invalid_request", "未知的内置模型名称。", "unknown_model");
+      }
+      if (target.state !== "ready") {
+        throw makeMockError("invalid_request", "模型尚未下载完成。", "model_missing");
+      }
+      if (target.in_use) {
+        return { daemon: "unchanged" };
+      }
+      mockCatalog = {
+        ...mockCatalog,
+        config: {
+          state: "builtin",
+          reason: null,
+          reason_message: null,
+          active_profile: target.name,
+          active_model: target.name,
+        },
+        models: mockCatalog.models.map((m) => ({ ...m, in_use: m.name === target.name })),
+        remotes: mockCatalog.remotes.map((r) => ({ ...r, in_use: false })),
+      };
+      mockEmbeddingStatus = {
+        ...mockEmbeddingStatus,
+        state: { state: "idle" },
+        model: target.name,
+        dimensions: target.dimensions,
+        remote: null,
+      };
+      return { daemon: "reloaded" };
+    },
+
+    async disableEmbedding() {
+      if (mockCatalog.config.state === "off" || mockCatalog.config.state === "absent") {
+        return { daemon: "unchanged" };
+      }
+      mockCatalog = {
+        ...mockCatalog,
+        config: {
+          state: "off",
+          reason: null,
+          reason_message: null,
+          active_profile: null,
+          active_model: null,
+        },
+        models: mockCatalog.models.map((m) => ({ ...m, in_use: false })),
+        remotes: mockCatalog.remotes.map((r) => ({ ...r, in_use: false })),
+      };
+      mockEmbeddingStatus = {
+        ...mockEmbeddingStatus,
+        state: { state: "off" },
+        model: null,
+        dimensions: null,
+        remote: null,
+      };
+      return { daemon: "reloaded" };
+    },
+
+    async saveRemoteProvider(input) {
+      // Never store or log `input.api_key` in mock state (§18.3).
+      let host: string;
+      try {
+        host = new URL(input.base_url).hostname;
+      } catch {
+        throw makeMockError("invalid_request", "接口地址格式无效。", "invalid_base_url");
+      }
+      const profileName = input.profile ?? `online${mockCatalog.remotes.length === 0 ? "" : `-${mockCatalog.remotes.length + 1}`}`;
+      const existing = mockCatalog.remotes.find((r) => r.profile === profileName);
+      const saved: RemoteProfileView = {
+        profile: profileName,
+        base_url: input.base_url,
+        host,
+        model: input.model,
+        dimensions: input.dimensions,
+        min_similarity: input.min_similarity,
+        spec_id: `spec-${profileName}-${Date.now()}`,
+        key: input.api_key ? "ready" : existing ? existing.key : "none",
+        in_use: false,
+        consented: false,
+      };
+      mockCatalog = {
+        ...mockCatalog,
+        remotes: existing
+          ? mockCatalog.remotes.map((r) => (r.profile === profileName ? saved : r))
+          : [...mockCatalog.remotes, saved],
+      };
+      return { ...saved };
+    },
+
+    async grantRemoteConsent(input) {
+      const target = mockCatalog.remotes.find((r) => r.profile === input.profile);
+      if (!target) {
+        throw makeMockError("daemon_error", "设置在别处发生了变化。", "settings_changed");
+      }
+      if (input.typed_host.trim() !== target.host) {
+        throw makeMockError("invalid_request", "输入的主机名与目标主机不完全一致。", "host_mismatch");
+      }
+      const nextRev = mockCatalog.consent_revision + 1;
+      const summary = {
+        spec_id: target.spec_id,
+        endpoint: target.base_url,
+        model: target.model,
+        allowed_project_count: input.project_ids.length,
+        include_events: input.include_events,
+        revision: nextRev,
+        granted_at: Date.now(),
+        matched_profile: target.profile,
+      };
+      mockCatalog = {
+        ...mockCatalog,
+        consent: summary,
+        consent_revision: nextRev,
+        remotes: mockCatalog.remotes.map((r) => ({
+          ...r,
+          consented: r.spec_id === target.spec_id,
+        })),
+      };
+      return summary;
+    },
+
+    async useRemoteProvider(input) {
+      const target = mockCatalog.remotes.find((r) => r.profile === input.profile);
+      if (!target || !target.consented) {
+        throw makeMockError("invalid_request", "尚未同意向该在线供应商外发内容。", "consent_required");
+      }
+      if (input.expected_consent_revision !== mockCatalog.consent_revision) {
+        throw makeMockError("daemon_error", "设置在别处发生了变化。", "settings_changed");
+      }
+      if (target.in_use && mockEmbeddingStatus.remote?.spec_id === target.spec_id) {
+        return { daemon: "unchanged" };
+      }
+      mockCatalog = {
+        ...mockCatalog,
+        config: {
+          state: "remote",
+          reason: null,
+          reason_message: null,
+          active_profile: target.profile,
+          active_model: target.model,
+        },
+        models: mockCatalog.models.map((m) => ({ ...m, in_use: false })),
+        remotes: mockCatalog.remotes.map((r) => ({ ...r, in_use: r.profile === target.profile })),
+      };
+      mockEmbeddingStatus = {
+        ...mockEmbeddingStatus,
+        state: { state: "computing" },
+        model: target.model,
+        dimensions: target.dimensions,
+        remote: {
+          spec_id: target.spec_id,
+          host: target.host,
+          consented: true,
+          allowed_projects: mockCatalog.consent?.allowed_project_count ?? 1,
+          include_events: mockCatalog.consent?.include_events ?? false,
+          withheld_unapproved: 2,
+          withheld_secret: 1,
+          requests_sent: 0,
+          chars_sent: 0,
+        },
+      };
+      return { daemon: "reloaded" };
+    },
+
+    async revokeRemoteConsent() {
+      const nextRev = mockCatalog.consent_revision + 1;
+      const wasRemote = mockCatalog.config.state === "remote";
+      mockCatalog = {
+        ...mockCatalog,
+        consent: null,
+        consent_revision: nextRev,
+        config: wasRemote
+          ? {
+              state: "off",
+              reason: null,
+              reason_message: null,
+              active_profile: null,
+              active_model: null,
+            }
+          : mockCatalog.config,
+        remotes: mockCatalog.remotes.map((r) => ({
+          ...r,
+          consented: false,
+          in_use: false,
+        })),
+      };
+      if (wasRemote) {
+        mockEmbeddingStatus = {
+          ...mockEmbeddingStatus,
+          state: { state: "off" },
+          model: null,
+          dimensions: null,
+          remote: null,
+        };
+      }
+      return {
+        revoked: true,
+        revision: nextRev,
+        turned_off: wasRemote,
+        daemon: wasRemote ? "reloaded" : null,
+        off_error: null,
+      };
     },
 
     async getThemePreference() {

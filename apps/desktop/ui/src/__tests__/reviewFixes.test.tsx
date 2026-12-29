@@ -9,6 +9,7 @@ import type {
   PendingReviewItemView,
   PendingReviewsPageView,
 } from "../bindings";
+import { createEmptyRemoteDraftStore } from "../utils/settingsDraft";
 import { SettingsPage } from "../pages/SettingsPage";
 import { createMockDetails, createMockMemories, createMockPendingItems } from "../mock/mockData";
 import { sourceStateLabel } from "../utils/format";
@@ -630,14 +631,37 @@ describe("Review fixes regression suite (A1-A6, A8, B1-B4, C1-C3, D1)", () => {
   it("A6: SettingsPage with null daemonStatus never claims everything is normal and shows warning icon", () => {
     const { container } = render(
       <SettingsPage
+        transport={createFakeTransport()}
+        activeSection="status"
+        onSelectSection={vi.fn()}
         themePreference="system"
         themeBusy={false}
         connectionStatus={makeConnection()}
         daemonStatus={null}
         accessPolicy={null}
+        accessPolicyFailed={false}
         refreshing={false}
+        presenceGated={false}
+        presenceBusy={false}
+        presenceGateError={null}
+        maskActivationSeq={0}
+        pollTick={0}
+        focusTick={0}
+        reconnectToken={0}
+        remoteDrafts={createEmptyRemoteDraftStore()}
+        onSetRemoteDraft={vi.fn()}
+        onClearRemoteDraft={vi.fn()}
+        remoteStep1Profile={undefined}
+        onRemoteStep1ProfileChange={vi.fn()}
         onChangeTheme={vi.fn()}
         onRefreshStatus={vi.fn()}
+        onAccessPolicyUpdated={vi.fn()}
+        onMutationBusyChange={vi.fn()}
+        onSettingsMutationComplete={vi.fn()}
+        onVerifyPresence={vi.fn()}
+        onConnectionIssue={vi.fn()}
+        onOutcomeUnknown={vi.fn()}
+        onToast={vi.fn()}
       />,
     );
 

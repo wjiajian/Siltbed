@@ -2244,6 +2244,7 @@ dependencies = [
  "serde_json",
  "siltbed-adapters",
  "siltbed-api",
+ "siltbed-app",
  "siltbed-core",
  "siltbed-daemon",
  "siltbed-embed",

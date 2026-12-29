@@ -16,7 +16,7 @@ siltbed-core = { workspace = true }
 siltbed-human-api = { workspace = true }
 siltbed-rpc = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

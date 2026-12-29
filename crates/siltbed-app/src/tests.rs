@@ -3,6 +3,7 @@
 mod app;
 mod bindings;
 mod d2;
+mod d3;
 mod dependencies;
 mod gate;
 

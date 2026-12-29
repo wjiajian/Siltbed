@@ -126,6 +126,7 @@ describe("Connection states, PresenceRequired gate, Memories, and Settings (§4,
 
     await screen.findByText(/\/tmp\/custom-siltbed-lab/);
     await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: /外观/ }));
     await user.click(screen.getByRole("button", { name: "深色" }));
 
     expect(transport.setThemePreference).toHaveBeenCalledWith("dark");

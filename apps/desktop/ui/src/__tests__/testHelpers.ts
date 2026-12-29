@@ -4,12 +4,20 @@ import type {
   AccessPolicyView,
   ConnectionStatusView,
   DaemonStatusView,
+  EmbeddingCatalogView,
+  EmbeddingConsentPreviewView,
+  EmbeddingProjectsView,
+  EmbeddingStatusView,
   EventWindowView,
   MemoryDetailView,
   MemoryListItemView,
+  ModelDownloadStatusView,
   PendingReviewItemView,
   PresenceStatusView,
   ProjectSummaryView,
+  RemoteProfileView,
+  SourceStatusView,
+  SourcesView,
 } from "../bindings";
 
 /**
@@ -281,6 +289,194 @@ export function makeEventWindow(overrides: Partial<EventWindowView> = {}): Event
   };
 }
 
+export function makeSourceStatus(
+  overrides: Partial<SourceStatusView> = {},
+): SourceStatusView {
+  return {
+    provider: "claude_code",
+    display_name: "Claude Code",
+    enabled: true,
+    root_dir: "/tmp/mock-claude",
+    is_default_dir: true,
+    dir_exists: true,
+    sessions: 12,
+    events: 240,
+    last_ok_at: FIXTURE_NOW - 120_000,
+    error_count: 0,
+    updated_at: FIXTURE_NOW - 120_000,
+    hidden_chars: false,
+    ...overrides,
+  };
+}
+
+export function makeSourcesView(overrides: Partial<SourcesView> = {}): SourcesView {
+  return {
+    sources: [
+      makeSourceStatus({ provider: "claude_code", display_name: "Claude Code" }),
+      makeSourceStatus({
+        provider: "codex",
+        display_name: "Codex",
+        root_dir: "/tmp/mock-codex",
+        sessions: 8,
+      }),
+      makeSourceStatus({
+        provider: "antigravity",
+        display_name: "Antigravity",
+        root_dir: "/tmp/mock-gemini",
+        sessions: 5,
+      }),
+    ],
+    ...overrides,
+  };
+}
+
+export function makeRemoteProfile(
+  overrides: Partial<RemoteProfileView> = {},
+): RemoteProfileView {
+  return {
+    profile: "online",
+    base_url: "https://api.example.com/v1",
+    host: "api.example.com",
+    model: "example-embedding",
+    dimensions: 1024,
+    min_similarity: 0.5,
+    spec_id: "spec-online-1",
+    key: "ready",
+    in_use: false,
+    consented: false,
+    ...overrides,
+  };
+}
+
+export function makeEmbeddingCatalog(
+  overrides: Partial<EmbeddingCatalogView> = {},
+): EmbeddingCatalogView {
+  return {
+    config: {
+      state: "builtin",
+      reason: null,
+      reason_message: null,
+      active_profile: "qwen3-embedding-0.6b",
+      active_model: "qwen3-embedding-0.6b",
+    },
+    models: [
+      {
+        name: "qwen3-embedding-0.6b",
+        dimensions: 1024,
+        total_bytes: 1_288_490_188,
+        downloaded_bytes: 1_288_490_188,
+        state: "ready",
+        in_use: true,
+      },
+      {
+        name: "multilingual-e5-small",
+        dimensions: 384,
+        total_bytes: 511_705_088,
+        downloaded_bytes: 0,
+        state: "missing",
+        in_use: false,
+      },
+    ],
+    remotes: [],
+    invalid_profiles: [],
+    consent: null,
+    consent_revision: 1,
+    ...overrides,
+  };
+}
+
+export function makeEmbeddingStatus(
+  overrides: Partial<EmbeddingStatusView> = {},
+): EmbeddingStatusView {
+  return {
+    state: { state: "idle" },
+    model: "qwen3-embedding-0.6b",
+    dimensions: 1024,
+    vectors_stored: 100,
+    entities_stored: 50,
+    pending_memories: 0,
+    pending_events: 0,
+    skipped_entities: 0,
+    file_bytes: 4_194_304,
+    query_state: { state: "ready" },
+    remote: null,
+    ...overrides,
+  };
+}
+
+export function makeEmbeddingProjects(
+  overrides: Partial<EmbeddingProjectsView> = {},
+): EmbeddingProjectsView {
+  return {
+    projects: [
+      {
+        project_id: "proj-alpha",
+        name: "示例项目甲",
+        hidden_chars: false,
+        merged: [{ project_id: "proj-alpha-old", name: "旧项目甲", hidden_chars: false }],
+        memories: 20,
+        events: 300,
+        blocked: null,
+      },
+      {
+        project_id: "proj-beta",
+        name: "示例项目乙",
+        hidden_chars: false,
+        merged: [],
+        memories: 10,
+        events: 150,
+        blocked: null,
+      },
+      {
+        project_id: "proj-blocked",
+        name: "禁止外发项目",
+        hidden_chars: false,
+        merged: [],
+        memories: 5,
+        events: 40,
+        blocked: "no_egress",
+      },
+      {
+        project_id: "proj-unsorted",
+        name: "未分类",
+        hidden_chars: false,
+        merged: [],
+        memories: 3,
+        events: 20,
+        blocked: "unsorted",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+export function makeConsentPreview(
+  overrides: Partial<EmbeddingConsentPreviewView> = {},
+): EmbeddingConsentPreviewView {
+  return {
+    profile: "online",
+    spec_id: "spec-online-1",
+    base_url: "https://api.example.com/v1",
+    host: "api.example.com",
+    model: "example-embedding",
+    dimensions: 1024,
+    include_events: false,
+    projects: [
+      { project_id: "proj-alpha", name: "示例项目甲", hidden_chars: false },
+      { project_id: "proj-alpha-old", name: "旧项目甲", hidden_chars: false },
+    ],
+    stats: {
+      memories: 20,
+      memory_chars: 3200,
+      events: 0,
+      event_chars: 0,
+      withheld_unapproved: 2,
+      withheld_secret: 1,
+    },
+    ...overrides,
+  };
+}
+
 export function createFakeTransport(
   overrides: Partial<DesktopTransport> = {},
 ): MockedTransport {
@@ -403,6 +599,75 @@ export function createFakeTransport(
     unpin: vi.fn(async (input) => ({
       outcome: "unpinned" as const,
       detail: { memory_id: input.memory_id },
+    })),
+    sources: vi.fn(async () => makeSourcesView()),
+    embeddingStatus: vi.fn(async () => makeEmbeddingStatus()),
+    embeddingCatalog: vi.fn(async () => makeEmbeddingCatalog()),
+    embeddingConsentSummary: vi.fn(async () => ({
+      consent: null,
+      consent_revision: 1,
+    })),
+    downloadStatus: vi.fn(async (): Promise<ModelDownloadStatusView> => ({ state: "idle" })),
+    embeddingProjects: vi.fn(async () => makeEmbeddingProjects()),
+    embeddingConsentPreview: vi.fn(async () => makeConsentPreview()),
+    setAccessPolicy: vi.fn(async (input) =>
+      makeAccessPolicy({
+        agent_mode: input.agent_mode ?? input.expected.agent_mode,
+        require_terminal: input.require_terminal ?? input.expected.require_terminal,
+      }),
+    ),
+    setSourceEnabled: vi.fn(async (input) =>
+      makeSourceStatus({ provider: input.provider, enabled: input.enabled }),
+    ),
+    pickAndSetSourceDir: vi.fn(async (input) => ({
+      outcome: "updated" as const,
+      source: makeSourceStatus({
+        provider: input.provider,
+        root_dir: `/tmp/picked-${input.provider}`,
+        is_default_dir: false,
+      }),
+    })),
+    resetSourceDir: vi.fn(async (input) =>
+      makeSourceStatus({ provider: input.provider, is_default_dir: true }),
+    ),
+    startModelDownload: vi.fn(
+      async (input): Promise<ModelDownloadStatusView> => ({
+        state: "downloading",
+        model: input.model,
+        downloaded_bytes: 0,
+        total_bytes: 511_705_088,
+      }),
+    ),
+    pauseModelDownload: vi.fn(async (): Promise<ModelDownloadStatusView> => ({ state: "idle" })),
+    useBuiltinModel: vi.fn(async () => ({ daemon: "reloaded" as const })),
+    disableEmbedding: vi.fn(async () => ({ daemon: "reloaded" as const })),
+    saveRemoteProvider: vi.fn(async (input) =>
+      makeRemoteProfile({
+        profile: input.profile ?? "online",
+        base_url: input.base_url,
+        model: input.model,
+        dimensions: input.dimensions,
+        min_similarity: input.min_similarity,
+        key: input.api_key ? "ready" : "none",
+      }),
+    ),
+    grantRemoteConsent: vi.fn(async (input) => ({
+      spec_id: input.expected_spec_id,
+      endpoint: "https://api.example.com/v1",
+      model: "example-embedding",
+      allowed_project_count: input.project_ids.length,
+      include_events: input.include_events,
+      revision: input.expected_consent_revision + 1,
+      granted_at: FIXTURE_NOW,
+      matched_profile: input.profile,
+    })),
+    useRemoteProvider: vi.fn(async () => ({ daemon: "reloaded" as const })),
+    revokeRemoteConsent: vi.fn(async (input) => ({
+      revoked: true,
+      revision: (input.expected_consent_revision ?? 1) + 1,
+      turned_off: true,
+      daemon: "reloaded" as const,
+      off_error: null,
     })),
     getThemePreference: vi.fn(async () => theme),
     setThemePreference: vi.fn(async (next) => {

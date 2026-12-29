@@ -5,6 +5,7 @@ import "./styles/app.css";
 import { App, type AppInitialOptions } from "./App";
 import type { AppPage } from "./components/Sidebar";
 import type { ConversationTarget } from "./utils/navigation";
+import type { SettingsSectionId } from "./utils/settingsDraft";
 
 function parseMockInitialOptions(): AppInitialOptions | undefined {
   if (!__SILTBED_MOCK_MODE__) {
@@ -86,8 +87,31 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     initialSearchQuery = "不存在的检索词xyz";
   }
 
+  const secParam = params.get("section");
+  let initialSettingsSection: SettingsSectionId | undefined;
+  if (
+    secParam === "access" ||
+    secParam === "sources" ||
+    secParam === "search" ||
+    secParam === "appearance" ||
+    secParam === "status"
+  ) {
+    initialSettingsSection = secParam;
+  } else if (scenario.startsWith("settings-sources")) {
+    initialSettingsSection = "sources";
+  } else if (scenario.startsWith("settings-search") || scenario.startsWith("settings-embed")) {
+    initialSettingsSection = "search";
+  } else if (scenario.startsWith("settings-appearance")) {
+    initialSettingsSection = "appearance";
+  } else if (scenario.startsWith("settings-status")) {
+    initialSettingsSection = "status";
+  } else if (scenario.startsWith("settings")) {
+    initialSettingsSection = "access";
+  }
+
   return {
     initialPage,
+    initialSettingsSection,
     initialFocusMemoryId,
     initialConversationTarget,
     initialSearchQuery,

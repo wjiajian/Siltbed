@@ -113,6 +113,86 @@ impl AppError {
         )
     }
 
+    pub(crate) fn silt_outdated() -> Self {
+        Self::with_code(
+            AppErrorKind::RouteNotFound,
+            "silt_outdated",
+            "当前安装的 `silt` 版本较旧，不支持该功能，请运行 `silt setup` 更新 `silt`。",
+        )
+    }
+
+    pub(crate) fn settings_changed() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "settings_changed",
+            "设置在别处发生了变化，请刷新后再操作。",
+        )
+    }
+
+    pub(crate) fn remote_still_active() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "remote_still_active",
+            translate_error_code("remote_still_active"),
+        )
+    }
+
+    pub(crate) fn remote_state_unknown() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "remote_state_unknown",
+            translate_error_code("remote_state_unknown"),
+        )
+    }
+
+    pub(crate) fn invalid_request_code(code: impl Into<String>) -> Self {
+        let code_str = code.into();
+        let message = translate_error_code(&code_str);
+        Self::with_code(AppErrorKind::InvalidRequest, code_str, message)
+    }
+
+    pub(crate) fn from_silt_code(code: &str) -> Self {
+        let kind = match code {
+            "write_unconfirmed" => AppErrorKind::OutcomeUnknown,
+            "silt_outdated" | "daemon_outdated" => AppErrorKind::RouteNotFound,
+            "client_outdated" => AppErrorKind::ClientOutdated,
+            "daemon_unavailable" | "sandbox_blocked" => AppErrorKind::DaemonUnavailable,
+            "invalid_arguments"
+            | "invalid_profile_name"
+            | "name_reserved"
+            | "profile_exists"
+            | "profile_in_use"
+            | "profile_not_remote"
+            | "key_empty"
+            | "key_in_use"
+            | "key_required"
+            | "no_available_profile_name"
+            | "invalid_base_url"
+            | "insecure_base_url"
+            | "missing_base_url"
+            | "invalid_model"
+            | "missing_model"
+            | "unknown_model"
+            | "invalid_dimensions"
+            | "missing_dimensions"
+            | "invalid_min_similarity"
+            | "missing_min_similarity"
+            | "invalid_max_tokens"
+            | "secret_in_prefix"
+            | "invalid_prefix_length"
+            | "invalid_api_key"
+            | "invalid_secret_name"
+            | "secret_invalid_content"
+            | "secret_too_large"
+            | "model_missing"
+            | "model_incomplete"
+            | "consent_required"
+            | "host_mismatch" => AppErrorKind::InvalidRequest,
+            _ => AppErrorKind::DaemonError,
+        };
+        Self::with_code(kind, code, translate_error_code(code))
+    }
+
     pub(crate) fn presence_required() -> Self {
         Self::new(
             AppErrorKind::PresenceRequired,
@@ -215,11 +295,11 @@ fn map_remote_error(status: u16, code: &str) -> AppError {
             error_codes::BAD_REQUEST | error_codes::INVALID_JSON | error_codes::UNKNOWN_FIELD
         )
     {
-        return AppError::with_code(
-            AppErrorKind::InvalidRequest,
-            code,
-            "请求参数不符合守护进程要求。",
+        let message = translate_error_code_known(code).map_or_else(
+            || "请求参数不符合守护进程要求。".to_string(),
+            str::to_string,
         );
+        return AppError::with_code(AppErrorKind::InvalidRequest, code, message);
     }
 
     let message = match code {
@@ -231,9 +311,137 @@ fn map_remote_error(status: u16, code: &str) -> AppError {
         error_codes::SHUTTING_DOWN => "守护进程正在重启，请稍后重试。",
         error_codes::PAYLOAD_TOO_LARGE => "请求体积超出上限。",
         error_codes::FORBIDDEN_ORIGIN | error_codes::INVALID_HOST => "本地接口安全校验未通过。",
-        _ => "守护进程返回错误，未能完成请求。",
+        _ => {
+            return AppError::with_code(
+                AppErrorKind::DaemonError,
+                code,
+                translate_error_code_known(code).map_or_else(
+                    || "守护进程返回错误，未能完成请求。".to_string(),
+                    str::to_string,
+                ),
+            );
+        }
     };
     AppError::with_code(AppErrorKind::DaemonError, code, message)
+}
+
+/// Translate any known stable error code from `silt`, `memoryd`, or `siltbed-app` into a
+/// content-free Chinese explanation; unknown codes receive a generic message plus the code (§17.4).
+pub fn translate_error_code(code: &str) -> String {
+    match translate_error_code_known(code) {
+        Some(msg) => msg.to_string(),
+        None => format!("操作未能完成（错误码：{code}）。"),
+    }
+}
+
+pub(crate) fn translate_error_code_known(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "settings_changed" => "设置在别处发生了变化，请刷新后再操作。",
+        "silt_outdated" => {
+            "当前安装的 `silt` 版本较旧，不支持该功能，请运行 `silt setup` 更新 `silt`。"
+        }
+        "daemon_outdated" => "后台守护进程版本较旧，请先运行 `silt setup` 更新，再重新打开客户端。",
+        "client_outdated" => "当前客户端版本较旧，请更新客户端后再试。",
+        "daemon_unavailable" => "无法连接到 Siltbed 守护进程，请确认服务状态后重试。",
+        "sandbox_blocked" => "访问 Siltbed 本地目录或通信套接字被系统限制。",
+        "daemon_error" => "守护进程返回错误，未能完成请求。",
+        "silt_read_failed" => "读取本地向量配置失败，请检查 `silt` 安装状态。",
+        "download_failed" => "模型下载意外中断，请重试。",
+        "directory_picker_unavailable" => "当前环境无法打开系统目录选择窗口。",
+
+        // Source directory validation (§17.3)
+        error_codes::SOURCE_DIR_NOT_ABSOLUTE => "目录必须是绝对路径。",
+        error_codes::SOURCE_DIR_NOT_FOUND => "所选目录不存在或不是有效目录。",
+        error_codes::SOURCE_DIR_UNREADABLE => "所选目录不可读，请检查目录权限。",
+        error_codes::SOURCE_DIR_TOO_BROAD => {
+            "不能选择根目录、用户主目录，或 Siltbed 数据目录及其上下级目录。"
+        }
+        error_codes::SOURCE_DIR_OVERLAP => "所选目录与其他对话来源的目录相同或互相包含。",
+        error_codes::SOURCE_DIR_INVALID => "目录路径无效或包含非法字符。",
+
+        // Embedding config & `silt embedding add` (§17.1, §17.2)
+        "invalid_toml" => "config.toml 语法无效，请检查配置文件。",
+        "unsupported_version" => "不支持的 config.toml 版本。",
+        "invalid_retrieval_section" => "config.toml 中的 retrieval 段格式不正确。",
+        "invalid_embedding_name" => "config.toml 中的 retrieval.embedding 配置值不正确。",
+        "missing_embedding_profile" => "找不到指定的向量配置项。",
+        "invalid_embedding_section" => "config.toml 中的 embedding 段格式不正确。",
+        "invalid_embedding_profile" => "config.toml 中的向量配置项格式不正确。",
+        "missing_kind" => "向量配置缺少 kind 字段。",
+        "unsupported_kind" => "当前版本不支持该向量供应商类型。",
+        "missing_model" => "请填写模型名称。",
+        "invalid_model" => "模型名称不能为空，且不能包含控制字符。",
+        "unknown_model" => "未知的内置模型名称。",
+        "missing_base_url" => "请填写接口地址。",
+        "invalid_base_url" => "接口地址格式无效（禁止包含账号密码、查询参数、片段或非法字符）。",
+        "insecure_base_url" => "非本机回环地址必须使用 https://。",
+        "missing_dimensions" => "请填写向量维度。",
+        "invalid_dimensions" => "向量维度必须为 1 到 4096 之间的整数。",
+        "missing_min_similarity" => "请填写相似度门槛。",
+        "invalid_min_similarity" => "相似度门槛必须在 0 到 1 之间（不含端点）。",
+        "invalid_max_tokens" => "max_tokens 不能小于 64。",
+        "invalid_query_prefix" => "query_prefix 必须是字符串。",
+        "invalid_document_prefix" => "document_prefix 必须是字符串。",
+        "secret_in_prefix" => "前缀内容中检测到疑似密钥，已拒绝保存。",
+        "invalid_prefix_length" => "前缀长度接近或超过 max_tokens 上限。",
+        "invalid_send_dimensions" => "send_dimensions 必须是布尔值。",
+        "invalid_api_key" => "api_key 只允许使用 `file:<名称>` 引用，禁止直接写入密钥。",
+        "invalid_profile_name" => "配置名称只能包含字母、数字、下划线和短横线（1–64 字符）。",
+        "name_reserved" => "配置名称不能与内置模型同名。",
+        "profile_exists" => "已存在同名配置。",
+        "profile_in_use" => "该配置正在使用中，不能直接修改，请先停用或切换后再改。",
+        "profile_not_remote" => "同名配置不是在线供应商，无法修改。",
+        "key_empty" => "密钥不能为空。",
+        "key_in_use" => "该密钥文件同时被其他配置引用，拒绝覆盖。",
+        "key_required" => "接口地址换了主机，请重新输入密钥。",
+        "key_read_failed" => "读取密钥输入失败。",
+        "no_available_profile_name" => "没有可用的配置名称。",
+        "unsafe_config_path" => "config.toml 是符号链接或非常规文件，拒绝读取或修改。",
+        "config_too_large" => "config.toml 超过大小上限。",
+        "config_unreadable" => "无法读取 config.toml，请检查文件权限。",
+        "config_write_failed" => "保存 config.toml 失败，请检查目录权限。",
+        "write_unconfirmed" => {
+            "配置或密钥文件已写入但未能确认落盘，结果未知。系统不会自动重发，请刷新核对当前状态。"
+        }
+        "invalid_arguments" => "命令参数格式无效。",
+        "invalid_utf8" => "config.toml 不是有效的 UTF-8 文本。",
+
+        // Secrets (`SecretError::code`)
+        "invalid_secret_name" => "密钥名称不合法（只允许字母、数字、下划线和短横线）。",
+        "secret_missing" => "密钥文件不存在。",
+        "secret_symlink" => "密钥路径不能是符号链接或非常规文件。",
+        "secret_unsafe_permissions" => "密钥目录或文件权限不安全（要求目录 0700、文件 0600）。",
+        "secret_invalid_content" => "密钥内容无效或包含非法控制字符。",
+        "secret_too_large" => "密钥文件超过大小上限。",
+        "secret_io_error" => "读写密钥文件失败。",
+
+        // Model files & download (`FilesError::code`)
+        "model_missing" => "该内置模型尚未下载，请先下载后再启用。",
+        "model_incomplete" => "该内置模型文件不完整，请继续下载完成后再启用。",
+        "model_busy" => "另一个任务正在下载或导入该模型，请稍后再试。",
+        "file_missing" => "缺少必需的模型文件。",
+        "size_mismatch" => "模型文件大小与预期不符。",
+        "hash_mismatch" => "模型文件 SHA-256 校验未通过。",
+        "size_exceeded" => "模型文件超过预期大小。",
+        "unsafe_path" => "模型目录或文件路径不安全（拒绝符号链接）。",
+        "http_error" => "下载模型时网络请求失败，请检查网络后重试。",
+        "insecure_redirect" => "下载被重定向到非 HTTPS 地址，已拒绝。",
+        "cancelled" => "下载已取消。",
+        "io_error" => "本地磁盘读写失败。",
+
+        // Consent & switching (§17.1, §17.4)
+        "config_changed" => "在线供应商配置刚才发生了变化，请刷新后再试。",
+        "consent_required" => "尚未同意向该在线供应商外发内容，请先完成同意步骤。",
+        "remote_still_active" => "没能先停用这个供应商，没有提交同意。请先停用后再试。",
+        "remote_state_unknown" => "没能确认后台服务现在有没有在用这个在线供应商。",
+        "host_mismatch" => "输入的主机名与目标主机不完全一致。",
+        "project_unsorted" => "未分类项目不能用于外发。",
+        "project_no_egress" => "已标记禁止外发的项目不能选择。",
+        "merged_target_not_allowed" => "已并入目标项目的源项目需要连同目标项目一起放行。",
+        "merged_target_unsorted" => "并入目标属于未分类项目，不能外发。",
+        "merged_target_no_egress" => "并入目标已禁止外发，不能选择。",
+        _ => return None,
+    })
 }
 
 impl fmt::Display for AppError {

@@ -1,19 +1,26 @@
 //! Siltbed Tauri 2 desktop shell (§3.2, §6.1, §12.1).
 
 pub mod commands;
+pub mod picker;
 pub mod presence;
 pub mod theme;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use siltbed_app::{AppConfig, PresenceCheck, SiltbedApp};
+use siltbed_app::{AppConfig, DirectoryPicker, PresenceCheck, SiltbedApp};
 use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
-use tauri::{Manager as _, WebviewUrl, WindowEvent};
+use tauri::{Manager as _, RunEvent, WebviewUrl, WindowEvent};
 use url::Url;
 
 use crate::commands::DesktopState;
+use crate::picker::PlatformDirectoryPicker;
 use crate::presence::PlatformPresenceCheck;
 use crate::theme::load_theme;
+
+/// Maximum time the desktop shell waits for a graceful download subprocess shutdown on window
+/// close / app exit before falling back to immediate abort (§17.4).
+const DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Window geometry defaults (§6.1).
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1440.0;
@@ -57,6 +64,7 @@ pub fn build_log_filter() -> tracing_subscriber::EnvFilter {
 }
 
 /// Launch the Siltbed desktop application.
+#[allow(clippy::too_many_lines)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(build_log_filter())
@@ -64,14 +72,20 @@ pub fn run() {
 
     let app_config = AppConfig::from_env().expect("failed to resolve Siltbed paths");
     let presence = Arc::new(PlatformPresenceCheck::new());
+    let picker = Arc::new(PlatformDirectoryPicker::new());
     let presence_trait: Arc<dyn PresenceCheck> = Arc::clone(&presence) as Arc<dyn PresenceCheck>;
-    let siltbed_app = Arc::new(SiltbedApp::new(app_config, presence_trait));
+    let picker_trait: Arc<dyn DirectoryPicker> = Arc::clone(&picker) as Arc<dyn DirectoryPicker>;
+    let siltbed_app = Arc::new(SiltbedApp::new(app_config, presence_trait, picker_trait));
 
     let app_for_setup = Arc::clone(&siltbed_app);
     let presence_for_setup = Arc::clone(&presence);
+    let picker_for_setup = Arc::clone(&picker);
+    let app_for_run = Arc::clone(&siltbed_app);
+    let presence_for_run = Arc::clone(&presence);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(move |app| {
+            picker_for_setup.set_app_handle(app.handle().clone());
             let config_dir = app.path().app_config_dir()?;
             let saved_theme = load_theme(&config_dir);
 
@@ -110,9 +124,14 @@ pub fn run() {
                     WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
                 ) {
                     // Invalidate any pending LAContext immediately so macOS dismisses the prompt,
-                    // then exit cleanly without touching memoryd (§12.1).
+                    // stop and reap any active model download subprocess within a hard 3s budget
+                    // (§17.4), then exit cleanly without touching memoryd (§12.1).
                     app_on_close.end_verification();
                     presence_on_close.invalidate_all();
+                    tauri::async_runtime::block_on(
+                        app_on_close
+                            .shutdown_downloads_with_timeout(DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT),
+                    );
                     app_handle.exit(0);
                 }
             });
@@ -145,11 +164,40 @@ pub fn run() {
             commands::restore,
             commands::pin,
             commands::unpin,
+            commands::sources,
+            commands::embedding_status,
+            commands::embedding_catalog,
+            commands::embedding_consent_summary,
+            commands::download_status,
+            commands::embedding_projects,
+            commands::embedding_consent_preview,
+            commands::set_access_policy,
+            commands::set_source_enabled,
+            commands::pick_and_set_source_dir,
+            commands::reset_source_dir,
+            commands::start_model_download,
+            commands::pause_model_download,
+            commands::use_builtin_model,
+            commands::disable_embedding,
+            commands::save_remote_provider,
+            commands::grant_remote_consent,
+            commands::use_remote_provider,
+            commands::revoke_remote_consent,
             commands::get_theme_preference,
             commands::set_theme_preference,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Siltbed desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Siltbed desktop");
+
+    app.run(move |_app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            app_for_run.end_verification();
+            presence_for_run.invalidate_all();
+            tauri::async_runtime::block_on(
+                app_for_run.shutdown_downloads_with_timeout(DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT),
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -314,6 +362,7 @@ mod tests {
             "tauri-plugin-fs",
             "tauri-plugin-http",
             "tauri-plugin-opener",
+            "tauri-plugin-dialog",
         ] {
             assert!(
                 !cargo_toml.contains(forbidden),

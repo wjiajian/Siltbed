@@ -61,6 +61,66 @@ pub(crate) fn sanitize_prompt_title(raw: &str) -> String {
     out
 }
 
+/// Sanitize untrusted single-line text (e.g. hostnames, source names, model names) for inclusion
+/// in a Rust-generated presence prompt without eliding characters (§17.4).
+pub(crate) fn sanitize_prompt_inline(raw: &str) -> String {
+    let cleaned = sanitize_control_and_invisible(raw);
+    let mut folded = String::with_capacity(cleaned.len());
+    let mut prev_space = false;
+    for ch in cleaned.chars() {
+        if ch == '\n' || ch.is_whitespace() {
+            if !prev_space && !folded.is_empty() {
+                folded.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            folded.push(ch);
+        }
+    }
+    folded.trim().to_string()
+}
+
+/// Sanitize a filesystem path for a presence prompt, eliding the middle with `…` when longer than
+/// `max_chars` so both the prefix and leaf directory remain visible (§17.4).
+pub(crate) fn sanitize_prompt_middle_ellipsis(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_prompt_inline(raw);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return clean;
+    }
+    let keep = max_chars - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out = String::with_capacity(clean.len());
+    for &ch in &chars[..head] {
+        out.push(ch);
+    }
+    out.push('…');
+    for &ch in &chars[chars.len() - tail..] {
+        out.push(ch);
+    }
+    out
+}
+
+/// Human-readable byte size string for model verification prompts (e.g. `451.0 MiB`).
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Factual Chinese description for every persisted [`PromotionDenialReason`] (§6.2, §11.3).
 pub(crate) const fn denial_reason_label(reason: PromotionDenialReason) -> &'static str {
     match reason {

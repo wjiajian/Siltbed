@@ -17,13 +17,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use siltbed_core::api::human::{
-    AccessPolicy, DaemonStatus, HumanApproveRequest, HumanArchiveRequest,
-    HumanDismissArchiveRequest, HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
-    HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
-    HumanPinRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanSessionEventsRequest, HumanSessionMemoriesRequest,
-    HumanSessionsRequest, HumanSessionsResponse, HumanUnpinRequest, MemoryHistoryOutcome,
-    SessionEventsOutcome, SessionMemoriesOutcome,
+    AccessPolicy, DaemonStatus, EmbeddingConsent, EmbeddingConsentState, EmbeddingStatus,
+    HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanDismissArchiveRequest,
+    HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
+    HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest,
+    HumanEmbeddingProjectsResponse, HumanMemoriesRequest, HumanMemoriesResponse,
+    HumanMemoryHistoryRequest, HumanOpenRequest, HumanPinRequest, HumanRestoreRequest,
+    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
+    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
+    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
+    SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
 };
 use siltbed_core::api::limits::{DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPAWN_TIMEOUT_MS};
 use siltbed_core::api::memory::{
@@ -39,7 +42,7 @@ use siltbed_rpc::ApiError;
 use tokio::sync::Mutex;
 
 use crate::error::AppError;
-use crate::gate::{ContentReadPermit, MutatePermit};
+use crate::gate::{ContentReadPermit, CriticalPermit, MutatePermit, TightenPermit};
 
 struct CachedClient {
     spawn_executable: Option<PathBuf>,
@@ -118,6 +121,43 @@ impl RpcTransport {
             .status()
             .await
             .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_sources(&self) -> Result<HumanSourcesResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .sources()
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_embedding(&self) -> Result<EmbeddingStatus, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .embedding()
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    /// Read ONLY the content-free summary of active remote embedding consent (empty request;
+    /// discards any `resolved_projects` names so settings stay usable while content is masked,
+    /// §17.4).
+    pub(crate) async fn read_embedding_consent_summary(
+        &self,
+    ) -> Result<(Option<EmbeddingConsent>, i64), AppError> {
+        let (client, installed) = self.current_client().await;
+        let resp = client
+            .embedding_consent(&HumanEmbeddingConsentRequest::default())
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))?;
+        Ok((resp.consent, resp.revision))
+    }
+
+    /// Best-effort reload notification after a background model download finishes for an already
+    /// active built-in model (§17.4).
+    pub(crate) async fn send_embedding_reload_best_effort(&self) {
+        let (client, _) = self.current_client().await;
+        let _ = client.embedding_reload().await;
     }
 
     /// Best-effort fetch of a stored memory title purely to display inside a Rust-generated
@@ -251,6 +291,29 @@ impl RpcTransport {
             .map_err(|err| AppError::from_read_api_error(&err, installed))
     }
 
+    pub(crate) async fn read_embedding_projects(
+        &self,
+        _permit: &ContentReadPermit,
+    ) -> Result<HumanEmbeddingProjectsResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .embedding_projects()
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_embedding_consent_preview(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanEmbeddingConsentRequest,
+    ) -> Result<HumanEmbeddingConsentResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .embedding_consent(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
     // -----------------------------------------------------------------------
     // Mutations (compile-time gated by consuming `MutatePermit` by value!)
     // -----------------------------------------------------------------------
@@ -380,6 +443,81 @@ impl RpcTransport {
         let (client, installed) = self.prepare_mutation().await?;
         client
             .unpin(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    // -----------------------------------------------------------------------
+    // D3 settings mutations (compile-time gated by Tighten / Mutate / Critical permits)
+    // -----------------------------------------------------------------------
+
+    pub(crate) async fn send_access_set_tighten(
+        &self,
+        _permit: TightenPermit,
+        req: &HumanAccessSetRequest,
+    ) -> Result<AccessPolicy, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .access_set(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    pub(crate) async fn send_access_set_critical(
+        &self,
+        _permit: CriticalPermit,
+        req: &HumanAccessSetRequest,
+    ) -> Result<AccessPolicy, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .access_set(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    pub(crate) async fn send_source_set_tighten(
+        &self,
+        _permit: TightenPermit,
+        req: &HumanSourceSetRequest,
+    ) -> Result<SourceStatusItem, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .source_set(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    pub(crate) async fn send_source_set_mutate(
+        &self,
+        _permit: MutatePermit,
+        req: &HumanSourceSetRequest,
+    ) -> Result<SourceStatusItem, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .source_set(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    pub(crate) async fn send_embedding_consent_set(
+        &self,
+        _permit: CriticalPermit,
+        req: &HumanEmbeddingConsentSetRequest,
+    ) -> Result<EmbeddingConsent, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .embedding_consent_set(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    pub(crate) async fn send_embedding_consent_revoke(
+        &self,
+        _permit: TightenPermit,
+    ) -> Result<EmbeddingConsentState, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .embedding_consent_revoke()
             .await
             .map_err(|err| AppError::from_mutation_api_error(&err, installed))
     }

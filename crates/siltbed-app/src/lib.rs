@@ -23,9 +23,12 @@
 
 mod app;
 pub mod d2_types;
+pub mod d3_types;
 mod error;
 pub mod gate;
 mod sanitize;
+mod settings;
+mod silt_runner;
 mod transport;
 pub mod types;
 
@@ -44,7 +47,24 @@ pub use d2_types::{
     SessionMemoryItemView, SessionMemoryPlacementView, SessionParentFilterInput,
     SessionTitleSourceView, SessionsPageView,
 };
-pub use error::{AppError, AppErrorKind};
+pub use d3_types::{
+    BuiltinModelFileStateView, BuiltinModelView, ConsentProjectNameView, DaemonReloadStateView,
+    DirectoryPickFuture, DirectoryPickOutcome, DirectoryPicker, DisableEmbeddingInput,
+    EgressScopeStatsView, EmbeddingActionResultView, EmbeddingCatalogView,
+    EmbeddingConfigStateView, EmbeddingConfigSummaryView, EmbeddingConsentPreviewInput,
+    EmbeddingConsentPreviewView, EmbeddingConsentStateView, EmbeddingConsentSummaryView,
+    EmbeddingProjectBlockReasonView, EmbeddingProjectItemView, EmbeddingProjectsView,
+    EmbeddingQueryStateView, EmbeddingRemoteStatusView, EmbeddingStatusView,
+    EmbeddingWorkerStateView, ExpectedAccessPolicyInput, ExpectedEmbeddingConfigInput,
+    ExpectedSourceStateInput, GrantRemoteConsentInput, InvalidEmbeddingProfileView,
+    MergedEmbeddingProjectView, ModelDownloadStatusView, RemoteKeyStateView, RemoteProfileView,
+    ResetSourceDirInput, RevokeRemoteConsentInput, RevokeRemoteConsentResultView,
+    SaveRemoteProviderInput, SecretInput, SetAccessPolicyInput, SetSourceDirInput,
+    SetSourceDirOutcomeView, SetSourceEnabledInput, SourceStatusView, SourcesView,
+    StartModelDownloadInput, UnavailableDirectoryPicker, UseBuiltinModelInput,
+    UseRemoteProviderInput,
+};
+pub use error::{AppError, AppErrorKind, translate_error_code};
 pub use gate::{
     ActionTier, BatchMutatePermit, ContentReadPermit, CriticalPermit, MAX_BATCH_APPROVE_ITEMS,
     MutatePermit, PRESENCE_WINDOW_MS, PresenceCheck, PresenceFuture, PresenceGate, PresenceOutcome,

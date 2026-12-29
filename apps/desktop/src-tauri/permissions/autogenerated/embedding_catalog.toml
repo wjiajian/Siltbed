@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-embedding-catalog"
+description = "Enables the embedding_catalog command without any pre-configured scope."
+commands.allow = ["embedding_catalog"]
+
+[[permission]]
+identifier = "deny-embedding-catalog"
+description = "Denies the embedding_catalog command without any pre-configured scope."
+commands.deny = ["embedding_catalog"]

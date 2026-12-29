@@ -16,14 +16,21 @@ use std::time::Instant;
 use siltbed_app::{
     AccessPolicyView, AppError, AppErrorKind, ApproveInput, ApproveOutcomeView, ArchiveInput,
     ArchiveOutcomeView, BatchApproveInput, BatchApproveResultView, BatchDismissOutcomeView,
-    ConnectionStatusView, DaemonStatusView, DismissArchiveOutcomeView, DismissInput,
-    DismissOutcomeView, DismissSessionInput, EditAndApproveInput, EditAndApproveOutcomeView,
-    EventContextInput, EventContextOutcomeView, ListMemoriesInput, ListSessionsInput,
+    ConnectionStatusView, DaemonStatusView, DisableEmbeddingInput, DismissArchiveOutcomeView,
+    DismissInput, DismissOutcomeView, DismissSessionInput, EditAndApproveInput,
+    EditAndApproveOutcomeView, EmbeddingActionResultView, EmbeddingCatalogView,
+    EmbeddingConsentPreviewInput, EmbeddingConsentPreviewView, EmbeddingConsentStateView,
+    EmbeddingConsentSummaryView, EmbeddingProjectsView, EmbeddingStatusView, EventContextInput,
+    EventContextOutcomeView, GrantRemoteConsentInput, ListMemoriesInput, ListSessionsInput,
     MemoriesPageView, MemoryDetailInput, MemoryDetailOutcomeView, MemoryIdReasonInput,
-    PendingReviewsPageView, PinOutcomeView, PresenceStatusView, RestoreOutcomeView,
-    ReviewFilterInput, RevokeOutcomeView, SearchInput, SearchResultView, SessionEventsInput,
+    ModelDownloadStatusView, PendingReviewsPageView, PinOutcomeView, PresenceStatusView,
+    RemoteProfileView, ResetSourceDirInput, RestoreOutcomeView, ReviewFilterInput,
+    RevokeOutcomeView, RevokeRemoteConsentInput, RevokeRemoteConsentResultView,
+    SaveRemoteProviderInput, SearchInput, SearchResultView, SessionEventsInput,
     SessionEventsOutcomeView, SessionMemoriesInput, SessionMemoriesOutcomeView, SessionsPageView,
-    SiltbedApp, UnpinOutcomeView,
+    SetAccessPolicyInput, SetSourceDirInput, SetSourceDirOutcomeView, SetSourceEnabledInput,
+    SiltbedApp, SourceStatusView, SourcesView, StartModelDownloadInput, UnpinOutcomeView,
+    UseBuiltinModelInput, UseRemoteProviderInput,
 };
 use tauri::{State, WebviewWindow};
 
@@ -263,6 +270,188 @@ pub async fn unpin(
     input: MemoryIdReasonInput,
 ) -> Result<UnpinOutcomeView, AppError> {
     run_logged("unpin", state.app.unpin(input)).await
+}
+
+// ---------------------------------------------------------------------------
+// D3 Settings commands (§17.4, §17.5)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn sources(state: State<'_, DesktopState>) -> Result<SourcesView, AppError> {
+    run_logged("sources", state.app.sources()).await
+}
+
+#[tauri::command]
+pub async fn embedding_status(
+    state: State<'_, DesktopState>,
+) -> Result<EmbeddingStatusView, AppError> {
+    run_logged("embedding_status", state.app.embedding_status()).await
+}
+
+#[tauri::command]
+pub async fn embedding_catalog(
+    state: State<'_, DesktopState>,
+) -> Result<EmbeddingCatalogView, AppError> {
+    run_logged("embedding_catalog", state.app.embedding_catalog()).await
+}
+
+#[tauri::command]
+pub async fn embedding_consent_summary(
+    state: State<'_, DesktopState>,
+) -> Result<EmbeddingConsentStateView, AppError> {
+    run_logged(
+        "embedding_consent_summary",
+        state.app.embedding_consent_summary(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn download_status(
+    state: State<'_, DesktopState>,
+) -> Result<ModelDownloadStatusView, AppError> {
+    let started = Instant::now();
+    let status = state.app.download_status();
+    tracing::info!(
+        command = "download_status",
+        elapsed_ms = started.elapsed().as_millis(),
+        "ok"
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn embedding_projects(
+    state: State<'_, DesktopState>,
+) -> Result<EmbeddingProjectsView, AppError> {
+    run_logged("embedding_projects", state.app.embedding_projects()).await
+}
+
+#[tauri::command]
+pub async fn embedding_consent_preview(
+    state: State<'_, DesktopState>,
+    input: EmbeddingConsentPreviewInput,
+) -> Result<EmbeddingConsentPreviewView, AppError> {
+    run_logged(
+        "embedding_consent_preview",
+        state.app.embedding_consent_preview(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_access_policy(
+    state: State<'_, DesktopState>,
+    input: SetAccessPolicyInput,
+) -> Result<AccessPolicyView, AppError> {
+    run_logged("set_access_policy", state.app.set_access_policy(input)).await
+}
+
+#[tauri::command]
+pub async fn set_source_enabled(
+    state: State<'_, DesktopState>,
+    input: SetSourceEnabledInput,
+) -> Result<SourceStatusView, AppError> {
+    run_logged("set_source_enabled", state.app.set_source_enabled(input)).await
+}
+
+#[tauri::command]
+pub async fn pick_and_set_source_dir(
+    state: State<'_, DesktopState>,
+    input: SetSourceDirInput,
+) -> Result<SetSourceDirOutcomeView, AppError> {
+    run_logged(
+        "pick_and_set_source_dir",
+        state.app.pick_and_set_source_dir(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_source_dir(
+    state: State<'_, DesktopState>,
+    input: ResetSourceDirInput,
+) -> Result<SourceStatusView, AppError> {
+    run_logged("reset_source_dir", state.app.reset_source_dir(input)).await
+}
+
+#[tauri::command]
+pub async fn start_model_download(
+    state: State<'_, DesktopState>,
+    input: StartModelDownloadInput,
+) -> Result<ModelDownloadStatusView, AppError> {
+    run_logged(
+        "start_model_download",
+        state.app.start_model_download(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pause_model_download(
+    state: State<'_, DesktopState>,
+) -> Result<ModelDownloadStatusView, AppError> {
+    run_logged("pause_model_download", state.app.pause_model_download()).await
+}
+
+#[tauri::command]
+pub async fn use_builtin_model(
+    state: State<'_, DesktopState>,
+    input: UseBuiltinModelInput,
+) -> Result<EmbeddingActionResultView, AppError> {
+    run_logged("use_builtin_model", state.app.use_builtin_model(input)).await
+}
+
+#[tauri::command]
+pub async fn disable_embedding(
+    state: State<'_, DesktopState>,
+    input: DisableEmbeddingInput,
+) -> Result<EmbeddingActionResultView, AppError> {
+    run_logged("disable_embedding", state.app.disable_embedding(input)).await
+}
+
+#[tauri::command]
+pub async fn save_remote_provider(
+    state: State<'_, DesktopState>,
+    input: SaveRemoteProviderInput,
+) -> Result<RemoteProfileView, AppError> {
+    run_logged(
+        "save_remote_provider",
+        state.app.save_remote_provider(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn grant_remote_consent(
+    state: State<'_, DesktopState>,
+    input: GrantRemoteConsentInput,
+) -> Result<EmbeddingConsentSummaryView, AppError> {
+    run_logged(
+        "grant_remote_consent",
+        state.app.grant_remote_consent(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn use_remote_provider(
+    state: State<'_, DesktopState>,
+    input: UseRemoteProviderInput,
+) -> Result<EmbeddingActionResultView, AppError> {
+    run_logged("use_remote_provider", state.app.use_remote_provider(input)).await
+}
+
+#[tauri::command]
+pub async fn revoke_remote_consent(
+    state: State<'_, DesktopState>,
+    input: RevokeRemoteConsentInput,
+) -> Result<RevokeRemoteConsentResultView, AppError> {
+    run_logged(
+        "revoke_remote_consent",
+        state.app.revoke_remote_consent(input),
+    )
+    .await
 }
 
 #[tauri::command]

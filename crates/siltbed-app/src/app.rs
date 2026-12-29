@@ -43,12 +43,14 @@ use crate::d2_types::{
     SessionMemoriesOutcomeView, SessionParentFilterInput, SessionsPageView,
 };
 
+use crate::d3_types::{DirectoryPicker, UnavailableDirectoryPicker};
 use crate::error::{AppError, AppErrorKind};
 use crate::gate::{
     ContentReadPermit, MAX_BATCH_APPROVE_ITEMS, PresenceCheck, PresenceGate, PresenceStatusView,
     PromptAction, PromptSpec, SystemWallClock, WallClock,
 };
 use crate::sanitize::sanitize_for_display;
+use crate::silt_runner::SiltRunner;
 use crate::transport::RpcTransport;
 use crate::types::{
     AccessPolicyView, ApproveInput, ApproveOutcomeView, ArchiveInput, ArchiveOutcomeView,
@@ -69,6 +71,7 @@ pub struct AppConfig {
     pub is_default_dir: bool,
     pub request_timeout: Option<Duration>,
     pub spawn_timeout: Option<Duration>,
+    pub silt_timeout: Option<Duration>,
 }
 
 impl AppConfig {
@@ -79,6 +82,7 @@ impl AppConfig {
             is_default_dir,
             request_timeout: None,
             spawn_timeout: None,
+            silt_timeout: None,
         }
     }
 
@@ -106,35 +110,76 @@ impl AppConfig {
         self.spawn_timeout = Some(timeout);
         self
     }
+
+    #[must_use]
+    pub fn with_silt_timeout(mut self, timeout: Duration) -> Self {
+        self.silt_timeout = Some(timeout);
+        self
+    }
 }
 
-/// Core Siltbed desktop application service (Tauri-free, §3, §11.3).
+/// Core Siltbed desktop application service (Tauri-free, §3, §11.3, §17.4).
 pub struct SiltbedApp {
     is_default_dir: bool,
-    transport: RpcTransport,
-    gate: PresenceGate,
+    pub(crate) transport: Arc<RpcTransport>,
+    pub(crate) runner: Arc<SiltRunner>,
+    pub(crate) gate: PresenceGate,
+    pub(crate) directory_picker: Arc<dyn DirectoryPicker>,
+    pub(crate) settings_lock: tokio::sync::Mutex<()>,
 }
 
 impl SiltbedApp {
-    /// Create a new [`SiltbedApp`] backed by the system wall clock and the platform
-    /// [`PresenceCheck`] supplied by the desktop shell.
-    pub fn new(config: AppConfig, presence: Arc<dyn PresenceCheck>) -> Self {
-        Self::with_clock(config, presence, Arc::new(SystemWallClock))
+    /// Create a new [`SiltbedApp`] backed by the system wall clock, the platform
+    /// [`PresenceCheck`], and the platform [`DirectoryPicker`] supplied by the desktop shell.
+    pub fn new(
+        config: AppConfig,
+        presence: Arc<dyn PresenceCheck>,
+        directory_picker: Arc<dyn DirectoryPicker>,
+    ) -> Self {
+        Self::with_picker_and_clock(
+            config,
+            presence,
+            directory_picker,
+            Arc::new(SystemWallClock),
+        )
     }
 
-    /// Create a [`SiltbedApp`] with an injected [`WallClock`] (for deterministic testing).
+    /// Create a [`SiltbedApp`] with an injected [`WallClock`] and default unavailable picker
+    /// (for deterministic D1/D2 tests).
     pub fn with_clock(
         config: AppConfig,
         presence: Arc<dyn PresenceCheck>,
         clock: Arc<dyn WallClock>,
     ) -> Self {
-        let transport =
-            RpcTransport::new(config.paths, config.request_timeout, config.spawn_timeout);
+        Self::with_picker_and_clock(
+            config,
+            presence,
+            Arc::new(UnavailableDirectoryPicker),
+            clock,
+        )
+    }
+
+    /// Create a [`SiltbedApp`] with injected [`DirectoryPicker`] and [`WallClock`].
+    pub fn with_picker_and_clock(
+        config: AppConfig,
+        presence: Arc<dyn PresenceCheck>,
+        directory_picker: Arc<dyn DirectoryPicker>,
+        clock: Arc<dyn WallClock>,
+    ) -> Self {
+        let runner = Arc::new(SiltRunner::new(config.paths.clone(), config.silt_timeout));
+        let transport = Arc::new(RpcTransport::new(
+            config.paths,
+            config.request_timeout,
+            config.spawn_timeout,
+        ));
         let gate = PresenceGate::new(presence, clock);
         Self {
             is_default_dir: config.is_default_dir,
             transport,
+            runner,
             gate,
+            directory_picker,
+            settings_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -232,7 +277,7 @@ impl SiltbedApp {
     /// 3. Runs `op` with a [`ContentReadPermit`] (required by every content read on [`RpcTransport`]).
     /// 4. Re-checks verification before returning so mid-read expiry/rollback/manual-end discards
     ///    all content. Never extends the 5-minute window.
-    async fn guarded_content_read<'a, T, F, Fut>(&'a self, op: F) -> Result<T, AppError>
+    pub(crate) async fn guarded_content_read<'a, T, F, Fut>(&'a self, op: F) -> Result<T, AppError>
     where
         F: FnOnce(&'a RpcTransport, ContentReadPermit) -> Fut,
         Fut: Future<Output = Result<(T, ContentReadPermit), AppError>>,

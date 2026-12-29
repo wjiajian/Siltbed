@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-grant-remote-consent"
+description = "Enables the grant_remote_consent command without any pre-configured scope."
+commands.allow = ["grant_remote_consent"]
+
+[[permission]]
+identifier = "deny-grant-remote-consent"
+description = "Denies the grant_remote_consent command without any pre-configured scope."
+commands.deny = ["grant_remote_consent"]

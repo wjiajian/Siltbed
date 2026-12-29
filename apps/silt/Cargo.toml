@@ -35,5 +35,6 @@ tracing-subscriber = { workspace = true }
 axum = { workspace = true }
 http = { workspace = true }
 serde_json = { workspace = true }
+siltbed-app = { workspace = true }
 tempfile = { workspace = true }
 zstd = { workspace = true }

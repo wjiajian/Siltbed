@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-use-remote-provider"
+description = "Enables the use_remote_provider command without any pre-configured scope."
+commands.allow = ["use_remote_provider"]
+
+[[permission]]
+identifier = "deny-use-remote-provider"
+description = "Denies the use_remote_provider command without any pre-configured scope."
+commands.deny = ["use_remote_provider"]
