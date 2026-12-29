@@ -22,10 +22,12 @@ pub use siltbed_core::api::search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
     RecallResult,
 };
-use siltbed_core::chunk::{effective_event_text, format_memory_index_text};
+use siltbed_core::chunk::{effective_event_text, format_memory_index_text, kept_segment_for};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
 use siltbed_core::ingest::ToolAction;
-use siltbed_core::model::{AuthorKind, EffectiveBasis, HeadState};
+use siltbed_core::lexical::{Token, tokenize_part_in_bounds};
+use siltbed_core::model::{AuthorKind, EffectiveBasis, HeadState, QuotedSpan};
+use siltbed_core::own_words::t3_added_ranges;
 use siltbed_core::recall::{
     MAX_RECALL_LIMIT, MAX_RECALL_QUERIES, MAX_RECALL_QUERY_CHARS, MAX_SNIPPET_CHARS,
     RecallCursorPosition, RecallInvalidReason, RecallLayer, RecallProjectFilter,
@@ -263,8 +265,9 @@ struct Search<'a> {
     now_ms: i64,
 }
 
-/// Picks what to show of the bytes of a text that a result is about. `None` is their beginning.
-type Pick<'p> = dyn Fn(&str, Range<usize>) -> Option<Range<usize>> + 'p;
+/// Picks what to show of the bytes `part` within kept-segment `bounds` of `text`. `None` is their
+/// beginning.
+type Pick<'p> = dyn Fn(&str, Range<usize>, Range<usize>) -> Option<Range<usize>> + 'p;
 
 /// An event with its whole text.
 struct EventText {
@@ -275,42 +278,119 @@ struct EventText {
 /// A text whose parts can be read without going through all of it: an event of 1 MiB stands behind
 /// a thousand documents of the index.
 struct Text {
-    text: String,
+    raw: String,
     /// Where every [`Text::MARKED`]th character starts.
     marks: Vec<usize>,
+    total_chars: usize,
+    /// Merged, sorted, non-overlapping removed char ranges (T3 wrappers, §16.2).
+    removed: Vec<Range<usize>>,
 }
 
 impl Text {
     const MARKED: usize = 1024;
 
-    fn new(text: String) -> Self {
-        let starts = text.char_indices().map(|(start, _)| start);
+    fn new(raw: String) -> Self {
+        Self::with_removed(raw, Vec::new())
+    }
+
+    fn with_removed(raw: String, removed: Vec<Range<usize>>) -> Self {
+        let mut marks = Vec::new();
+        let mut total_chars = 0usize;
+        for (idx, (start, _)) in raw.char_indices().enumerate() {
+            if idx % Self::MARKED == 0 {
+                marks.push(start);
+            }
+            total_chars = idx + 1;
+        }
         Self {
-            marks: starts.step_by(Self::MARKED).collect(),
-            text,
+            raw,
+            marks,
+            total_chars,
+            removed,
         }
     }
 
     fn len(&self) -> usize {
-        self.text.len()
+        self.raw.len()
+    }
+
+    /// Byte offset of character `at` (clamped to `self.raw.len()`), in O(MARKED).
+    fn byte_at(&self, at: usize) -> usize {
+        let Some(&mark) = self.marks.get(at / Self::MARKED) else {
+            return self.len();
+        };
+        let rest = skip_chars(&self.raw[mark..], at % Self::MARKED);
+        self.len() - rest.len()
     }
 
     /// The bytes of the characters `range`, as far as there are any.
     fn bytes_of(&self, range: &Range<usize>) -> Range<usize> {
-        let Some(mark) = self.marks.get(range.start / Self::MARKED) else {
-            return self.len()..self.len();
+        let start = self.byte_at(range.start);
+        let end = if range.end <= range.start {
+            start
+        } else {
+            self.byte_at(range.end)
         };
-        let from = skip_chars(&self.text[*mark..], range.start % Self::MARKED);
-        let after = skip_chars(from, range.len());
-        self.len() - from.len()..self.len() - after.len()
+        start..end
+    }
+
+    fn segment_chars_for(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let clamped_start = range.start.min(self.total_chars);
+        let clamped_end = range.end.min(self.total_chars).max(clamped_start);
+        kept_segment_for(
+            &self.removed,
+            self.total_chars,
+            &(clamped_start..clamped_end),
+        )
+    }
+
+    /// Tokenize `range` using the exact same kept-segment boundary rules as `index_render` (§16.2).
+    fn tokenize_part(&self, range: &Range<usize>) -> Vec<Token> {
+        let part = self.bytes_of(range);
+        let Some(seg) = self.segment_chars_for(range) else {
+            return Vec::new();
+        };
+        let bounds = self.bytes_of(&seg);
+        tokenize_part_in_bounds(&self.raw, bounds, part)
+    }
+
+    /// First non-whitespace kept segment outside `self.removed`, or `None` when nothing remains
+    /// (§16.2 queryless "recent" list).
+    fn first_kept_segment(&self) -> Option<Range<usize>> {
+        if self.removed.is_empty() {
+            return Some(0..self.total_chars);
+        }
+        let mut cursor = 0usize;
+        for rem in &self.removed {
+            let gap_end = rem.start.min(self.total_chars);
+            if cursor < gap_end {
+                let gap = cursor..gap_end;
+                let bytes = self.bytes_of(&gap);
+                if !self.raw[bytes].trim().is_empty() {
+                    return Some(gap);
+                }
+            }
+            cursor = cursor.max(rem.end.min(self.total_chars));
+        }
+        if cursor < self.total_chars {
+            let gap = cursor..self.total_chars;
+            let bytes = self.bytes_of(&gap);
+            if !self.raw[bytes].trim().is_empty() {
+                return Some(gap);
+            }
+        }
+        None
     }
 
     /// An excerpt from the characters `range`.
     fn excerpt(&self, range: &Range<usize>, pick: &Pick) -> Snippet {
         let part = self.bytes_of(range);
-        let shown = pick(&self.text, part.clone());
+        let bounds = self
+            .segment_chars_for(range)
+            .map_or_else(|| part.clone(), |seg| self.bytes_of(&seg));
+        let shown = pick(&self.raw, bounds, part.clone());
         let shown = shown.map(|bytes| bytes.start - part.start..bytes.end - part.start);
-        let mut excerpt = extract_snippet(&self.text[part], shown, MAX_SNIPPET_CHARS);
+        let mut excerpt = extract_snippet(&self.raw[part], shown, MAX_SNIPPET_CHARS);
         excerpt.char_start += range.start;
         excerpt.char_end += range.start;
         excerpt
@@ -365,8 +445,8 @@ struct EventsQuery {
 }
 
 const ONE_EVENT: EventsQuery = EventsQuery {
-    columns: "e.id, e.provider, e.dedupe_key, e.role, e.author_kind, e.text, e.actions,
-              e.occurred_at, e.recorded_at",
+    columns: "e.id, e.provider, e.dedupe_key, e.role, e.author_kind, e.text, e.quoted_spans,
+              e.t3_quoted_spans, e.actions, e.occurred_at, e.recorded_at",
     condition: "AND e.id = :id",
 };
 
@@ -595,6 +675,27 @@ impl<'a> Search<'a> {
         }))
     }
 
+    /// Read an event for the queryless "recent" list, starting from the first kept non-whitespace
+    /// segment without crossing into removed T3 ranges, or falling back to char 0 when nothing
+    /// remains (§16.2).
+    fn read_event_latest(&self, row: &Row) -> Result<RecallHitItem, StoreError> {
+        let EventText { summary, text } = read_event_text(row)?;
+        // One character more than fits tells whether the last word is complete.
+        let focus = match text.first_kept_segment() {
+            Some(seg) => seg.start..seg.end.min(seg.start.saturating_add(MAX_SNIPPET_CHARS + 1)),
+            None => 0..MAX_SNIPPET_CHARS + 1,
+        };
+        Ok(RecallHitItem::Event(EventHit {
+            sessions: self.sessions_of(&summary.id)?,
+            event_id: EventId::from_raw(summary.id),
+            role: parse_stored(&row.get::<_, String>("role")?, "events.role")?,
+            author_kind: author_of(row)?,
+            occurred_at: row.get("occurred_at")?,
+            recorded_at: row.get("recorded_at")?,
+            snippet: text.excerpt(&focus, &|_, _, _| None),
+        }))
+    }
+
     /// The sessions of an event, as far as they belong to the projects asked for.
     fn sessions_of(&self, event_id: &str) -> Result<Vec<EventSessionRef>, StoreError> {
         let mut statement = self.truth.prepare_cached(
@@ -665,7 +766,21 @@ fn read_event_text(row: &Row) -> Result<EventText, StoreError> {
     let occurred_at: Option<i64> = row.get("occurred_at")?;
     let recorded_at: i64 = row.get("recorded_at")?;
     let actions: Vec<ToolAction> = parse_json(&row.get::<_, String>("actions")?, "events.actions")?;
-    let text: String = row.get("text")?;
+    let raw_text: String = row.get("text")?;
+    let text = if raw_text.trim().is_empty() {
+        Text::new(effective_event_text(&raw_text, &actions).into_owned())
+    } else {
+        let quoted_spans: Vec<QuotedSpan> = parse_json(
+            &row.get::<_, String>("quoted_spans")?,
+            "events.quoted_spans",
+        )?;
+        let t3_quoted_spans: Vec<QuotedSpan> = parse_json(
+            &row.get::<_, String>("t3_quoted_spans")?,
+            "events.t3_quoted_spans",
+        )?;
+        let removed = t3_added_ranges(&raw_text, &quoted_spans, &t3_quoted_spans);
+        Text::with_removed(raw_text, removed)
+    };
     Ok(EventText {
         summary: Summary {
             result: ResultKey::Message(message_of(row)?),
@@ -674,7 +789,7 @@ fn read_event_text(row: &Row) -> Result<EventText, StoreError> {
             time: occurred_at.unwrap_or(recorded_at),
             trust_tier: RecallTrustTier::for_event_author(author_of(row)?),
         },
-        text: Text::new(effective_event_text(&text, &actions).into_owned()),
+        text,
     })
 }
 

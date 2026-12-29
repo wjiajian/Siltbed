@@ -103,7 +103,7 @@ use thiserror::Error;
 /// Minimum required SQLite version (3.51.3 fixes a WAL corruption defect in 3.7.0..=3.51.2).
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 pub const STORE_SCHEMA_VERSION: u32 = 5;
-pub const INDEX_RENDER_VERSION: u32 = 1;
+pub const INDEX_RENDER_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {

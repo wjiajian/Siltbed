@@ -246,6 +246,8 @@ fn assert_case_b_restores(
         gradual.bootstrap_bases(base_ts + 22_000),
         vec![EffectiveBasis::HumanVerbatim]
     );
+    // Under §16.2, queryless `recall` starts the snippet at the first kept segment outside
+    // `t3_quoted_spans`, so restoring `expected_t3_spans` (`"Wrapper note.\n\n"`) yields `PHRASE`.
     assert_eq!(
         gradual.transcript_snapshot(base_ts + 23_000),
         vec![(
@@ -258,7 +260,7 @@ fn assert_case_b_restores(
             ),
             AuthorKind::Human,
             Some(base_ts),
-            raw_events[0].text.clone(),
+            PHRASE.to_string(),
         )]
     );
 }

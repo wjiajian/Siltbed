@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::ops::ControlFlow;
 
 use rusqlite::named_params;
-use siltbed_core::recall::{MAX_SNIPPET_CHARS, RecallCursorPosition, compare_enum_key};
+use siltbed_core::recall::{RecallCursorPosition, compare_enum_key};
 
 use super::{
     EventsQuery, MessageKey, Page, RecallHit, RecallHitItem, Search, Summary, WHOLE_TEXT,
@@ -99,7 +99,7 @@ fn latest_memories(
     latest.truncate(limit);
     let page = latest
         .iter()
-        .map(|memory| search.read_again(memory, &WHOLE_TEXT, &|_, _| None));
+        .map(|memory| search.read_again(memory, &WHOLE_TEXT, &|_, _, _| None));
     page.collect()
 }
 
@@ -110,8 +110,6 @@ fn latest_events(
     cursor: Option<(i64, &str, bool)>,
     limit: usize,
 ) -> Result<Vec<RecallHitItem>, StoreError> {
-    // One character more than fits tells whether the last word is complete.
-    let beginning = 0..MAX_SNIPPET_CHARS + 1;
     let (cursor_time, cursor_id) = cursor.map_or((i64::MAX, ""), |(time, id, _)| (time, id));
     let after_cursor = named_params! { ":cursor_time": cursor_time, ":cursor_id": cursor_id };
 
@@ -127,7 +125,7 @@ fn latest_events(
         };
         let id: String = row.get("id")?;
         if first.as_ref() == Some(&id) {
-            page.extend(search.event(&id, |row| search.read_event(row, &beginning, &|_, _| None))?);
+            page.extend(search.event(&id, |row| search.read_event_latest(row))?);
         }
         Ok(if page.len() < limit {
             ControlFlow::Continue(())

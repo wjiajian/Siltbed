@@ -168,6 +168,32 @@ pub fn tokenize_part(text: &str, part: Range<usize>) -> Vec<Token> {
     tokens
 }
 
+/// Like [`tokenize_part`], but restricts context lookaround (`widen`) to `bounds` (a byte range
+/// containing `part`, such as one kept segment between removed T3 ranges). Characters outside
+/// `bounds` neither leak into tokens nor suppress/distort tokens touching the boundary (§16.2).
+///
+/// Returned [`Token::bytes`] remain byte offsets into `text`.
+pub fn tokenize_part_in_bounds(text: &str, bounds: Range<usize>, part: Range<usize>) -> Vec<Token> {
+    if bounds.start >= bounds.end || part.start >= part.end {
+        return Vec::new();
+    }
+    let clamped_start = part.start.clamp(bounds.start, bounds.end);
+    let clamped_end = part.end.clamp(clamped_start, bounds.end);
+    if clamped_start >= clamped_end {
+        return Vec::new();
+    }
+    let Some(slice) = text.get(bounds.clone()) else {
+        return Vec::new();
+    };
+    let local_part = (clamped_start - bounds.start)..(clamped_end - bounds.start);
+    let mut tokens = tokenize_part(slice, local_part);
+    for token in &mut tokens {
+        token.bytes.start += bounds.start;
+        token.bytes.end += bounds.start;
+    }
+    tokens
+}
+
 /// Where the first of the tokens starts that a cut at the byte `at` would split, or `at` itself.
 /// Pairs of CJK characters do not count.
 pub fn start_of_split_token(text: &str, at: usize) -> usize {
@@ -1626,5 +1652,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tokenize_part_in_bounds_handles_touching_boundaries_without_separator() {
+        let terms_of = |text: &str,
+                        bounds: Range<usize>,
+                        part: Range<usize>|
+         -> Vec<(FtsColumn, String, String)> {
+            tokenize_part_in_bounds(text, bounds, part)
+                .into_iter()
+                .map(|t| (t.column, t.term, text[t.bytes].to_string()))
+                .collect()
+        };
+
+        // English directly touching removed T3 on left, right, and middle.
+        let left = "T3prefixhello";
+        assert_eq!(
+            terms_of(left, 8..13, 8..13),
+            vec![(FtsColumn::Ident, "hello".into(), "hello".into())]
+        );
+        let right = "helloT3suffix";
+        assert_eq!(
+            terms_of(right, 0..5, 0..5),
+            vec![(FtsColumn::Ident, "hello".into(), "hello".into())]
+        );
+        let mid = "fooT3midbar";
+        assert_eq!(
+            terms_of(mid, 0..3, 0..3),
+            vec![(FtsColumn::Ident, "foo".into(), "foo".into())]
+        );
+        assert_eq!(
+            terms_of(mid, 8..11, 8..11),
+            vec![(FtsColumn::Ident, "bar".into(), "bar".into())]
+        );
+
+        // CJK directly touching removed T3 on both sides: no cross-boundary bigram, kept bigrams intact.
+        let cjk = "说明死锁检测尾注";
+        let start = "说明".len();
+        let end = start + "死锁检测".len();
+        let cjk_toks = terms_of(cjk, start..end, start..end);
+        let cjk_bi: Vec<&str> = cjk_toks
+            .iter()
+            .filter(|(c, _, _)| *c == FtsColumn::Bi)
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        let cjk_uni: Vec<&str> = cjk_toks
+            .iter()
+            .filter(|(c, _, _)| *c == FtsColumn::Uni)
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        assert_eq!(cjk_bi, vec!["死锁", "锁检", "检测"]);
+        assert_eq!(cjk_uni, vec!["死", "锁", "检", "测"]);
+
+        // Identifiers, versions, paths, and trailing punctuation directly touching removed T3.
+        let ident = "T3foo_bar";
+        let ident_terms: Vec<String> =
+            tokenize_part_in_bounds(ident, 2..ident.len(), 2..ident.len())
+                .into_iter()
+                .map(|t| t.term)
+                .collect();
+        assert!(ident_terms.contains(&"foo_bar".to_string()));
+        assert!(ident_terms.contains(&"foo".to_string()));
+        assert!(ident_terms.contains(&"bar".to_string()));
+        assert!(!ident_terms.iter().any(|t| t.contains("t3")));
+
+        let under = "T3_foo";
+        let under_terms: Vec<String> =
+            tokenize_part_in_bounds(under, 2..under.len(), 2..under.len())
+                .into_iter()
+                .map(|t| t.term)
+                .collect();
+        assert!(under_terms.contains(&"_foo".to_string()));
+        assert!(under_terms.contains(&"foo".to_string()));
+
+        let ver_left = "a3.51.3";
+        let ver_left_terms: Vec<String> =
+            tokenize_part_in_bounds(ver_left, 1..ver_left.len(), 1..ver_left.len())
+                .into_iter()
+                .map(|t| t.term)
+                .collect();
+        assert_eq!(ver_left_terms, vec!["3.51.3".to_string()]);
+
+        let ver_right = "3.51.3x";
+        let ver_right_terms: Vec<String> = tokenize_part_in_bounds(ver_right, 0..6, 0..6)
+            .into_iter()
+            .map(|t| t.term)
+            .collect();
+        assert_eq!(ver_right_terms, vec!["3.51.3".to_string()]);
+
+        let trail_dots = "cat-dog...bird";
+        let trail_terms: Vec<String> = tokenize_part_in_bounds(trail_dots, 0..10, 0..10)
+            .into_iter()
+            .map(|t| t.term)
+            .collect();
+        assert!(trail_terms.contains(&"cat-dog".to_string()));
+
+        // Internal chunk cut inside `bounds` still suppresses fabricated partial words while
+        // preserving words that touch the outer `bounds` edge.
+        let seg_cut = "T3prefixalpha catalog";
+        // bounds = 8..21 ("alpha catalog"), part = 8..17 ("alpha cat") -> keeps "alpha", drops "cat".
+        let cut_terms: Vec<String> = tokenize_part_in_bounds(seg_cut, 8..21, 8..17)
+            .into_iter()
+            .map(|t| t.term)
+            .collect();
+        assert_eq!(cut_terms, vec!["alpha".to_string()]);
+    }
+
+    #[test]
+    fn chunk_text_without_and_tokenize_in_bounds_scan_count_scales_linearly() {
+        const MAX_STEPS_PER_BYTE: usize = 50;
+        let _perf_guard = crate::PERF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let build = |n: usize| -> (String, Vec<Range<usize>>) {
+            let t3_len = 200;
+            let body_len = n.saturating_sub(t3_len * 2);
+            let mut s = String::with_capacity(n);
+            s.push_str(&"T".repeat(t3_len));
+            for i in 0..body_len / 8 {
+                if i % 2 == 0 {
+                    s.push_str("abc_def ");
+                } else {
+                    s.push_str("1.2.3.4 ");
+                }
+            }
+            let mid_end = s.chars().count();
+            s.push_str(&"Z".repeat(t3_len));
+            let total = s.chars().count();
+            (s, vec![0..t3_len, mid_end..total])
+        };
+
+        let measure = |n: usize| -> (u128, u128) {
+            let (text, removed) = build(n);
+            let mut char_bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+            char_bytes.push(text.len());
+            let total_chars = char_bytes.len() - 1;
+            reset_scan_steps();
+            let chunks = crate::chunk::chunk_text_without(&text, &removed);
+            for chunk in chunks {
+                let seg = crate::chunk::kept_segment_for(
+                    &removed,
+                    total_chars,
+                    &(chunk.char_start..chunk.char_end),
+                )
+                .unwrap();
+                let bounds = char_bytes[seg.start]..char_bytes[seg.end];
+                let _ = tokenize_part_in_bounds(&text, bounds, chunk.bytes);
+            }
+            let steps = scan_steps();
+            let len = text.len();
+            assert!(
+                steps <= MAX_STEPS_PER_BYTE * len,
+                "len={len}: {steps} steps exceeded {MAX_STEPS_PER_BYTE} * {len}"
+            );
+            (steps as u128, len as u128)
+        };
+
+        let (steps_small, len_small) = measure(128 * 1024);
+        let (steps_large, len_large) = measure(1024 * 1024);
+        let lhs = steps_large * len_small;
+        let rhs = steps_small * len_large;
+        let diff = lhs.abs_diff(rhs);
+        let denom = lhs.max(rhs);
+        assert!(
+            diff * 10 <= denom,
+            "per-byte scan rate drifted >10% (128KiB={steps_small}/{len_small}, 1MiB={steps_large}/{len_large})"
+        );
     }
 }

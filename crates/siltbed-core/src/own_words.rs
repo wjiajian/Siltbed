@@ -5,6 +5,8 @@
 //! Pure domain logic: no I/O, linear in input length, indexed by Unicode scalar
 //! values (`char`).
 
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 use crate::api::limits::MAX_SESSION_EVENT_CHARS;
@@ -421,6 +423,138 @@ fn split_own_words(
     }
 
     SplitOutcome::Split(truncate_parts(parts, max_text_chars))
+}
+
+/// Whether `raw` starts with `<t3_code_instructions>` after skipping leading whitespace (§15.1, §16.3).
+pub fn has_fallback_t3_instructions_prefix(raw: &str) -> bool {
+    raw.trim_start().starts_with(T3_INSTR_OPEN)
+}
+
+fn collect_removed_ranges(
+    t3_diff: &[isize],
+    keep_diff: Option<&[isize]>,
+    total_chars: usize,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut t3_depth: isize = 0;
+    let mut keep_depth: isize = 0;
+    let mut run_start: Option<usize> = None;
+
+    for i in 0..total_chars {
+        t3_depth += t3_diff[i];
+        if let Some(kd) = keep_diff {
+            keep_depth += kd[i];
+        }
+        let removed = t3_depth > 0 && keep_depth == 0;
+        match (run_start, removed) {
+            (None, true) => run_start = Some(i),
+            (Some(start), false) => {
+                ranges.push(start..i);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        ranges.push(start..total_chars);
+    }
+    ranges
+}
+
+/// Return merged, sorted, non-overlapping Unicode scalar ranges of T3 Code-added content to strip
+/// from search indexing (§16.1, §16.2).
+///
+/// - When both `quoted_spans` and `t3_quoted_spans` are empty, shares [`detect_fallback_t3_spans`]
+///   with §15.
+/// - Otherwise strips `t3_quoted_spans` while retaining any `quoted_spans` interval whose text
+///   starts (after skipping leading whitespace) with `<pasted_content`.
+/// - Uses linear difference arrays over character positions; unsorted, overlapping, reversed, and
+///   out-of-bounds spans never panic.
+pub fn t3_added_ranges(
+    raw: &str,
+    quoted_spans: &[QuotedSpan],
+    t3_quoted_spans: &[QuotedSpan],
+) -> Vec<Range<usize>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    if quoted_spans.is_empty() && t3_quoted_spans.is_empty() {
+        if !has_fallback_t3_instructions_prefix(raw) {
+            return Vec::new();
+        }
+        let mut char_bytes = Vec::with_capacity(raw.len() + 1);
+        for (b, _) in raw.char_indices() {
+            char_bytes.push(b);
+        }
+        char_bytes.push(raw.len());
+        let total_chars = char_bytes.len() - 1;
+        let fallback = detect_fallback_t3_spans(raw, &char_bytes, total_chars);
+        if fallback.is_empty() {
+            return Vec::new();
+        }
+        let mut t3_diff = vec![0_isize; total_chars + 1];
+        for span in fallback {
+            mark_span(&mut t3_diff, span, total_chars);
+        }
+        return collect_removed_ranges(&t3_diff, None, total_chars);
+    }
+
+    if t3_quoted_spans.is_empty() {
+        return Vec::new();
+    }
+
+    let mut char_bytes = Vec::with_capacity(raw.len() + 1);
+    let mut is_ws = if quoted_spans.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(raw.len())
+    };
+    for (b, ch) in raw.char_indices() {
+        char_bytes.push(b);
+        if !quoted_spans.is_empty() {
+            is_ws.push(ch.is_whitespace());
+        }
+    }
+    char_bytes.push(raw.len());
+    let total_chars = char_bytes.len() - 1;
+
+    let mut t3_diff = vec![0_isize; total_chars + 1];
+    let mut any_t3 = false;
+    for &span in t3_quoted_spans {
+        any_t3 |= mark_span(&mut t3_diff, span, total_chars);
+    }
+    if !any_t3 {
+        return Vec::new();
+    }
+
+    let keep_diff = if quoted_spans.is_empty() {
+        None
+    } else {
+        let mut next_non_ws = vec![total_chars; total_chars + 1];
+        let mut next = total_chars;
+        for i in (0..total_chars).rev() {
+            if !is_ws[i] {
+                next = i;
+            }
+            next_non_ws[i] = next;
+        }
+        let mut diff = vec![0_isize; total_chars + 1];
+        for &span in quoted_spans {
+            let start = span.char_start.min(total_chars);
+            let end = span.char_end.min(total_chars);
+            if start < end {
+                let ns = next_non_ws[start];
+                if ns < end && raw[char_bytes[ns]..char_bytes[end]].starts_with(PASTED_PREFIX) {
+                    diff[start] += 1;
+                    diff[end] -= 1;
+                }
+            }
+        }
+        Some(diff)
+    };
+
+    collect_removed_ranges(&t3_diff, keep_diff.as_deref(), total_chars)
 }
 
 /// Separate user words from attached spans, capping total user-word characters at
@@ -1201,5 +1335,179 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn t3_added_ranges_basic_and_non_t3_spans_stay_searchable() {
+        const EMPTY: &[Range<usize>] = &[];
+        let plain = "普通用户消息，没有任何工具附加内容。";
+        assert_eq!(t3_added_ranges(plain, &[], &[]), EMPTY);
+        assert_eq!(t3_added_ranges("", &[], &[]), EMPTY);
+
+        // Quoted spans alone (pasted, tool, slash command) are NOT removed.
+        let non_t3 = "<pasted_content>贴入日志</pasted_content>\n<system-reminder>工具提示</system-reminder>\n<command-name>/plan</command-name>";
+        let q1 = char_span(non_t3, "<pasted_content>贴入日志</pasted_content>");
+        let q2 = char_span(non_t3, "<system-reminder>工具提示</system-reminder>");
+        let q3 = char_span(non_t3, "<command-name>/plan</command-name>");
+        assert_eq!(t3_added_ranges(non_t3, &[q1, q2, q3], &[]), EMPTY);
+
+        // Only t3_quoted_spans are removed; pasted/tool spans outside them stay searchable.
+        let t3_head = "<t3_code_instructions>系统说明🚀</t3_code_instructions>\n";
+        let user = "请帮我排查问题";
+        let pasted = "<pasted_content>ERROR 500</pasted_content>";
+        let t3_tail = "\n<runtime_info>env</runtime_info>";
+        let raw = format!("{t3_head}{user}\n{pasted}{t3_tail}");
+        let s_head = char_span(&raw, t3_head);
+        let s_pasted = char_span(&raw, pasted);
+        let s_tail = char_span(&raw, t3_tail);
+        assert_eq!(
+            t3_added_ranges(&raw, &[s_pasted], &[s_tail, s_head]),
+            vec![
+                s_head.char_start..s_head.char_end,
+                s_tail.char_start..s_tail.char_end
+            ]
+        );
+    }
+
+    #[test]
+    fn t3_added_ranges_retains_pasted_overlap_and_removes_tool_overlap() {
+        const EMPTY: &[Range<usize>] = &[];
+        // 1. Exact overlap with `<pasted_content` -> kept (empty removal).
+        let pasted = "  \n<pasted_content id=\"1\">日志片段</pasted_content>";
+        let raw_exact = format!("{pasted}\n用户原话");
+        let sp = char_span(&raw_exact, pasted);
+        assert_eq!(t3_added_ranges(&raw_exact, &[sp], &[sp]), EMPTY);
+
+        // 2. `<pasted_content` nested inside a wider T3 span -> splits T3 removal around pasted.
+        let pre = "<t3_code_instructions>前置</t3_code_instructions>";
+        let mid_pasted = " <pasted_content>保留贴入</pasted_content>";
+        let post = "<runtime_info>后缀</runtime_info>";
+        let raw_nested = format!("{pre}{mid_pasted}{post}用户原话");
+        let sp_mid = char_span(&raw_nested, mid_pasted);
+        let sp_all_t3 = QuotedSpan::new(
+            0,
+            pre.chars().count() + mid_pasted.chars().count() + post.chars().count(),
+        );
+        assert_eq!(
+            t3_added_ranges(&raw_nested, &[sp_mid], &[sp_all_t3]),
+            vec![0..sp_mid.char_start, sp_mid.char_end..sp_all_t3.char_end,]
+        );
+
+        // 3. Partial overlap between `<pasted_content` and T3 span -> only non-pasted part removed.
+        let p_part = "<pasted_content>部分重叠</pasted_content>";
+        let extra_t3 = "额外T3尾巴";
+        let raw_partial = format!("{p_part}{extra_t3}");
+        let sp_p = char_span(&raw_partial, p_part);
+        let sp_t3 = QuotedSpan::new(5, raw_partial.chars().count());
+        assert_eq!(
+            t3_added_ranges(&raw_partial, &[sp_p], &[sp_t3]),
+            vec![sp_p.char_end..raw_partial.chars().count()]
+        );
+
+        // 4. Touching `<system-reminder>` + `<pasted_content>` both covered by T3:
+        //    tool span is removed, pasted span is kept.
+        let tool = "<system-reminder>工具</system-reminder>";
+        let raw_touch = format!("{tool}{p_part}");
+        let sp_tool = char_span(&raw_touch, tool);
+        let sp_pasted_touch = char_span(&raw_touch, p_part);
+        let full = QuotedSpan::new(0, raw_touch.chars().count());
+        assert_eq!(
+            t3_added_ranges(&raw_touch, &[sp_tool, sp_pasted_touch], &[full]),
+            vec![sp_tool.char_start..sp_tool.char_end]
+        );
+    }
+
+    #[test]
+    fn t3_added_ranges_fallback_matches_own_words_rules() {
+        const EMPTY: &[Range<usize>] = &[];
+        // Fallback with `<user_request>` closed twice -> uses LAST `</user_request>`.
+        let instr = "<t3_code_instructions>rules</t3_code_instructions>";
+        let open_req = "<user_request>";
+        let body = "包含 </user_request> 的用户正文";
+        let tail = "</user_request><runtime_info>info</runtime_info>";
+        let raw = format!("  \n{instr}\n\n{open_req}\n{body}\n{tail}");
+        let s_instr = char_span(&raw, instr);
+        let s_open = char_span(&raw, open_req);
+        let tail_start = raw.rfind(USER_REQ_CLOSE).unwrap();
+        let tail_char_start = raw[..tail_start].chars().count();
+        assert_eq!(
+            t3_added_ranges(&raw, &[], &[]),
+            vec![
+                s_instr.char_start..s_instr.char_end,
+                s_open.char_start..s_open.char_end,
+                tail_char_start..raw.chars().count(),
+            ]
+        );
+
+        // Adjacent tags with no gap merge into one range.
+        let adjacent =
+            "<t3_code_instructions>r</t3_code_instructions><user_request>hi</user_request>";
+        let hi = char_span(adjacent, "hi");
+        assert_eq!(
+            t3_added_ranges(adjacent, &[], &[]),
+            vec![0..hi.char_start, hi.char_end..adjacent.chars().count()]
+        );
+
+        // Unclosed `<user_request>` -> only first `<t3_code_instructions>` block removed.
+        let unclosed_req =
+            "<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\n正文";
+        let s_first = char_span(
+            unclosed_req,
+            "<t3_code_instructions>rules</t3_code_instructions>",
+        );
+        assert_eq!(
+            t3_added_ranges(unclosed_req, &[], &[]),
+            vec![s_first.char_start..s_first.char_end]
+        );
+
+        // Non-matching patterns return empty.
+        assert_eq!(
+            t3_added_ranges("<t3_code_instructions>unclosed", &[], &[]),
+            EMPTY
+        );
+        assert_eq!(
+            t3_added_ranges(
+                "前缀 <t3_code_instructions>x</t3_code_instructions> 后缀",
+                &[],
+                &[]
+            ),
+            EMPTY
+        );
+        assert_eq!(
+            t3_added_ranges("<user_request>仅请求标签</user_request>", &[], &[]),
+            EMPTY
+        );
+
+        // Fallback only runs when BOTH quoted_spans and t3_quoted_spans are empty.
+        let with_quoted = "<t3_code_instructions>rules</t3_code_instructions>\n<pasted_content>x</pasted_content>";
+        let qp = char_span(with_quoted, "<pasted_content>x</pasted_content>");
+        assert_eq!(t3_added_ranges(with_quoted, &[qp], &[]), EMPTY);
+    }
+
+    #[test]
+    fn t3_added_ranges_handles_messy_spans_and_20k_overlapping_linearly() {
+        let ws_pad = " ".repeat(2_000);
+        let pasted = format!("{ws_pad}<pasted_content>保留</pasted_content>");
+        let user = "用户正文";
+        let raw = format!("TTTT{pasted}{user}ZZZZ");
+        let total = raw.chars().count();
+        let pasted_start = 4;
+        let pasted_end = pasted_start + pasted.chars().count();
+        let user_end = pasted_end + user.chars().count();
+
+        let mut messy_t3 = vec![
+            QuotedSpan::new(total + 50, total + 100),
+            QuotedSpan::new(20, 5),
+            QuotedSpan::new(user_end, total + 999),
+            QuotedSpan::new(0, pasted_end),
+        ];
+        let mut messy_quoted = Vec::with_capacity(20_000);
+        for _ in 0..20_000 {
+            messy_quoted.push(QuotedSpan::new(pasted_start, pasted_end));
+            messy_t3.push(QuotedSpan::new(0, pasted_start + 50));
+        }
+
+        let got = t3_added_ranges(&raw, &messy_quoted, &messy_t3);
+        assert_eq!(got, vec![0..pasted_start, user_end..total]);
     }
 }

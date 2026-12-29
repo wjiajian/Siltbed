@@ -17,6 +17,8 @@ use rusqlite::{
 };
 use siltbed_core::hash::CanonicalHasher;
 use siltbed_core::ids::{EventId, MemoryId};
+use siltbed_core::model::QuotedSpan;
+use siltbed_core::own_words::has_fallback_t3_instructions_prefix;
 use siltbed_core::paths::SiltbedPaths;
 
 use crate::backup::{
@@ -33,7 +35,7 @@ use crate::truth::{
     ensure_wal_mode, forget_clean_pages, has_open, is_busy_or_locked, map_sqlite_err,
     open_connection, parse_change_positions, read_latest_change_log_position, truncate_wal,
 };
-use crate::{StoreError, assert_sqlite_version};
+use crate::{INDEX_RENDER_VERSION, StoreError, assert_sqlite_version, parse_json};
 
 pub use crate::index_render::ChunkText;
 
@@ -46,6 +48,7 @@ pub const MAX_VECTOR_FAILURES: u32 = 3;
 const DOMAIN_VECTOR_ENTITY_TEXTS: &str = "siltbed:vector_entity_texts:v1";
 const META_KEY_RESYNC_PENDING: &str = "resync_pending";
 const META_KEY_CONSENT_REVISION: &str = "consent_revision";
+const META_KEY_RENDER_VERSION: &str = "render_version";
 const VECTOR_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const SEARCH_DEADLINE_CHECK_BATCH: usize = 256;
 
@@ -288,21 +291,47 @@ impl VectorStore {
         now_ms: i64,
         expected_consent_revision: Option<i64>,
     ) -> Result<(), StoreError> {
-        if now_ms < 0 {
-            return Err(StoreError::InvalidTimestamp {
-                context: "vector_catch_up_timestamp",
-            });
-        }
-        self.verify_truth_store_id(truth)?;
+        self.catch_up_inner(truth, now_ms, expected_consent_revision, None)
+    }
 
+    #[cfg(test)]
+    pub(crate) fn catch_up_fail_render_upgrade(
+        &mut self,
+        truth: &TruthStore,
+        now_ms: i64,
+        fail_after: usize,
+    ) -> Result<(), StoreError> {
+        self.catch_up_inner(
+            truth,
+            now_ms,
+            None,
+            Some(CatchUpFault::DuringRenderUpgrade(fail_after)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catch_up_fail_before_replay(
+        &mut self,
+        truth: &TruthStore,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.catch_up_inner(truth, now_ms, None, Some(CatchUpFault::BeforeReplayCommit))
+    }
+
+    fn inspect_catch_up_state(
+        &self,
+        truth: &TruthStore,
+        expected_consent_revision: Option<i64>,
+    ) -> Result<CatchUpPlan, StoreError> {
         let resync_pending = read_meta(&self.conn, META_KEY_RESYNC_PENDING)
             .map_err(map_vector_sqlite_err)?
             .is_some();
         let db_epoch = read_meta_i64(&self.conn, "store_epoch").map_err(map_vector_sqlite_err)?;
         let db_consent_rev =
             read_meta_i64(&self.conn, META_KEY_CONSENT_REVISION).map_err(map_vector_sqlite_err)?;
+        let db_render_version = read_render_version(&self.conn).map_err(map_vector_sqlite_err)?;
+        let needs_render_upgrade = db_render_version < i64::from(INDEX_RENDER_VERSION);
         let positions = read_positions(&self.conn).map_err(map_vector_sqlite_err)?;
-
         let consent_rev_mismatch =
             expected_consent_revision.is_some_and(|expected| db_consent_rev != Some(expected));
 
@@ -322,15 +351,84 @@ impl VectorStore {
         };
 
         if needs_resync {
-            return self.resync_from_truth(truth, now_ms, expected_consent_revision);
+            return Ok(CatchUpPlan::Resync {
+                drop_render_affected: needs_render_upgrade,
+            });
         }
+        match (db_epoch, positions) {
+            (Some(expected_epoch), Some((applied, seen))) => Ok(CatchUpPlan::Incremental {
+                expected_epoch,
+                applied,
+                seen,
+                target_seq,
+                needs_render_upgrade,
+            }),
+            _ => Ok(CatchUpPlan::Resync {
+                drop_render_affected: needs_render_upgrade,
+            }),
+        }
+    }
 
-        let Some((mut current_applied, mut current_seen)) = positions else {
-            return self.resync_from_truth(truth, now_ms, expected_consent_revision);
+    fn catch_up_inner(
+        &mut self,
+        truth: &TruthStore,
+        now_ms: i64,
+        expected_consent_revision: Option<i64>,
+        fault: Option<CatchUpFault>,
+    ) -> Result<(), StoreError> {
+        if now_ms < 0 {
+            return Err(StoreError::InvalidTimestamp {
+                context: "vector_catch_up_timestamp",
+            });
+        }
+        self.verify_truth_store_id(truth)?;
+
+        let (
+            expected_epoch,
+            mut current_applied,
+            mut current_seen,
+            target_seq,
+            needs_render_upgrade,
+        ) = match self.inspect_catch_up_state(truth, expected_consent_revision)? {
+            CatchUpPlan::Resync {
+                drop_render_affected,
+            } => {
+                return self.resync_from_truth(
+                    truth,
+                    now_ms,
+                    expected_consent_revision,
+                    drop_render_affected,
+                );
+            }
+            CatchUpPlan::Incremental {
+                expected_epoch,
+                applied,
+                seen,
+                target_seq,
+                needs_render_upgrade,
+            } => (
+                expected_epoch,
+                applied,
+                seen,
+                target_seq,
+                needs_render_upgrade,
+            ),
         };
-        let Some(expected_epoch) = db_epoch else {
-            return self.resync_from_truth(truth, now_ms, expected_consent_revision);
-        };
+
+        if needs_render_upgrade {
+            let fail_after = fault.and_then(CatchUpFault::render_upgrade_fail_after);
+            let upgraded = self.upgrade_render_version(
+                truth,
+                expected_epoch,
+                &current_applied,
+                &current_seen,
+                now_ms,
+                fail_after,
+            )?;
+            if !upgraded {
+                return self.resync_from_truth(truth, now_ms, expected_consent_revision, true);
+            }
+        }
 
         let mut saw_event_changes = false;
         while current_applied.0 < target_seq {
@@ -342,10 +440,10 @@ impl VectorStore {
                 target_seq,
             )?
             else {
-                return self.resync_from_truth(truth, now_ms, expected_consent_revision);
+                return self.resync_from_truth(truth, now_ms, expected_consent_revision, false);
             };
             if batch.rows_read == 0 {
-                return self.resync_from_truth(truth, now_ms, expected_consent_revision);
+                return self.resync_from_truth(truth, now_ms, expected_consent_revision, false);
             }
 
             if batch
@@ -356,21 +454,7 @@ impl VectorStore {
                 saw_event_changes = true;
             }
 
-            let tx = self.write_tx()?;
-            for (entity, entity_id, action) in &batch.actions {
-                match action {
-                    EntitySyncAction::Delete => {
-                        delete_entity_rows(&tx, *entity, entity_id)?;
-                    }
-                    EntitySyncAction::Enqueue { sort_time } => {
-                        delete_entity_withheld(&tx, *entity, entity_id)?;
-                        upsert_pending(&tx, *entity, entity_id, *sort_time, now_ms)?;
-                    }
-                }
-            }
-            set_positions(&tx, &batch.applied, &batch.seen)?;
-            tx.commit().map_err(map_vector_sqlite_err)?;
-
+            self.apply_change_batch(&batch, now_ms, fault)?;
             current_applied = batch.applied;
             current_seen = batch.seen;
         }
@@ -381,6 +465,34 @@ impl VectorStore {
         if saw_event_changes && expected_consent_revision.is_some() {
             self.requeue_unapproved_memories(truth, now_ms)?;
         }
+        Ok(())
+    }
+
+    fn apply_change_batch(
+        &mut self,
+        batch: &ChangeBatch,
+        now_ms: i64,
+        fault: Option<CatchUpFault>,
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        for (entity, entity_id, action) in &batch.actions {
+            match action {
+                EntitySyncAction::Delete => {
+                    delete_entity_rows(&tx, *entity, entity_id)?;
+                }
+                EntitySyncAction::Enqueue { sort_time } => {
+                    delete_entity_withheld(&tx, *entity, entity_id)?;
+                    upsert_pending(&tx, *entity, entity_id, *sort_time, now_ms)?;
+                }
+            }
+        }
+        set_positions(&tx, &batch.applied, &batch.seen)?;
+        if fault.is_some_and(CatchUpFault::fail_before_replay) {
+            return Err(StoreError::VectorStore {
+                reason: "injected_replay_failure",
+            });
+        }
+        tx.commit().map_err(map_vector_sqlite_err)?;
         Ok(())
     }
 
@@ -852,6 +964,13 @@ impl VectorStore {
         };
 
         let _snap = ReadSnapshotGuard::begin(&self.conn).map_err(map_vector_store_err)?;
+        if read_render_version(&self.conn).map_err(map_vector_sqlite_err)?
+            != i64::from(INDEX_RENDER_VERSION)
+        {
+            return Err(StoreError::VectorStore {
+                reason: "resync_required",
+            });
+        }
         let mut stmt = self
             .conn
             .prepare_cached("SELECT entity, entity_id, version_id, chunk_no, vector FROM vectors")
@@ -1108,6 +1227,13 @@ impl VectorStore {
                 reason: "resync_required",
             });
         }
+        if read_render_version(&self.conn).map_err(map_vector_sqlite_err)?
+            != i64::from(INDEX_RENDER_VERSION)
+        {
+            return Err(StoreError::VectorStore {
+                reason: "resync_required",
+            });
+        }
         let Some((applied, seen)) = read_positions(&self.conn).map_err(map_vector_sqlite_err)?
         else {
             return Err(StoreError::VectorStore {
@@ -1120,6 +1246,66 @@ impl VectorStore {
             });
         }
         Ok(())
+    }
+
+    /// Selectively upgrade `meta.render_version` in one atomic transaction (§16.3):
+    /// - Delete old vectors and re-enqueue events in `truth` whose rendered text can change
+    ///   (`t3_quoted_spans` non-empty, or text starting with `<t3_code_instructions>` after
+    ///   skipping whitespace).
+    /// - Delete old vectors for events currently in `vectors` that are absent from `truth` in the
+    ///   same snapshot (without touching their `pending` / `withheld` rows, which normal replay
+    ///   handles) so an interrupted replay followed by deterministic event-ID restoration cannot
+    ///   leave stale pre-upgrade vectors behind.
+    /// - Leave all other vectors untouched.
+    fn upgrade_render_version(
+        &mut self,
+        truth: &TruthStore,
+        expected_epoch: i64,
+        current_applied: &ChangePosition,
+        current_seen: &ChangePosition,
+        now_ms: i64,
+        fail_after: Option<usize>,
+    ) -> Result<bool, StoreError> {
+        let existing_event_ids = load_distinct_vector_event_ids(&self.conn)?;
+        let (affected, missing_event_ids) = {
+            let conn = truth.connection();
+            let _snap = ReadSnapshotGuard::begin(conn)?;
+            if truth.store_epoch()? != expected_epoch
+                || !change_positions_match_truth(conn, current_applied, current_seen)?
+            {
+                return Ok(false);
+            }
+            let affected = load_render_affected_events(conn)?;
+            let missing = find_missing_event_ids(conn, existing_event_ids)?;
+            (affected, missing)
+        };
+
+        let tx = self.write_tx()?;
+        for (idx, (event_id, sort_time)) in affected.iter().enumerate() {
+            if fail_after == Some(idx) {
+                return Err(StoreError::VectorStore {
+                    reason: "injected_render_upgrade_failure",
+                });
+            }
+            delete_entity_vectors(&tx, IndexEntity::Event, event_id)?;
+            delete_entity_withheld(&tx, IndexEntity::Event, event_id)?;
+            upsert_pending(&tx, IndexEntity::Event, event_id, *sort_time, now_ms)?;
+        }
+        for event_id in &missing_event_ids {
+            delete_entity_vectors(&tx, IndexEntity::Event, event_id)?;
+        }
+        if fail_after == Some(affected.len()) {
+            return Err(StoreError::VectorStore {
+                reason: "injected_render_upgrade_failure",
+            });
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            params![META_KEY_RENDER_VERSION, i64::from(INDEX_RENDER_VERSION)],
+        )
+        .map_err(map_vector_sqlite_err)?;
+        tx.commit().map_err(map_vector_sqlite_err)?;
+        Ok(true)
     }
 
     fn load_pending_candidates(
@@ -1154,8 +1340,9 @@ impl VectorStore {
         truth: &TruthStore,
         now_ms: i64,
         consent_revision: Option<i64>,
+        drop_render_affected_event_vectors: bool,
     ) -> Result<(), StoreError> {
-        let snap = load_truth_resync_snapshot(truth)?;
+        let snap = load_truth_resync_snapshot(truth, drop_render_affected_event_vectors)?;
         let existing_vectors = load_distinct_vector_versions(&self.conn)?;
         let existing_pending = load_distinct_pending_entities(&self.conn)?;
 
@@ -1169,7 +1356,9 @@ impl VectorStore {
             for (entity, entity_id, version_id) in existing_vectors {
                 let keep = match entity {
                     IndexEntity::Event => {
-                        version_id.is_empty() && snap.events.contains_key(&entity_id)
+                        version_id.is_empty()
+                            && snap.events.contains_key(&entity_id)
+                            && !snap.render_affected_events.contains(&entity_id)
                     }
                     IndexEntity::Memory => snap
                         .memory_versions
@@ -1211,8 +1400,12 @@ impl VectorStore {
         }
 
         tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('store_epoch', ?1)",
-            params![snap.truth_epoch],
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('store_epoch', ?1), (?2, ?3)",
+            params![
+                snap.truth_epoch,
+                META_KEY_RENDER_VERSION,
+                i64::from(INDEX_RENDER_VERSION),
+            ],
         )
         .map_err(map_vector_sqlite_err)?;
         if let Some(rev) = consent_revision {
@@ -1316,11 +1509,91 @@ struct TruthResyncSnapshot {
     truth_epoch: i64,
     latest: ChangePosition,
     events: HashMap<String, i64>,
+    render_affected_events: HashSet<String>,
     memories: HashSet<String>,
     memory_versions: HashSet<(String, String)>,
 }
 
-fn load_truth_resync_snapshot(truth: &TruthStore) -> Result<TruthResyncSnapshot, StoreError> {
+fn is_render_affected_event(text: &str, t3_quoted_spans_raw: &str) -> Result<bool, StoreError> {
+    if t3_quoted_spans_raw != "[]" {
+        let spans: Vec<QuotedSpan> = parse_json(t3_quoted_spans_raw, "events.t3_quoted_spans")?;
+        if !spans.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(has_fallback_t3_instructions_prefix(text))
+}
+
+fn load_distinct_vector_event_ids(conn: &Connection) -> Result<HashSet<String>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT DISTINCT entity_id FROM vectors WHERE entity = 'event'")
+        .map_err(map_vector_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_vector_sqlite_err)?;
+    let mut out = HashSet::new();
+    while let Some(row) = rows.next().map_err(map_vector_sqlite_err)? {
+        let entity_id: String = row.get(0).map_err(map_vector_sqlite_err)?;
+        out.insert(entity_id);
+    }
+    Ok(out)
+}
+
+/// Return event IDs from `candidates` that do not exist in `truth.events` within the active
+/// snapshot, using a single covering-index scan over `events(id)` with zero per-row allocations.
+fn find_missing_event_ids(
+    conn: &Connection,
+    mut candidates: HashSet<String>,
+) -> Result<Vec<String>, StoreError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare_cached("SELECT id FROM events")
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        let id = row
+            .get_ref(0)
+            .map_err(map_sqlite_err)?
+            .as_str()
+            .map_err(|_| StoreError::CorruptData {
+                context: "events.id",
+            })?;
+        candidates.remove(id);
+        if candidates.is_empty() {
+            break;
+        }
+    }
+    let mut missing: Vec<String> = candidates.into_iter().collect();
+    missing.sort();
+    Ok(missing)
+}
+
+fn load_render_affected_events(conn: &Connection) -> Result<Vec<(String, i64)>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, text, t3_quoted_spans, COALESCE(occurred_at, recorded_at)
+             FROM events
+             WHERE t3_quoted_spans != '[]' OR instr(text, '<t3_code_instructions>') > 0",
+        )
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        let id: String = row.get(0).map_err(map_sqlite_err)?;
+        let text: String = row.get(1).map_err(map_sqlite_err)?;
+        let t3_raw: String = row.get(2).map_err(map_sqlite_err)?;
+        let sort_time: i64 = row.get(3).map_err(map_sqlite_err)?;
+        if is_render_affected_event(&text, &t3_raw)? {
+            out.push((id, sort_time));
+        }
+    }
+    Ok(out)
+}
+
+fn load_truth_resync_snapshot(
+    truth: &TruthStore,
+    collect_render_affected: bool,
+) -> Result<TruthResyncSnapshot, StoreError> {
     let _snap = ReadSnapshotGuard::begin(truth.connection())?;
     let truth_epoch = truth.store_epoch()?;
     let latest = read_latest_change_log_position(truth.connection())?;
@@ -1338,6 +1611,15 @@ fn load_truth_resync_snapshot(truth: &TruthStore) -> Result<TruthResyncSnapshot,
             events.insert(id, sort_time);
         }
     }
+
+    let render_affected_events = if collect_render_affected {
+        load_render_affected_events(truth.connection())?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let mut memories = HashSet::<String>::new();
     let mut memory_versions = HashSet::<(String, String)>::new();
@@ -1370,6 +1652,7 @@ fn load_truth_resync_snapshot(truth: &TruthStore) -> Result<TruthResyncSnapshot,
         truth_epoch,
         latest,
         events,
+        render_affected_events,
         memories,
         memory_versions,
     })
@@ -1379,6 +1662,55 @@ pub(crate) enum VectorCleanError {
     Truth(StoreError),
     Vector,
     CleanupFailed(StoreError),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum CatchUpFault {
+    DuringRenderUpgrade(usize),
+    BeforeReplayCommit,
+}
+
+#[cfg(test)]
+impl CatchUpFault {
+    const fn render_upgrade_fail_after(self) -> Option<usize> {
+        match self {
+            Self::DuringRenderUpgrade(n) => Some(n),
+            Self::BeforeReplayCommit => None,
+        }
+    }
+
+    const fn fail_before_replay(self) -> bool {
+        matches!(self, Self::BeforeReplayCommit)
+    }
+}
+
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum CatchUpFault {}
+
+#[cfg(not(test))]
+impl CatchUpFault {
+    const fn render_upgrade_fail_after(self) -> Option<usize> {
+        match self {}
+    }
+
+    const fn fail_before_replay(self) -> bool {
+        match self {}
+    }
+}
+
+enum CatchUpPlan {
+    Resync {
+        drop_render_affected: bool,
+    },
+    Incremental {
+        expected_epoch: i64,
+        applied: ChangePosition,
+        seen: ChangePosition,
+        target_seq: i64,
+        needs_render_upgrade: bool,
+    },
 }
 
 enum CommitAction {
@@ -2087,13 +2419,16 @@ fn initialize_fresh_vector_db(
             ('store_id', ?3),
             ('store_epoch', ?4),
             ('dimensions', ?5),
-            (?6, 1)",
+            (?6, ?7),
+            (?8, 1)",
         params![
             i64::from(VECTOR_STORE_VERSION),
             spec_id,
             store_id,
             store_epoch,
             dims_i64,
+            META_KEY_RENDER_VERSION,
+            i64::from(INDEX_RENDER_VERSION),
             META_KEY_RESYNC_PENDING,
         ],
     )
@@ -2160,6 +2495,13 @@ fn check_vector_conn(
     // so `catch_up` can preserve reusable vectors instead of dropping the database.
     match read_meta(conn, "store_epoch").map_err(classify_open_sqlite_err)? {
         Some(Value::Integer(epoch)) if epoch >= 1 => {}
+        _ => return Err(OpenError::Unusable),
+    }
+
+    // Absent `render_version` means v1 (upgraded selectively on next `catch_up`, §16.3).
+    match read_meta(conn, META_KEY_RENDER_VERSION).map_err(classify_open_sqlite_err)? {
+        None => {}
+        Some(Value::Integer(ver)) if (1..=i64::from(INDEX_RENDER_VERSION)).contains(&ver) => {}
         _ => return Err(OpenError::Unusable),
     }
 
@@ -2237,6 +2579,19 @@ fn read_meta_i64(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> 
     match read_meta(conn, key)? {
         Some(Value::Integer(val)) => Ok(Some(val)),
         _ => Ok(None),
+    }
+}
+
+/// Read `meta.render_version`, treating an absent key as version `1` (§16.3).
+fn read_render_version(conn: &Connection) -> rusqlite::Result<i64> {
+    match read_meta(conn, META_KEY_RENDER_VERSION)? {
+        None => Ok(1),
+        Some(Value::Integer(val)) => Ok(val),
+        Some(_) => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            META_KEY_RENDER_VERSION.into(),
+            rusqlite::types::Type::Integer,
+        )),
     }
 }
 

@@ -4,10 +4,19 @@
 //! (`VectorStore::pending_texts`, `VectorStore::commit`) share the same entity -> chunked text
 //! pipeline so both stores see identical entity texts without running FTS tokenization for vectors.
 
+use std::ops::Range;
+
 use rusqlite::{Connection, OptionalExtension, params};
-use siltbed_core::chunk::{TextChunk, chunk_text, effective_event_text, format_memory_index_text};
+use siltbed_core::chunk::{
+    TextChunk, chunk_text, chunk_text_without, effective_event_text, format_memory_index_text,
+    kept_segment_for,
+};
 use siltbed_core::ingest::ToolAction;
-use siltbed_core::lexical::{FtsColumn, Token, column_text, tokenize, tokenize_part};
+use siltbed_core::lexical::{
+    FtsColumn, Token, column_text, tokenize, tokenize_part, tokenize_part_in_bounds,
+};
+use siltbed_core::model::QuotedSpan;
+use siltbed_core::own_words::t3_added_ranges;
 
 use crate::truth::map_sqlite_err;
 use crate::{StoreError, parse_json};
@@ -163,56 +172,101 @@ pub(crate) fn render_entity(
     }
 }
 
-struct EventSource {
-    provider: String,
-    author_kind: String,
-    effective_time: i64,
-    effective: String,
-    chunks: Vec<TextChunk>,
+pub(crate) struct EventSource {
+    pub(crate) provider: String,
+    pub(crate) author_kind: String,
+    pub(crate) effective_time: i64,
+    /// Preserves raw `events.text` only when `effective` fell back to tool-actions summary so
+    /// normal events avoid cloning large bodies while egress still redacts both (§4.7, §16.2).
+    raw_text_if_actions: Option<String>,
+    pub(crate) effective: String,
+    pub(crate) removed: Vec<Range<usize>>,
+    pub(crate) chunks: Vec<TextChunk>,
 }
 
-fn load_event_source(
+impl EventSource {
+    pub(crate) fn raw_text(&self) -> &str {
+        self.raw_text_if_actions
+            .as_deref()
+            .unwrap_or(&self.effective)
+    }
+}
+
+pub(crate) fn load_event_source(
     truth_conn: &Connection,
     event_id: &str,
 ) -> Result<Option<EventSource>, StoreError> {
+    struct EventRow {
+        provider: String,
+        author_kind: String,
+        text: String,
+        quoted_spans_json: String,
+        t3_quoted_spans_json: String,
+        actions_json: String,
+        occurred_at: Option<i64>,
+        recorded_at: i64,
+    }
+
     let mut stmt = truth_conn
         .prepare_cached(
-            "SELECT provider, author_kind, text, actions, occurred_at, recorded_at
+            "SELECT provider, author_kind, text, quoted_spans, t3_quoted_spans, actions,
+                    occurred_at, recorded_at
              FROM events
              WHERE id = ?1",
         )
         .map_err(map_sqlite_err)?;
-    let row: Option<(String, String, String, String, Option<i64>, i64)> = stmt
+    let row: Option<EventRow> = stmt
         .query_row(params![event_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
+            Ok(EventRow {
+                provider: r.get(0)?,
+                author_kind: r.get(1)?,
+                text: r.get(2)?,
+                quoted_spans_json: r.get(3)?,
+                t3_quoted_spans_json: r.get(4)?,
+                actions_json: r.get(5)?,
+                occurred_at: r.get(6)?,
+                recorded_at: r.get(7)?,
+            })
         })
         .optional()
         .map_err(map_sqlite_err)?;
 
-    let Some((provider, author_kind, text, actions_json, occurred_at, recorded_at)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
 
-    let actions: Vec<ToolAction> = parse_json(&actions_json, "events.actions")?;
-    let effective = effective_event_text(&text, &actions);
+    let actions: Vec<ToolAction> = parse_json(&row.actions_json, "events.actions")?;
+    let used_body = !row.text.trim().is_empty();
+    let effective = effective_event_text(&row.text, &actions);
     if effective.is_empty() {
         return Ok(None);
     }
 
-    let effective = effective.into_owned();
-    let chunks = chunk_text(&effective);
+    let (raw_text_if_actions, effective, removed, chunks) = if used_body {
+        let quoted_spans: Vec<QuotedSpan> =
+            parse_json(&row.quoted_spans_json, "events.quoted_spans")?;
+        let t3_quoted_spans: Vec<QuotedSpan> =
+            parse_json(&row.t3_quoted_spans_json, "events.t3_quoted_spans")?;
+        let removed = t3_added_ranges(&row.text, &quoted_spans, &t3_quoted_spans);
+        let chunks = chunk_text_without(&row.text, &removed);
+        (None, row.text, removed, chunks)
+    } else {
+        let summary = effective.into_owned();
+        let chunks = chunk_text(&summary);
+        (Some(row.text), summary, Vec::new(), chunks)
+    };
+
+    if chunks.is_empty() {
+        return Ok(None);
+    }
+
     Ok(Some(EventSource {
-        provider,
-        author_kind,
-        effective_time: occurred_at.unwrap_or(recorded_at),
+        provider: row.provider,
+        author_kind: row.author_kind,
+        effective_time: row.occurred_at.unwrap_or(row.recorded_at),
+        raw_text_if_actions,
         effective,
+        removed,
         chunks,
     }))
 }
@@ -223,9 +277,27 @@ fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedD
     };
 
     let project_id = load_event_coarse_project_id(truth_conn, event_id)?;
+    let char_bytes: Option<Vec<usize>> = (!src.removed.is_empty()).then(|| {
+        let mut offsets: Vec<usize> = src.effective.char_indices().map(|(b, _)| b).collect();
+        offsets.push(src.effective.len());
+        offsets
+    });
     let mut out = Vec::with_capacity(src.chunks.len());
 
     for chunk in src.chunks {
+        let tokens = if let Some(ref offsets) = char_bytes {
+            let total_chars = offsets.len() - 1;
+            let seg = kept_segment_for(
+                &src.removed,
+                total_chars,
+                &(chunk.char_start..chunk.char_end),
+            )
+            .unwrap_or(chunk.char_start..chunk.char_end);
+            let bounds = offsets[seg.start]..offsets[seg.end];
+            tokenize_part_in_bounds(&src.effective, bounds, chunk.bytes)
+        } else {
+            tokenize_part(&src.effective, chunk.bytes)
+        };
         out.push(RenderedDoc {
             entity: IndexEntity::Event,
             entity_id: event_id.to_string(),
@@ -238,7 +310,7 @@ fn render_event(truth_conn: &Connection, event_id: &str) -> Result<Vec<RenderedD
             provider: Some(src.provider.clone()),
             author_kind: Some(src.author_kind.clone()),
             occurred_at: Some(src.effective_time),
-            words: Words::new(&tokenize_part(&src.effective, chunk.bytes)),
+            words: Words::new(&tokens),
         });
     }
 

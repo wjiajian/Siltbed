@@ -40,6 +40,7 @@ mod regressions_r2;
 mod regressions_r3;
 mod regressions_r4;
 mod regressions_r5;
+mod s16_t3_index;
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};

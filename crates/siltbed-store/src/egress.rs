@@ -13,19 +13,18 @@ use siltbed_core::api::human::{
 };
 use siltbed_core::api::read::ProjectSummary;
 use siltbed_core::api::rpc::ReadProjectSelector;
-use siltbed_core::chunk::{chunk_text, effective_event_text, format_memory_index_text};
+use siltbed_core::chunk::format_memory_index_text;
 use siltbed_core::embedding::{EmbedKind, VerifiedEgressTexts};
 use siltbed_core::ids::{EventId, MemoryId, ProjectId};
-use siltbed_core::ingest::ToolAction;
 use siltbed_core::model::ProjectKind;
 use siltbed_core::recall::RecallProjectFilter;
 use siltbed_core::redact::RedactorConfig;
 
-use crate::index_render::{ChunkText, IndexEntity, active_memory_version_ids};
+use crate::index_render::{ChunkText, IndexEntity, active_memory_version_ids, load_event_source};
 use crate::projects::{ProjectIdentity, resolve_merged_project};
 use crate::truth::{ReadSnapshotGuard, TruthStore, map_sqlite_err, redact_text_with};
 use crate::vectors::{EntityTexts, VectorEntity, compute_entity_texts_hash};
-use crate::{StoreError, parse_json, parse_stored};
+use crate::{StoreError, parse_stored};
 
 /// Why a remote-eligible entity was withheld from egress (§4.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -663,46 +662,25 @@ fn check_event_in_snapshot(
     event_id: &str,
     redactor_override: Option<RedactorConfig>,
 ) -> EgressDecision<EntityTexts> {
-    let Ok(row) = conn
-        .prepare_cached("SELECT text, actions FROM events WHERE id = ?1")
-        .and_then(|mut s| {
-            s.query_row([event_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()
-        })
-    else {
-        return EgressDecision::Withhold(WithholdReason::Unapproved);
+    let src = match load_event_source(conn, event_id) {
+        Ok(Some(src)) => src,
+        Ok(None) => return EgressDecision::Empty,
+        Err(_) => return EgressDecision::Withhold(WithholdReason::Unapproved),
     };
-    let Some((raw_text, actions_json)) = row else {
-        return EgressDecision::Empty;
-    };
-    let Ok(actions) = parse_json::<Vec<ToolAction>>(&actions_json, "events.actions") else {
-        return EgressDecision::Withhold(WithholdReason::Unapproved);
-    };
-    let effective = effective_event_text(&raw_text, &actions);
-    if effective.is_empty() {
-        return EgressDecision::Empty;
-    }
-    let effective = effective.into_owned();
-    let raw_chunks = chunk_text(&effective);
-    if raw_chunks.is_empty() {
-        return EgressDecision::Empty;
-    }
 
     if !grant.include_events || !is_event_allowed_by_projects(conn, grant, event_id) {
         return EgressDecision::Withhold(WithholdReason::Unapproved);
     }
 
     // Re-redact the raw event text, full effective text, and every individual chunk (§4.7).
-    if !text_is_secret_free(&raw_text, redactor_override)
-        || !text_is_secret_free(&effective, redactor_override)
+    if !text_is_secret_free(src.raw_text(), redactor_override)
+        || !text_is_secret_free(&src.effective, redactor_override)
     {
         return EgressDecision::Withhold(WithholdReason::Secret);
     }
-    let mut chunks = Vec::with_capacity(raw_chunks.len());
-    for chunk in raw_chunks {
-        let slice = effective.get(chunk.bytes).unwrap_or("");
+    let mut chunks = Vec::with_capacity(src.chunks.len());
+    for chunk in src.chunks {
+        let slice = src.effective.get(chunk.bytes).unwrap_or("");
         if !text_is_secret_free(slice, redactor_override) {
             return EgressDecision::Withhold(WithholdReason::Secret);
         }

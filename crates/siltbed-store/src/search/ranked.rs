@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use siltbed_core::lexical::{
-    FtsColumn, FtsQuery, QueryTerm, Token, build_fts_query, match_any, tokenize, tokenize_part,
+    FtsColumn, FtsQuery, QueryTerm, Token, build_fts_query, match_any, tokenize,
+    tokenize_part_in_bounds,
 };
 use siltbed_core::model::MatchQuality;
 use siltbed_core::recall::{
@@ -212,9 +213,9 @@ pub(super) fn best_matches(
         .collect();
     let hits = page.iter().map(|m| {
         let query_terms = m.query.and_then(|idx| query_term_maps.get(idx));
-        let pick = |text: &str, part| {
+        let pick = |text: &str, bounds, part| {
             let query_terms = query_terms?;
-            let tokens = tokenize_part(text, part);
+            let tokens = tokenize_part_in_bounds(text, bounds, part);
             best_place(text, &tokens, query_terms)
         };
         Ok(RecallHit {
@@ -532,7 +533,7 @@ impl<'s> Matcher<'s> {
                     .get_or_read(entity_id, || self.search.event(entity_id, read_event_text))?;
                 event.map(|event| {
                     let EventText { summary, text } = &*event;
-                    let tokens = tokenize_part(&text.text, text.bytes_of(&focus));
+                    let tokens = text.tokenize_part(&focus);
                     self.doc(summary.clone(), focus, &tokens)
                 })
             }

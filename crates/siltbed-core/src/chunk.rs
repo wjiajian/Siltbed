@@ -60,6 +60,96 @@ pub fn chunk_text(text: &str) -> Vec<TextChunk> {
     chunks
 }
 
+/// Split `text` into overlapping chunks after excluding `removed` Unicode scalar ranges (§16.2).
+///
+/// Runs [`chunk_text`] independently on each remaining non-whitespace segment so chunks never cross
+/// removed intervals, preserving original `char_start`, `char_end`, and `bytes` offsets and
+/// numbering `chunk_no` contiguously from 0. Returns the exact result of [`chunk_text`] when
+/// `removed` is empty.
+pub fn chunk_text_without(text: &str, removed: &[Range<usize>]) -> Vec<TextChunk> {
+    if removed.is_empty() {
+        return chunk_text(text);
+    }
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let total_chars = offsets.len();
+    offsets.push(text.len());
+    record_scan_steps(total_chars.saturating_add(removed.len()));
+
+    let mut diff = vec![0_isize; total_chars + 1];
+    for range in removed {
+        let start = range.start.min(total_chars);
+        let end = range.end.min(total_chars);
+        if start < end {
+            diff[start] += 1;
+            diff[end] -= 1;
+        }
+    }
+
+    let mut chunks = Vec::new();
+    let mut depth: isize = 0;
+    let mut seg_start: Option<usize> = None;
+
+    let mut push_segment = |start: usize, end: usize| {
+        let byte_start = offsets[start];
+        let byte_end = offsets[end];
+        let slice = &text[byte_start..byte_end];
+        if slice.trim().is_empty() {
+            return;
+        }
+        for mut chunk in chunk_text(slice) {
+            chunk.chunk_no = chunks.len();
+            chunk.char_start += start;
+            chunk.char_end += start;
+            chunk.bytes = (chunk.bytes.start + byte_start)..(chunk.bytes.end + byte_start);
+            chunks.push(chunk);
+        }
+    };
+
+    for (i, &delta) in diff.iter().take(total_chars).enumerate() {
+        depth += delta;
+        let kept = depth == 0;
+        match (seg_start, kept) {
+            (None, true) => seg_start = Some(i),
+            (Some(start), false) => {
+                push_segment(start, i);
+                seg_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = seg_start {
+        push_segment(start, total_chars);
+    }
+
+    chunks
+}
+
+/// Given sorted, merged, non-overlapping `removed` char ranges for a text of `total_chars` chars,
+/// return the maximal kept segment `[seg_start..seg_end)` that contains `range`, or `None` if
+/// `range` overlaps a removed range or lies outside `0..=total_chars` (§16.2).
+pub fn kept_segment_for(
+    removed: &[Range<usize>],
+    total_chars: usize,
+    range: &Range<usize>,
+) -> Option<Range<usize>> {
+    if range.start > range.end || range.end > total_chars {
+        return None;
+    }
+    if removed.is_empty() {
+        return Some(0..total_chars);
+    }
+    let idx = removed.partition_point(|r| r.end <= range.start);
+    let seg_start = if idx > 0 { removed[idx - 1].end } else { 0 };
+    let seg_end = removed
+        .get(idx)
+        .map_or(total_chars, |r| r.start.min(total_chars));
+    (seg_start <= range.start && range.end <= seg_end).then_some(seg_start..seg_end)
+}
+
 fn choose_break_point(chars: &[char], start: usize, ideal_end: usize) -> usize {
     let (target, overlap) = (DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP);
     // Keep enough forward progress past the overlap window while searching the final quarter
@@ -238,5 +328,201 @@ mod tests {
     fn format_memory_index_text_handles_empty_and_non_empty_body() {
         assert_eq!(format_memory_index_text("Title", ""), "Title");
         assert_eq!(format_memory_index_text("Title", "Body"), "Title\nBody");
+    }
+
+    #[test]
+    fn chunk_text_without_empty_removed_matches_chunk_text_field_for_field() {
+        let long_cjk = format!("{}。{}", "甲".repeat(1_050), "乙".repeat(600));
+        let samples = ["", "   \n\t ", "短文本 hello 🚀", long_cjk.as_str()];
+        for sample in samples {
+            assert_eq!(
+                chunk_text_without(sample, &[]),
+                chunk_text(sample),
+                "empty removed must match chunk_text for {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_text_without_skips_blank_segments_never_crosses_removed_and_numbers_contiguously() {
+        // Entire text removed (or only whitespace left) -> 0 chunks.
+        let all_removed = "  <t3>only</t3>  ";
+        assert_eq!(
+            chunk_text_without(all_removed, std::slice::from_ref(&(2..15))),
+            Vec::new()
+        );
+
+        // Multi-segment with a long kept segment (> DEFAULT_CHUNK_CHARS) in the middle.
+        let seg1 = "前段🚀";
+        let rem1 = "<t3_mid_1>";
+        let blank_gap = "  \n\t ";
+        let rem2 = "<t3_mid_2>";
+        let seg2 = format!("{}\n{}", "a".repeat(1_050), "b".repeat(500));
+        let rem3 = "<t3_tail>";
+        let seg3 = "尾段内容";
+        let raw = format!("{seg1}{rem1}{blank_gap}{rem2}{seg2}{rem3}{seg3}");
+
+        let c_seg1 = seg1.chars().count();
+        let c_rem1 = rem1.chars().count();
+        let c_blank = blank_gap.chars().count();
+        let c_rem2 = rem2.chars().count();
+        let c_seg2 = seg2.chars().count();
+        let c_rem3 = rem3.chars().count();
+
+        let r1 = c_seg1..(c_seg1 + c_rem1);
+        let r2_start = r1.end + c_blank;
+        let r2 = r2_start..(r2_start + c_rem2);
+        let r3_start = r2.end + c_seg2;
+        let r3 = r3_start..(r3_start + c_rem3);
+
+        let chunks = chunk_text_without(&raw, &[r1.clone(), r2.clone(), r3.clone()]);
+        // seg1 -> 1 chunk, blank_gap -> skipped, seg2 -> 2 chunks, seg3 -> 1 chunk => 4 chunks.
+        assert_eq!(chunks.len(), 4);
+        let raw_chars: Vec<char> = raw.chars().collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.chunk_no, idx);
+            let expected_slice: String =
+                raw_chars[chunk.char_start..chunk.char_end].iter().collect();
+            assert_eq!(&raw[chunk.bytes.clone()], expected_slice);
+            for rem in [&r1, &r2, &r3] {
+                assert!(
+                    chunk.char_end <= rem.start || chunk.char_start >= rem.end,
+                    "chunk {chunk:?} must not cross removed {rem:?}"
+                );
+            }
+        }
+        assert_eq!(&raw[chunks[0].bytes.clone()], seg1);
+        assert_eq!(chunks[1].char_start, r2.end);
+        assert_eq!(chunks[2].char_end, r3.start);
+        assert_eq!(&raw[chunks[3].bytes.clone()], seg3);
+
+        // kept_segment_for maps each chunk back to its containing kept segment.
+        assert_eq!(
+            kept_segment_for(
+                &[r1.clone(), r2.clone(), r3.clone()],
+                raw_chars.len(),
+                &(chunks[0].char_start..chunks[0].char_end)
+            ),
+            Some(0..r1.start)
+        );
+        assert_eq!(
+            kept_segment_for(
+                &[r1.clone(), r2.clone(), r3.clone()],
+                raw_chars.len(),
+                &(chunks[1].char_start..chunks[1].char_end)
+            ),
+            Some(r2.end..r3.start)
+        );
+        assert_eq!(
+            kept_segment_for(
+                &[r1, r2, r3],
+                raw_chars.len(),
+                &(chunks[3].char_start..chunks[3].char_end)
+            ),
+            Some(r3_start + c_rem3..raw_chars.len())
+        );
+    }
+
+    #[test]
+    fn chunk_text_without_randomized_2500_cases_cover_kept_non_ws_without_touching_removed() {
+        let mut seed: u64 = 0x517B_ED16_0000_0001;
+        let mut next_usize = |bound: usize| -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let m = u64::try_from(bound.max(1)).expect("bound fits u64");
+            usize::try_from(seed % m).expect("rem fits usize")
+        };
+
+        let units = [
+            "你好世界",
+            "hello",
+            "foo_bar",
+            "3.51.3",
+            "🚀",
+            " ",
+            "   \n\t ",
+            "。",
+            "\n",
+            "x",
+        ];
+
+        let mut multi_chunk_cases = 0usize;
+        for case in 0..2_500 {
+            let mut text = String::new();
+            let piece_count = next_usize(18);
+            for _ in 0..piece_count {
+                if next_usize(20) == 0 {
+                    // Occasionally inject a long segment (> DEFAULT_CHUNK_CHARS) to exercise multi-chunking.
+                    text.push_str(&"甲".repeat(DEFAULT_CHUNK_CHARS + next_usize(400)));
+                } else {
+                    text.push_str(units[next_usize(units.len())]);
+                }
+            }
+            let raw_chars: Vec<char> = text.chars().collect();
+            let total = raw_chars.len();
+
+            // Randomly include empty removed (verifies exact parity with `chunk_text`) as well as
+            // unsorted, overlapping, reversed, and out-of-bounds intervals.
+            let num_removed = if case % 10 == 0 { 0 } else { 1 + next_usize(6) };
+            let mut removed = Vec::with_capacity(num_removed);
+            for _ in 0..num_removed {
+                removed.push(next_usize(total + 8)..next_usize(total + 8));
+            }
+
+            let chunks = chunk_text_without(&text, &removed);
+            if removed.is_empty() {
+                assert_eq!(chunks, chunk_text(&text), "case {case}: empty removed");
+                continue;
+            }
+            if chunks.len() > 2 {
+                multi_chunk_cases += 1;
+            }
+
+            let mut is_removed = vec![false; total];
+            for r in &removed {
+                let s = r.start.min(total);
+                let e = r.end.min(total);
+                for slot in is_removed.iter_mut().take(e).skip(s) {
+                    *slot = true;
+                }
+            }
+
+            let mut covered = vec![false; total];
+            for (idx, chunk) in chunks.iter().enumerate() {
+                assert_eq!(chunk.chunk_no, idx, "case {case}: contiguous chunk_no");
+                assert!(
+                    chunk.char_start < chunk.char_end && chunk.char_end <= total,
+                    "case {case}: invalid char range {chunk:?}"
+                );
+                let expected: String = raw_chars[chunk.char_start..chunk.char_end].iter().collect();
+                assert_eq!(
+                    text.get(chunk.bytes.clone()),
+                    Some(expected.as_str()),
+                    "case {case}: bytes mismatch"
+                );
+                for pos in chunk.char_start..chunk.char_end {
+                    assert!(
+                        !is_removed[pos],
+                        "case {case}: chunk {chunk:?} touched removed char {pos}"
+                    );
+                    covered[pos] = true;
+                }
+            }
+
+            for pos in 0..total {
+                if !is_removed[pos] && !raw_chars[pos].is_whitespace() {
+                    assert!(
+                        covered[pos],
+                        "case {case}: kept non-whitespace char {pos} ({:?}) was missed",
+                        raw_chars[pos]
+                    );
+                }
+            }
+        }
+        assert!(
+            multi_chunk_cases >= 50,
+            "expected multi-chunk random coverage, got {multi_chunk_cases}"
+        );
     }
 }
