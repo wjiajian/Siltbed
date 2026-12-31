@@ -196,6 +196,14 @@ fn open_raw_pty() -> (OwnedFd, OwnedFd) {
     // SAFETY: both descriptors are freshly opened by `openpty`.
     let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
 
+    // Prevent unrelated parallel test child processes from inheriting PTY fds (which would
+    // keep the slave open and block `reader_thread` EOF when another test's child exits).
+    // SAFETY: valid open file descriptors.
+    unsafe {
+        let _ = libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(slave.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
     // Disable input echo and LF->CRLF translation while keeping canonical line editing (`ICANON`)
     // so `read_line` in the child works normally and captured output contains exact child bytes.
     // SAFETY: valid termios struct and open slave tty fd.
@@ -219,7 +227,7 @@ struct PtyResult {
 
 struct PtySession {
     child: Child,
-    master_writer: fs::File,
+    master_writer: Option<fs::File>,
     buf: Arc<Mutex<Vec<u8>>>,
     reader_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -228,7 +236,7 @@ impl PtySession {
     fn new(child: Child, master: OwnedFd) -> Self {
         let reader_fd = master.try_clone().expect("clone master fd");
         let mut reader_file = fs::File::from(reader_fd);
-        let master_writer = fs::File::from(master);
+        let master_writer = Some(fs::File::from(master));
         let buf = Arc::new(Mutex::new(Vec::new()));
         let buf_clone = Arc::clone(&buf);
 
@@ -254,42 +262,45 @@ impl PtySession {
         }
     }
 
-    fn wait_for_output(&self, needle: &str, timeout: Duration) {
+    fn wait_for_output(&mut self, needle: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
             let text = String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned();
             if text.contains(needle) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for PTY output {needle:?}; captured so far:\n{text}"
-            );
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("timed out waiting for PTY output {needle:?}; captured so far:\n{text}");
+            }
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
-    fn wait_for_output_count(&self, needle: &str, count: usize, timeout: Duration) {
+    fn wait_for_output_count(&mut self, needle: &str, count: usize, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
             let text = String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned();
             if text.matches(needle).count() >= count {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {count}x {needle:?}; captured so far:\n{text}"
-            );
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("timed out waiting for {count}x {needle:?}; captured so far:\n{text}");
+            }
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
     fn send_line(&mut self, line: &str) {
         let data = format!("{line}\n");
-        self.master_writer
+        let writer = self.master_writer.as_mut().expect("PTY master writer open");
+        writer
             .write_all(data.as_bytes())
             .expect("write line to PTY");
-        self.master_writer.flush().expect("flush PTY");
+        writer.flush().expect("flush PTY");
     }
 
     fn finish(mut self, timeout: Duration) -> PtyResult {
@@ -298,11 +309,14 @@ impl PtySession {
             if let Some(st) = self.child.try_wait().expect("try_wait child") {
                 break st;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for PTY child to exit; output so far:\n{}",
-                String::from_utf8_lossy(&self.buf.lock().unwrap())
-            );
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!(
+                    "timed out waiting for PTY child to exit; output so far:\n{}",
+                    String::from_utf8_lossy(&self.buf.lock().unwrap())
+                );
+            }
             std::thread::sleep(Duration::from_millis(15));
         };
 
@@ -312,7 +326,7 @@ impl PtySession {
         }
 
         // Drop master_writer so any remaining reader finishes promptly.
-        drop(self.master_writer);
+        drop(self.master_writer.take());
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
@@ -324,6 +338,16 @@ impl PtySession {
             stdout,
             stderr,
         }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        drop(self.master_writer.take());
     }
 }
 
@@ -2420,4 +2444,462 @@ async fn pty_purge_preflight_cleanup_check_failure_prints_incomplete_and_exits_z
     );
 
     daemon.stop();
+}
+
+fn fake_purge_plan(token: &str, events_to_delete: usize) -> siltbed_core::api::purge::PurgePlan {
+    siltbed_core::api::purge::PurgePlan {
+        plan_token: token.to_string(),
+        sessions_to_delete: 0,
+        events_to_delete,
+        memories_to_delete: 1,
+        projects_to_scrub: 0,
+        sessions_to_scrub_text: 0,
+        deleted_memories: Vec::new(),
+        superseded_to_archive: Vec::new(),
+        retained_memories: Vec::new(),
+        preview: Box::default(),
+    }
+}
+
+fn fake_purge_report() -> siltbed_core::api::purge::PurgeReport {
+    siltbed_core::api::purge::PurgeReport {
+        sessions_deleted: 0,
+        events_deleted: 0,
+        memories_deleted: 1,
+        projects_scrubbed: 0,
+        sessions_text_purged: 0,
+        tombstones_written: 1,
+        issues_deleted: 0,
+        evidence_rows_purged: 0,
+        verbatim_memories_revoked: 0,
+        deleted_memories: Vec::new(),
+        superseded_archived: Vec::new(),
+        retained_memories: Vec::new(),
+        commit_seq: Some(1),
+        wal_truncated: true,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_purge_old_daemon_rejects_project_and_allows_other_targets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use siltbed_api::routes;
+    use siltbed_core::api::human::{HumanPurgePlanRequest, HumanPurgeResponse};
+    use siltbed_core::api::purge::{PurgeOutcome, PurgeProjectPreview, PurgeTarget};
+    use siltbed_core::api::rpc::HelloResponse;
+
+    let env = TestEnv::new("cli-old");
+    fs::create_dir_all(env.paths.run_dir()).unwrap();
+    let sock = env.paths.validated_daemon_socket().unwrap();
+
+    let purge_hits = Arc::new(AtomicUsize::new(0));
+    let purge_hits_srv = Arc::clone(&purge_hits);
+    let router = Router::new()
+        .route(
+            routes::HELLO,
+            get(|| async {
+                Json(HelloResponse {
+                    service: "siltbed-memoryd".to_string(),
+                    version: "0.1.0-old".to_string(),
+                    rpc_version: RPC_VERSION,
+                    store_schema_version: 5,
+                    sqlite_version: "3.51.3".to_string(),
+                    pid: std::process::id(),
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_PURGE_PLAN,
+            post(|Json(req): Json<HumanPurgePlanRequest>| async move {
+                // Simulate an older daemon JSON response that omits `token_binds_project_names`.
+                let body = match req.target {
+                    PurgeTarget::Project(ref pid) if pid.as_str() == "proj-missing" => {
+                        serde_json::json!({
+                            "outcome": { "outcome": "not_found" },
+                            "events_sharing_text": null
+                        })
+                    }
+                    _ => {
+                        let mut plan = fake_purge_plan("tok-old", 0);
+                        if let PurgeTarget::Project(ref pid) = req.target {
+                            plan.projects_to_scrub = 1;
+                            plan.preview.projects.push(PurgeProjectPreview {
+                                project_id: pid.clone(),
+                                name: "LegacyProj".to_string(),
+                            });
+                        }
+                        serde_json::json!({
+                            "outcome": { "outcome": "planned", "detail": plan },
+                            "events_sharing_text": 0
+                        })
+                    }
+                };
+                Json(body)
+            }),
+        )
+        .route(
+            routes::HUMAN_PURGE,
+            post(move || {
+                let hits = Arc::clone(&purge_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(HumanPurgeResponse {
+                        outcome: PurgeOutcome::Purged(fake_purge_report()),
+                        cleanup: None,
+                    })
+                }
+            }),
+        );
+
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let s2 = Arc::clone(&shutdown);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                s2.notified().await;
+            })
+            .await;
+    });
+
+    // Bound the whole test to 20s so an unexpected prompt mismatch can never stall the runner.
+    let run = tokio::time::timeout(Duration::from_secs(20), async {
+        // 1. Project target on old daemon -> fails immediately with `daemon_update_required`,
+        //    no plan printed, no prompt, zero purge requests.
+        let res_proj = env
+            .spawn_pty(&["purge", "project", "proj-1"])
+            .finish(Duration::from_secs(5));
+        assert!(
+            !res_proj.status.success(),
+            "project purge against old daemon must fail"
+        );
+        assert!(
+            res_proj.stderr.contains("error: daemon_update_required:"),
+            "stderr must carry daemon_update_required prefix: {}",
+            res_proj.stderr
+        );
+        assert!(
+            res_proj.stdout.is_empty(),
+            "must not print plan or prompt: stdout={:?}",
+            res_proj.stdout
+        );
+        assert_eq!(
+            purge_hits.load(Ordering::SeqCst),
+            0,
+            "must not send purge request"
+        );
+
+        // 2. Missing project on old daemon -> still reports `not_found`.
+        let res_missing = env
+            .spawn_pty(&["purge", "project", "proj-missing"])
+            .finish(Duration::from_secs(5));
+        assert!(!res_missing.status.success());
+        assert!(
+            res_missing.stderr.contains("error: not_found:"),
+            "missing project must stay not_found: {}",
+            res_missing.stderr
+        );
+        assert!(
+            !res_missing.stderr.contains("daemon_update_required"),
+            "missing project must not report daemon_update_required: {}",
+            res_missing.stderr
+        );
+        assert_eq!(purge_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Other three targets (memory, event, session) still work on the old daemon.
+        for args in [
+            ["purge", "memory", "mem-1"],
+            ["purge", "event", "ev-1"],
+            ["purge", "session", "sess-1"],
+        ] {
+            let mut pty = env.spawn_pty(&args);
+            pty.wait_for_output(
+                "Type 'delete' to permanently purge:",
+                Duration::from_secs(5),
+            );
+            pty.send_line("delete");
+            let res = pty.finish(Duration::from_secs(5));
+            assert!(
+                res.status.success(),
+                "target {args:?} should work on old daemon: stdout={} stderr={}",
+                res.stdout,
+                res.stderr
+            );
+            assert!(res.stdout.contains("Purge complete:"));
+        }
+        assert_eq!(purge_hits.load(Ordering::SeqCst), 3);
+    })
+    .await;
+
+    shutdown.notify_waiters();
+    server.await.unwrap();
+    run.expect("pty_purge_old_daemon test exceeded 20s timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_purge_plan_changed_refetches_plan_checks_binding_shows_sharing_and_handles_not_found()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use siltbed_api::routes;
+    use siltbed_core::api::human::{HumanPurgePlanRequest, HumanPurgeRequest, HumanPurgeResponse};
+    use siltbed_core::api::purge::{PurgeOutcome, PurgeProjectPreview, PurgeTarget};
+    use siltbed_core::api::rpc::HelloResponse;
+
+    let env = TestEnv::new("cli-chg");
+    fs::create_dir_all(env.paths.run_dir()).unwrap();
+    let sock = env.paths.validated_daemon_socket().unwrap();
+
+    let plan_hits = Arc::new(AtomicUsize::new(0));
+    let purge_hits = Arc::new(AtomicUsize::new(0));
+    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let plan_hits_srv = Arc::clone(&plan_hits);
+    let purge_hits_srv = Arc::clone(&purge_hits);
+    let seen_tokens_srv = Arc::clone(&seen_tokens);
+
+    let router = Router::new()
+        .route(
+            routes::HELLO,
+            get(|| async {
+                Json(HelloResponse {
+                    service: "siltbed-memoryd".to_string(),
+                    version: "0.2.0".to_string(),
+                    rpc_version: RPC_VERSION,
+                    store_schema_version: 5,
+                    sqlite_version: "3.51.3".to_string(),
+                    pid: std::process::id(),
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_PURGE_PLAN,
+            post(move |Json(req): Json<HumanPurgePlanRequest>| {
+                let plan_hits = Arc::clone(&plan_hits_srv);
+                async move {
+                    let call_idx = plan_hits.fetch_add(1, Ordering::SeqCst);
+                    let pid = match req.target {
+                        PurgeTarget::Project(pid) => pid,
+                        other => panic!("unexpected target {other:?}"),
+                    };
+                    let body = match (pid.as_str(), call_idx) {
+                        // Scenario 1: initial plan -> PlanChanged -> refreshed plan with sharing count.
+                        ("proj-refresh", 0) => {
+                            let mut plan = fake_purge_plan("tok-v1", 2);
+                            plan.projects_to_scrub = 1;
+                            plan.preview.projects.push(PurgeProjectPreview {
+                                project_id: pid,
+                                name: "Alpha".to_string(),
+                            });
+                            serde_json::json!({
+                                "outcome": { "outcome": "planned", "detail": plan },
+                                "events_sharing_text": 0,
+                                "token_binds_project_names": true
+                            })
+                        }
+                        ("proj-refresh", _) => {
+                            let mut plan = fake_purge_plan("tok-v2", 3);
+                            plan.projects_to_scrub = 1;
+                            plan.preview.projects.push(PurgeProjectPreview {
+                                project_id: pid,
+                                name: "AlphaRenamed".to_string(),
+                            });
+                            serde_json::json!({
+                                "outcome": { "outcome": "planned", "detail": plan },
+                                "events_sharing_text": 4,
+                                "token_binds_project_names": true
+                            })
+                        }
+                        // Scenario 2: refreshed plan comes from an old daemon without binding.
+                        ("proj-downgrade", 0) => {
+                            let mut plan = fake_purge_plan("tok-dg-1", 1);
+                            plan.projects_to_scrub = 1;
+                            plan.preview.projects.push(PurgeProjectPreview {
+                                project_id: pid,
+                                name: "Beta".to_string(),
+                            });
+                            serde_json::json!({
+                                "outcome": { "outcome": "planned", "detail": plan },
+                                "events_sharing_text": 0,
+                                "token_binds_project_names": true
+                            })
+                        }
+                        ("proj-downgrade", _) => {
+                            let mut plan = fake_purge_plan("tok-dg-2", 1);
+                            plan.projects_to_scrub = 1;
+                            plan.preview.projects.push(PurgeProjectPreview {
+                                project_id: pid,
+                                name: "Beta2".to_string(),
+                            });
+                            serde_json::json!({
+                                "outcome": { "outcome": "planned", "detail": plan },
+                                "events_sharing_text": 0
+                            })
+                        }
+                        // Scenario 3: target disappears before refreshed purge_plan.
+                        ("proj-gone", 0) => {
+                            let mut plan = fake_purge_plan("tok-gone-1", 1);
+                            plan.projects_to_scrub = 1;
+                            plan.preview.projects.push(PurgeProjectPreview {
+                                project_id: pid,
+                                name: "Gamma".to_string(),
+                            });
+                            serde_json::json!({
+                                "outcome": { "outcome": "planned", "detail": plan },
+                                "events_sharing_text": 0,
+                                "token_binds_project_names": true
+                            })
+                        }
+                        ("proj-gone", _) => {
+                            serde_json::json!({
+                                "outcome": { "outcome": "not_found" },
+                                "events_sharing_text": null,
+                                "token_binds_project_names": true
+                            })
+                        }
+                        other => panic!("unexpected plan call {other:?}"),
+                    };
+                    Json(body)
+                }
+            }),
+        )
+        .route(
+            routes::HUMAN_PURGE,
+            post(move |Json(req): Json<HumanPurgeRequest>| {
+                let purge_hits = Arc::clone(&purge_hits_srv);
+                let seen_tokens = Arc::clone(&seen_tokens_srv);
+                async move {
+                    let call_idx = purge_hits.fetch_add(1, Ordering::SeqCst);
+                    seen_tokens.lock().unwrap().push(req.plan_token.clone());
+                    let outcome = if call_idx == 0 {
+                        PurgeOutcome::PlanChanged(fake_purge_plan("tok-from-purge-ignored", 2))
+                    } else {
+                        PurgeOutcome::Purged(fake_purge_report())
+                    };
+                    Json(HumanPurgeResponse {
+                        outcome,
+                        cleanup: None,
+                    })
+                }
+            }),
+        );
+
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let s2 = Arc::clone(&shutdown);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                s2.notified().await;
+            })
+            .await;
+    });
+
+    // Bound the whole test to 20s so an unexpected prompt mismatch can never stall the runner.
+    let run = tokio::time::timeout(Duration::from_secs(20), async {
+        // Scenario 1: PlanChanged re-fetches purge_plan, shows events_sharing_text, and uses new token.
+        let mut pty = env.spawn_pty(&["purge", "project", "proj-refresh"]);
+        pty.wait_for_output(
+            "Type 'delete' to permanently purge:",
+            Duration::from_secs(5),
+        );
+        pty.send_line("delete");
+        pty.wait_for_output_count(
+            "Type 'delete' to permanently purge:",
+            2,
+            Duration::from_secs(5),
+        );
+        pty.send_line("delete");
+        let res = pty.finish(Duration::from_secs(5));
+        assert!(
+            res.status.success(),
+            "refresh flow should succeed: stdout={} stderr={}",
+            res.stdout,
+            res.stderr
+        );
+        assert!(
+            res.stdout
+                .contains("4 other surviving event(s) contain matching text"),
+            "refetched plan must display events_sharing_text: stdout={}",
+            res.stdout
+        );
+        assert!(res.stdout.contains("AlphaRenamed"));
+        assert_eq!(plan_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(purge_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *seen_tokens.lock().unwrap(),
+            vec!["tok-v1".to_string(), "tok-v2".to_string()],
+            "second purge must use plan_token from refetched purge_plan"
+        );
+
+        // Scenario 2: PlanChanged re-fetch reports token_binds_project_names=false -> rejects immediately.
+        plan_hits.store(0, Ordering::SeqCst);
+        purge_hits.store(0, Ordering::SeqCst);
+        let mut pty = env.spawn_pty(&["purge", "project", "proj-downgrade"]);
+        pty.wait_for_output(
+            "Type 'delete' to permanently purge:",
+            Duration::from_secs(5),
+        );
+        pty.send_line("delete");
+        let res = pty.finish(Duration::from_secs(5));
+        assert!(!res.status.success());
+        assert!(
+            res.stderr.contains("error: daemon_update_required:"),
+            "refetched old daemon plan must fail with daemon_update_required: stderr={}",
+            res.stderr
+        );
+        assert!(
+            !res.stdout.contains("Beta2"),
+            "must not print unverified refreshed plan: stdout={}",
+            res.stdout
+        );
+        assert_eq!(
+            res.stdout
+                .matches("Type 'delete' to permanently purge:")
+                .count(),
+            1,
+            "must not ask for confirmation a second time"
+        );
+        assert_eq!(plan_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            purge_hits.load(Ordering::SeqCst),
+            1,
+            "must not send a second purge request"
+        );
+
+        // Scenario 3: PlanChanged re-fetch returns NotFound -> reports not_found and exits.
+        plan_hits.store(0, Ordering::SeqCst);
+        purge_hits.store(0, Ordering::SeqCst);
+        let mut pty = env.spawn_pty(&["purge", "project", "proj-gone"]);
+        pty.wait_for_output(
+            "Type 'delete' to permanently purge:",
+            Duration::from_secs(5),
+        );
+        pty.send_line("delete");
+        let res = pty.finish(Duration::from_secs(5));
+        assert!(!res.status.success());
+        assert!(
+            res.stderr.contains("error: not_found:"),
+            "refetched not_found must report not_found: stderr={}",
+            res.stderr
+        );
+        assert_eq!(
+            res.stdout
+                .matches("Type 'delete' to permanently purge:")
+                .count(),
+            1
+        );
+        assert_eq!(plan_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(purge_hits.load(Ordering::SeqCst), 1);
+    })
+    .await;
+
+    shutdown.notify_waiters();
+    server.await.unwrap();
+    run.expect("pty_purge_plan_changed test exceeded 20s timeout");
 }

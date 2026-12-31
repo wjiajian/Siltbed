@@ -36,6 +36,8 @@ pub struct PurgeArgs {
     pub id: String,
 }
 
+const DAEMON_UPDATE_REQUIRED_ERROR: &str = "error: daemon_update_required: running memoryd is too old to safely purge an entire project; please update and restart memoryd";
+
 pub async fn run_purge(paths: &SiltbedPaths, args: PurgeArgs) -> ExitCode {
     if terminal::require_interactive().is_err() {
         return ExitCode::FAILURE;
@@ -49,28 +51,19 @@ pub async fn run_purge(paths: &SiltbedPaths, args: PurgeArgs) -> ExitCode {
     };
 
     let client = human_client(paths);
-    let plan_resp = match client
-        .purge_plan(&HumanPurgePlanRequest {
-            target: target.clone(),
-        })
-        .await
+    let (mut plan, mut events_sharing) = match fetch_checked_purge_plan(
+        &client,
+        &target,
+        "error: not_found: purge target not found",
+    )
+    .await
     {
-        Ok(resp) => resp,
-        Err(err) => return report_api_error(&err),
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
-
-    let mut plan = match plan_resp.outcome {
-        PurgePlanOutcome::Planned(p) => p,
-        PurgePlanOutcome::NotFound => {
-            terminal::eprintln("error: not_found: purge target not found");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut events_sharing = plan_resp.events_sharing_text;
-    let mut sharing_known = true;
 
     loop {
-        print_purge_plan(&target, &plan, events_sharing, sharing_known);
+        print_purge_plan(&target, &plan, events_sharing);
 
         match terminal::confirm_word("Type 'delete' to permanently purge:", "delete") {
             Ok(true) => {}
@@ -100,14 +93,23 @@ pub async fn run_purge(paths: &SiltbedPaths, args: PurgeArgs) -> ExitCode {
                 print_purge_report(paths, &report, exec_resp.cleanup.as_ref());
                 return ExitCode::SUCCESS;
             }
-            PurgeOutcome::PlanChanged(updated_plan) => {
+            PurgeOutcome::PlanChanged(_) => {
+                let (next_plan, next_sharing) = match fetch_checked_purge_plan(
+                    &client,
+                    &target,
+                    "error: not_found: purge target no longer exists",
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(code) => return code,
+                };
                 terminal::blank_line();
                 terminal::println(
                     "Purge plan changed before execution; review the updated plan and confirm again:",
                 );
-                plan = updated_plan;
-                events_sharing = None;
-                sharing_known = false;
+                plan = next_plan;
+                events_sharing = next_sharing;
             }
             PurgeOutcome::NotFound => {
                 terminal::eprintln("error: not_found: purge target no longer exists");
@@ -115,6 +117,37 @@ pub async fn run_purge(paths: &SiltbedPaths, args: PurgeArgs) -> ExitCode {
             }
         }
     }
+}
+
+async fn fetch_checked_purge_plan(
+    client: &siltbed_human_api::HumanClient,
+    target: &PurgeTarget,
+    not_found_msg: &str,
+) -> Result<(PurgePlan, Option<usize>), ExitCode> {
+    let plan_resp = match client
+        .purge_plan(&HumanPurgePlanRequest {
+            target: target.clone(),
+        })
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => return Err(report_api_error(&err)),
+    };
+
+    let plan = match plan_resp.outcome {
+        PurgePlanOutcome::Planned(p) => p,
+        PurgePlanOutcome::NotFound => {
+            terminal::eprintln(not_found_msg);
+            return Err(ExitCode::FAILURE);
+        }
+    };
+
+    if matches!(target, PurgeTarget::Project(_)) && !plan_resp.token_binds_project_names {
+        terminal::eprintln(DAEMON_UPDATE_REQUIRED_ERROR);
+        return Err(ExitCode::FAILURE);
+    }
+
+    Ok((plan, plan_resp.events_sharing_text))
 }
 
 fn target_label(target: &PurgeTarget) -> (&'static str, &str) {
@@ -126,12 +159,7 @@ fn target_label(target: &PurgeTarget) -> (&'static str, &str) {
     }
 }
 
-fn print_purge_plan(
-    target: &PurgeTarget,
-    plan: &PurgePlan,
-    events_sharing: Option<usize>,
-    sharing_known: bool,
-) {
+fn print_purge_plan(target: &PurgeTarget, plan: &PurgePlan, events_sharing: Option<usize>) {
     let (kind, id) = target_label(target);
     terminal::println(&format!("Purge preview for {kind} {id}:"));
     terminal::println(&format!(
@@ -148,7 +176,7 @@ fn print_purge_plan(
     print_preview_entities(plan);
     print_preview_memories(plan);
 
-    if sharing_known && plan.events_to_delete > 0 {
+    if plan.events_to_delete > 0 {
         match events_sharing {
             Some(0) => {}
             Some(n) => terminal::println(&format!(
