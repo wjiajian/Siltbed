@@ -269,6 +269,7 @@ export function SearchPage({
               lastSubmittedFilters: null,
               result: null,
               hasSearched: false,
+              staleAfterPurge: false,
               selectedIndex: -1,
             }));
           }
@@ -323,6 +324,7 @@ export function SearchPage({
               lastSubmittedFilters: submittedFilters,
               result: { ...res, hits: mergedHits },
               hasSearched: true,
+              staleAfterPurge: false,
             };
           }
           return {
@@ -332,6 +334,7 @@ export function SearchPage({
             lastSubmittedFilters: submittedFilters,
             result: res,
             hasSearched: true,
+            staleAfterPurge: false,
             selectedIndex: res.hits.length > 0 ? 0 : -1,
             scrollTop: 0,
           };
@@ -368,10 +371,12 @@ export function SearchPage({
   const initialMountQueryRef = useRef<string>(state.query);
   const initialMountHasSearchedRef = useRef<boolean>(state.hasSearched);
   const initialMountHasResultRef = useRef<boolean>(state.result !== null);
+  const initialMountStaleAfterPurgeRef = useRef<boolean>(Boolean(state.staleAfterPurge));
   const initialAutoRanRef = useRef<boolean>(false);
   useEffect(() => {
     if (
       !initialAutoRanRef.current &&
+      !initialMountStaleAfterPurgeRef.current &&
       initialMountQueryRef.current.trim().length > 0 &&
       !initialMountHasSearchedRef.current &&
       !initialMountHasResultRef.current
@@ -638,6 +643,7 @@ export function SearchPage({
                     lastSubmittedFilters: null,
                     result: null,
                     hasSearched: false,
+                    staleAfterPurge: false,
                     selectedIndex: -1,
                   }));
                   inputRef.current?.focus();
@@ -745,6 +751,19 @@ export function SearchPage({
 
         {searching && !state.result ? (
           <p className="muted">正在搜索…</p>
+        ) : state.staleAfterPurge && !state.hasSearched ? (
+          <div className="notice-card notice-warning" role="status">
+            <Icon name="info" className="notice-icon-warn" />
+            <div className="notice-body">
+              <p className="notice-title">内容有变，请重新搜索</p>
+              <p className="muted">刚才执行过永久删除，已清空旧的搜索结果，搜索词仍为你保留。</p>
+            </div>
+            {validation.valid && (
+              <button type="button" className="btn" onClick={() => void executeSearch()}>
+                重新搜索
+              </button>
+            )}
+          </div>
         ) : !state.hasSearched ? (
           <div className="search-idle-card">
             <Icon name="search" size={28} />

@@ -7,6 +7,7 @@ import type {
   MemoryProjectFilterInput,
   PendingReviewItemView,
   ProjectSummaryView,
+  PurgeTargetInput,
   SessionListCursorView,
   SessionListItemView,
   SessionMemoryItemView,
@@ -170,6 +171,7 @@ async function fetchSessionsByIdsBatched(
 interface ConversationsPageProps {
   transport: DesktopTransport;
   projects: readonly ProjectSummaryView[];
+  projectsKnown?: boolean;
   refreshToken: number;
   reconnectToken: number;
   initialTarget: ConversationTarget | null;
@@ -192,6 +194,8 @@ interface ConversationsPageProps {
   onOpenMemoryDetail(target: MemoryTarget, returnState: ConversationReturnState): void;
   /** §15.6.7: App-level hook called whenever a session or event is confirmed missing/deleted. */
   onTargetConfirmedGone?: (target: SearchGoneTarget) => void;
+  onRequestPurge?(target: PurgeTargetInput, targetHint?: string): void;
+  onRequestUndoSession?(provider: string, nativeSessionId: string, label?: string): void;
 }
 
 function formatSessionHeaderTime(s: SessionListItemView): string {
@@ -219,6 +223,7 @@ function formatSessionHeaderTime(s: SessionListItemView): string {
 export function ConversationsPage({
   transport,
   projects,
+  projectsKnown = false,
   refreshToken,
   reconnectToken,
   initialTarget,
@@ -236,11 +241,20 @@ export function ConversationsPage({
   onOpenPendingMemory,
   onOpenMemoryDetail,
   onTargetConfirmedGone,
+  onRequestPurge,
+  onRequestUndoSession,
 }: ConversationsPageProps) {
   // Left session list state
-  const [projectFilter, setProjectFilter] = useState<string>(
+  const [rawProjectFilter, setProjectFilter] = useState<string>(
     restoreState?.projectFilter ?? "all",
   );
+  const projectFilter =
+    projectsKnown &&
+    rawProjectFilter !== "all" &&
+    rawProjectFilter !== "global" &&
+    !projects.some((p) => p.project_id === rawProjectFilter)
+      ? "all"
+      : rawProjectFilter;
   const [providerFilter, setProviderFilter] = useState<string>(
     restoreState?.providerFilter ?? "all",
   );
@@ -2439,16 +2453,61 @@ export function ConversationsPage({
                     )}
                   </div>
 
-                  <label className="conv-only-human-toggle">
-                    <input
-                      type="checkbox"
-                      className="checkbox-input"
-                      checked={onlyHuman}
-                      disabled={eventsLoading || submitting}
-                      onChange={() => void handleToggleOnlyHuman()}
-                    />
-                    <span>只看我说的</span>
-                  </label>
+                  <div className="conv-header-actions">
+                    <label className="conv-only-human-toggle">
+                      <input
+                        type="checkbox"
+                        className="checkbox-input"
+                        checked={onlyHuman}
+                        disabled={eventsLoading || submitting}
+                        onChange={() => void handleToggleOnlyHuman()}
+                      />
+                      <span>只看我说的</span>
+                    </label>
+                    {onRequestUndoSession &&
+                      (memoriesTotal > 0 ||
+                        (memoriesLoadStatus !== "loaded" && activeSession.memory_count > 0)) && (
+                        <button
+                          type="button"
+                          className="btn btn-compact"
+                          disabled={submitting}
+                          onClick={() =>
+                            guardDirtyAction(() => {
+                              resetRebaseState();
+                              updateSavedDraft(null);
+                              onRequestUndoSession(
+                                activeSession.provider,
+                                activeSession.native_session_id,
+                                activeSessionTitle,
+                              );
+                            })
+                          }
+                        >
+                          <Icon name="arrow_undo" size={16} />
+                          <span>撤销它写入的记忆…</span>
+                        </button>
+                      )}
+                    {onRequestPurge && (
+                      <button
+                        type="button"
+                        className="btn btn-compact btn-danger-subtle"
+                        disabled={submitting}
+                        onClick={() =>
+                          guardDirtyAction(() => {
+                            resetRebaseState();
+                            updateSavedDraft(null);
+                            onRequestPurge(
+                              { kind: "session", id: activeSession.session_id },
+                              activeSessionTitle,
+                            );
+                          })
+                        }
+                      >
+                        <Icon name="delete" size={16} />
+                        <span>永久删除这段对话…</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {locationNotice && (
@@ -2688,6 +2747,16 @@ export function ConversationsPage({
                             void handleFillTextGap(eid, gapIdx, startOff, targetOff, targetEnd)
                           }
                           onHeightChange={handleMessageHeightChange}
+                          onRequestPurgeEvent={
+                            onRequestPurge
+                              ? (eid, excerpt) =>
+                                  guardDirtyAction(() => {
+                                    resetRebaseState();
+                                    updateSavedDraft(null);
+                                    onRequestPurge({ kind: "event", id: eid }, excerpt);
+                                  })
+                              : undefined
+                          }
                         />
                       );
                     })}

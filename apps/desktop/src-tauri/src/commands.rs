@@ -15,21 +15,24 @@ use std::time::Instant;
 
 use siltbed_app::{
     AccessPolicyView, AppError, AppErrorKind, ApproveInput, ApproveOutcomeView, ArchiveInput,
-    ArchiveOutcomeView, BatchApproveInput, BatchApproveResultView, BatchDismissOutcomeView,
-    ConnectionStatusView, DaemonStatusView, DisableEmbeddingInput, DismissArchiveOutcomeView,
-    DismissInput, DismissOutcomeView, DismissSessionInput, EditAndApproveInput,
-    EditAndApproveOutcomeView, EmbeddingActionResultView, EmbeddingCatalogView,
-    EmbeddingConsentPreviewInput, EmbeddingConsentPreviewView, EmbeddingConsentStateView,
-    EmbeddingConsentSummaryView, EmbeddingProjectsView, EmbeddingStatusView, EventContextInput,
-    EventContextOutcomeView, GrantRemoteConsentInput, ListMemoriesInput, ListSessionsInput,
+    ArchiveOutcomeView, BackupResultView, BatchApproveInput, BatchApproveResultView,
+    BatchDismissOutcomeView, ConnectionStatusView, DaemonStatusView, DisableEmbeddingInput,
+    DismissArchiveOutcomeView, DismissInput, DismissOutcomeView, DismissSessionInput,
+    EditAndApproveInput, EditAndApproveOutcomeView, EmbeddingActionResultView,
+    EmbeddingCatalogView, EmbeddingConsentPreviewInput, EmbeddingConsentPreviewView,
+    EmbeddingConsentStateView, EmbeddingConsentSummaryView, EmbeddingProjectsView,
+    EmbeddingStatusView, EventContextInput, EventContextOutcomeView, GrantRemoteConsentInput,
+    ListMemoriesInput, ListSessionsInput, MaintenanceActivityView, MaintenanceOverviewView,
     MemoriesPageView, MemoryDetailInput, MemoryDetailOutcomeView, MemoryIdReasonInput,
     ModelDownloadStatusView, PendingReviewsPageView, PinOutcomeView, PresenceStatusView,
+    PurgeExecuteInput, PurgeExecuteOutcomeView, PurgePlanOutcomeView, PurgeTargetInput,
     RemoteProfileView, ResetSourceDirInput, RestoreOutcomeView, ReviewFilterInput,
     RevokeOutcomeView, RevokeRemoteConsentInput, RevokeRemoteConsentResultView,
-    SaveRemoteProviderInput, SearchInput, SearchResultView, SessionEventsInput,
+    SaveRemoteProviderInput, ScanResultView, SearchInput, SearchResultView, SessionEventsInput,
     SessionEventsOutcomeView, SessionMemoriesInput, SessionMemoriesOutcomeView, SessionsPageView,
     SetAccessPolicyInput, SetSourceDirInput, SetSourceDirOutcomeView, SetSourceEnabledInput,
-    SiltbedApp, SourceStatusView, SourcesView, StartModelDownloadInput, UnpinOutcomeView,
+    SiltbedApp, SourceStatusView, SourcesView, StartModelDownloadInput, UndoSessionExecuteInput,
+    UndoSessionOutcomeView, UndoSessionPlanInput, UndoSessionPlanOutcomeView, UnpinOutcomeView,
     UseBuiltinModelInput, UseRemoteProviderInput,
 };
 use tauri::{State, WebviewWindow};
@@ -452,6 +455,67 @@ pub async fn revoke_remote_consent(
         state.app.revoke_remote_consent(input),
     )
     .await
+}
+
+// ---------------------------------------------------------------------------
+// D4 Hard delete, undo session, backup, and maintenance commands (§19.2–§19.4)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn maintenance_overview(
+    state: State<'_, DesktopState>,
+) -> Result<MaintenanceOverviewView, AppError> {
+    run_logged("maintenance_overview", state.app.maintenance_overview()).await
+}
+
+#[tauri::command]
+pub async fn maintenance_activity(
+    state: State<'_, DesktopState>,
+) -> Result<MaintenanceActivityView, AppError> {
+    // Local flags only; polled while a purge is pending, so it is deliberately not logged.
+    Ok(state.app.maintenance_activity())
+}
+
+#[tauri::command]
+pub async fn purge_plan(
+    state: State<'_, DesktopState>,
+    input: PurgeTargetInput,
+) -> Result<PurgePlanOutcomeView, AppError> {
+    run_logged("purge_plan", state.app.purge_plan(input)).await
+}
+
+#[tauri::command]
+pub async fn purge(
+    state: State<'_, DesktopState>,
+    input: PurgeExecuteInput,
+) -> Result<PurgeExecuteOutcomeView, AppError> {
+    run_logged("purge", state.app.purge(input)).await
+}
+
+#[tauri::command]
+pub async fn undo_session_plan(
+    state: State<'_, DesktopState>,
+    input: UndoSessionPlanInput,
+) -> Result<UndoSessionPlanOutcomeView, AppError> {
+    run_logged("undo_session_plan", state.app.undo_session_plan(input)).await
+}
+
+#[tauri::command]
+pub async fn undo_session(
+    state: State<'_, DesktopState>,
+    input: UndoSessionExecuteInput,
+) -> Result<UndoSessionOutcomeView, AppError> {
+    run_logged("undo_session", state.app.undo_session(input)).await
+}
+
+#[tauri::command]
+pub async fn create_backup(state: State<'_, DesktopState>) -> Result<BackupResultView, AppError> {
+    run_logged("create_backup", state.app.create_backup()).await
+}
+
+#[tauri::command]
+pub async fn trigger_scan(state: State<'_, DesktopState>) -> Result<ScanResultView, AppError> {
+    run_logged("trigger_scan", state.app.trigger_scan()).await
 }
 
 #[tauri::command]

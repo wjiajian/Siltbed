@@ -34,6 +34,7 @@ interface RemoteProviderWizardProps {
   presenceBusy: boolean;
   presenceGateError: string | null;
   maskEpoch: number;
+  contentVersion?: number;
   onDraftChange(next: RemoteProviderFormDraft): void;
   onClearDraft(): void;
   onBackToEditStep1(remote: RemoteProfileView): void;
@@ -61,6 +62,7 @@ export function RemoteProviderWizard({
   presenceBusy,
   presenceGateError,
   maskEpoch,
+  contentVersion = 0,
   onDraftChange,
   onClearDraft,
   onBackToEditStep1,
@@ -88,13 +90,18 @@ export function RemoteProviderWizard({
   const projectsSeqRef = useRef<number>(0);
   const previewSeqRef = useRef<number>(0);
   const maskEpochRef = useRef<number>(maskEpoch);
+  const contentVersionRef = useRef<number>(contentVersion);
+  const lastContentVersionRef = useRef<number>(contentVersion);
   const presenceGatedRef = useRef<boolean>(presenceGated);
+  const wizardRef = useRef<Exclude<RemoteWizardState, null>>(wizard);
   const mountedRef = useRef<boolean>(true);
 
   useLayoutEffect(() => {
     maskEpochRef.current = maskEpoch;
+    contentVersionRef.current = contentVersion;
     presenceGatedRef.current = presenceGated;
-  }, [maskEpoch, presenceGated]);
+    wizardRef.current = wizard;
+  }, [contentVersion, maskEpoch, presenceGated, wizard]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -122,11 +129,12 @@ export function RemoteProviderWizard({
     return isOriginChanged(editingRemote.base_url, draft.baseUrl);
   }, [draft.baseUrl, editingRemote]);
 
-  // Load projects when entering Step 2 (and whenever unmasked after verifying).
+  // Load projects when entering Step 2 (or reloading Step 2/3 after a purge or unmask).
   const fetchProjects = useCallback(async () => {
     if (presenceGatedRef.current) return;
     const seq = ++projectsSeqRef.current;
     const epochAtStart = maskEpochRef.current;
+    const contentVerAtStart = contentVersionRef.current;
     setProjectsLoading(true);
     setProjectsError(null);
     try {
@@ -135,16 +143,44 @@ export function RemoteProviderWizard({
         !mountedRef.current ||
         seq !== projectsSeqRef.current ||
         epochAtStart !== maskEpochRef.current ||
+        contentVerAtStart !== contentVersionRef.current ||
         presenceGatedRef.current
       ) {
         return;
       }
       setProjects(resp.projects);
+
+      // Fix #8: Drop any deleted or newly blocked projects from the wizard selection while
+      // preserving remaining selections and `includeEvents`.
+      const curWizard = wizardRef.current;
+      if (curWizard.step === 2 || curWizard.step === 3) {
+        const selectableIds = new Set(
+          resp.projects.filter((p) => p.blocked === null).map((p) => p.project_id),
+        );
+        const pruned = curWizard.selectedCanonicalIds.filter((id) => selectableIds.has(id));
+        if (pruned.length !== curWizard.selectedCanonicalIds.length) {
+          if (curWizard.step === 3 && pruned.length === 0) {
+            onWizardChange({
+              step: 2,
+              entry: curWizard.entry,
+              profile: curWizard.profile,
+              selectedCanonicalIds: [],
+              includeEvents: curWizard.includeEvents,
+            });
+          } else {
+            onWizardChange({
+              ...curWizard,
+              selectedCanonicalIds: pruned,
+            });
+          }
+        }
+      }
     } catch (rawErr) {
       if (
         !mountedRef.current ||
         seq !== projectsSeqRef.current ||
         epochAtStart !== maskEpochRef.current ||
+        contentVerAtStart !== contentVersionRef.current ||
         presenceGatedRef.current
       ) {
         return;
@@ -162,16 +198,41 @@ export function RemoteProviderWizard({
       if (
         mountedRef.current &&
         seq === projectsSeqRef.current &&
-        epochAtStart === maskEpochRef.current
+        epochAtStart === maskEpochRef.current &&
+        contentVerAtStart === contentVersionRef.current
       ) {
         setProjectsLoading(false);
       }
     }
-  }, [onConnectionIssue, transport]);
+  }, [onConnectionIssue, onWizardChange, transport]);
+
+  // Fix #8: When a hard delete settles (`contentVersion` advances), discard cached Step 2/3
+  // project names & consent preview immediately so fresh reads run (Step 1 non-secret draft stays).
+  useEffect(() => {
+    if (contentVersion === lastContentVersionRef.current) return;
+    lastContentVersionRef.current = contentVersion;
+    projectsSeqRef.current += 1;
+    previewSeqRef.current += 1;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setProjects(null);
+      setProjectsError(null);
+      setProjectsLoading(false);
+      setPreview(null);
+      setPreviewKeyLoaded(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      setTypedHost("");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [contentVersion]);
 
   useEffect(() => {
     if (
-      wizard.step !== 2 ||
+      (wizard.step !== 2 && wizard.step !== 3) ||
       presenceGated ||
       projects !== null ||
       projectsLoading ||
@@ -220,6 +281,7 @@ export function RemoteProviderWizard({
     }
     const seq = ++previewSeqRef.current;
     const epochAtStart = maskEpochRef.current;
+    const contentVerAtStart = contentVersionRef.current;
     const keyAtStart = expectedPreviewKey;
     setPreviewLoading(true);
     setPreviewError(null);
@@ -235,6 +297,7 @@ export function RemoteProviderWizard({
         !mountedRef.current ||
         seq !== previewSeqRef.current ||
         epochAtStart !== maskEpochRef.current ||
+        contentVerAtStart !== contentVersionRef.current ||
         presenceGatedRef.current
       ) {
         return;
@@ -246,6 +309,7 @@ export function RemoteProviderWizard({
         !mountedRef.current ||
         seq !== previewSeqRef.current ||
         epochAtStart !== maskEpochRef.current ||
+        contentVerAtStart !== contentVersionRef.current ||
         presenceGatedRef.current
       ) {
         return;
@@ -264,7 +328,8 @@ export function RemoteProviderWizard({
       if (
         mountedRef.current &&
         seq === previewSeqRef.current &&
-        epochAtStart === maskEpochRef.current
+        epochAtStart === maskEpochRef.current &&
+        contentVerAtStart === contentVersionRef.current
       ) {
         setPreviewLoading(false);
       }

@@ -24,8 +24,10 @@
 mod app;
 pub mod d2_types;
 pub mod d3_types;
+pub mod d4_types;
 mod error;
 pub mod gate;
+mod maintenance;
 mod sanitize;
 mod settings;
 mod silt_runner;
@@ -63,6 +65,18 @@ pub use d3_types::{
     SetSourceDirOutcomeView, SetSourceEnabledInput, SourceStatusView, SourcesView,
     StartModelDownloadInput, UnavailableDirectoryPicker, UseBuiltinModelInput,
     UseRemoteProviderInput,
+};
+pub use d4_types::{
+    BackupResultView, CleanupStepStatusView, DeletedMemoryReasonView, MAX_PURGE_VIEW_MEMORIES,
+    MaintenanceActivityView, MaintenanceBackupView, MaintenanceOverviewView,
+    MemoryImportSummaryView, PurgeCleanupDetailsView, PurgeCleanupView, PurgeDeletedMemoryView,
+    PurgeEventPreviewView, PurgeExecuteInput, PurgeExecuteOutcomeView, PurgePlanOutcomeView,
+    PurgePlanView, PurgeProjectPreviewView, PurgeResultView, PurgeRetainedMemoryNoticeView,
+    PurgeRetainedMemoryView, PurgeSessionPreviewView, PurgeSupersededMemoryView, PurgeTargetInput,
+    RetainedMemoryReasonView, ScanResultView, UndoActionView, UndoMemoryPlanView,
+    UndoMemoryResultView, UndoPlanView, UndoSessionExecuteInput, UndoSessionOutcomeView,
+    UndoSessionPlanInput, UndoSessionPlanOutcomeView, UndoSessionReportView, UndoSkipReasonView,
+    UndoSkippedMemoryView,
 };
 pub use error::{AppError, AppErrorKind, translate_error_code};
 pub use gate::{

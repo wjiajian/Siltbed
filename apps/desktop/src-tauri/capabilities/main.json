@@ -49,6 +49,14 @@
     "allow-grant-remote-consent",
     "allow-use-remote-provider",
     "allow-revoke-remote-consent",
+    "allow-maintenance-overview",
+    "allow-maintenance-activity",
+    "allow-purge-plan",
+    "allow-purge",
+    "allow-undo-session-plan",
+    "allow-undo-session",
+    "allow-create-backup",
+    "allow-trigger-scan",
     "allow-get-theme-preference",
     "allow-set-theme-preference"
   ]

@@ -145,6 +145,22 @@ impl AppError {
         )
     }
 
+    pub(crate) fn purge_in_progress() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "purge_in_progress",
+            translate_error_code("purge_in_progress"),
+        )
+    }
+
+    pub(crate) fn maintenance_busy() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "maintenance_busy",
+            translate_error_code("maintenance_busy"),
+        )
+    }
+
     pub(crate) fn invalid_request_code(code: impl Into<String>) -> Self {
         let code_str = code.into();
         let message = translate_error_code(&code_str);
@@ -283,6 +299,17 @@ impl AppError {
             other => Self::from_read_api_error(other, silt_installed),
         }
     }
+
+    /// Map an `ApiError` returned by `POST /v1/human/purge` (§19.2).
+    ///
+    /// In addition to transport/decode failures, any 5xx response from the daemon is classified
+    /// as `OutcomeUnknown` because the failure may have happened after the purge committed.
+    pub(crate) fn from_purge_api_error(err: &ApiError, silt_installed: bool) -> Self {
+        match err {
+            ApiError::Remote { status, .. } if status.is_server_error() => Self::outcome_unknown(),
+            other => Self::from_mutation_api_error(other, silt_installed),
+        }
+    }
 }
 
 fn map_remote_error(status: u16, code: &str) -> AppError {
@@ -334,6 +361,7 @@ pub fn translate_error_code(code: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn translate_error_code_known(code: &str) -> Option<&'static str> {
     Some(match code {
         "settings_changed" => "设置在别处发生了变化，请刷新后再操作。",
@@ -440,6 +468,17 @@ pub(crate) fn translate_error_code_known(code: &str) -> Option<&'static str> {
         "merged_target_not_allowed" => "已并入目标项目的源项目需要连同目标项目一起放行。",
         "merged_target_unsorted" => "并入目标属于未分类项目，不能外发。",
         "merged_target_no_egress" => "并入目标已禁止外发，不能选择。",
+
+        // D4 hard delete & maintenance (§19.1–§19.3)
+        "daemon_update_required" => {
+            "后台服务较旧，不能安全地删除整个项目。请先更新后台，再重新打开客户端。"
+        }
+        "confirm_word_mismatch" => "确认词不匹配，请输入完整的 delete 后再执行永久删除。",
+        "purge_in_progress" => "正在执行永久删除，期间不能进行其他改动操作，请等待删除完成后再试。",
+        "maintenance_busy" => "同类维护操作正在进行中，请稍候完成。",
+        "project_already_empty" => "这个项目已经清空，没有可删除的内容。",
+        "permission_denied" => "没有权限读取目标目录，请检查目录权限。",
+        "source_corrupt" => "本地记忆库文件有损坏，无法创建备份，后台写入已暂停。",
         _ => return None,
     })
 }

@@ -75,6 +75,7 @@ import {
 interface PendingReviewsPageProps {
   transport: DesktopTransport;
   projects: readonly ProjectSummaryView[];
+  projectsKnown?: boolean;
   refreshToken: number;
   reconnectToken: number;
   initialFocusMemoryId: string | null;
@@ -110,6 +111,7 @@ interface PendingReviewsPageProps {
 export function PendingReviewsPage({
   transport,
   projects,
+  projectsKnown = false,
   refreshToken,
   reconnectToken,
   initialFocusMemoryId,
@@ -134,9 +136,16 @@ export function PendingReviewsPage({
   onConsumeRestoreState,
   onOpenConversation,
 }: PendingReviewsPageProps) {
-  const [projectFilter, setProjectFilter] = useState<string>(
+  const [rawProjectFilter, setProjectFilter] = useState<string>(
     restoreState?.projectFilter ?? "all",
   );
+  const projectFilter =
+    projectsKnown &&
+    rawProjectFilter !== "all" &&
+    rawProjectFilter !== "global" &&
+    !projects.some((p) => p.project_id === rawProjectFilter)
+      ? "all"
+      : rawProjectFilter;
   const [providerFilter, setProviderFilter] = useState<string>(
     restoreState?.providerFilter ?? "all",
   );
@@ -384,12 +393,12 @@ export function PendingReviewsPage({
       if (opts.clearMissingFocus !== false) {
         setMissingFocusNotice(null);
       }
-      if (!opts.preserveSavedDraft) {
+      if (!opts.preserveSavedDraft && savedDraftRef.current !== null) {
         updateSavedDraft(null);
       }
       setPendingSupersedeOverride(null);
     },
-    [resetEvidenceContexts, resetSupersedeTarget, updateSavedDraft],
+    [resetEvidenceContexts, resetSupersedeTarget, savedDraftRef, updateSavedDraft],
   );
 
   useLayoutEffect(() => {
@@ -457,7 +466,9 @@ export function PendingReviewsPage({
         onConsumeFocusMemoryId();
         if (target) {
           prependIfMissing?.(target);
-          applySelection(target);
+          applySelection(target, {
+            preserveSavedDraft: savedDraftRef.current?.memoryId === target.memory_id,
+          });
           if (wasRestore && pendingRestoreScrollRef.current !== null) {
             const targetScroll = pendingRestoreScrollRef.current;
             pendingRestoreScrollRef.current = null;
@@ -469,6 +480,16 @@ export function PendingReviewsPage({
           }
         } else {
           pendingRestoreScrollRef.current = null;
+          const saved = savedDraftRef.current;
+          if (
+            saved?.memoryId === focusId &&
+            (saved.unknownOutcomeNotice || isDraftDirty(saved.draft, saved.baseline))
+          ) {
+            // The proposal is gone but its unsaved text is not: let the user copy or discard it.
+            applySelection(null, { preserveSavedDraft: true });
+            setDraftLeftPending(true);
+            return;
+          }
           applySelection(null, { clearMissingFocus: false });
           setMissingFocusNotice("这条提议已处理");
         }

@@ -32,6 +32,8 @@ const ICON_NAMES = [
   "chevron_up",
   "clipboard_checkmark",
   "cloud",
+  "database",
+  "delete",
   "dismiss",
   "document_text",
   "edit",

@@ -1,6 +1,12 @@
 import type { RemoteProfileView } from "../bindings";
 
-export type SettingsSectionId = "access" | "sources" | "search" | "appearance" | "status";
+export type SettingsSectionId =
+  | "access"
+  | "sources"
+  | "search"
+  | "appearance"
+  | "status"
+  | "maintenance";
 
 /**
  * In-memory-only unsaved draft for the online embedding provider form (§18.3).

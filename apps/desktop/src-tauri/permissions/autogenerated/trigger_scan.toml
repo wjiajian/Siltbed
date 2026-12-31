@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-trigger-scan"
+description = "Enables the trigger_scan command without any pre-configured scope."
+commands.allow = ["trigger_scan"]
+
+[[permission]]
+identifier = "deny-trigger-scan"
+description = "Denies the trigger_scan command without any pre-configured scope."
+commands.deny = ["trigger_scan"]

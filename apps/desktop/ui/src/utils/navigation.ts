@@ -80,6 +80,8 @@ export interface SearchPageState {
   includeHumanOnlyStates: boolean;
   result: SearchResultView | null;
   hasSearched: boolean;
+  /** True after a hard delete cleared cached results while preserving the query (§20.3). */
+  staleAfterPurge?: boolean;
   selectedIndex: number;
   scrollTop: number;
 }
@@ -102,6 +104,42 @@ export function createInitialSearchState(): SearchPageState {
     includeHumanOnlyStates: false,
     result: null,
     hasSearched: false,
+    staleAfterPurge: false,
+    selectedIndex: -1,
+    scrollTop: 0,
+  };
+}
+
+/**
+ * Clears cached search hits after a hard delete settles while preserving the typed query and
+ * unaffected filters so the user sees 「内容有变，请重新搜索」 (§20.3).
+ * If `purgedProjectIds` is provided, resets `projectFilter` to `"all"` when the selected project
+ * was purged (or `"all"` when purged project scope could not be determined).
+ */
+export function clearSearchResultsAfterPurge(
+  state: SearchPageState,
+  purgedProjectIds?: ReadonlySet<string> | "all" | null,
+): SearchPageState {
+  const shouldMarkStale =
+    state.hasSearched || state.result !== null || state.query.trim().length > 0;
+  let nextProjectFilter = state.projectFilter;
+  if (
+    nextProjectFilter !== "all" &&
+    nextProjectFilter !== "global" &&
+    (purgedProjectIds === "all" ||
+      (purgedProjectIds instanceof Set && purgedProjectIds.has(nextProjectFilter)))
+  ) {
+    nextProjectFilter = "all";
+  }
+  return {
+    ...state,
+    projectFilter: nextProjectFilter,
+    lastSubmittedQuery: "",
+    lastSearchRequest: null,
+    lastSubmittedFilters: null,
+    result: null,
+    hasSearched: false,
+    staleAfterPurge: shouldMarkStale,
     selectedIndex: -1,
     scrollTop: 0,
   };

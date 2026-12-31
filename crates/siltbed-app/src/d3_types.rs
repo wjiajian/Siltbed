@@ -592,7 +592,12 @@ impl From<EmbeddingProjectItem> for EmbeddingProjectItemView {
             project_id: value.project_id.as_str().to_string(),
             name: name.text,
             hidden_chars: name.hidden_chars,
-            merged: value.merged.into_iter().map(Into::into).collect(),
+            merged: value
+                .merged
+                .into_iter()
+                .filter(|m| !m.name.is_empty())
+                .map(Into::into)
+                .collect(),
             memories: value.memories,
             events: value.events,
             blocked: value.blocked.map(Into::into),
@@ -608,8 +613,14 @@ pub struct EmbeddingProjectsView {
 
 impl From<HumanEmbeddingProjectsResponse> for EmbeddingProjectsView {
     fn from(value: HumanEmbeddingProjectsResponse) -> Self {
+        // Hide scrubbed empty-shell projects left behind after a project hard delete (§19.2).
         Self {
-            projects: value.projects.into_iter().map(Into::into).collect(),
+            projects: value
+                .projects
+                .into_iter()
+                .filter(|p| !p.name.is_empty())
+                .map(Into::into)
+                .collect(),
         }
     }
 }

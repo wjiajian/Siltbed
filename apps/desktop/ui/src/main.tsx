@@ -4,6 +4,12 @@ import "./styles/tokens.css";
 import "./styles/app.css";
 import { App, type AppInitialOptions } from "./App";
 import type { AppPage } from "./components/Sidebar";
+import type {
+  BackupBannerOutcome,
+  PurgeBannerState,
+  PurgeDialogRequest,
+  UndoDialogRequest,
+} from "./hooks/useMaintenance";
 import type { ConversationTarget } from "./utils/navigation";
 import type { SettingsSectionId } from "./utils/settingsDraft";
 
@@ -24,13 +30,31 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     pageParam === "search"
   ) {
     initialPage = pageParam;
-  } else if (scenario.startsWith("memories") || scenario === "route-not-found") {
+  } else if (
+    scenario.startsWith("memories") ||
+    scenario === "route-not-found" ||
+    scenario === "d4-preview-memory" ||
+    scenario === "d4-preview-project" ||
+    scenario === "d4-preview-retained-pinned" ||
+    scenario === "d4-preview-plan-changed" ||
+    scenario.startsWith("d4-result-") ||
+    scenario.startsWith("d4-draft-stashed-")
+  ) {
     initialPage = "memories";
-  } else if (scenario.startsWith("conv")) {
+  } else if (
+    scenario.startsWith("conv") ||
+    scenario === "d4-preview-session" ||
+    scenario === "d4-preview-event" ||
+    scenario === "d4-undo-plan"
+  ) {
     initialPage = "conversations";
   } else if (scenario.startsWith("search")) {
     initialPage = "search";
-  } else if (scenario.startsWith("settings")) {
+  } else if (
+    scenario.startsWith("settings") ||
+    scenario.startsWith("d4-settings-maintenance") ||
+    scenario.startsWith("d4-backup-unknown-")
+  ) {
     initialPage = "settings";
   }
 
@@ -94,9 +118,15 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     secParam === "sources" ||
     secParam === "search" ||
     secParam === "appearance" ||
-    secParam === "status"
+    secParam === "status" ||
+    secParam === "maintenance"
   ) {
     initialSettingsSection = secParam;
+  } else if (
+    scenario.startsWith("d4-settings-maintenance") ||
+    scenario.startsWith("d4-backup-unknown-")
+  ) {
+    initialSettingsSection = "maintenance";
   } else if (scenario.startsWith("settings-sources")) {
     initialSettingsSection = "sources";
   } else if (scenario.startsWith("settings-search") || scenario.startsWith("settings-embed")) {
@@ -107,6 +137,315 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     initialSettingsSection = "status";
   } else if (scenario.startsWith("settings")) {
     initialSettingsSection = "access";
+  }
+
+  let initialPurgeDialog: PurgeDialogRequest | null = null;
+  if (scenario === "d4-preview-memory") {
+    initialPurgeDialog = { target: { kind: "memory", id: "mem-eff-utf8" } };
+  } else if (scenario === "d4-preview-event") {
+    initialPurgeDialog = { target: { kind: "event", id: "evt-mock-utf8" } };
+  } else if (scenario === "d4-preview-session") {
+    initialPurgeDialog = { target: { kind: "session", id: "silt-ses-1" } };
+  } else if (scenario === "d4-preview-project") {
+    initialPurgeDialog = {
+      target: { kind: "project", id: "proj-morning-legacy" },
+      targetHint: "旧版报表脚本（已并入）",
+    };
+  } else if (scenario === "d4-preview-retained-pinned") {
+    initialPurgeDialog = { target: { kind: "session", id: "silt-ses-1" } };
+  } else if (scenario === "d4-preview-plan-changed") {
+    initialPurgeDialog = {
+      target: { kind: "session", id: "silt-ses-1" },
+      initialNotice: "plan_changed",
+    };
+  }
+
+  let initialUndoDialog: UndoDialogRequest | null = null;
+  if (scenario === "d4-undo-plan") {
+    initialUndoDialog = {
+      provider: "claude_code",
+      nativeSessionId: "ses-mock-001",
+      sessionLabel: "报表导出编码与图表自动化讨论",
+    };
+  }
+
+  let initialPurgeBanner: PurgeBannerState | null = null;
+  if (scenario === "d4-result-complete") {
+    initialPurgeBanner = {
+      kind: "purged",
+      target: { kind: "session", id: "silt-ses-1" },
+      discardedDraftNotice: false,
+      cleanupRetryNote: null,
+      result: {
+        sessions_deleted: 1,
+        events_deleted: 34,
+        memories_deleted: 2,
+        projects_scrubbed: 0,
+        sessions_text_purged: 0,
+        verbatim_memories_revoked: 0,
+        wal_truncated: true,
+        deleted_memory_ids: ["mem-a", "mem-b"],
+        superseded_archived_ids: [],
+        retained_memories: [],
+        cleanup: {
+          state: "complete",
+          detail: {
+            index_caught_up: { outcome: "done" },
+            truth_wal_truncated: { outcome: "done" },
+            index_wal_truncated: { outcome: "done" },
+            vectors_cleaned: { outcome: "done" },
+            new_backup: { outcome: "done" },
+            old_backups_removed: { outcome: "done" },
+            pending_flag_cleared: { outcome: "done" },
+            quarantine_listed: { outcome: "done" },
+            undeleted_backups: [],
+            backups_unverified: false,
+            quarantine_entries: [],
+            vectors_not_reported: false,
+            has_quarantine_entries: false,
+          },
+        },
+      },
+    };
+  } else if (scenario === "d4-result-incomplete") {
+    initialPurgeBanner = {
+      kind: "purged",
+      target: { kind: "session", id: "silt-ses-1" },
+      discardedDraftNotice: false,
+      cleanupRetryNote: null,
+      result: {
+        sessions_deleted: 1,
+        events_deleted: 34,
+        memories_deleted: 2,
+        projects_scrubbed: 0,
+        sessions_text_purged: 0,
+        verbatim_memories_revoked: 0,
+        wal_truncated: false,
+        deleted_memory_ids: ["mem-a", "mem-b"],
+        superseded_archived_ids: [],
+        retained_memories: [],
+        cleanup: {
+          state: "incomplete",
+          detail: {
+            index_caught_up: { outcome: "done" },
+            truth_wal_truncated: { outcome: "failed", detail: { reason: "wal_checkpoint_busy" } },
+            index_wal_truncated: { outcome: "done" },
+            vectors_cleaned: { outcome: "done" },
+            new_backup: { outcome: "done" },
+            old_backups_removed: {
+              outcome: "failed",
+              detail: { reason: "backup_delete_failed" },
+            },
+            pending_flag_cleared: {
+              outcome: "skipped",
+              detail: { reason: "previous_steps_incomplete" },
+            },
+            quarantine_listed: { outcome: "done" },
+            undeleted_backups: ["siltbed-20261228-040000.db"],
+            backups_unverified: false,
+            quarantine_entries: ["quarantine-20261220-legacy"],
+            vectors_not_reported: false,
+            has_quarantine_entries: true,
+          },
+        },
+      },
+    };
+  } else if (scenario === "d4-result-deferred") {
+    initialPurgeBanner = {
+      kind: "purged",
+      target: { kind: "event", id: "evt-mock-utf8" },
+      discardedDraftNotice: false,
+      cleanupRetryNote: null,
+      result: {
+        sessions_deleted: 0,
+        events_deleted: 1,
+        memories_deleted: 1,
+        projects_scrubbed: 0,
+        sessions_text_purged: 0,
+        verbatim_memories_revoked: 0,
+        wal_truncated: true,
+        deleted_memory_ids: ["mem-evt-1"],
+        superseded_archived_ids: [],
+        retained_memories: [],
+        cleanup: { state: "deferred" },
+      },
+    };
+  } else if (scenario === "d4-result-unknown" || scenario.startsWith("d4-draft-stashed-")) {
+    initialPurgeBanner = {
+      kind: "unknown",
+      target: { kind: "project", id: "proj-morning-legacy" },
+      checkStatus: "idle",
+      checkError: null,
+      discardedDraftNotice: false,
+    };
+  } else if (scenario === "d4-result-complete-reminder") {
+    initialPurgeBanner = {
+      kind: "purged",
+      target: { kind: "session", id: "silt-ses-1" },
+      discardedDraftNotice: false,
+      cleanupRetryNote: null,
+      result: {
+        sessions_deleted: 1,
+        events_deleted: 34,
+        memories_deleted: 2,
+        projects_scrubbed: 0,
+        sessions_text_purged: 0,
+        verbatim_memories_revoked: 0,
+        wal_truncated: true,
+        deleted_memory_ids: ["mem-a", "mem-b"],
+        superseded_archived_ids: [],
+        retained_memories: [
+          { memory_id: "mem-eff-utf8", reason: "human_confirmed_copy" },
+          { memory_id: "mem-eff-charts", reason: "evidence_bound_elsewhere" },
+        ],
+        cleanup: {
+          state: "complete",
+          detail: {
+            index_caught_up: { outcome: "done" },
+            truth_wal_truncated: { outcome: "done" },
+            index_wal_truncated: { outcome: "done" },
+            vectors_cleaned: { outcome: "skipped", detail: { reason: "not_reported" } },
+            new_backup: { outcome: "done" },
+            old_backups_removed: { outcome: "done" },
+            pending_flag_cleared: { outcome: "done" },
+            quarantine_listed: { outcome: "done" },
+            undeleted_backups: [],
+            backups_unverified: false,
+            quarantine_entries: ["quarantine-20261224-old-store"],
+            vectors_not_reported: true,
+            has_quarantine_entries: true,
+          },
+        },
+      },
+    };
+  } else if (scenario === "d4-result-many-items") {
+    initialPurgeBanner = {
+      kind: "purged",
+      target: { kind: "project", id: "proj-morning-report" },
+      discardedDraftNotice: false,
+      cleanupRetryNote: null,
+      result: {
+        sessions_deleted: 18,
+        events_deleted: 426,
+        memories_deleted: 32,
+        projects_scrubbed: 2,
+        sessions_text_purged: 1,
+        verbatim_memories_revoked: 0,
+        wal_truncated: false,
+        deleted_memory_ids: ["mem-a"],
+        superseded_archived_ids: [],
+        retained_memories: Array.from({ length: 9 }, (_, i) => ({
+          memory_id: `mem-retained-${i + 1}`,
+          reason:
+            i % 3 === 0
+              ? ("human_confirmed_copy" as const)
+              : i % 3 === 1
+                ? ("evidence_bound_elsewhere" as const)
+                : ("global_origin_project_purged" as const),
+        })),
+        cleanup: {
+          state: "incomplete",
+          detail: {
+            index_caught_up: { outcome: "done" },
+            truth_wal_truncated: { outcome: "failed", detail: { reason: "wal_checkpoint_busy" } },
+            index_wal_truncated: { outcome: "done" },
+            vectors_cleaned: { outcome: "done" },
+            new_backup: { outcome: "done" },
+            old_backups_removed: {
+              outcome: "failed",
+              detail: { reason: "backup_delete_failed" },
+            },
+            pending_flag_cleared: {
+              outcome: "skipped",
+              detail: { reason: "previous_steps_incomplete" },
+            },
+            quarantine_listed: { outcome: "done" },
+            undeleted_backups: Array.from(
+              { length: 7 },
+              (_, i) => `siltbed-2026122${i + 1}-040000.db`,
+            ),
+            backups_unverified: false,
+            quarantine_entries: Array.from(
+              { length: 8 },
+              (_, i) => `quarantine-2026122${i + 1}-store`,
+            ),
+            vectors_not_reported: false,
+            has_quarantine_entries: true,
+          },
+        },
+      },
+    };
+  } else if (scenario === "d4-result-cleanup-retried") {
+    initialPurgeBanner = {
+      kind: "purged",
+      target: { kind: "session", id: "silt-ses-1" },
+      discardedDraftNotice: false,
+      cleanupRetryNote: null,
+      result: {
+        sessions_deleted: 1,
+        events_deleted: 34,
+        memories_deleted: 2,
+        projects_scrubbed: 0,
+        sessions_text_purged: 0,
+        verbatim_memories_revoked: 0,
+        wal_truncated: false,
+        deleted_memory_ids: ["mem-a", "mem-b"],
+        superseded_archived_ids: [],
+        retained_memories: [{ memory_id: "mem-eff-utf8", reason: "human_confirmed_copy" }],
+        cleanup: {
+          state: "incomplete",
+          detail: {
+            index_caught_up: { outcome: "done" },
+            truth_wal_truncated: { outcome: "failed", detail: { reason: "wal_checkpoint_busy" } },
+            index_wal_truncated: { outcome: "done" },
+            vectors_cleaned: { outcome: "done" },
+            new_backup: { outcome: "done" },
+            old_backups_removed: {
+              outcome: "failed",
+              detail: { reason: "backup_delete_failed" },
+            },
+            pending_flag_cleared: {
+              outcome: "skipped",
+              detail: { reason: "previous_steps_incomplete" },
+            },
+            quarantine_listed: { outcome: "done" },
+            undeleted_backups: ["siltbed-20261228-040000.db"],
+            backups_unverified: false,
+            quarantine_entries: ["quarantine-20261220-legacy"],
+            vectors_not_reported: false,
+            has_quarantine_entries: true,
+          },
+        },
+      },
+    };
+  }
+
+  let initialBackupResult: BackupBannerOutcome | null = null;
+  if (scenario === "d4-backup-unknown-loading") {
+    initialBackupResult = {
+      kind: "unknown",
+      listRefresh: "loading",
+      listRefreshError: null,
+    };
+  } else if (scenario === "d4-backup-unknown-loaded") {
+    initialBackupResult = {
+      kind: "unknown",
+      listRefresh: "loaded",
+      listRefreshError: null,
+    };
+  } else if (scenario === "d4-backup-unknown-failed") {
+    initialBackupResult = {
+      kind: "unknown",
+      listRefresh: "failed",
+      listRefreshError: "无法读取备份目录（权限不足）",
+    };
+  }
+
+  let initialStashedDraftNotice: "verifying" | "error" | null = null;
+  if (scenario === "d4-draft-stashed-verifying") {
+    initialStashedDraftNotice = "verifying";
+  } else if (scenario === "d4-draft-stashed-error") {
+    initialStashedDraftNotice = "error";
   }
 
   return {
@@ -121,6 +460,11 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
       scenario === "outcome-unknown"
         ? "改动请求已发出，但没有收到完整回复。系统不会自动重试，请刷新后自己核对结果。"
         : null,
+    initialPurgeDialog,
+    initialUndoDialog,
+    initialPurgeBanner,
+    initialBackupResult,
+    initialStashedDraftNotice,
   };
 }
 

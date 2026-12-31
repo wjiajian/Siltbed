@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +102,8 @@ pub enum PromptAction {
     ResetSourceDir,
     DownloadBuiltinModel,
     UseBuiltinModel,
+    UndoSession,
+    CreateBackup,
     CriticalHardDelete,
     CriticalRelaxAccess,
     CriticalDisableRequireTerminal,
@@ -128,7 +131,9 @@ impl PromptAction {
             | Self::SetSourceDir
             | Self::ResetSourceDir
             | Self::DownloadBuiltinModel
-            | Self::UseBuiltinModel => ActionTier::Mutate,
+            | Self::UseBuiltinModel
+            | Self::UndoSession
+            | Self::CreateBackup => ActionTier::Mutate,
             Self::CriticalHardDelete
             | Self::CriticalRelaxAccess
             | Self::CriticalDisableRequireTerminal
@@ -139,7 +144,16 @@ impl PromptAction {
     }
 }
 
-/// Structured detail carried by D3 settings prompts so Rust formats every word (§17.4).
+/// Entity kind included in a hard-delete presence prompt (§19.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HardDeleteTargetKind {
+    Memory,
+    Event,
+    Session,
+    Project,
+}
+
+/// Structured detail carried by D3/D4 prompts so Rust formats every word (§17.4, §19.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptDetail {
     None,
@@ -171,6 +185,17 @@ pub(crate) enum PromptDetail {
         model_name: String,
         project_count: usize,
         include_events: bool,
+    },
+    HardDelete {
+        target_kind: HardDeleteTargetKind,
+        target_label: Option<String>,
+        sessions: usize,
+        events: usize,
+        memories: usize,
+    },
+    UndoSession {
+        provider: String,
+        memories_to_change: usize,
     },
 }
 
@@ -329,6 +354,39 @@ impl PromptSpec {
         }
     }
 
+    pub(crate) fn hard_delete(
+        target_kind: HardDeleteTargetKind,
+        target_label: Option<String>,
+        sessions: usize,
+        events: usize,
+        memories: usize,
+    ) -> Self {
+        Self {
+            action: PromptAction::CriticalHardDelete,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::HardDelete {
+                target_kind,
+                target_label,
+                sessions,
+                events,
+                memories,
+            },
+        }
+    }
+
+    pub(crate) fn undo_session(provider: String, memories_to_change: usize) -> Self {
+        Self {
+            action: PromptAction::UndoSession,
+            count: Some(memories_to_change),
+            stored_title: None,
+            detail: PromptDetail::UndoSession {
+                provider,
+                memories_to_change,
+            },
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn render(&self) -> String {
         const MAX_PROMPT_DIR_CHARS: usize = 48;
@@ -439,6 +497,46 @@ impl PromptSpec {
                 let safe_model = sanitize_prompt_inline(model_name);
                 return format!("切换到在线向量供应商（主机：{safe_host}，模型：{safe_model}）");
             }
+            (
+                PromptAction::CriticalHardDelete,
+                PromptDetail::HardDelete {
+                    target_kind,
+                    target_label,
+                    sessions,
+                    events,
+                    memories,
+                },
+            ) => {
+                let safe_label = target_label
+                    .as_deref()
+                    .map(sanitize_prompt_title)
+                    .filter(|s| !s.is_empty());
+                let subject = match (target_kind, safe_label) {
+                    (HardDeleteTargetKind::Memory, Some(title)) => {
+                        format!("永久删除记忆「{title}」")
+                    }
+                    (HardDeleteTargetKind::Project, Some(name)) => {
+                        format!("永久删除项目「{name}」")
+                    }
+                    (HardDeleteTargetKind::Memory, None) => "永久删除所选记忆".to_string(),
+                    (HardDeleteTargetKind::Event, _) => "永久删除所选消息".to_string(),
+                    (HardDeleteTargetKind::Session, _) => "永久删除所选对话".to_string(),
+                    (HardDeleteTargetKind::Project, None) => "永久删除所选项目".to_string(),
+                };
+                return format!(
+                    "{subject}（不可恢复：将删除 {sessions} 段对话、{events} 条消息、{memories} 条记忆）"
+                );
+            }
+            (
+                PromptAction::UndoSession,
+                PromptDetail::UndoSession {
+                    provider,
+                    memories_to_change,
+                },
+            ) => {
+                let safe_provider = sanitize_prompt_inline(provider);
+                return format!("撤销 {safe_provider} 会话写入的 {memories_to_change} 条记忆");
+            }
             _ => {}
         }
 
@@ -464,11 +562,15 @@ impl PromptSpec {
             PromptAction::ResetSourceDir => "恢复对话来源默认目录".to_string(),
             PromptAction::DownloadBuiltinModel => "下载内置向量模型".to_string(),
             PromptAction::UseBuiltinModel => "启用内置向量模型".to_string(),
+            PromptAction::UndoSession => {
+                format!("撤销会话写入的 {} 条记忆", self.count.unwrap_or(1))
+            }
+            PromptAction::CreateBackup => "立即创建本地记忆库备份".to_string(),
             PromptAction::CriticalHardDelete => {
                 if let Some(n) = self.count {
-                    format!("永久删除 {n} 项内容")
+                    format!("永久删除 {n} 项内容（不可恢复）")
                 } else {
-                    "永久删除所选内容".to_string()
+                    "永久删除所选内容（不可恢复）".to_string()
                 }
             }
             PromptAction::CriticalRelaxAccess => "放宽 Agent 访问档位".to_string(),
@@ -597,6 +699,7 @@ pub struct PresenceGate {
     clock: Arc<dyn WallClock>,
     state: Arc<Mutex<GateState>>,
     epoch_tx: watch::Sender<u64>,
+    purge_in_progress: Arc<AtomicBool>,
 }
 
 /// Cleanup guard ensuring any cancelled/dropped leader wakes all waiters as cancelled.
@@ -625,6 +728,14 @@ impl Drop for InFlightDropGuard {
 
 impl PresenceGate {
     pub fn new(checker: Arc<dyn PresenceCheck>, clock: Arc<dyn WallClock>) -> Self {
+        Self::with_purge_flag(checker, clock, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn with_purge_flag(
+        checker: Arc<dyn PresenceCheck>,
+        clock: Arc<dyn WallClock>,
+        purge_in_progress: Arc<AtomicBool>,
+    ) -> Self {
         let (epoch_tx, _) = watch::channel(0u64);
         Self {
             checker,
@@ -636,6 +747,15 @@ impl PresenceGate {
                 in_flight: None,
             })),
             epoch_tx,
+            purge_in_progress,
+        }
+    }
+
+    fn ensure_no_purge_in_progress(&self) -> Result<(), AppError> {
+        if self.purge_in_progress.load(Ordering::SeqCst) {
+            Err(AppError::purge_in_progress())
+        } else {
+            Ok(())
         }
     }
 
@@ -722,22 +842,24 @@ impl PresenceGate {
         Ok(())
     }
 
-    /// Authorize one `Mutate`-tier operation (§2.3, §11.3).
+    /// Authorize one `Mutate`-tier operation (§2.3, §11.3, §19.3).
     pub(crate) async fn authorize_mutate(
         &self,
         prompt: PromptSpec,
     ) -> Result<MutatePermit, AppError> {
         require_tier(&prompt, ActionTier::Mutate)?;
+        self.ensure_no_purge_in_progress()?;
         self.authorize_mutate_internal(prompt).await
     }
 
-    /// Authorize a bounded batch of `1..=20` `Mutate`-tier operations with a single verification (§11.3).
+    /// Authorize a bounded batch of `1..=20` `Mutate`-tier operations with a single verification (§11.3, §19.3).
     pub(crate) async fn authorize_mutate_batch(
         &self,
         prompt: PromptSpec,
         count: usize,
     ) -> Result<BatchMutatePermit, AppError> {
         require_tier(&prompt, ActionTier::Mutate)?;
+        self.ensure_no_purge_in_progress()?;
         if count == 0 || count > MAX_BATCH_APPROVE_ITEMS {
             return Err(AppError::invalid_request(
                 "批量批准一次必须选择 1 到 20 条记忆。",
@@ -748,12 +870,13 @@ impl PresenceGate {
     }
 
     /// Authorize a `Critical`-tier operation: ALWAYS runs a fresh verification, never reads or
-    /// updates the 5-minute window, and fails if `end_verification()` runs mid-check (§2.3, §11.3).
+    /// updates the 5-minute window, and fails if `end_verification()` runs mid-check (§2.3, §11.3, §19.3).
     pub(crate) async fn authorize_critical(
         &self,
         prompt: PromptSpec,
     ) -> Result<CriticalPermit, AppError> {
         require_tier(&prompt, ActionTier::Critical)?;
+        self.ensure_no_purge_in_progress()?;
         let rendered = prompt.render();
 
         let (my_epoch, mut epoch_rx) = {

@@ -4,28 +4,45 @@ import type { DesktopTransport } from "./types";
 export interface PresenceGuardedTransportHandle {
   transport: DesktopTransport;
   setOnPresenceRequired(handler: (() => void) | null): void;
+  setContentVersionGetter(getter: (() => number) | null): void;
 }
 
+const NEVER_SETTLE = new Promise<never>(() => {});
+
 /**
- * Single central boundary for `presence_required` across EVERY transport method (Blocking #4a).
- * Wraps a `DesktopTransport` so any rejected call whose error normalizes to `presence_required`
- * immediately invokes the registered handler BEFORE any caller's stale-request guard or inner
- * `catch` block can discard or swallow it.
+ * Single central boundary for `presence_required` across EVERY transport method (Blocking #4a),
+ * plus unified post-purge `contentVersion` invalidation for content reads (§20.3).
+ *
+ * - Any rejected call whose error normalizes to `presence_required` immediately invokes the
+ *   registered handler BEFORE any caller's stale-request guard or inner `catch` block can discard
+ *   or swallow it.
+ * - Any content read started before `contentVersion` incremented (i.e. before a purge settled)
+ *   never delivers its late response/error to the superseded page instance.
  */
 export function createPresenceGuardedTransport(
   transport: DesktopTransport,
 ): PresenceGuardedTransportHandle {
   let onPresenceRequired: (() => void) | null = null;
+  let getContentVersion: (() => number) | null = null;
 
   const guard = <Args extends unknown[], R>(
     fn: (...args: Args) => Promise<R>,
+    opts: { contentRead?: boolean } = {},
   ): ((...args: Args) => Promise<R>) => {
     return async (...args: Args): Promise<R> => {
+      const versionAtStart = opts.contentRead ? (getContentVersion?.() ?? 0) : 0;
       try {
-        return await fn(...args);
+        const res = await fn(...args);
+        if (opts.contentRead && getContentVersion && getContentVersion() !== versionAtStart) {
+          return await NEVER_SETTLE;
+        }
+        return res;
       } catch (rawErr) {
         if (toReadError(rawErr).kind === "presence_required") {
           onPresenceRequired?.();
+        }
+        if (opts.contentRead && getContentVersion && getContentVersion() !== versionAtStart) {
+          return await NEVER_SETTLE;
         }
         throw rawErr;
       }
@@ -36,6 +53,9 @@ export function createPresenceGuardedTransport(
     setOnPresenceRequired(handler) {
       onPresenceRequired = handler;
     },
+    setContentVersionGetter(getter) {
+      getContentVersion = getter;
+    },
     transport: {
       connectionStatus: guard((...args) => transport.connectionStatus(...args)),
       presenceStatus: guard((...args) => transport.presenceStatus(...args)),
@@ -43,14 +63,18 @@ export function createPresenceGuardedTransport(
       verifyPresence: guard((...args) => transport.verifyPresence(...args)),
       accessPolicy: guard((...args) => transport.accessPolicy(...args)),
       daemonStatus: guard((...args) => transport.daemonStatus(...args)),
-      listPendingReviews: guard((...args) => transport.listPendingReviews(...args)),
-      listMemories: guard((...args) => transport.listMemories(...args)),
-      memoryDetail: guard((...args) => transport.memoryDetail(...args)),
-      eventContext: guard((...args) => transport.eventContext(...args)),
-      listSessions: guard((...args) => transport.listSessions(...args)),
-      sessionEvents: guard((...args) => transport.sessionEvents(...args)),
-      sessionMemories: guard((...args) => transport.sessionMemories(...args)),
-      search: guard((...args) => transport.search(...args)),
+      listPendingReviews: guard((...args) => transport.listPendingReviews(...args), {
+        contentRead: true,
+      }),
+      listMemories: guard((...args) => transport.listMemories(...args), { contentRead: true }),
+      memoryDetail: guard((...args) => transport.memoryDetail(...args), { contentRead: true }),
+      eventContext: guard((...args) => transport.eventContext(...args), { contentRead: true }),
+      listSessions: guard((...args) => transport.listSessions(...args), { contentRead: true }),
+      sessionEvents: guard((...args) => transport.sessionEvents(...args), { contentRead: true }),
+      sessionMemories: guard((...args) => transport.sessionMemories(...args), {
+        contentRead: true,
+      }),
+      search: guard((...args) => transport.search(...args), { contentRead: true }),
       approve: guard((...args) => transport.approve(...args)),
       batchApprove: guard((...args) => transport.batchApprove(...args)),
       editAndApprove: guard((...args) => transport.editAndApprove(...args)),
@@ -67,8 +91,12 @@ export function createPresenceGuardedTransport(
       embeddingCatalog: guard((...args) => transport.embeddingCatalog(...args)),
       embeddingConsentSummary: guard((...args) => transport.embeddingConsentSummary(...args)),
       downloadStatus: guard((...args) => transport.downloadStatus(...args)),
-      embeddingProjects: guard((...args) => transport.embeddingProjects(...args)),
-      embeddingConsentPreview: guard((...args) => transport.embeddingConsentPreview(...args)),
+      embeddingProjects: guard((...args) => transport.embeddingProjects(...args), {
+        contentRead: true,
+      }),
+      embeddingConsentPreview: guard((...args) => transport.embeddingConsentPreview(...args), {
+        contentRead: true,
+      }),
       setAccessPolicy: guard((...args) => transport.setAccessPolicy(...args)),
       setSourceEnabled: guard((...args) => transport.setSourceEnabled(...args)),
       pickAndSetSourceDir: guard((...args) => transport.pickAndSetSourceDir(...args)),
@@ -81,6 +109,16 @@ export function createPresenceGuardedTransport(
       grantRemoteConsent: guard((...args) => transport.grantRemoteConsent(...args)),
       useRemoteProvider: guard((...args) => transport.useRemoteProvider(...args)),
       revokeRemoteConsent: guard((...args) => transport.revokeRemoteConsent(...args)),
+      maintenanceOverview: guard((...args) => transport.maintenanceOverview(...args)),
+      maintenanceActivity: guard((...args) => transport.maintenanceActivity(...args)),
+      purgePlan: guard((...args) => transport.purgePlan(...args), { contentRead: true }),
+      purge: guard((...args) => transport.purge(...args)),
+      undoSessionPlan: guard((...args) => transport.undoSessionPlan(...args), {
+        contentRead: true,
+      }),
+      undoSession: guard((...args) => transport.undoSession(...args)),
+      createBackup: guard((...args) => transport.createBackup(...args)),
+      triggerScan: guard((...args) => transport.triggerScan(...args)),
       getThemePreference: guard((...args) => transport.getThemePreference(...args)),
       setThemePreference: guard((...args) => transport.setThemePreference(...args)),
     },

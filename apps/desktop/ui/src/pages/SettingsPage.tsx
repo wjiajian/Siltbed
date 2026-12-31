@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { DesktopTransport, ThemePreference } from "../api/types";
 import type { ToastOptions } from "../App";
 import type {
@@ -6,6 +6,7 @@ import type {
   AppError,
   ConnectionStatusView,
   DaemonStatusView,
+  MaintenanceOverviewView,
   RemoteProfileView,
 } from "../bindings";
 import { Icon } from "../components/Icon";
@@ -13,10 +14,13 @@ import { RemoteProviderWizard } from "../components/settings/RemoteProviderWizar
 import { SettingsAccessSection } from "../components/settings/SettingsAccessSection";
 import { SettingsAppearanceSection } from "../components/settings/SettingsAppearanceSection";
 import { SettingsEmbeddingSection } from "../components/settings/SettingsEmbeddingSection";
+import { SettingsMaintenanceSection } from "../components/settings/SettingsMaintenanceSection";
 import { SettingsSourcesSection } from "../components/settings/SettingsSourcesSection";
 import { SettingsStatusSection } from "../components/settings/SettingsStatusSection";
+import type { BackupBannerOutcome, ScanBannerOutcome } from "../hooks/useMaintenance";
 import { useSettingsData } from "../hooks/useSettingsData";
 import type { FluentIconName } from "../icons/fluentIcons";
+import { summarizeMaintenanceSection } from "../utils/maintenanceFormat";
 import {
   createEditRemoteDraft,
   createEmptyRemoteDraft,
@@ -50,6 +54,7 @@ export interface SettingsPageProps {
   presenceBusy: boolean;
   presenceGateError: string | null;
   maskActivationSeq: number;
+  contentVersion?: number;
   pollTick: number;
   focusTick: number;
   reconnectToken: number;
@@ -71,6 +76,19 @@ export interface SettingsPageProps {
     severity: "success" | "warning" | "error",
     opts?: ToastOptions,
   ): void;
+  // D4 Maintenance state owned by App's useMaintenance hook (§20.5)
+  maintenanceOverview?: MaintenanceOverviewView | null;
+  maintenanceOverviewLoading?: boolean;
+  maintenanceOverviewError?: AppError | null;
+  backupBusy?: boolean;
+  backupResult?: BackupBannerOutcome | null;
+  scanBusy?: boolean;
+  scanResult?: ScanBannerOutcome | null;
+  cleanupRetryNote?: string | null;
+  onReloadMaintenanceOverview?(): void;
+  onCreateBackup?(): void;
+  onTriggerScan?(): void;
+  onRetryCleanup?(): void;
 }
 
 interface SectionNavItem {
@@ -95,6 +113,7 @@ export function SettingsPage({
   presenceBusy,
   presenceGateError,
   maskActivationSeq,
+  contentVersion = 0,
   pollTick,
   focusTick,
   reconnectToken,
@@ -112,6 +131,18 @@ export function SettingsPage({
   onConnectionIssue,
   onOutcomeUnknown,
   onToast,
+  maintenanceOverview = null,
+  maintenanceOverviewLoading = false,
+  maintenanceOverviewError = null,
+  backupBusy = false,
+  backupResult = null,
+  scanBusy = false,
+  scanResult = null,
+  cleanupRetryNote = null,
+  onReloadMaintenanceOverview,
+  onCreateBackup,
+  onTriggerScan,
+  onRetryCleanup,
 }: SettingsPageProps) {
   const [wizardEntry, setWizardEntry] = useState<{
     state: Exclude<RemoteWizardState, null>;
@@ -215,6 +246,15 @@ export function SettingsPage({
     }
   };
 
+  const prevMaintenanceSectionRef = useRef<SettingsSectionId>(activeSection);
+  useEffect(() => {
+    const prev = prevMaintenanceSectionRef.current;
+    prevMaintenanceSectionRef.current = activeSection;
+    if (activeSection === "maintenance" && prev !== "maintenance") {
+      onReloadMaintenanceOverview?.();
+    }
+  }, [activeSection, onReloadMaintenanceOverview]);
+
   const navItems: SectionNavItem[] = [
     {
       id: "access",
@@ -256,6 +296,17 @@ export function SettingsPage({
       icon: "pulse",
       title: "运行状态",
       summary: summarizeStatusSection(daemonStatus),
+    },
+    {
+      id: "maintenance",
+      icon: "database",
+      title: "备份与维护",
+      summary: summarizeMaintenanceSection({
+        daemonStatus,
+        overview: maintenanceOverview,
+        overviewLoading: maintenanceOverviewLoading,
+        overviewError: maintenanceOverviewError,
+      }),
     },
   ];
 
@@ -340,6 +391,7 @@ export function SettingsPage({
                 presenceBusy={presenceBusy}
                 presenceGateError={presenceGateError}
                 maskEpoch={maskActivationSeq}
+                contentVersion={contentVersion}
                 onDraftChange={(next) => onSetRemoteDraft(next.profile, next)}
                 onClearDraft={() => onClearRemoteDraft(activeDraftProfile)}
                 onBackToEditStep1={handleBackToEditStep1}
@@ -385,6 +437,23 @@ export function SettingsPage({
               themeBusy={themeBusy}
               onChangeTheme={onChangeTheme}
             />
+          ) : activeSection === "maintenance" ? (
+            <SettingsMaintenanceSection
+              daemonStatus={daemonStatus}
+              overview={maintenanceOverview}
+              overviewLoading={maintenanceOverviewLoading}
+              overviewError={maintenanceOverviewError}
+              backupBusy={backupBusy}
+              backupResult={backupResult}
+              scanBusy={scanBusy}
+              scanResult={scanResult}
+              cleanupRetryNote={cleanupRetryNote}
+              onReloadOverview={() => onReloadMaintenanceOverview?.()}
+              onCreateBackup={() => onCreateBackup?.()}
+              onTriggerScan={() => onTriggerScan?.()}
+              onRetryCleanup={() => onRetryCleanup?.()}
+              onOpenStatusSection={() => handleSelectSection("status")}
+            />
           ) : (
             <SettingsStatusSection
               connectionStatus={connectionStatus}
@@ -392,6 +461,7 @@ export function SettingsPage({
               accessPolicy={accessPolicy}
               refreshing={refreshing}
               onRefreshStatus={onRefreshStatus}
+              onOpenMaintenanceSection={() => handleSelectSection("maintenance")}
             />
           )}
         </div>

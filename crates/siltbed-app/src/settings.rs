@@ -40,7 +40,7 @@ use crate::error::AppError;
 use crate::gate::{PromptAction, PromptSpec};
 use crate::sanitize::sanitize_for_display;
 use crate::silt_runner::{AddRemoteParams, RawConfigSummary, RawListResult, parse_base_url_origin};
-use crate::types::AccessPolicyView;
+use crate::types::{AccessPolicyView, is_scrubbed_project_shell};
 
 const MIN_REMOTE_DIMENSIONS: usize = 1;
 const MAX_REMOTE_DIMENSIONS: usize = 4_096;
@@ -163,6 +163,7 @@ impl SiltbedApp {
             let projects = resp
                 .resolved_projects
                 .into_iter()
+                .filter(|p| !is_scrubbed_project_shell(p))
                 .map(|p| {
                     let name = sanitize_for_display(&p.name);
                     ConsentProjectNameView {
@@ -215,6 +216,10 @@ impl SiltbedApp {
             ));
         }
 
+        // Capture whether a purge is already in progress BEFORE reading live access state (§19.3):
+        // if this turns out to be a relaxation, it must be rejected even if the purge finishes
+        // while `read_access()` is in flight.
+        let purge_running_at_start = self.is_purge_in_progress();
         let expected_mode: AgentAccessMode = input.expected.agent_mode.into();
         let live = self.transport.read_access().await?;
 
@@ -229,6 +234,9 @@ impl SiltbedApp {
         let is_critical = relaxing_mode || disabling_terminal;
 
         if is_critical {
+            if purge_running_at_start || self.is_purge_in_progress() {
+                return Err(AppError::purge_in_progress());
+            }
             if live.agent_mode != expected_mode
                 || live.require_terminal != input.expected.require_terminal
             {
@@ -293,6 +301,7 @@ impl SiltbedApp {
         input: SetSourceEnabledInput,
     ) -> Result<SourceStatusView, AppError> {
         if input.enabled {
+            self.ensure_no_purge_in_progress()?;
             let live_sources = self.transport.read_sources().await?;
             let live = find_source(&live_sources.sources, &input.provider)?;
             if !source_matches_expected(live, &input.expected) {
@@ -344,6 +353,7 @@ impl SiltbedApp {
         &self,
         input: SetSourceDirInput,
     ) -> Result<SetSourceDirOutcomeView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let live_sources = self.transport.read_sources().await?;
         let live = find_source(&live_sources.sources, &input.provider)?;
         if !source_matches_expected(live, &input.expected) {
@@ -399,6 +409,7 @@ impl SiltbedApp {
         &self,
         input: ResetSourceDirInput,
     ) -> Result<SourceStatusView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let live_sources = self.transport.read_sources().await?;
         let live = find_source(&live_sources.sources, &input.provider)?;
         if !source_matches_expected(live, &input.expected) {
@@ -438,6 +449,7 @@ impl SiltbedApp {
         &self,
         input: StartModelDownloadInput,
     ) -> Result<ModelDownloadStatusView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         self.runner.wait_for_completed_download_follow_up().await;
         if self.runner.is_download_active() {
             return Err(AppError::from_silt_code("model_busy"));
@@ -502,6 +514,7 @@ impl SiltbedApp {
         &self,
         input: UseBuiltinModelInput,
     ) -> Result<EmbeddingActionResultView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let list = self.runner.list().await?;
         if !config_matches_expected(&list.config, &input.expected_config) {
             return Err(AppError::settings_changed());
@@ -598,6 +611,7 @@ impl SiltbedApp {
         &self,
         input: SaveRemoteProviderInput,
     ) -> Result<RemoteProfileView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let new_origin =
             parse_base_url_origin(&input.base_url).map_err(AppError::invalid_request_code)?;
         if input.model.trim().is_empty() || input.model.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -706,6 +720,7 @@ impl SiltbedApp {
         &self,
         input: GrantRemoteConsentInput,
     ) -> Result<EmbeddingConsentSummaryView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let project_ids = dedupe_non_empty_project_ids(&input.project_ids)?;
 
         let list = self.runner.list().await?;
@@ -786,6 +801,7 @@ impl SiltbedApp {
         &self,
         input: UseRemoteProviderInput,
     ) -> Result<EmbeddingActionResultView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let list = self.runner.list().await?;
         if !config_matches_expected(&list.config, &input.expected_config) {
             return Err(AppError::settings_changed());

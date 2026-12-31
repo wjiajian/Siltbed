@@ -174,11 +174,11 @@ describe("XSS, hostile text, bidi isolation, and D1 scope boundaries (§3.2, §9
     const detailPane = detailHeading.closest(".detail-pane")!;
     expect(detailPane.textContent).not.toMatch(/Claude Code|Antigravity|Codex/);
 
-    // Memories page has no 永久删除 button in D1.
+    // D4 (§20.1): Memories page exposes the 「永久删除…」 entry in the action bar.
     await user.click(screen.getByRole("button", { name: "记忆" }));
     await waitFor(() =>
       expect(screen.getByRole("heading", { level: 2, name: "生效记忆标题" })).toBeInTheDocument(),
     );
-    expect(screen.queryByRole("button", { name: /永久删除/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "永久删除…" })).toBeInTheDocument();
   });
 });

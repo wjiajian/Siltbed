@@ -59,6 +59,7 @@ interface ConversationMessageRowProps {
     targetEndOffset: number | null,
   ): void;
   onHeightChange(id: string, height: number): void;
+  onRequestPurgeEvent?(eventId: string, excerpt: string): void;
 }
 
 function formatCharCount(n: number): string {
@@ -134,6 +135,7 @@ export function ConversationMessageRow({
   onLoadMoreText,
   onFillTextGap,
   onHeightChange,
+  onRequestPurgeEvent,
 }: ConversationMessageRowProps) {
   const slotRef = useRef<HTMLDivElement | null>(null);
   const lastReportedHeightRef = useRef<number>(-1);
@@ -205,6 +207,17 @@ export function ConversationMessageRow({
                         {conversationSpeakerLabel(ev, provider)}
                         {ev.occurred_at !== null ? ` ${formatClockOnly(ev.occurred_at)}` : ""}
                       </span>
+                      {onRequestPurgeEvent && (
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-icon conv-msg-delete-btn"
+                          aria-label="永久删除这条消息"
+                          title="永久删除这条消息"
+                          onClick={() => onRequestPurgeEvent(ev.event_id, ev.text.slice(0, 80))}
+                        >
+                          <Icon name="delete" size={16} />
+                        </button>
+                      )}
                     </div>
                     {evChunks.slices.map((slice) => (
                       <Fragment key={slice.textFrom}>
@@ -341,26 +354,42 @@ export function ConversationMessageRow({
             {ev.inherited && <span className="conv-msg-tag">来自父会话</span>}
           </span>
 
-          {hasOwnWords && showFullFromOwnWords && (
-            <button
-              type="button"
-              className="btn btn-compact btn-subtle"
-              onClick={() => onSetOwnWordsMode?.(ev.event_id, "own")}
-            >
-              只看原话
-            </button>
-          )}
+          <div className="conv-msg-head-actions">
+            {hasOwnWords && showFullFromOwnWords && (
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle"
+                onClick={() => onSetOwnWordsMode?.(ev.event_id, "own")}
+              >
+                只看原话
+              </button>
+            )}
 
-          {isAgent && !hasOwnWords && !hasQuoteHighlight && (
-            <button
-              type="button"
-              className={rawEnabled ? "btn btn-compact btn-selected" : "btn btn-compact btn-subtle"}
-              aria-pressed={rawEnabled}
-              onClick={() => onToggleRaw(ev.event_id)}
-            >
-              原文
-            </button>
-          )}
+            {isAgent && !hasOwnWords && !hasQuoteHighlight && (
+              <button
+                type="button"
+                className={
+                  rawEnabled ? "btn btn-compact btn-selected" : "btn btn-compact btn-subtle"
+                }
+                aria-pressed={rawEnabled}
+                onClick={() => onToggleRaw(ev.event_id)}
+              >
+                原文
+              </button>
+            )}
+
+            {onRequestPurgeEvent && (
+              <button
+                type="button"
+                className="btn btn-subtle btn-icon conv-msg-delete-btn"
+                aria-label="永久删除这条消息"
+                title="永久删除这条消息"
+                onClick={() => onRequestPurgeEvent(ev.event_id, ev.text.slice(0, 80))}
+              >
+                <Icon name="delete" size={16} />
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="conv-msg-body">

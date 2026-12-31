@@ -19,6 +19,13 @@ import {
   createMockPendingItems,
 } from "./mockData";
 import {
+  createMockMaintenanceOverview,
+  createMockPurgePlan,
+  createMockPurgeResult,
+  createMockScanResult,
+  createMockUndoSessionPlan,
+} from "./mockMaintenance";
+import {
   createMockSessionBundles,
   findMockLongEventWindow,
   runMockSearch,
@@ -90,6 +97,12 @@ function createMockTransport(): DesktopTransport {
   let mockEmbeddingStatus = createMockEmbeddingStatus(scenario);
   let mockDownloadStatus = createMockDownloadStatus(scenario);
   const mockEmbeddingProjects = createMockEmbeddingProjects();
+  let mockMaintenanceOverview = createMockMaintenanceOverview(scenario);
+  let mockCleanupPending =
+    scenario === "d4-result-incomplete" ||
+    scenario === "d4-result-many-items" ||
+    scenario === "d4-result-cleanup-retried" ||
+    scenario === "d4-settings-maintenance-error";
 
   function syncSessionMemoryState(
     memoryId: string,
@@ -262,7 +275,7 @@ function createMockTransport(): DesktopTransport {
         throw makeMockError("daemon_unavailable", "后台守护进程暂时断开连接。");
       }
       const st = createMockDaemonStatus(pendingItems.length, scenario);
-      return { ...st, latest_seq: mockLatestSeq };
+      return { ...st, latest_seq: mockLatestSeq, purge_cleanup_pending: mockCleanupPending };
     },
 
     async listPendingReviews(input) {
@@ -1150,6 +1163,110 @@ function createMockTransport(): DesktopTransport {
         daemon: wasRemote ? "reloaded" : null,
         off_error: null,
       };
+    },
+
+    async maintenanceOverview() {
+      if (scenario === "d4-settings-maintenance-outdated") {
+        throw makeMockError("route_not_found", "当前守护进程缺少维护概况接口。", "not_found");
+      }
+      if (scenario === "d4-backup-unknown-loading") {
+        return await new Promise<never>(() => {});
+      }
+      if (scenario === "d4-backup-unknown-failed") {
+        throw makeMockError("daemon_error", "无法读取备份目录（权限不足）", "permission_denied");
+      }
+      return {
+        ...mockMaintenanceOverview,
+        backups: mockMaintenanceOverview.backups
+          ? mockMaintenanceOverview.backups.map((b) => ({ ...b }))
+          : null,
+        quarantine: mockMaintenanceOverview.quarantine
+          ? [...mockMaintenanceOverview.quarantine]
+          : null,
+      };
+    },
+
+    async maintenanceActivity() {
+      return { purge: false, backup: false, scan: false };
+    },
+
+    async purgePlan(input) {
+      ensureReadable();
+      return createMockPurgePlan(input, scenario);
+    },
+
+    async purge(input) {
+      ensureReadable();
+      if (input.confirm_word.trim() !== "delete") {
+        throw makeMockError(
+          "invalid_request",
+          "确认词不匹配，请输入完整的 delete。",
+          "confirm_word_mismatch",
+        );
+      }
+      if (scenario === "d4-result-unknown") {
+        throw makeMockError(
+          "outcome_unknown",
+          "改动请求已发出，但未收到完整回复，操作结果未知。",
+        );
+      }
+      return createMockPurgeResult(scenario);
+    },
+
+    async undoSessionPlan(input) {
+      ensureReadable();
+      return createMockUndoSessionPlan(input.provider, input.native_session_id);
+    },
+
+    async undoSession(input) {
+      ensureVerifiedForMutation();
+      return {
+        outcome: "undone",
+        detail: {
+          provider: input.provider,
+          native_session_id: input.native_session_id,
+          revoked_count: 1,
+          archived_count: 1,
+          dismissed_count: 1,
+          compensated_count: 1,
+          restored_count: 1,
+          needs_approval_count: 1,
+          results: [],
+          skipped_count: 3,
+        },
+      };
+    },
+
+    async createBackup() {
+      ensureVerifiedForMutation();
+      if (scenario === "d4-settings-maintenance-error") {
+        return { outcome: "source_corrupt" };
+      }
+      const created = {
+        file_name: "siltbed-20261229-180000.db",
+        timestamp_ms: Date.now(),
+        size_bytes: 21_760_000,
+      };
+      if (mockMaintenanceOverview.backups !== null) {
+        mockMaintenanceOverview = {
+          ...mockMaintenanceOverview,
+          backups: [created, ...mockMaintenanceOverview.backups],
+          backups_total: (mockMaintenanceOverview.backups_total ?? 0) + 1,
+        };
+      }
+      return { outcome: "created", detail: created };
+    },
+
+    async triggerScan() {
+      if (scenario === "d4-result-cleanup-retried") {
+        mockCleanupPending = false;
+        mockMaintenanceOverview = {
+          ...mockMaintenanceOverview,
+          cleanup_pending_since: null,
+          quarantine: ["quarantine-20261220-legacy"],
+        };
+      }
+      return createMockScanResult(scenario);
     },
 
     async getThemePreference() {

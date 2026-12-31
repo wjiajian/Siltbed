@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-undo-session-plan"
+description = "Enables the undo_session_plan command without any pre-configured scope."
+commands.allow = ["undo_session_plan"]
+
+[[permission]]
+identifier = "deny-undo-session-plan"
+description = "Denies the undo_session_plan command without any pre-configured scope."
+commands.deny = ["undo_session_plan"]

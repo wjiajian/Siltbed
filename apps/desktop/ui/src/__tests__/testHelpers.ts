@@ -669,6 +669,66 @@ export function createFakeTransport(
       daemon: "reloaded" as const,
       off_error: null,
     })),
+    maintenanceOverview: vi.fn(async () => ({
+      backups: [
+        {
+          file_name: "siltbed-20261229-090000.db",
+          timestamp_ms: FIXTURE_NOW - 3_600_000,
+          size_bytes: 2_621_440,
+        },
+      ],
+      backups_total: 1,
+      backups_error: null,
+      backups_error_message: null,
+      quarantine: [],
+      quarantine_error: null,
+      quarantine_error_message: null,
+      cleanup_pending_since: null,
+    })),
+    maintenanceActivity: vi.fn(async () => ({
+      purge: false,
+      backup: false,
+      scan: false,
+    })),
+    purgePlan: vi.fn(async () => ({
+      outcome: "not_found" as const,
+    })),
+    purge: vi.fn(async () => ({
+      outcome: "not_found" as const,
+    })),
+    undoSessionPlan: vi.fn(async () => ({
+      outcome: "nothing_to_undo" as const,
+      detail: { skipped: [] },
+    })),
+    undoSession: vi.fn(async () => ({
+      outcome: "plan_changed" as const,
+    })),
+    createBackup: vi.fn(async () => ({
+      outcome: "created" as const,
+      detail: {
+        file_name: "siltbed-20261229-180000.db",
+        timestamp_ms: FIXTURE_NOW,
+        size_bytes: 2_750_000,
+      },
+    })),
+    triggerScan: vi.fn(async () => ({
+      sources_scanned: 3,
+      batches_ingested: 0,
+      attributions_updated: 0,
+      verifications_run: 0,
+      source_errors: [],
+      memory_imports: {
+        files: 0,
+        imported: 0,
+        updated: 0,
+        project_unknown: 0,
+        too_large: 0,
+        invalid_format: 0,
+        blocked: 0,
+        unreadable: 0,
+        rejected: 0,
+      },
+    })),
     getThemePreference: vi.fn(async () => theme),
     setThemePreference: vi.fn(async (next) => {
       theme = next;

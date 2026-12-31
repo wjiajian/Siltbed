@@ -14,19 +14,23 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use siltbed_core::api::human::{
     AccessPolicy, DaemonStatus, EmbeddingConsent, EmbeddingConsentState, EmbeddingStatus,
-    HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanDismissArchiveRequest,
-    HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
-    HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest,
-    HumanEmbeddingProjectsResponse, HumanMemoriesRequest, HumanMemoriesResponse,
-    HumanMemoryHistoryRequest, HumanOpenRequest, HumanPinRequest, HumanRestoreRequest,
+    HumanAccessSetRequest, HumanApproveRequest, HumanArchiveRequest, HumanBackupRequest,
+    HumanBackupResponse, HumanDismissArchiveRequest, HumanDismissRequest,
+    HumanDismissSessionRequest, HumanEditRequest, HumanEmbeddingConsentRequest,
+    HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanEmbeddingProjectsResponse,
+    HumanMaintenanceResponse, HumanMemoriesRequest, HumanMemoriesResponse,
+    HumanMemoryHistoryRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
     HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
     HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
     HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
-    SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
+    ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
 };
 use siltbed_core::api::limits::{DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPAWN_TIMEOUT_MS};
 use siltbed_core::api::memory::{
@@ -35,6 +39,10 @@ use siltbed_core::api::memory::{
 };
 use siltbed_core::api::rpc::{HelloResponse, OpenOutcome, OpenTarget};
 use siltbed_core::api::search::{RecallOutcome, RecallRequest};
+use siltbed_core::api::undo::{
+    HumanUndoSessionPlanRequest, HumanUndoSessionRequest, UndoSessionOutcome,
+    UndoSessionPlanOutcome,
+};
 use siltbed_core::ids::{MemoryId, VersionId};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
@@ -43,6 +51,7 @@ use tokio::sync::Mutex;
 
 use crate::error::AppError;
 use crate::gate::{ContentReadPermit, CriticalPermit, MutatePermit, TightenPermit};
+use crate::maintenance::PurgeGuard;
 
 struct CachedClient {
     spawn_executable: Option<PathBuf>,
@@ -54,6 +63,7 @@ pub(crate) struct RpcTransport {
     request_timeout: Duration,
     spawn_timeout: Duration,
     cached: Mutex<CachedClient>,
+    purge_in_progress: Arc<AtomicBool>,
 }
 
 impl RpcTransport {
@@ -61,6 +71,7 @@ impl RpcTransport {
         paths: SiltbedPaths,
         request_timeout: Option<Duration>,
         spawn_timeout: Option<Duration>,
+        purge_in_progress: Arc<AtomicBool>,
     ) -> Self {
         let req_timeout =
             request_timeout.unwrap_or(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS));
@@ -75,6 +86,15 @@ impl RpcTransport {
                 spawn_executable,
                 client,
             }),
+            purge_in_progress,
+        }
+    }
+
+    fn ensure_no_purge_in_progress(&self) -> Result<(), AppError> {
+        if self.purge_in_progress.load(Ordering::SeqCst) {
+            Err(AppError::purge_in_progress())
+        } else {
+            Ok(())
         }
     }
 
@@ -119,6 +139,14 @@ impl RpcTransport {
         let (client, installed) = self.current_client().await;
         client
             .status()
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_maintenance(&self) -> Result<HumanMaintenanceResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .maintenance()
             .await
             .map_err(|err| AppError::from_read_api_error(&err, installed))
     }
@@ -314,8 +342,32 @@ impl RpcTransport {
             .map_err(|err| AppError::from_read_api_error(&err, installed))
     }
 
+    pub(crate) async fn read_purge_plan(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanPurgePlanRequest,
+    ) -> Result<HumanPurgePlanResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .purge_plan(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    pub(crate) async fn read_undo_session_plan(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanUndoSessionPlanRequest,
+    ) -> Result<UndoSessionPlanOutcome, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .undo_session_plan(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
     // -----------------------------------------------------------------------
-    // Mutations (compile-time gated by consuming `MutatePermit` by value!)
+    // Mutations (compile-time gated by consuming `MutatePermit` / `CriticalPermit`!)
     // -----------------------------------------------------------------------
 
     async fn prepare_mutation(&self) -> Result<(HumanClient, bool), AppError> {
@@ -327,12 +379,21 @@ impl RpcTransport {
         Ok((client, installed))
     }
 
+    /// Second-line defense before sending any non-tighten mutation: rejects immediately if a
+    /// hard delete is already in flight, both before and after `ensure_ready()` (§19.3).
+    async fn prepare_non_tighten_mutation(&self) -> Result<(HumanClient, bool), AppError> {
+        self.ensure_no_purge_in_progress()?;
+        let pair = self.prepare_mutation().await?;
+        self.ensure_no_purge_in_progress()?;
+        Ok(pair)
+    }
+
     pub(crate) async fn send_approve(
         &self,
         _permit: MutatePermit,
         req: &HumanApproveRequest,
     ) -> Result<ApproveOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .approve(req)
             .await
@@ -344,7 +405,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanEditRequest,
     ) -> Result<RememberOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .edit(req)
             .await
@@ -356,7 +417,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanDismissRequest,
     ) -> Result<DismissOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .dismiss(req)
             .await
@@ -368,7 +429,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanDismissSessionRequest,
     ) -> Result<BatchDismissOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .dismiss_session(req)
             .await
@@ -380,7 +441,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanArchiveRequest,
     ) -> Result<ArchiveOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .archive(req)
             .await
@@ -392,7 +453,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanDismissArchiveRequest,
     ) -> Result<DismissArchiveOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .dismiss_archive(req)
             .await
@@ -404,7 +465,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanRevokeRequest,
     ) -> Result<RevokeOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .revoke(req)
             .await
@@ -416,7 +477,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanRestoreRequest,
     ) -> Result<RestoreOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .restore(req)
             .await
@@ -428,7 +489,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanPinRequest,
     ) -> Result<PinOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .pin(req)
             .await
@@ -440,7 +501,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanUnpinRequest,
     ) -> Result<UnpinOutcome, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .unpin(req)
             .await
@@ -468,7 +529,7 @@ impl RpcTransport {
         _permit: CriticalPermit,
         req: &HumanAccessSetRequest,
     ) -> Result<AccessPolicy, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .access_set(req)
             .await
@@ -492,7 +553,7 @@ impl RpcTransport {
         _permit: MutatePermit,
         req: &HumanSourceSetRequest,
     ) -> Result<SourceStatusItem, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .source_set(req)
             .await
@@ -504,7 +565,7 @@ impl RpcTransport {
         _permit: CriticalPermit,
         req: &HumanEmbeddingConsentSetRequest,
     ) -> Result<EmbeddingConsent, AppError> {
-        let (client, installed) = self.prepare_mutation().await?;
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
         client
             .embedding_consent_set(req)
             .await
@@ -518,6 +579,64 @@ impl RpcTransport {
         let (client, installed) = self.prepare_mutation().await?;
         client
             .embedding_consent_revoke()
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    // -----------------------------------------------------------------------
+    // D4 hard delete, undo session, backup, and scan (compile-time permit gated, §19.2, §19.3)
+    // -----------------------------------------------------------------------
+
+    /// Execute hard delete (`POST /v1/human/purge`, unlimited timeout).
+    ///
+    /// Requires both a fresh [`CriticalPermit`] AND an active [`PurgeGuard`] at compile time.
+    /// Any 5xx / disconnect / decode failure maps to [`AppErrorKind::OutcomeUnknown`] without
+    /// retrying (§19.2).
+    pub(crate) async fn send_purge(
+        &self,
+        _permit: CriticalPermit,
+        _guard: &PurgeGuard,
+        req: &HumanPurgeRequest,
+    ) -> Result<HumanPurgeResponse, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .purge(req)
+            .await
+            .map_err(|err| AppError::from_purge_api_error(&err, installed))
+    }
+
+    /// Execute session undo (`POST /v1/human/undo_session`, `MutatePermit` required).
+    pub(crate) async fn send_undo_session(
+        &self,
+        _permit: MutatePermit,
+        req: &HumanUndoSessionRequest,
+    ) -> Result<UndoSessionOutcome, AppError> {
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
+        client
+            .undo_session(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    /// Create a verified backup without rotating old backups (`POST /v1/human/backup`,
+    /// `MutatePermit` required, unlimited timeout, §19.2).
+    pub(crate) async fn send_backup(
+        &self,
+        _permit: MutatePermit,
+    ) -> Result<HumanBackupResponse, AppError> {
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
+        client
+            .backup(&HumanBackupRequest { rotate_keep: None })
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    /// Trigger an immediate scan (`POST /v1/human/scan`, `TightenPermit`, unlimited timeout,
+    /// allowed during active purge, §19.2).
+    pub(crate) async fn send_scan(&self, _permit: TightenPermit) -> Result<ScanReport, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .scan()
             .await
             .map_err(|err| AppError::from_mutation_api_error(&err, installed))
     }

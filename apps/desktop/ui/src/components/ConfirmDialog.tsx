@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
+import { useDialogFocus } from "../utils/dialogFocus";
 
 interface ConfirmDialogProps {
   title: string;
@@ -16,9 +17,6 @@ interface ConfirmDialogProps {
   onCancel(): void;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
-
 export function ConfirmDialog({
   title,
   description,
@@ -32,71 +30,13 @@ export function ConfirmDialog({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const onCancelRef = useRef(onCancel);
-  const busyRef = useRef(busy);
 
-  useEffect(() => {
-    onCancelRef.current = onCancel;
-  }, [onCancel]);
-
-  useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
-
-  // Set focus ONCE on open, trap Tab inside dialog, handle Escape via latest ref,
-  // and restore focus to the triggering control on close (Blocking #13).
-  useEffect(() => {
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-    if (inputRef.current) {
-      inputRef.current.focus();
-    } else {
-      cancelBtnRef.current?.focus();
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (!busyRef.current) {
-          e.preventDefault();
-          onCancelRef.current();
-        }
-        return;
-      }
-
-      if (e.key === "Tab") {
-        const container = dialogRef.current;
-        if (!container) return;
-        const focusables = Array.from(
-          container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        );
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0]!;
-        const last = focusables[focusables.length - 1]!;
-        const active = document.activeElement;
-        if (e.shiftKey) {
-          if (active === first || !container.contains(active)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !container.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      if (previouslyFocused && previouslyFocused.isConnected) {
-        previouslyFocused.focus();
-      }
-    };
-  }, []);
+  useDialogFocus({
+    dialogRef,
+    initialFocusRef: reasonInput ? inputRef : cancelBtnRef,
+    busy,
+    onClose: onCancel,
+  });
 
   return (
     <div className="confirm-backdrop" role="presentation">
@@ -105,6 +45,7 @@ export function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
+        tabIndex={-1}
         className="flyout confirm-dialog"
       >
         <div className="confirm-body">

@@ -2435,7 +2435,8 @@ export function createMockDaemonStatus(pendingCount: number, scenario: string): 
     issues: [],
     latest_seq: 1204,
     verified_seq: 1204,
-    purge_cleanup_pending: false,
+    purge_cleanup_pending:
+      scenario === "d4-result-incomplete" || scenario === "d4-settings-maintenance-error",
     index_ready: true,
     index_applied_seq: 1204,
     index_lag: 0,

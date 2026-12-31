@@ -7,7 +7,9 @@ import type {
   BatchApproveResultView,
   ConnectionStatusView,
   DaemonStatusView,
+  MaintenanceOverviewView,
   PresenceStatusView,
+  PurgeTargetInput,
 } from "./bindings";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionView } from "./components/ConnectionView";
@@ -15,6 +17,8 @@ import type { DiffDisplayMode } from "./components/DiffBodyView";
 import { Icon } from "./components/Icon";
 import { isDraftDirty, type SavedEditDraft } from "./components/InlineEditor";
 import { PresenceGateView } from "./components/PresenceGateView";
+import { PurgeBanner } from "./components/PurgeBanner";
+import { PurgeDialog } from "./components/PurgeDialog";
 import { Sidebar, type AppPage } from "./components/Sidebar";
 import {
   OutcomeUnknownBanner,
@@ -22,13 +26,25 @@ import {
   ToastBanner,
   type ToastNotice,
 } from "./components/ToastBanner";
+import { UndoSessionDialog } from "./components/UndoSessionDialog";
+import {
+  useMaintenance,
+  type BackupBannerOutcome,
+  type PurgeBannerState,
+  type PurgeDialogRequest,
+  type PurgeSettledPayload,
+  type UndoDialogRequest,
+} from "./hooks/useMaintenance";
 import { ConversationsPage } from "./pages/ConversationsPage";
 import { MemoriesPage } from "./pages/MemoriesPage";
 import { PendingReviewsPage } from "./pages/PendingReviewsPage";
 import { SearchPage } from "./pages/SearchPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { isConnectionOrProtocolError, presentAppError, toReadError } from "./utils/error";
+import { focusFallbackControl } from "./utils/dialogFocus";
+import { collectPurgedProjectIds } from "./utils/maintenanceFormat";
 import {
+  clearSearchResultsAfterPurge,
   createInitialSearchState,
   pruneGoneFromSearchState,
   type BackEntry,
@@ -70,6 +86,22 @@ export interface AppInitialOptions {
   initialBatchMode?: boolean;
   initialEditMode?: boolean;
   initialOutcomeUnknown?: string | null;
+  initialPurgeDialog?: PurgeDialogRequest | null;
+  initialUndoDialog?: UndoDialogRequest | null;
+  initialPurgeBanner?: PurgeBannerState | null;
+  initialBackupResult?: BackupBannerOutcome | null;
+  initialStashedDraftNotice?: "verifying" | "error" | null;
+}
+
+type DraftSlot = "review" | "memory" | "conversation";
+
+interface StashedDraftEntry {
+  id: number;
+  slot: DraftSlot;
+  draft: SavedEditDraft;
+  batchId: number;
+  status: "verifying" | "error" | "waiting_unmask";
+  errorMessage: string | null;
 }
 
 interface AppProps {
@@ -143,6 +175,9 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const [accessPolicy, setAccessPolicy] = useState<AccessPolicyView | null>(null);
   const [accessPolicyFailed, setAccessPolicyFailed] = useState<boolean>(false);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatusView | null>(null);
+  // Last project list read successfully. Kept apart from `daemonStatus` so that one failed status
+  // read does not empty the project filters while the pages still filter by the old project.
+  const [knownProjects, setKnownProjects] = useState<DaemonStatusView["projects"] | null>(null);
   const [presence, setPresence] = useState<PresenceStatusView>({
     verified: false,
     expires_at: null,
@@ -180,6 +215,9 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
   const [refreshToken, setRefreshToken] = useState<number>(0);
   const [reconnectToken, setReconnectToken] = useState<number>(0);
+  // Monotonic content version incremented whenever a hard delete settles (success or unknown) so
+  // content pages remount cleanly and late pre-purge responses are discarded (§20.3).
+  const [contentVersion, setContentVersion] = useState<number>(0);
   const [statusRefreshing, setStatusRefreshing] = useState<boolean>(false);
   const [unknownBanner, setUnknownBanner] = useState<string | null>(
     initialOptions?.initialOutcomeUnknown ?? null,
@@ -190,7 +228,13 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   // immediate presence expiry masking.
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
   const [pendingNavAction, setPendingNavAction] = useState<
-    { kind: "page"; target: AppPage } | { kind: "back" } | null
+    | { kind: "page"; target: AppPage }
+    | { kind: "back" }
+    | { kind: "retained_memory"; memoryId: string; clearSlots: DraftSlot[] }
+    | { kind: "maintenance"; clearSlots: DraftSlot[] }
+    | { kind: "undo_pending"; clearSlots: DraftSlot[] }
+    | { kind: "restart_purge"; target: PurgeTargetInput; clearSlots: DraftSlot[] }
+    | null
   >(null);
 
   // Unified in-memory-only edit drafts owned by App (§12.4, A8, Blocking #8).
@@ -199,6 +243,38 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   const [reviewDraft, setReviewDraft] = useState<SavedEditDraft | null>(null);
   const [memoryDraft, setMemoryDraft] = useState<SavedEditDraft | null>(null);
   const [conversationDraft, setConversationDraft] = useState<SavedEditDraft | null>(null);
+
+  // Drafts temporarily hidden while verifying whether their memory survived an outcome-unknown
+  // purge whose preview was truncated (§20.3). Never discarded silently.
+  const stashedSeqRef = useRef<number>(initialOptions?.initialStashedDraftNotice ? 1 : 0);
+  const [stashedDrafts, setStashedDrafts] = useState<StashedDraftEntry[]>(() => {
+    const mode = initialOptions?.initialStashedDraftNotice;
+    if (!mode) return [];
+    const placeholderDraft = {
+      title: "",
+      body: "",
+      category: "decision" as const,
+      stance: "affirmed" as const,
+      reason: "",
+      expectedVersion: "ver-0",
+      expectedContentHash: "",
+    };
+    return [
+      {
+        id: 1,
+        slot: "review",
+        draft: {
+          memoryId: "mem-stashed-demo",
+          draft: placeholderDraft,
+          baseline: placeholderDraft,
+          conflictLatest: null,
+        },
+        batchId: 1,
+        status: mode,
+        errorMessage: mode === "error" ? "后台服务暂时无响应，请稍后重试。" : null,
+      },
+    ];
+  });
 
   // Batch results owned by App so they survive page switches and are cleared on mask (Blocking #9).
   const [batchResult, setBatchResult] = useState<BatchApproveResultView | null>(null);
@@ -222,6 +298,32 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   // Monotonic masking epoch: incremented whenever masking activates or verification is ended so
   // in-flight metadata/read responses from before masking are discarded (Blocking #6).
   const maskEpochRef = useRef<number>(0);
+  const contentVersionRef = useRef<number>(0);
+  // Shared monotonic sequence for BOTH daemonStatus read paths so an older read resolving or
+  // failing later can never overwrite a newer status read (§20.3).
+  const daemonStatusReqSeqRef = useRef<number>(0);
+  const daemonStatusAppliedSeqRef = useRef<number>(0);
+  const appliedDaemonStatusRef = useRef<DaemonStatusView | null>(null);
+  const knownProjectsRef = useRef<DaemonStatusView["projects"] | null>(knownProjects);
+  const reviewDraftRef = useRef<SavedEditDraft | null>(reviewDraft);
+  const memoryDraftRef = useRef<SavedEditDraft | null>(memoryDraft);
+  const conversationDraftRef = useRef<SavedEditDraft | null>(conversationDraft);
+  const stashedDraftsRef = useRef<StashedDraftEntry[]>(stashedDrafts);
+  const maintenanceBridgeRef = useRef<{
+    getCurrentPurgeBatchId: () => number;
+    reconcileCleanupStatus: (
+      status: DaemonStatusView | null,
+      overview: MaintenanceOverviewView | null,
+      startedAtBatchId: number,
+    ) => void;
+    markPurgeBannerDraftDiscarded: (batchId: number) => boolean;
+    resetActiveDialog: () => void;
+  }>({
+    getCurrentPurgeBatchId: () => 0,
+    reconcileCleanupStatus: () => {},
+    markPurgeBannerDraftDiscarded: () => false,
+    resetActiveDialog: () => {},
+  });
 
   // Section C: Sync refs in useLayoutEffect so late async callbacks / event handlers never read
   // stale pre-commit values (especially `presenceGatedRef` on protected mask transitions).
@@ -244,6 +346,17 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   useLayoutEffect(() => {
     pageRef.current = page;
   }, [page]);
+
+  useLayoutEffect(() => {
+    knownProjectsRef.current = knownProjects;
+  }, [knownProjects]);
+
+  useLayoutEffect(() => {
+    reviewDraftRef.current = reviewDraft;
+    memoryDraftRef.current = memoryDraft;
+    conversationDraftRef.current = conversationDraft;
+    stashedDraftsRef.current = stashedDrafts;
+  }, [reviewDraft, memoryDraft, conversationDraft, stashedDrafts]);
 
   const resolvedTheme = resolveTheme(themePref, systemDark);
 
@@ -355,14 +468,107 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
   useLayoutEffect(() => {
     guardedTransportHandle.setOnPresenceRequired(handlePresenceRequired);
+    guardedTransportHandle.setContentVersionGetter(() => contentVersionRef.current);
     return () => {
       guardedTransportHandle.setOnPresenceRequired(null);
+      guardedTransportHandle.setContentVersionGetter(null);
     };
   }, [guardedTransportHandle, handlePresenceRequired]);
 
+  // Single shared helper to apply a fresh DaemonStatusView consistently across both
+  // `fetchConnectedMetadata` and `refreshDaemonStatusAuthoritative` (§20.3):
+  // - Reconciles cleanup completion for any purge batch settled before this status read started.
+  // - Resets SearchPage's projectFilter to "all" if the selected project no longer exists.
+  const applyDaemonStatus = useCallback(
+    (
+      st: DaemonStatusView,
+      opts: {
+        emitSeqRefresh: boolean;
+        forceRefresh?: boolean;
+        masked: boolean;
+        startedAtPurgeBatchId: number;
+        reconcileCleanup?: boolean;
+      },
+    ) => {
+      setDaemonStatus(st);
+      knownProjectsRef.current = st.projects;
+      setKnownProjects(st.projects);
+      if (opts.reconcileCleanup !== false) {
+        maintenanceBridgeRef.current.reconcileCleanupStatus(st, null, opts.startedAtPurgeBatchId);
+      }
+      setSearchState((prev) => {
+        if (
+          prev.projectFilter !== "all" &&
+          prev.projectFilter !== "global" &&
+          !st.projects.some((p) => p.project_id === prev.projectFilter)
+        ) {
+          return { ...prev, projectFilter: "all" };
+        }
+        return prev;
+      });
+      const prevSeq = lastSeqRef.current;
+      lastSeqRef.current = st.latest_seq;
+      if (opts.masked) {
+        // Keep daemonStatus for Settings counts (non-protected), but never expose pendingTotal
+        // badge or trigger protected content refreshes while masked.
+        return;
+      }
+      setPendingTotal(st.pending_reviews);
+      if (
+        opts.forceRefresh ||
+        (opts.emitSeqRefresh && prevSeq !== null && st.latest_seq !== prevSeq)
+      ) {
+        setRefreshToken((n) => n + 1);
+      }
+    },
+    [],
+  );
+
+  // Single shared helper when `daemonStatus()` cannot be read: withdraw status-dependent
+  // `purge_cleanup_pending` reminders without claiming cleanup is complete (§20.3).
+  const handleDaemonStatusReadFailure = useCallback(() => {
+    setDaemonStatus(null);
+  }, []);
+
+  // Single ordering gate shared by `fetchConnectedMetadata` and `refreshDaemonStatusAuthoritative`:
+  // any daemonStatus read older than the latest applied seq is ignored (success or failure) and
+  // returns the currently effective status instead (§20.3).
+  const commitDaemonStatusResult = useCallback(
+    (
+      reqSeq: number,
+      outcome: { ok: true; status: DaemonStatusView } | { ok: false },
+      opts: {
+        emitSeqRefresh: boolean;
+        forceRefresh?: boolean;
+        masked: boolean;
+        startedAtPurgeBatchId: number;
+        reconcileCleanup?: boolean;
+      },
+    ): DaemonStatusView | null => {
+      if (reqSeq < daemonStatusAppliedSeqRef.current) {
+        return appliedDaemonStatusRef.current;
+      }
+      daemonStatusAppliedSeqRef.current = reqSeq;
+      if (outcome.ok) {
+        appliedDaemonStatusRef.current = outcome.status;
+        applyDaemonStatus(outcome.status, opts);
+        return outcome.status;
+      }
+      appliedDaemonStatusRef.current = null;
+      handleDaemonStatusReadFailure();
+      return null;
+    },
+    [applyDaemonStatus, handleDaemonStatusReadFailure],
+  );
+
   const fetchConnectedMetadata = useCallback(
-    async (opts: { emitSeqRefresh?: boolean; forceRefresh?: boolean } = {}) => {
+    async (
+      opts: { emitSeqRefresh?: boolean; forceRefresh?: boolean; reconcileCleanup?: boolean } = {},
+    ) => {
       const epochAtStart = maskEpochRef.current;
+      const contentVerAtStart = contentVersionRef.current;
+      const purgeBatchAtStart = maintenanceBridgeRef.current.getCurrentPurgeBatchId();
+      const statusReqSeq = ++daemonStatusReqSeqRef.current;
 
       const [presRes, policyRes, statusRes] = await Promise.allSettled([
         guardedTransport.presenceStatus(),
@@ -370,8 +576,8 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
         guardedTransport.daemonStatus(),
       ]);
 
-      // Discard stale responses if masking or manual end-verification happened while in flight (#6, #4b).
-      if (epochAtStart !== maskEpochRef.current) {
+      // Discard stale responses if masking, end-verification, or a purge happened while in flight (#6, #4b, §20.3).
+      if (epochAtStart !== maskEpochRef.current || contentVerAtStart !== contentVersionRef.current) {
         return [];
       }
 
@@ -421,37 +627,46 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
         if (!presenceGatedRef.current) {
           activateMask();
         }
-        // Still keep daemonStatus for SettingsPage counts (non-protected), but do NOT expose
-        // pendingTotal badge or trigger protected content refreshes while masked.
-        if (statusRes.status === "fulfilled") {
-          setDaemonStatus(statusRes.value);
-          lastSeqRef.current = statusRes.value.latest_seq;
-        }
+        commitDaemonStatusResult(
+          statusReqSeq,
+          statusRes.status === "fulfilled"
+            ? { ok: true, status: statusRes.value }
+            : { ok: false },
+          {
+            emitSeqRefresh: false,
+            masked: true,
+            startedAtPurgeBatchId: purgeBatchAtStart,
+            reconcileCleanup: opts.reconcileCleanup,
+          },
+        );
         return rejectedErrors;
       }
 
       presenceGatedRef.current = false;
       setPresenceGated(false);
 
-      if (statusRes.status === "fulfilled") {
-        const st = statusRes.value;
-        setDaemonStatus(st);
-        setPendingTotal(st.pending_reviews);
-        const prevSeq = lastSeqRef.current;
-        lastSeqRef.current = st.latest_seq;
-        if (
-          opts.forceRefresh ||
-          (opts.emitSeqRefresh && prevSeq !== null && st.latest_seq !== prevSeq)
-        ) {
-          setRefreshToken((n) => n + 1);
-        }
-      } else if (opts.forceRefresh) {
+      // An outdated read is dropped, but a forced refresh was still asked for.
+      const isStatusOutdated = statusReqSeq < daemonStatusAppliedSeqRef.current;
+      commitDaemonStatusResult(
+        statusReqSeq,
+        statusRes.status === "fulfilled"
+          ? { ok: true, status: statusRes.value }
+          : { ok: false },
+        {
+          emitSeqRefresh: opts.emitSeqRefresh === true,
+          forceRefresh: opts.forceRefresh === true,
+          masked: false,
+          startedAtPurgeBatchId: purgeBatchAtStart,
+          reconcileCleanup: opts.reconcileCleanup,
+        },
+      );
+      if (opts.forceRefresh && (statusRes.status === "rejected" || isStatusOutdated)) {
         setRefreshToken((n) => n + 1);
       }
 
       return rejectedErrors;
     },
-    [activateMask, guardedTransport, handlePresenceRequired],
+    [activateMask, commitDaemonStatusResult, guardedTransport, handlePresenceRequired],
   );
 
   // Re-check connectionStatus() whenever any read/refresh hits a connection or protocol error (A5, #11).
@@ -468,6 +683,10 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
         wasConnectedRef.current = true;
         setConnection(nextConn);
         setReconnecting(false);
+        if (wasReconnecting) {
+          // Unified open-dialog reset after ordinary `daemon_unavailable` reconnect (§20.3).
+          maintenanceBridgeRef.current.resetActiveDialog();
+        }
         await fetchConnectedMetadata({
           emitSeqRefresh: false,
           forceRefresh: wasReconnecting,
@@ -556,7 +775,10 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
         // Fetch access policy, presence status, and initial daemon_seq BEFORE revealing protected
         // pages so (1) masked startup never briefly mounts protected views, and (2) `lastSeqRef`,
         // `accessPolicyRef`, and `presenceRef` are always populated before child pages mount (Section C).
-        const rejectedErrors = await fetchConnectedMetadata({ emitSeqRefresh: false });
+        const rejectedErrors = await fetchConnectedMetadata({
+          emitSeqRefresh: false,
+          reconcileCleanup: false,
+        });
         setConnection(conn);
         setReconnecting(false);
         const connErr = rejectedErrors.find((e) => isConnectionOrProtocolError(e));
@@ -1093,6 +1315,321 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     }
   };
 
+  const refreshDaemonStatusAuthoritative = useCallback(async (): Promise<DaemonStatusView | null> => {
+    const epochAtStart = maskEpochRef.current;
+    const contentVerAtStart = contentVersionRef.current;
+    const purgeBatchAtStart = maintenanceBridgeRef.current.getCurrentPurgeBatchId();
+    const statusReqSeq = ++daemonStatusReqSeqRef.current;
+    try {
+      const st = await guardedTransport.daemonStatus();
+      if (
+        epochAtStart !== maskEpochRef.current ||
+        contentVerAtStart !== contentVersionRef.current
+      ) {
+        // The last applied status predates the mask or purge, so it answers nothing here.
+        return null;
+      }
+      return commitDaemonStatusResult(
+        statusReqSeq,
+        { ok: true, status: st },
+        {
+          emitSeqRefresh: true,
+          masked: presenceGatedRef.current,
+          startedAtPurgeBatchId: purgeBatchAtStart,
+        },
+      );
+    } catch (rawErr) {
+      if (
+        epochAtStart !== maskEpochRef.current ||
+        contentVerAtStart !== contentVersionRef.current
+      ) {
+        // The last applied status predates the mask or purge, so it answers nothing here.
+        return null;
+      }
+      const err = toReadError(rawErr);
+      if (isConnectionOrProtocolError(err)) {
+        void probeConnection();
+      }
+      return commitDaemonStatusResult(
+        statusReqSeq,
+        { ok: false },
+        {
+          emitSeqRefresh: true,
+          masked: presenceGatedRef.current,
+          startedAtPurgeBatchId: purgeBatchAtStart,
+        },
+      );
+    }
+  }, [commitDaemonStatusResult, guardedTransport, probeConnection]);
+
+  // Fix #6: When `contentVersion` advances (pages remounted after a purge), if focus was dropped
+  // onto `document.body` (e.g., old trigger button unmounted), move focus into the list without
+  // stealing focus if the user is already focused on another live control (banner, Settings, etc.).
+  useEffect(() => {
+    if (contentVersion === 0) return;
+    const active = document.activeElement;
+    const focusLost =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected;
+    if (!focusLost) return;
+    focusFallbackControl();
+  }, [contentVersion]);
+
+  const verifyStashedDraftEntry = useCallback(
+    async (entry: StashedDraftEntry) => {
+      const versionAtStart = contentVersionRef.current;
+      try {
+        const res = await guardedTransport.memoryDetail({
+          memory_id: entry.draft.memoryId,
+          version_id: null,
+        });
+        if (versionAtStart !== contentVersionRef.current) {
+          return;
+        }
+        // Only apply if this stashed entry is still present
+        if (!stashedDraftsRef.current.some((e) => e.id === entry.id)) {
+          return;
+        }
+        if (res.outcome === "not_found") {
+          setStashedDrafts((prev) => prev.filter((e) => e.id !== entry.id));
+          const markedBanner = maintenanceBridgeRef.current.markPurgeBannerDraftDiscarded(
+            entry.batchId,
+          );
+          if (!markedBanner) {
+            const msg = "与这次删除相关的未保存修改草稿对应的记忆已不在库里，未保存修改草稿已丢弃。";
+            showToast(msg, "warning", { neutralWhenMasked: msg });
+          }
+          return;
+        }
+
+        // Memory is still in the store -> restore the stashed draft untouched. If the user has
+        // started another edit in that slot, keep this one stashed instead of dropping either.
+        const slotRef =
+          entry.slot === "review"
+            ? reviewDraftRef
+            : entry.slot === "memory"
+              ? memoryDraftRef
+              : conversationDraftRef;
+        if (slotRef.current !== null) {
+          setStashedDrafts((prev) =>
+            prev.map((e) =>
+              e.id === entry.id
+                ? {
+                    ...e,
+                    status: "error",
+                    errorMessage: "那一页正在修改另一条，先保存或放弃它，再点重试",
+                  }
+                : e,
+            ),
+          );
+          return;
+        }
+        setStashedDrafts((prev) => prev.filter((e) => e.id !== entry.id));
+        if (entry.slot === "review") {
+          reviewDraftRef.current = entry.draft;
+          setReviewDraft(entry.draft);
+          setFocusPendingMemoryId(entry.draft.memoryId);
+        } else if (entry.slot === "memory") {
+          memoryDraftRef.current = entry.draft;
+          setMemoryDraft(entry.draft);
+          if (pageRef.current === "memories") {
+            setMemoryTarget({ memoryId: entry.draft.memoryId, versionId: null });
+          }
+        } else {
+          conversationDraftRef.current = entry.draft;
+          setConversationDraft(entry.draft);
+        }
+      } catch (rawErr) {
+        if (versionAtStart !== contentVersionRef.current) {
+          return;
+        }
+        const err = toReadError(rawErr);
+        if (err.kind === "presence_required") {
+          setStashedDrafts((prev) =>
+            prev.map((e) =>
+              e.id === entry.id ? { ...e, status: "waiting_unmask", errorMessage: null } : e,
+            ),
+          );
+          return;
+        }
+        if (isConnectionOrProtocolError(err)) {
+          handleConnectionIssue(err);
+        }
+        setStashedDrafts((prev) =>
+          prev.map((e) =>
+            e.id === entry.id
+              ? { ...e, status: "error", errorMessage: presentAppError(err).body }
+              : e,
+          ),
+        );
+      }
+    },
+    [guardedTransport, handleConnectionIssue, showToast],
+  );
+
+  const handleRetryStashedDrafts = useCallback(() => {
+    const failed = stashedDraftsRef.current.filter((e) => e.status === "error");
+    if (failed.length === 0) return;
+    setStashedDrafts((prev) =>
+      prev.map((e) =>
+        e.status === "error" ? { ...e, status: "verifying", errorMessage: null } : e,
+      ),
+    );
+    for (const entry of failed) {
+      void verifyStashedDraftEntry({ ...entry, status: "verifying", errorMessage: null });
+    }
+  }, [verifyStashedDraftEntry]);
+
+  // Unified post-purge invalidation (§20.3, §20.6):
+  // - Bump `contentVersion` so PendingReviews, Memories, Conversations, Search, and open dialogs
+  //   remount cleanly and every pre-purge in-flight content read is discarded centrally.
+  // - Clear selection/restore targets, backStack, batch results, toasts, and search hits
+  //   (preserving query text with 「内容有变，请重新搜索」) and remove the whole merged project group.
+  // - Discard confirmed-deleted drafts, keep confirmed-unaffected drafts, and stash uncertain drafts
+  //   to verify via `memoryDetail` instead of discarding them silently.
+  const handlePurgeSettled = useCallback(
+    (payload: PurgeSettledPayload): { discardedDraftCount: number } => {
+      contentVersionRef.current += 1;
+      setContentVersion((v) => v + 1);
+      // Unified open-dialog reset whenever contentVersion advances (§20.3).
+      maintenanceBridgeRef.current.resetActiveDialog();
+
+      setFocusPendingMemoryId(null);
+      setMemoryTarget(null);
+      setConversationTarget(null);
+      setReviewRestore(null);
+      setMemoryRestore(null);
+      setConversationRestore(null);
+      setBackStack([]);
+      setBatchResult(null);
+      setBatchResultTitles(new Map());
+      setPendingNavAction(null);
+      clearToast();
+
+      let purgedProjectIds: Set<string> | "all" | null = null;
+      if (payload.target.kind === "project") {
+        const currentProjects = knownProjectsRef.current ?? [];
+        const group = collectPurgedProjectIds(
+          currentProjects,
+          payload.target.id,
+          payload.planProjectIds,
+        );
+        const scopeIncomplete = !payload.planKnown || payload.planProjectsTotal > group.size;
+        purgedProjectIds = scopeIncomplete ? "all" : group;
+        const remaining = scopeIncomplete
+          ? []
+          : currentProjects.filter((p) => !group.has(p.project_id));
+        knownProjectsRef.current = remaining;
+        setKnownProjects(remaining);
+      }
+
+      setSearchState((prev) => clearSearchResultsAfterPurge(prev, purgedProjectIds));
+
+      const deletedSet = payload.deletedMemoryIds ? new Set(payload.deletedMemoryIds) : null;
+      const planDeletedSet = new Set(payload.planDeletedMemoryIds);
+      const planTruncated =
+        !payload.planKnown ||
+        payload.planDeletedMemoriesTotal > payload.planDeletedMemoryIds.length;
+
+      // §20.3: On `purged`, discard strictly by confirmed `deleted_memory_ids`.
+      // On `unknown`, NEVER discard directly: stash every possibly affected draft (direct target,
+      // preview-listed, or all drafts when the preview was truncated/unknown) and verify by ID.
+      const classifyDraft = (draft: SavedEditDraft): "discard" | "stash" | "keep" => {
+        if (deletedSet !== null) {
+          return deletedSet.has(draft.memoryId) ? "discard" : "keep";
+        }
+        if (
+          planTruncated ||
+          (payload.target.kind === "memory" && payload.target.id === draft.memoryId) ||
+          planDeletedSet.has(draft.memoryId)
+        ) {
+          return "stash";
+        }
+        return "keep";
+      };
+
+      let discardedDraftCount = 0;
+      const toVerify: StashedDraftEntry[] = [];
+      const nextStashed: StashedDraftEntry[] = [];
+
+      // Re-evaluate already-stashed drafts first
+      for (const existing of stashedDraftsRef.current) {
+        const verdict = classifyDraft(existing.draft);
+        if (verdict === "discard") {
+          discardedDraftCount += 1;
+        } else {
+          // Still needs verification at the new contentVersion
+          const updated: StashedDraftEntry = {
+            ...existing,
+            batchId: payload.batchId,
+            status: presenceGatedRef.current ? "waiting_unmask" : "verifying",
+            errorMessage: null,
+          };
+          nextStashed.push(updated);
+          if (updated.status === "verifying") {
+            toVerify.push(updated);
+          }
+        }
+      }
+
+      const inspectActiveSlot = (
+        slot: DraftSlot,
+        draft: SavedEditDraft | null,
+        clearSlot: () => void,
+      ) => {
+        if (!draft) return;
+        const verdict = classifyDraft(draft);
+        if (verdict === "discard") {
+          clearSlot();
+          discardedDraftCount += 1;
+        } else if (verdict === "stash") {
+          clearSlot();
+          const entry: StashedDraftEntry = {
+            id: ++stashedSeqRef.current,
+            slot,
+            draft,
+            batchId: payload.batchId,
+            status: presenceGatedRef.current ? "waiting_unmask" : "verifying",
+            errorMessage: null,
+          };
+          nextStashed.push(entry);
+          if (entry.status === "verifying") {
+            toVerify.push(entry);
+          }
+        }
+      };
+
+      inspectActiveSlot("review", reviewDraftRef.current, () => {
+        reviewDraftRef.current = null;
+        setReviewDraft(null);
+      });
+      inspectActiveSlot("memory", memoryDraftRef.current, () => {
+        memoryDraftRef.current = null;
+        setMemoryDraft(null);
+      });
+      inspectActiveSlot("conversation", conversationDraftRef.current, () => {
+        conversationDraftRef.current = null;
+        setConversationDraft(null);
+      });
+
+      stashedDraftsRef.current = nextStashed;
+      setStashedDrafts(nextStashed);
+
+      if (toVerify.length > 0) {
+        void Promise.resolve().then(() => {
+          for (const entry of toVerify) {
+            void verifyStashedDraftEntry(entry);
+          }
+        });
+      }
+
+      return { discardedDraftCount };
+    },
+    [clearToast, verifyStashedDraftEntry],
+  );
+
   // §18.2: Turning on "看正文前先验证" while unverified immediately masks other pages.
   const handleAccessPolicyUpdated = useCallback(
     (updated: AccessPolicyView) => {
@@ -1110,7 +1647,196 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   );
 
   const isConnected = connection?.state === "connected";
-  const projects = daemonStatus?.projects ?? [];
+  const projects = knownProjects ?? [];
+  const projectsKnown = knownProjects !== null;
+
+  // When unmasked and connected, verify any drafts that were stashed while masked.
+  useEffect(() => {
+    if (!isConnected || presenceGated) return;
+    const waiting = stashedDraftsRef.current.filter((e) => e.status === "waiting_unmask");
+    if (waiting.length === 0) return;
+    setStashedDrafts((prev) =>
+      prev.map((e) =>
+        e.status === "waiting_unmask" ? { ...e, status: "verifying", errorMessage: null } : e,
+      ),
+    );
+    for (const entry of waiting) {
+      void verifyStashedDraftEntry({ ...entry, status: "verifying", errorMessage: null });
+    }
+  }, [isConnected, presenceGated, verifyStashedDraftEntry]);
+
+  const maintenance = useMaintenance({
+    transport: guardedTransport,
+    isConnected,
+    presenceGated,
+    maskActivationSeq,
+    reconnectToken,
+    onPurgeSettled: handlePurgeSettled,
+    onUndoSettled: handleMutationComplete,
+    onRefreshDaemonStatus: refreshDaemonStatusAuthoritative,
+    onConnectionIssue: handleConnectionIssue,
+    onOutcomeUnknown: handleOutcomeUnknown,
+    onToast: showToast,
+    initialPurgeDialog: initialOptions?.initialPurgeDialog ?? null,
+    initialUndoDialog: initialOptions?.initialUndoDialog ?? null,
+    initialPurgeBanner: initialOptions?.initialPurgeBanner ?? null,
+    initialBackupResult: initialOptions?.initialBackupResult ?? null,
+  });
+
+  useLayoutEffect(() => {
+    maintenanceBridgeRef.current = {
+      getCurrentPurgeBatchId: maintenance.getCurrentPurgeBatchId,
+      reconcileCleanupStatus: maintenance.reconcileCleanupStatus,
+      markPurgeBannerDraftDiscarded: maintenance.markPurgeBannerDraftDiscarded,
+      resetActiveDialog: maintenance.resetActiveDialog,
+    };
+  }, [
+    maintenance.getCurrentPurgeBatchId,
+    maintenance.markPurgeBannerDraftDiscarded,
+    maintenance.reconcileCleanupStatus,
+    maintenance.resetActiveDialog,
+  ]);
+
+  const clearDraftSlots = useCallback((slots: readonly DraftSlot[]) => {
+    for (const slot of slots) {
+      if (slot === "review") {
+        reviewDraftRef.current = null;
+        setReviewDraft(null);
+      } else if (slot === "memory") {
+        memoryDraftRef.current = null;
+        setMemoryDraft(null);
+      } else {
+        conversationDraftRef.current = null;
+        setConversationDraft(null);
+      }
+    }
+  }, []);
+
+  const executeMaintenanceNavAction = useCallback(
+    (
+      action:
+        | { kind: "retained_memory"; memoryId: string }
+        | { kind: "maintenance" }
+        | { kind: "undo_pending" }
+        | { kind: "restart_purge"; target: PurgeTargetInput },
+    ) => {
+      if (action.kind === "retained_memory") {
+        setMemoryRestore(null);
+        setMemoryTarget({ memoryId: action.memoryId, versionId: null });
+        setBackStack([]);
+        setPage("memories");
+      } else if (action.kind === "maintenance") {
+        setSettingsSection("maintenance");
+        setBackStack([]);
+        setPage("settings");
+      } else if (action.kind === "undo_pending") {
+        setReviewRestore(null);
+        setFocusPendingMemoryId(null);
+        setBackStack([]);
+        setPage("review");
+      } else {
+        maintenance.openPurgeDialog(action.target);
+      }
+    },
+    [maintenance],
+  );
+
+  // Unified unsaved-edit leave guard shared by all 4 maintenance jump/action entry points:
+  // 「点保留记忆」「前往备份与维护」「去待审」「重新走一遍删除」.
+  // Prompts whenever the current page has unsaved edits OR the destination page's draft would be
+  // overwritten, and discards strictly those affected slot(s) upon confirmation.
+  const runMaintenanceActionWithDraftGuard = useCallback(
+    (
+      action:
+        | { kind: "retained_memory"; memoryId: string }
+        | { kind: "maintenance" }
+        | { kind: "undo_pending" }
+        | { kind: "restart_purge"; target: PurgeTargetInput },
+    ) => {
+      if (mutationBusy) return;
+      if (action.kind === "retained_memory" && presenceGatedRef.current) return;
+
+      const dirtySlots = new Set<DraftSlot>();
+      const untouchedSlots = new Set<DraftSlot>();
+
+      if (!presenceGatedRef.current) {
+        if (page === "review") {
+          if (reviewDirty) dirtySlots.add("review");
+          else if (reviewDraftRef.current) untouchedSlots.add("review");
+        } else if (page === "memories") {
+          if (memoryDirty) dirtySlots.add("memory");
+          else if (memoryDraftRef.current) untouchedSlots.add("memory");
+        } else if (page === "conversations") {
+          if (conversationDirty) dirtySlots.add("conversation");
+          else if (conversationDraftRef.current) untouchedSlots.add("conversation");
+        }
+      }
+
+      if (action.kind === "retained_memory") {
+        const memDraft = memoryDraftRef.current;
+        if (memDraft && memDraft.memoryId !== action.memoryId) {
+          if (memoryDirty) dirtySlots.add("memory");
+          else untouchedSlots.add("memory");
+        }
+      } else if (action.kind === "restart_purge" && action.target.kind === "memory") {
+        if (reviewDirty && reviewDraftRef.current?.memoryId === action.target.id) {
+          dirtySlots.add("review");
+        }
+        if (memoryDirty && memoryDraftRef.current?.memoryId === action.target.id) {
+          dirtySlots.add("memory");
+        }
+        if (conversationDirty && conversationDraftRef.current?.memoryId === action.target.id) {
+          dirtySlots.add("conversation");
+        }
+      }
+
+      if (dirtySlots.size > 0) {
+        setPendingNavAction({ ...action, clearSlots: Array.from(dirtySlots) });
+        return;
+      }
+
+      if (untouchedSlots.size > 0) {
+        clearDraftSlots(Array.from(untouchedSlots));
+      }
+      executeMaintenanceNavAction(action);
+    },
+    [
+      clearDraftSlots,
+      conversationDirty,
+      executeMaintenanceNavAction,
+      memoryDirty,
+      mutationBusy,
+      page,
+      reviewDirty,
+    ],
+  );
+
+  const handleOpenMaintenanceSection = useCallback(() => {
+    runMaintenanceActionWithDraftGuard({ kind: "maintenance" });
+  }, [runMaintenanceActionWithDraftGuard]);
+
+  const handleOpenRetainedMemory = useCallback(
+    (memoryId: string) => {
+      runMaintenanceActionWithDraftGuard({ kind: "retained_memory", memoryId });
+    },
+    [runMaintenanceActionWithDraftGuard],
+  );
+
+  const handleGoToPendingFromUndo = useCallback(() => {
+    runMaintenanceActionWithDraftGuard({ kind: "undo_pending" });
+  }, [runMaintenanceActionWithDraftGuard]);
+
+  const handleRestartPurge = useCallback(
+    (target: PurgeTargetInput) => {
+      runMaintenanceActionWithDraftGuard({ kind: "restart_purge", target });
+    },
+    [runMaintenanceActionWithDraftGuard],
+  );
+
+  const activeDialog = maintenance.activeDialog;
+  const stashedVerifyingCount = stashedDrafts.filter((e) => e.status === "verifying").length;
+  const stashedErrorEntries = stashedDrafts.filter((e) => e.status === "error");
+  const stashedWaitingCount = stashedDrafts.filter((e) => e.status === "waiting_unmask").length;
 
   return (
     <div className="app-shell">
@@ -1182,6 +1908,79 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
               />
             )}
 
+            {isConnected && (
+              <PurgeBanner
+                banner={maintenance.purgeBanner}
+                daemonStatus={daemonStatus}
+                presenceGated={presenceGated}
+                scanBusy={maintenance.scanBusy}
+                checkDisabled={
+                  maintenance.purgeSubmitting ||
+                  maintenance.undoSubmitting ||
+                  maintenance.isPurgeRunning
+                }
+                onRetryCleanup={() => void maintenance.runScan({ fromCleanupRetry: true })}
+                onCheckUnknown={() => void maintenance.checkUnknownPurge()}
+                onRestartPurge={handleRestartPurge}
+                onDismissBanner={maintenance.dismissPurgeBanner}
+                onOpenRetainedMemory={handleOpenRetainedMemory}
+                onOpenMaintenanceSection={handleOpenMaintenanceSection}
+              />
+            )}
+
+            {isConnected && stashedDrafts.length > 0 && (
+              <div className="purge-banner-stack">
+                {stashedVerifyingCount > 0 && (
+                  <div className="purge-top-banner purge-top-banner-info" role="status">
+                    <Icon name="info" />
+                    <div className="notice-body">
+                      <p className="notice-title">正在核实未保存的修改草稿</p>
+                      <p className="muted">
+                        正在核实 {stashedVerifyingCount}{" "}
+                        份草稿对应的记忆是否还在库里，核实完成前草稿已暂时收起。
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {stashedErrorEntries.length > 0 && (
+                  <div className="purge-top-banner purge-top-banner-warn" role="alert">
+                    <Icon name="warning" className="notice-icon-warn" />
+                    <div className="notice-body">
+                      <p className="notice-title">有未保存的修改还没放回</p>
+                      <p className="muted">
+                        {stashedErrorEntries.length} 份草稿暂时收起
+                        {stashedErrorEntries[0]?.errorMessage
+                          ? `（${stashedErrorEntries[0].errorMessage}）`
+                          : ""}
+                        ，不会丢弃。
+                      </p>
+                    </div>
+                    <div className="purge-banner-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={handleRetryStashedDrafts}
+                      >
+                        <Icon name="arrow_sync" size={16} />
+                        <span>重试</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {stashedWaitingCount > 0 && (
+                  <div className="purge-top-banner purge-top-banner-info" role="status">
+                    <Icon name="info" />
+                    <div className="notice-body">
+                      <p className="notice-title">
+                        有 {stashedWaitingCount} 份未保存的修改草稿已收起
+                      </p>
+                      <p className="muted">完成身份验证后会自动核实对应的记忆是否还在库里。</p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {connecting && !connection ? (
               <div className="center-state">
                 <p className="muted">正在连接 Siltbed 后台服务…</p>
@@ -1208,6 +2007,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 presenceBusy={presenceBusy}
                 presenceGateError={presenceGateError}
                 maskActivationSeq={maskActivationSeq}
+                contentVersion={contentVersion}
                 pollTick={settingsPollTick}
                 focusTick={settingsFocusTick}
                 reconnectToken={reconnectToken}
@@ -1225,6 +2025,18 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 onConnectionIssue={handleConnectionIssue}
                 onOutcomeUnknown={handleOutcomeUnknown}
                 onToast={showToast}
+                maintenanceOverview={maintenance.overview}
+                maintenanceOverviewLoading={maintenance.overviewLoading}
+                maintenanceOverviewError={maintenance.overviewError}
+                backupBusy={maintenance.backupBusy}
+                backupResult={maintenance.backupResult}
+                scanBusy={maintenance.scanBusy}
+                scanResult={maintenance.scanResult}
+                cleanupRetryNote={maintenance.cleanupRetryNote}
+                onReloadMaintenanceOverview={() => void maintenance.reloadOverview()}
+                onCreateBackup={() => void maintenance.runBackup()}
+                onTriggerScan={() => void maintenance.runScan()}
+                onRetryCleanup={() => void maintenance.runScan({ fromCleanupRetry: true })}
               />
             ) : presenceGated ? (
               <PresenceGateView
@@ -1234,8 +2046,10 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
               />
             ) : page === "review" ? (
               <PendingReviewsPage
+                key={`review-${contentVersion}`}
                 transport={guardedTransport}
                 projects={projects}
+                projectsKnown={projectsKnown}
                 refreshToken={refreshToken}
                 reconnectToken={reconnectToken}
                 initialFocusMemoryId={focusPendingMemoryId}
@@ -1262,8 +2076,10 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
               />
             ) : page === "memories" ? (
               <MemoriesPage
+                key={`memories-${contentVersion}`}
                 transport={guardedTransport}
                 projects={projects}
+                projectsKnown={projectsKnown}
                 refreshToken={refreshToken}
                 reconnectToken={reconnectToken}
                 initialMemoryTarget={memoryTarget}
@@ -1280,11 +2096,15 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 onToast={showToast}
                 savedDraft={memoryDraft}
                 onSavedDraftChange={setMemoryDraft}
+                onRequestPurge={maintenance.openPurgeDialog}
+                onRequestUndoSession={maintenance.openUndoDialog}
               />
             ) : page === "conversations" ? (
               <ConversationsPage
+                key={`conversations-${contentVersion}`}
                 transport={guardedTransport}
                 projects={projects}
+                projectsKnown={projectsKnown}
                 refreshToken={refreshToken}
                 reconnectToken={reconnectToken}
                 initialTarget={conversationTarget}
@@ -1302,9 +2122,12 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 onOpenPendingMemory={handleJumpToPendingFromConversations}
                 onOpenMemoryDetail={handleJumpToMemoryFromConversations}
                 onTargetConfirmedGone={handleTargetConfirmedGone}
+                onRequestPurge={maintenance.openPurgeDialog}
+                onRequestUndoSession={maintenance.openUndoDialog}
               />
             ) : (
               <SearchPage
+                key={`search-${contentVersion}`}
                 transport={guardedTransport}
                 projects={projects}
                 state={searchState}
@@ -1323,24 +2146,79 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
 
       <ToastBanner toast={toast} />
 
+      {activeDialog?.kind === "purge" && isConnected && !presenceGated && (
+        <PurgeDialog
+          key={`purge:${activeDialog.instanceId}`}
+          transport={guardedTransport}
+          target={activeDialog.target}
+          targetHint={activeDialog.targetHint}
+          backupCount={maintenance.overview?.backups_total ?? null}
+          submitting={maintenance.purgeSubmitting}
+          reconnecting={reconnecting}
+          initialNotice={activeDialog.initialNotice}
+          initialNotFound={activeDialog.initialNotFound}
+          onExecute={(input) =>
+            maintenance.executePurge({
+              ...input,
+              instanceId: activeDialog.instanceId,
+            })
+          }
+          onClose={maintenance.closeActiveDialog}
+          onConnectionIssue={handleConnectionIssue}
+        />
+      )}
+
+      {activeDialog?.kind === "undo" && isConnected && !presenceGated && (
+        <UndoSessionDialog
+          key={`undo:${activeDialog.instanceId}`}
+          transport={guardedTransport}
+          provider={activeDialog.provider}
+          nativeSessionId={activeDialog.nativeSessionId}
+          sessionLabel={activeDialog.sessionLabel}
+          submitting={maintenance.undoSubmitting}
+          onExecuteUndo={(input) =>
+            maintenance.executeUndoSession({
+              ...input,
+              instanceId: activeDialog.instanceId,
+            })
+          }
+          resumeUnknown={activeDialog.outcomeUnknown === true}
+          onPlanReread={(outcomeUnknown) =>
+            maintenance.markUndoPlanReread(activeDialog.instanceId, outcomeUnknown)
+          }
+          onClose={maintenance.closeActiveDialog}
+          onGoToPending={handleGoToPendingFromUndo}
+          onConnectionIssue={handleConnectionIssue}
+        />
+      )}
+
       {pendingNavAction && !presenceGated && (
         <ConfirmDialog
           title="放弃尚未保存的修改？"
-          description="你正在编辑记忆内容，切换页面会丢掉刚才写的内容。"
-          confirmLabel="放弃并切换"
+          description={
+            pendingNavAction.kind === "restart_purge"
+              ? "你正在编辑记忆内容，重新发起永久删除会丢掉未保存的内容。"
+              : "你正在编辑记忆内容，切换页面会丢掉刚才写的内容。"
+          }
+          confirmLabel={pendingNavAction.kind === "restart_purge" ? "放弃并继续" : "放弃并切换"}
           cancelLabel="留在当前页"
           onConfirm={() => {
             const act = pendingNavAction;
             setPendingNavAction(null);
-            if (page === "review") setReviewDraft(null);
-            if (page === "memories") setMemoryDraft(null);
-            if (page === "conversations") setConversationDraft(null);
-            if (act.kind === "back") {
-              performGoBack();
-            } else {
-              setBackStack([]);
-              setPage(act.target);
+            if (act.kind === "back" || act.kind === "page") {
+              if (page === "review") setReviewDraft(null);
+              if (page === "memories") setMemoryDraft(null);
+              if (page === "conversations") setConversationDraft(null);
+              if (act.kind === "back") {
+                performGoBack();
+              } else {
+                setBackStack([]);
+                setPage(act.target);
+              }
+              return;
             }
+            clearDraftSlots(act.clearSlots);
+            executeMaintenanceNavAction(act);
           }}
           onCancel={() => setPendingNavAction(null)}
         />

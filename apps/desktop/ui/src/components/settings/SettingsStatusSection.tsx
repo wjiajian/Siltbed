@@ -8,6 +8,7 @@ interface SettingsStatusSectionProps {
   accessPolicy: AccessPolicyView | null;
   refreshing: boolean;
   onRefreshStatus(): void;
+  onOpenMaintenanceSection?(): void;
 }
 
 export function SettingsStatusSection({
@@ -16,6 +17,7 @@ export function SettingsStatusSection({
   accessPolicy,
   refreshing,
   onRefreshStatus,
+  onOpenMaintenanceSection,
 }: SettingsStatusSectionProps) {
   const issueTotal =
     (daemonStatus?.source_errors.length ?? 0) + (daemonStatus?.issues.length ?? 0);
@@ -151,8 +153,15 @@ export function SettingsStatusSection({
               <Icon name="warning" className="notice-icon-warn" />
               <div className="settings-row-main">
                 <p className="settings-row-title">有尚未完成的永久删除清理</p>
-                <p className="muted">请在终端运行 silt doctor 检查清理进度。</p>
+                <p className="muted">请前往「备份与维护」查看并处理未完成的清理。</p>
               </div>
+              {onOpenMaintenanceSection && (
+                <div className="settings-row-actions">
+                  <button type="button" className="btn" onClick={onOpenMaintenanceSection}>
+                    前往备份与维护
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

@@ -516,6 +516,12 @@ pub struct ProjectSummaryView {
     pub path_aliases: Vec<ProjectAliasView>,
 }
 
+/// Returns `true` when `project` is a scrubbed shell left behind after a project hard delete
+/// (empty name and zero path aliases, §3.10, §19.2).
+pub(crate) fn is_scrubbed_project_shell(project: &ProjectSummary) -> bool {
+    project.name.is_empty() && project.path_aliases.is_empty()
+}
+
 impl From<ProjectSummary> for ProjectSummaryView {
     fn from(p: ProjectSummary) -> Self {
         Self {
@@ -611,7 +617,12 @@ impl From<DaemonStatus> for DaemonStatusView {
             index_lag: s.index_lag,
             writes_halted_reason: s.writes_halted_reason,
             source_errors: s.source_errors.into_iter().map(Into::into).collect(),
-            projects: s.projects.into_iter().map(Into::into).collect(),
+            projects: s
+                .projects
+                .into_iter()
+                .filter(|p| !is_scrubbed_project_shell(p))
+                .map(Into::into)
+                .collect(),
             access_policy: s.access_policy.map(Into::into),
         }
     }

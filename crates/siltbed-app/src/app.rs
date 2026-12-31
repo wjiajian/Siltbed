@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use siltbed_core::api::decode_hex32;
@@ -118,7 +119,7 @@ impl AppConfig {
     }
 }
 
-/// Core Siltbed desktop application service (Tauri-free, §3, §11.3, §17.4).
+/// Core Siltbed desktop application service (Tauri-free, §3, §11.3, §17.4, §19).
 pub struct SiltbedApp {
     is_default_dir: bool,
     pub(crate) transport: Arc<RpcTransport>,
@@ -126,6 +127,9 @@ pub struct SiltbedApp {
     pub(crate) gate: PresenceGate,
     pub(crate) directory_picker: Arc<dyn DirectoryPicker>,
     pub(crate) settings_lock: tokio::sync::Mutex<()>,
+    pub(crate) purge_in_progress: Arc<AtomicBool>,
+    pub(crate) backup_in_progress: Arc<AtomicBool>,
+    pub(crate) scan_in_progress: Arc<AtomicBool>,
 }
 
 impl SiltbedApp {
@@ -166,13 +170,19 @@ impl SiltbedApp {
         directory_picker: Arc<dyn DirectoryPicker>,
         clock: Arc<dyn WallClock>,
     ) -> Self {
-        let runner = Arc::new(SiltRunner::new(config.paths.clone(), config.silt_timeout));
+        let purge_in_progress = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(SiltRunner::new(
+            config.paths.clone(),
+            config.silt_timeout,
+            Arc::clone(&purge_in_progress),
+        ));
         let transport = Arc::new(RpcTransport::new(
             config.paths,
             config.request_timeout,
             config.spawn_timeout,
+            Arc::clone(&purge_in_progress),
         ));
-        let gate = PresenceGate::new(presence, clock);
+        let gate = PresenceGate::with_purge_flag(presence, clock, Arc::clone(&purge_in_progress));
         Self {
             is_default_dir: config.is_default_dir,
             transport,
@@ -180,6 +190,9 @@ impl SiltbedApp {
             gate,
             directory_picker,
             settings_lock: tokio::sync::Mutex::new(()),
+            purge_in_progress,
+            backup_in_progress: Arc::new(AtomicBool::new(false)),
+            scan_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -569,7 +582,7 @@ impl SiltbedApp {
         memory_id: &MemoryId,
         version_id: Option<&VersionId>,
     ) -> Option<String> {
-        if self.gate.is_verified() {
+        if self.is_purge_in_progress() || self.gate.is_verified() {
             return None;
         }
         self.transport
@@ -783,7 +796,9 @@ impl SiltbedApp {
                     });
                 }
                 Err(err) => {
-                    if is_connection_failure(err.kind) {
+                    if err.code.as_deref() == Some("purge_in_progress") {
+                        stop_message = Some(BATCH_STOPPED_PURGE);
+                    } else if is_connection_failure(err.kind) {
                         stop_message = Some(BATCH_STOPPED_DISCONNECTED);
                     }
                     results.push(BatchApproveItemResult {
@@ -1329,6 +1344,7 @@ fn batch_expected_state_skip_reason(
 
 const BATCH_STOPPED_UNKNOWN: &str = "前一条改动结果未知，此条未提交。";
 const BATCH_STOPPED_DISCONNECTED: &str = "与守护进程的连接已中断，此条未提交。";
+const BATCH_STOPPED_PURGE: &str = "正在执行永久删除，此条未提交。";
 
 /// Failures that will repeat for every following request, so a batch must stop at the first one.
 const fn is_connection_failure(kind: AppErrorKind) -> bool {

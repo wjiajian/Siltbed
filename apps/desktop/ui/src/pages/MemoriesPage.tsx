@@ -11,6 +11,7 @@ import type {
   MemoryListStateInput,
   MemoryProjectFilterInput,
   ProjectSummaryView,
+  PurgeTargetInput,
   ReviewActionItemView,
 } from "../bindings";
 import { RouteMissingView } from "../components/ConnectionView";
@@ -87,6 +88,7 @@ type FlatMemoryRow =
 interface MemoriesPageProps {
   transport: DesktopTransport;
   projects: readonly ProjectSummaryView[];
+  projectsKnown?: boolean;
   refreshToken: number;
   reconnectToken: number;
   initialMemoryTarget?: MemoryTarget | null;
@@ -107,6 +109,8 @@ interface MemoriesPageProps {
   ): void;
   savedDraft: SavedEditDraft | null;
   onSavedDraftChange(next: SavedEditDraft | null): void;
+  onRequestPurge?(target: PurgeTargetInput, targetHint?: string): void;
+  onRequestUndoSession?(provider: string, nativeSessionId: string, label?: string): void;
 }
 
 function findApprovalActionForVersion(
@@ -133,6 +137,7 @@ function draftFromDetail(detail: MemoryDetailView): MemoryEditDraft {
 export function MemoriesPage({
   transport,
   projects,
+  projectsKnown = false,
   refreshToken,
   reconnectToken,
   initialMemoryTarget = null,
@@ -149,10 +154,19 @@ export function MemoriesPage({
   onToast,
   savedDraft,
   onSavedDraftChange,
+  onRequestPurge,
+  onRequestUndoSession,
 }: MemoriesPageProps) {
-  const [projectFilter, setProjectFilter] = useState<string>(
+  const [rawProjectFilter, setProjectFilter] = useState<string>(
     restoreState?.projectFilter ?? "all",
   );
+  const projectFilter =
+    projectsKnown &&
+    rawProjectFilter !== "all" &&
+    rawProjectFilter !== "global" &&
+    !projects.some((p) => p.project_id === rawProjectFilter)
+      ? "all"
+      : rawProjectFilter;
   const [stateFilter, setStateFilter] = useState<MemoryListStateInput>(
     initialMemoryTarget?.preferredState ?? restoreState?.stateFilter ?? "effective",
   );
@@ -200,7 +214,9 @@ export function MemoriesPage({
   const detailRef = useRef<MemoryDetailView | null>(null);
   const savedDraftRef = useRef<SavedEditDraft | null>(savedDraft);
   const submittingRef = useRef<boolean>(false);
+  const loadingRef = useRef<boolean>(loading);
   const mountedRef = useRef<boolean>(true);
+  const hasMountedRef = useRef<boolean>(false);
 
   const listReqRef = useRef<number>(0);
   const moreReqRef = useRef<number>(0);
@@ -238,7 +254,8 @@ export function MemoriesPage({
 
   useLayoutEffect(() => {
     submittingRef.current = submitting;
-  }, [submitting]);
+    loadingRef.current = loading;
+  }, [loading, submitting]);
 
   useEffect(() => {
     onMutationBusyChange(submitting);
@@ -251,6 +268,10 @@ export function MemoriesPage({
   const conflictLatest = editing ? savedDraft!.conflictLatest : null;
   const unknownOutcomeNotice = editing ? Boolean(savedDraft!.unknownOutcomeNotice) : false;
   const isDirty = Boolean(editDraft && editBaseline && isDraftDirty(editDraft, editBaseline));
+  /** Also true while the draft's own detail is loading or failed to load, so it is never dropped silently. */
+  const hasUnsavedDraft = Boolean(
+    savedDraft && isDraftDirty(savedDraft.draft, savedDraft.baseline),
+  );
 
   const updateSavedDraft = useCallback(
     (next: SavedEditDraft | null) => {
@@ -288,23 +309,6 @@ export function MemoriesPage({
       onConsumeRestoreState?.();
     }
   }, [onConsumeRestoreState, restoreState]);
-
-  useEffect(() => {
-    if (!initialMemoryTarget) return;
-    pendingTargetRef.current = initialMemoryTarget;
-    const nextState = initialMemoryTarget.preferredState;
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (cancelled) return;
-      if (nextState && nextState !== stateFilter) {
-        setStateFilter(nextState);
-      }
-      onConsumeMemoryTarget?.();
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [initialMemoryTarget, onConsumeMemoryTarget, stateFilter]);
 
   const loadDetail = useCallback(
     async (
@@ -380,6 +384,31 @@ export function MemoriesPage({
     },
     [onConnectionIssue, onPresenceRequired, onToast, transport],
   );
+
+  useEffect(() => {
+    const isInitialMount = !hasMountedRef.current;
+    hasMountedRef.current = true;
+    if (!initialMemoryTarget) return;
+    const nextState = initialMemoryTarget.preferredState;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (nextState && nextState !== stateFilter) {
+        pendingTargetRef.current = initialMemoryTarget;
+        setStateFilter(nextState);
+      } else if (isInitialMount || loadingRef.current) {
+        pendingTargetRef.current = initialMemoryTarget;
+      } else {
+        pendingTargetRef.current = null;
+        setSelectedId(initialMemoryTarget.memoryId);
+        void loadDetail(initialMemoryTarget.memoryId, initialMemoryTarget.versionId ?? null);
+      }
+      onConsumeMemoryTarget?.();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialMemoryTarget, loadDetail, onConsumeMemoryTarget, stateFilter]);
 
   const fetchPages = useCallback(
     async (
@@ -691,22 +720,30 @@ export function MemoriesPage({
 
   const guardDirtyAction = useCallback(
     (proceed: () => void) => {
-      if (isDirty) {
+      if (hasUnsavedDraft) {
         setPendingConfirm({ kind: "discard_edit", onProceed: proceed });
       } else {
         proceed();
       }
     },
-    [isDirty],
+    [hasUnsavedDraft],
   );
 
   const selectMemory = (item: MemoryListItemView) => {
     if (submitting) return;
-    guardDirtyAction(() => {
-      updateSavedDraft(null);
+    const open = () => {
       const sameItem = item.memory_id === selectedIdRef.current;
       setSelectedId(item.memory_id);
       void loadDetail(item.memory_id, item.version_id, { keepExisting: sameItem });
+    };
+    // Going back to the memory whose draft is not on screen yet gives nothing up.
+    if (!editing && savedDraftRef.current?.memoryId === item.memory_id) {
+      open();
+      return;
+    }
+    guardDirtyAction(() => {
+      updateSavedDraft(null);
+      open();
     });
   };
 
@@ -1283,6 +1320,27 @@ export function MemoriesPage({
           </label>
         </div>
 
+        {onRequestPurge && projectFilter !== "all" && projectFilter !== "global" && (
+          <div className="list-project-purge-bar">
+            <button
+              type="button"
+              className="btn btn-compact btn-danger-subtle"
+              disabled={submitting}
+              onClick={() => {
+                const projName =
+                  projects.find((p) => p.project_id === projectFilter)?.name ?? projectFilter;
+                guardDirtyAction(() => {
+                  updateSavedDraft(null);
+                  onRequestPurge({ kind: "project", id: projectFilter }, projName);
+                });
+              }}
+            >
+              <Icon name="delete" size={16} />
+              <span>永久删除整个项目…</span>
+            </button>
+          </div>
+        )}
+
         {loading ? (
           <p className="list-empty">正在读取记忆…</p>
         ) : listError ? (
@@ -1784,6 +1842,14 @@ export function MemoriesPage({
                         : `${providerLabel(ver.provider)} 提交`;
                     const verNum = detail.versions_total - idx;
 
+                    const canUndoMissingSession = Boolean(
+                      onRequestUndoSession &&
+                        ver.author_kind === "agent" &&
+                        ver.session_id === null &&
+                        ver.provider &&
+                        ver.native_session_id,
+                    );
+
                     return (
                       <div key={ver.version_id} className="detail-list-row">
                         <p className={isEffective ? "detail-list-row-primary" : undefined}>
@@ -1797,6 +1863,23 @@ export function MemoriesPage({
                             ? `；${formatLocalDateTime(approval.recorded_at)}，${reviewActorLabel(approval.actor)}${reviewActionLabel(approval.action)}`
                             : ""}
                         </p>
+                        {canUndoMissingSession && (
+                          <div className="version-undo-row">
+                            <button
+                              type="button"
+                              className="link-btn"
+                              disabled={submitting}
+                              onClick={() =>
+                                guardDirtyAction(() => {
+                                  updateSavedDraft(null);
+                                  onRequestUndoSession!(ver.provider!, ver.native_session_id!);
+                                })
+                              }
+                            >
+                              撤销这次会话写入的记忆…
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -1939,6 +2022,20 @@ export function MemoriesPage({
                     onClick={() => void doRestore()}
                   >
                     <span>恢复</span>
+                  </button>
+                )}
+
+                {onRequestPurge && (
+                  <button
+                    type="button"
+                    className="btn btn-danger-subtle action-bar-purge"
+                    disabled={submitting}
+                    onClick={() =>
+                      onRequestPurge({ kind: "memory", id: detail.memory_id }, detail.version.title)
+                    }
+                  >
+                    <Icon name="delete" size={16} />
+                    <span>永久删除…</span>
                   </button>
                 )}
 

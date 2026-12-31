@@ -3244,3 +3244,479 @@ button:disabled {
     grid-template-columns: 48px 48px 18px minmax(0, 1fr);
   }
 }
+
+/* ========================================================================= */
+/* D4 Hard Delete, Undo Session, Backup & Maintenance (§20)                  */
+/* ========================================================================= */
+
+.btn-danger {
+  background: var(--danger-fill);
+  border-color: transparent;
+  color: var(--danger-on);
+  font-weight: 600;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger-fill-hover);
+  color: var(--danger-on);
+}
+
+.btn-danger:active:not(:disabled) {
+  color: var(--danger-on);
+}
+
+.btn-danger-subtle {
+  color: var(--bad);
+  border-color: var(--bad-edge);
+  background: var(--ctl);
+}
+
+.btn-danger-subtle:hover:not(:disabled) {
+  background: var(--bad-bg);
+  border-color: var(--bad);
+}
+
+.action-bar-purge {
+  margin-left: auto;
+}
+
+.list-project-purge-bar {
+  padding: 6px 12px 8px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  justify-content: flex-start;
+}
+
+.version-undo-row {
+  margin-top: 4px;
+}
+
+.conv-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.conv-msg-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+/* Trash button on each message row: low-profile until hovered or keyboard-focused (§20.1) */
+.conv-msg-delete-btn {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  opacity: 0;
+  color: var(--ink2);
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.conv-msg-box:hover .conv-msg-delete-btn,
+.conv-msg-box:focus-within .conv-msg-delete-btn,
+.conv-harness-item:hover .conv-msg-delete-btn,
+.conv-harness-item:focus-within .conv-msg-delete-btn,
+.conv-msg-delete-btn:hover,
+.conv-msg-delete-btn:focus-visible {
+  opacity: 1;
+}
+
+.conv-msg-delete-btn:hover,
+.conv-msg-delete-btn:focus-visible {
+  color: var(--bad);
+  background: var(--bad-bg);
+}
+
+/* Top maintenance / purge banners (§20.2, §20.3) */
+.purge-banner-stack {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 24px 0;
+}
+
+.purge-top-banner {
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 10px 14px;
+  max-height: 40vh;
+  overflow: hidden;
+}
+
+.purge-banner-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: calc(40vh - 26px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 4px;
+}
+
+.purge-banner-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.purge-top-banner-warn {
+  border-color: var(--warn-edge);
+  background: var(--warn-bg);
+}
+
+.purge-top-banner-danger {
+  border-color: var(--bad-edge);
+  background: var(--bad-bg);
+}
+
+.purge-top-banner-ok {
+  border-color: var(--line);
+  background: var(--ok-bg);
+}
+
+.purge-top-banner-info {
+  border-color: var(--edge);
+  background: var(--card);
+}
+
+.purge-banner-actions {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.purge-step-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.purge-detail-note {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.purge-inline-names {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.purge-retained-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.purge-retained-heading {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.purge-retained-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.purge-retained-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+}
+
+/* Purge & Undo modal dialogs (§20.2, §20.4) */
+.maintenance-dialog {
+  width: min(620px, 100%);
+  max-height: min(86vh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink);
+}
+
+.maintenance-dialog-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.maintenance-dialog-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.maintenance-dialog-title {
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.maintenance-dialog-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.maintenance-dialog-state {
+  padding: 18px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.purge-plan-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.purge-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.purge-section-title {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ink2);
+}
+
+.purge-target-card,
+.purge-impact-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--card);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.purge-target-primary {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.purge-counts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+
+.purge-count-cell {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--card);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.purge-count-num {
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.purge-group-box {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--card);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.purge-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.purge-group-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.purge-preview-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.purge-preview-row {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+
+.purge-preview-row:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.purge-preview-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.purge-pinned-tag {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bad);
+}
+
+.purge-omitted-note {
+  font-size: 12px;
+  padding-top: 4px;
+}
+
+.purge-fixed-notes {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink);
+}
+
+.purge-confirm-box {
+  padding-top: 4px;
+}
+
+/* Settings · Backup & Maintenance (§20.5) */
+.maintenance-backup-list-wrap {
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.maintenance-backup-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.maintenance-backup-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  font-size: 13px;
+  line-height: 19px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.maintenance-backup-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.maintenance-list-footnote {
+  font-size: 12px;
+}
+
+.maintenance-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink2);
+}
+
+.maintenance-error-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.settings-inline-note {
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@media (max-width: 1120px) {
+  .purge-banner-stack {
+    margin: 10px 16px 0;
+  }
+}

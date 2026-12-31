@@ -18,6 +18,7 @@
 //!   and reload the daemon if the completed model is active in `config.toml`.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -511,14 +512,28 @@ pub(crate) struct SiltRunner {
     paths: SiltbedPaths,
     command_timeout: Duration,
     downloads: DownloadManager,
+    purge_in_progress: Arc<AtomicBool>,
 }
 
 impl SiltRunner {
-    pub(crate) fn new(paths: SiltbedPaths, command_timeout: Option<Duration>) -> Self {
+    pub(crate) fn new(
+        paths: SiltbedPaths,
+        command_timeout: Option<Duration>,
+        purge_in_progress: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             paths,
             command_timeout: command_timeout.unwrap_or(DEFAULT_SILT_TIMEOUT),
             downloads: DownloadManager::new(),
+            purge_in_progress,
+        }
+    }
+
+    fn ensure_no_purge_in_progress(&self) -> Result<(), AppError> {
+        if self.purge_in_progress.load(Ordering::SeqCst) {
+            Err(AppError::purge_in_progress())
+        } else {
+            Ok(())
         }
     }
 
@@ -556,6 +571,7 @@ impl SiltRunner {
         _permit: MutatePermit,
         model_name: &str,
     ) -> Result<DaemonReloadStateView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let res: RawDaemonResult = self
             .run_json_command(
                 &["embedding", "use", "--json", "--", model_name],
@@ -573,6 +589,7 @@ impl SiltRunner {
         expect_spec: &str,
         expect_consent_revision: i64,
     ) -> Result<DaemonReloadStateView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let expect_flag = format!("--expect-spec={expect_spec}");
         let rev_flag = format!("--expect-consent-revision={expect_consent_revision}");
         let res: RawDaemonResult = self
@@ -609,6 +626,7 @@ impl SiltRunner {
         params: &AddRemoteParams,
         api_key: Option<SecretInput>,
     ) -> Result<RawRemoteProfile, AppError> {
+        self.ensure_no_purge_in_progress()?;
         // Defense-in-depth: never spawn `silt` with `@`, `?`, or `#` in base_url (§17.4).
         if let Err(code) = validate_base_url_and_extract_host(&params.base_url) {
             return Err(AppError::invalid_request_code(code));
@@ -664,6 +682,7 @@ impl SiltRunner {
         total_bytes: u64,
         transport: Arc<RpcTransport>,
     ) -> Result<ModelDownloadStatusView, AppError> {
+        self.ensure_no_purge_in_progress()?;
         let mut guard = self
             .downloads
             .state

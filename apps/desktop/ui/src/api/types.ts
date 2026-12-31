@@ -4,6 +4,7 @@ import type {
   ApproveOutcomeView,
   ArchiveInput,
   ArchiveOutcomeView,
+  BackupResultView,
   BatchApproveInput,
   BatchApproveResultView,
   BatchDismissOutcomeView,
@@ -29,6 +30,8 @@ import type {
   GrantRemoteConsentInput,
   ListMemoriesInput,
   ListSessionsInput,
+  MaintenanceActivityView,
+  MaintenanceOverviewView,
   MemoriesPageView,
   MemoryDetailInput,
   MemoryDetailOutcomeView,
@@ -37,6 +40,10 @@ import type {
   PendingReviewsPageView,
   PinOutcomeView,
   PresenceStatusView,
+  PurgeExecuteInput,
+  PurgeExecuteOutcomeView,
+  PurgePlanOutcomeView,
+  PurgeTargetInput,
   RemoteProfileView,
   ResetSourceDirInput,
   RestoreOutcomeView,
@@ -45,6 +52,7 @@ import type {
   RevokeRemoteConsentInput,
   RevokeRemoteConsentResultView,
   SaveRemoteProviderInput,
+  ScanResultView,
   SearchInput,
   SearchResultView,
   SessionEventsInput,
@@ -59,6 +67,10 @@ import type {
   SourceStatusView,
   SourcesView,
   StartModelDownloadInput,
+  UndoSessionExecuteInput,
+  UndoSessionOutcomeView,
+  UndoSessionPlanInput,
+  UndoSessionPlanOutcomeView,
   UnpinOutcomeView,
   UseBuiltinModelInput,
   UseRemoteProviderInput,
@@ -114,6 +126,15 @@ export interface DesktopTransport {
   grantRemoteConsent(input: GrantRemoteConsentInput): Promise<EmbeddingConsentSummaryView>;
   useRemoteProvider(input: UseRemoteProviderInput): Promise<EmbeddingActionResultView>;
   revokeRemoteConsent(input: RevokeRemoteConsentInput): Promise<RevokeRemoteConsentResultView>;
+  // D4 Hard delete, undo session, backup, and maintenance (§19.2–§19.4, §20)
+  maintenanceOverview(): Promise<MaintenanceOverviewView>;
+  maintenanceActivity(): Promise<MaintenanceActivityView>;
+  purgePlan(input: PurgeTargetInput): Promise<PurgePlanOutcomeView>;
+  purge(input: PurgeExecuteInput): Promise<PurgeExecuteOutcomeView>;
+  undoSessionPlan(input: UndoSessionPlanInput): Promise<UndoSessionPlanOutcomeView>;
+  undoSession(input: UndoSessionExecuteInput): Promise<UndoSessionOutcomeView>;
+  createBackup(): Promise<BackupResultView>;
+  triggerScan(): Promise<ScanResultView>;
   getThemePreference(): Promise<ThemePreference>;
   setThemePreference(theme: ThemePreference): Promise<ThemePreference>;
 }
