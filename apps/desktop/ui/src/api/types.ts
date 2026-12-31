@@ -4,10 +4,13 @@ import type {
   ApproveOutcomeView,
   ArchiveInput,
   ArchiveOutcomeView,
+  AssignReflectSourceInput,
   BackupResultView,
   BatchApproveInput,
   BatchApproveResultView,
+  BatchDismissInput,
   BatchDismissOutcomeView,
+  BatchDismissResultView,
   ConnectionStatusView,
   DaemonStatusView,
   DisableEmbeddingInput,
@@ -27,6 +30,7 @@ import type {
   EmbeddingStatusView,
   EventContextInput,
   EventContextOutcomeView,
+  GrantReflectConsentInput,
   GrantRemoteConsentInput,
   ListMemoriesInput,
   ListSessionsInput,
@@ -44,6 +48,18 @@ import type {
   PurgeExecuteOutcomeView,
   PurgePlanOutcomeView,
   PurgeTargetInput,
+  ReflectActionResultView,
+  ReflectConsentPreviewInput,
+  ReflectConsentPreviewView,
+  ReflectConsentRevokeResultView,
+  ReflectConsentView,
+  ReflectEnginesView,
+  ReflectRunResultView,
+  ReflectSaveApiResultView,
+  ReflectSetAgentResultView,
+  ReflectStatusView,
+  ReflectTestResultView,
+  ReflectTestStatusView,
   RemoteProfileView,
   ResetSourceDirInput,
   RestoreOutcomeView,
@@ -51,6 +67,7 @@ import type {
   RevokeOutcomeView,
   RevokeRemoteConsentInput,
   RevokeRemoteConsentResultView,
+  SaveReflectApiInput,
   SaveRemoteProviderInput,
   ScanResultView,
   SearchInput,
@@ -61,12 +78,14 @@ import type {
   SessionMemoriesOutcomeView,
   SessionsPageView,
   SetAccessPolicyInput,
+  SetReflectAgentInput,
   SetSourceDirInput,
   SetSourceDirOutcomeView,
   SetSourceEnabledInput,
   SourceStatusView,
   SourcesView,
   StartModelDownloadInput,
+  TestReflectEngineInput,
   UndoSessionExecuteInput,
   UndoSessionOutcomeView,
   UndoSessionPlanInput,
@@ -97,6 +116,7 @@ export interface DesktopTransport {
   batchApprove(input: BatchApproveInput): Promise<BatchApproveResultView>;
   editAndApprove(input: EditAndApproveInput): Promise<EditAndApproveOutcomeView>;
   dismiss(input: DismissInput): Promise<DismissOutcomeView>;
+  batchDismiss(input: BatchDismissInput): Promise<BatchDismissResultView>;
   dismissSession(input: DismissSessionInput): Promise<BatchDismissOutcomeView>;
   archive(input: ArchiveInput): Promise<ArchiveOutcomeView>;
   dismissArchive(input: MemoryIdReasonInput): Promise<DismissArchiveOutcomeView>;
@@ -135,6 +155,19 @@ export interface DesktopTransport {
   undoSession(input: UndoSessionExecuteInput): Promise<UndoSessionOutcomeView>;
   createBackup(): Promise<BackupResultView>;
   triggerScan(): Promise<ScanResultView>;
+  // R2 Background reflection (`docs/REFLECT_PLAN.md` §11.2)
+  reflectStatus(): Promise<ReflectStatusView>;
+  reflectEngines(): Promise<ReflectEnginesView>;
+  reflectTestStatus(): Promise<ReflectTestStatusView>;
+  reflectConsentPreview(input: ReflectConsentPreviewInput): Promise<ReflectConsentPreviewView>;
+  assignReflectSource(input: AssignReflectSourceInput): Promise<ReflectActionResultView>;
+  setReflectAgent(input: SetReflectAgentInput): Promise<ReflectSetAgentResultView>;
+  saveReflectApi(input: SaveReflectApiInput): Promise<ReflectSaveApiResultView>;
+  testReflectEngine(input: TestReflectEngineInput): Promise<ReflectTestResultView>;
+  cancelReflectTest(): Promise<ReflectTestStatusView>;
+  grantReflectConsent(input: GrantReflectConsentInput): Promise<ReflectConsentView>;
+  revokeReflectConsent(): Promise<ReflectConsentRevokeResultView>;
+  runReflectNow(): Promise<ReflectRunResultView>;
   getThemePreference(): Promise<ThemePreference>;
   setThemePreference(theme: ThemePreference): Promise<ThemePreference>;
 }

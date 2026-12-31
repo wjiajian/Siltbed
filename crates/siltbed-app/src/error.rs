@@ -161,6 +161,22 @@ impl AppError {
         )
     }
 
+    pub(crate) fn reflect_test_busy() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "reflect_test_busy",
+            translate_error_code("reflect_test_busy"),
+        )
+    }
+
+    pub(crate) fn reflect_test_cancelled() -> Self {
+        Self::with_code(
+            AppErrorKind::DaemonError,
+            "reflect_test_cancelled",
+            translate_error_code("reflect_test_cancelled"),
+        )
+    }
+
     pub(crate) fn invalid_request_code(code: impl Into<String>) -> Self {
         let code_str = code.into();
         let message = translate_error_code(&code_str);
@@ -203,7 +219,18 @@ impl AppError {
             | "model_missing"
             | "model_incomplete"
             | "consent_required"
-            | "host_mismatch" => AppErrorKind::InvalidRequest,
+            | "host_mismatch"
+            | "invalid_engine_name"
+            | "engine_exists"
+            | "engine_not_api"
+            | "no_available_engine_name"
+            | "missing_reflect_engine"
+            | "invalid_reflect_engine"
+            | "invalid_program"
+            | "missing_program"
+            | "program_missing"
+            | "invalid_json_schema"
+            | "unknown_engine_key" => AppErrorKind::InvalidRequest,
             _ => AppErrorKind::DaemonError,
         };
         Self::with_code(kind, code, translate_error_code(code))
@@ -315,6 +342,9 @@ impl AppError {
 fn map_remote_error(status: u16, code: &str) -> AppError {
     if status == 404 && code == error_codes::NOT_FOUND {
         return AppError::route_not_found();
+    }
+    if code == error_codes::CONSENT_CHANGED {
+        return AppError::settings_changed();
     }
     if status == 400
         || matches!(
@@ -428,6 +458,7 @@ pub(crate) fn translate_error_code_known(code: &str) -> Option<&'static str> {
         "config_too_large" => "config.toml 超过大小上限。",
         "config_unreadable" => "无法读取 config.toml，请检查文件权限。",
         "config_write_failed" => "保存 config.toml 失败，请检查目录权限。",
+        "config_busy" => "另一条命令正在修改配置或密钥，请稍后再试。",
         "write_unconfirmed" => {
             "配置或密钥文件已写入但未能确认落盘，结果未知。系统不会自动重发，请刷新核对当前状态。"
         }
@@ -469,6 +500,42 @@ pub(crate) fn translate_error_code_known(code: &str) -> Option<&'static str> {
         "merged_target_unsorted" => "并入目标属于未分类项目，不能外发。",
         "merged_target_no_egress" => "并入目标已禁止外发，不能选择。",
 
+        // Background reflection errors & pause reasons (`docs/REFLECT_PLAN.md` §10.4, §11.1–§11.5)
+        "program_missing" => "找不到指定的本机程序，或文件不可执行。",
+        "program_unsupported" => "这个版本的本机程序不支持所需的隔离参数，请更新后再试。",
+        "not_logged_in" => "本机 Agent 尚未登录，请先在终端完成登录。",
+        "rate_limited" => "触发了本机 Agent 的速率或额度限制，稍后会自动重试。",
+        "timeout" => "模型调用超时。",
+        "exit_failed" => "本机 Agent 程序非正常退出。",
+        "bad_output" => "模型返回的内容不符合要求格式。",
+        "session_left_behind" => "检测到整理过程留下了会话文件，已暂停该引擎以防循环采集。",
+        "session_check_incomplete" => "没能确认有没有留下会话记录，先暂停该引擎。",
+        "http_unauthorized" => "接口鉴权失败，请检查 API 密钥。",
+        "http_rate_limited" => "接口触发限流，稍后会自动重试。",
+        "http_rejected" => "接口拒绝了请求，请检查模型或参数配置。",
+        "http_server_error" => "接口服务端报错，稍后会自动重试。",
+        "http_redirect" => "接口尝试重定向，出于安全限制已拒绝。",
+        "connection_failed" => "无法连接到接口主机，请检查网络或地址配置。",
+        "tls_error" => "TLS 证书校验失败。",
+        "bad_response" => "接口返回内容无效或超出大小上限。",
+        "api_key_missing" => "找不到或无法读取 API 密钥文件。",
+        "reflect_engine_mismatch" => "后台整理配置刚才发生了变化，请刷新后再确认同意。",
+        "reflect_test_busy" => "已有另一项后台整理引擎测试正在运行，请等待完成或先取消。",
+        "reflect_test_cancelled" => "后台整理引擎测试已取消。",
+        "invalid_reflect_section" => "config.toml 中的 [reflect] 段格式不正确。",
+        "invalid_reflect_engines_section" => "config.toml 中的 [reflect.engines] 段格式不正确。",
+        "unknown_reflect_key" => "config.toml 中的 [reflect] 存在未知的来源键。",
+        "invalid_engine_name" => "引擎名称只能包含字母、数字、下划线和短横线（1–64 字符）。",
+        "missing_reflect_engine" => "找不到指定的后台整理引擎配置。",
+        "invalid_reflect_engine" => "后台整理引擎配置项格式不正确。",
+        "missing_program" => "本机 Agent 配置缺少 program 路径。",
+        "invalid_program" => "本机 Agent 程序路径必须是合法的绝对路径。",
+        "invalid_json_schema" => "json_schema 必须是布尔值。",
+        "unknown_engine_key" => "后台整理引擎配置中存在未知字段。",
+        "engine_exists" => "已存在同名的后台整理引擎配置。",
+        "engine_not_api" => "同名引擎不是自定义接口，无法覆盖。",
+        "no_available_engine_name" => "没有可用的后台整理引擎名称。",
+
         // D4 hard delete & maintenance (§19.1–§19.3)
         "daemon_update_required" => {
             "后台服务较旧，不能安全地删除整个项目。请先更新后台，再重新打开客户端。"
@@ -490,3 +557,16 @@ impl fmt::Display for AppError {
 }
 
 impl std::error::Error for AppError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_busy_maps_to_known_chinese_error() {
+        let err = AppError::from_silt_code("config_busy");
+        assert_eq!(err.kind, AppErrorKind::DaemonError);
+        assert_eq!(err.code.as_deref(), Some("config_busy"));
+        assert!(err.message.contains("正在修改配置或密钥"));
+    }
+}

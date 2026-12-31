@@ -1398,11 +1398,14 @@ export function MemoriesPage({
                         <span>不要采用</span>
                       </span>
                     )}
-                    <span className="list-row-meta ellipsis bidi-isolate">
-                      {basisOrState}，{dateText}
-                      {projectFilter === "all" ? ` · ${projName}` : ""}
-                      {!m.active_now && stateFilter === "effective" ? " · 不在有效期内" : ""}
-                      {m.has_pending_update ? " · 有待审更新" : ""}
+                    <span className="list-row-meta list-row-meta-with-badge bidi-isolate">
+                      <span className="list-row-meta-text">
+                        {basisOrState}，{dateText}
+                        {projectFilter === "all" ? ` · ${projName}` : ""}
+                        {!m.active_now && stateFilter === "effective" ? " · 不在有效期内" : ""}
+                        {m.has_pending_update ? " · 有待审更新" : ""}
+                      </span>
+                      {(m.background ?? false) && <span className="reflect-badge">后台整理</span>}
                     </span>
                   </span>
                   {m.pinned && (
@@ -1543,6 +1546,12 @@ export function MemoriesPage({
                     <>
                       <span>·</span>
                       <span>已被取代</span>
+                    </>
+                  )}
+                  {(detail.version.background ?? false) && (
+                    <>
+                      <span>·</span>
+                      <span className="reflect-badge">后台整理</span>
                     </>
                   )}
                 </p>
@@ -1856,6 +1865,9 @@ export function MemoriesPage({
                           第 {verNum} 版
                           {isEffective ? "（当前生效）" : isHead ? "（最新）" : ""}
                           {ver.category ? ` · ${categoryLabel(ver.category)}` : ""}
+                          {(ver.background ?? false) && (
+                            <span className="reflect-badge reflect-badge-inline">后台整理</span>
+                          )}
                         </p>
                         <p className="muted">
                           {formatLocalDateTime(ver.recorded_at)}，{submitter}

@@ -27,7 +27,8 @@ use siltbed_core::api::limits::{
     DEFAULT_RECALL_LIMIT, MAX_RECALL_QUERY_CHARS, MAX_SESSION_IDS_LOOKUP,
 };
 use siltbed_core::api::memory::{
-    ApproveOutcome, ExpectedMemoryState, ExpectedSupersedeTarget, PendingReviewFilter,
+    ApproveOutcome, DismissOutcome, ExpectedMemoryState, ExpectedSupersedeTarget,
+    PendingReviewFilter,
 };
 use siltbed_core::api::read::OpenEventsOutcome;
 use siltbed_core::api::rpc::{OpenOutcome, OpenTarget, RPC_VERSION};
@@ -56,13 +57,14 @@ use crate::transport::RpcTransport;
 use crate::types::{
     AccessPolicyView, ApproveInput, ApproveOutcomeView, ArchiveInput, ArchiveOutcomeView,
     BatchApproveInput, BatchApproveItemResult, BatchApproveItemStatus, BatchApproveResultView,
-    BatchApproveSkipReason, BatchDismissOutcomeView, ConnectionState, ConnectionStatusView,
-    DaemonStatusView, DismissArchiveOutcomeView, DismissInput, DismissOutcomeView,
-    DismissSessionInput, EditAndApproveInput, EditAndApproveOutcomeView, EventContextInput,
-    EventContextOutcomeView, ExpectedMemoryStateInput, ListMemoriesInput, MemoriesPageView,
-    MemoryDetailInput, MemoryDetailOutcomeView, MemoryDetailView, MemoryIdReasonInput,
-    PendingReviewsPageView, PinOutcomeView, RestoreOutcomeView, ReviewFilterInput,
-    RevokeOutcomeView, UnpinOutcomeView, describe_approve_failure,
+    BatchApproveSkipReason, BatchDismissInput, BatchDismissItemResult, BatchDismissItemStatus,
+    BatchDismissOutcomeView, BatchDismissResultView, BatchDismissSkipReason, ConnectionState,
+    ConnectionStatusView, DaemonStatusView, DismissArchiveOutcomeView, DismissInput,
+    DismissOutcomeView, DismissSessionInput, EditAndApproveInput, EditAndApproveOutcomeView,
+    EventContextInput, EventContextOutcomeView, ExpectedMemoryStateInput, ListMemoriesInput,
+    MemoriesPageView, MemoryDetailInput, MemoryDetailOutcomeView, MemoryDetailView,
+    MemoryIdReasonInput, PendingReviewsPageView, PinOutcomeView, RestoreOutcomeView,
+    ReviewFilterInput, RevokeOutcomeView, UnpinOutcomeView, describe_approve_failure,
 };
 
 /// Configuration used to construct [`SiltbedApp`].
@@ -73,6 +75,7 @@ pub struct AppConfig {
     pub request_timeout: Option<Duration>,
     pub spawn_timeout: Option<Duration>,
     pub silt_timeout: Option<Duration>,
+    pub reflect_test_timeout: Option<Duration>,
 }
 
 impl AppConfig {
@@ -84,6 +87,7 @@ impl AppConfig {
             request_timeout: None,
             spawn_timeout: None,
             silt_timeout: None,
+            reflect_test_timeout: None,
         }
     }
 
@@ -115,6 +119,12 @@ impl AppConfig {
     #[must_use]
     pub fn with_silt_timeout(mut self, timeout: Duration) -> Self {
         self.silt_timeout = Some(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflect_test_timeout(mut self, timeout: Duration) -> Self {
+        self.reflect_test_timeout = Some(timeout);
         self
     }
 }
@@ -174,6 +184,7 @@ impl SiltbedApp {
         let runner = Arc::new(SiltRunner::new(
             config.paths.clone(),
             config.silt_timeout,
+            config.reflect_test_timeout,
             Arc::clone(&purge_in_progress),
         ));
         let transport = Arc::new(RpcTransport::new(
@@ -206,9 +217,11 @@ impl SiltbedApp {
         self.gate.status()
     }
 
-    /// Manually end verification immediately; any waiting check fails as cancelled (§2.3, §11.3).
+    /// Manually end verification immediately; any waiting check fails as cancelled and any
+    /// in-flight reflection sample test is cancelled across all phases (§2.3, §11.2, §11.3).
     pub fn end_verification(&self) {
         self.gate.end_verification();
+        self.runner.request_cancel_reflect_test();
     }
 
     /// Prompt system presence verification to unlock reading/editing (e.g. when `require_terminal`
@@ -306,11 +319,27 @@ impl SiltbedApp {
     // Content-bearing reads
     // -----------------------------------------------------------------------
 
+    /// Gracefully stop and reap all managed child subprocesses (model downloads and reflection
+    /// sample tests) within `timeout`, falling back to immediate abort (§17.4, §11.2).
+    pub async fn shutdown_subprocesses_with_timeout(&self, timeout: Duration) {
+        self.runner.shutdown_all_with_timeout(timeout).await;
+    }
+
+    /// Immediately abort all managed child subprocesses without awaiting.
+    pub fn abort_subprocesses_now(&self) {
+        self.runner.abort_all_now();
+    }
+
     /// List pending review items (`POST /v1/human/review`).
+    ///
+    /// When `input.background_only` is `true`, sends `background_only: true` on the top-level
+    /// `deny_unknown_fields` request so an older daemon rejects it with `unknown_field` instead of
+    /// silently returning unfiltered items (§11.2).
     pub async fn list_pending_reviews(
         &self,
         input: ReviewFilterInput,
     ) -> Result<PendingReviewsPageView, AppError> {
+        let background_only = input.background_only;
         let req = HumanReviewRequest {
             filter: PendingReviewFilter {
                 scope: input.scope.map(Into::into),
@@ -319,13 +348,26 @@ impl SiltbedApp {
                 native_session_id: input.native_session_id,
                 background_only: false,
             },
-            background_only: false,
+            background_only,
             memory_id: input.memory_id.map(MemoryId::from_raw),
             limit: input.limit,
             cursor: input.cursor.map(Into::into),
         };
         self.guarded_content_read(|transport, permit| async move {
-            let resp = transport.read_review(&permit, &req).await?;
+            let resp = match transport.read_review(&permit, &req).await {
+                Ok(r) => r,
+                Err(err)
+                    if background_only
+                        && err.code.as_deref() == Some(siltbed_rpc::routes::error_codes::UNKNOWN_FIELD) =>
+                {
+                    return Err(AppError::with_code(
+                        AppErrorKind::RouteNotFound,
+                        "daemon_outdated",
+                        "当前守护进程版本较旧，不支持按「后台整理」筛选，请先运行 `silt setup` 更新 `silt`。",
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
             Ok((PendingReviewsPageView::from(resp), permit))
         })
         .await
@@ -815,6 +857,225 @@ impl SiltbedApp {
         }
 
         Ok(BatchApproveResultView {
+            results,
+            stopped_on_unknown,
+        })
+    }
+
+    /// Batch-dismiss up to 20 selected pending proposals one by one under a single presence
+    /// verification (`Mutate`, §11.4, §11.5).
+    ///
+    /// Re-fetches each item's current pending state before dismissing, skips changed/non-pending
+    /// items cleanly, and immediately stops submitting remaining items on `OutcomeUnknown`,
+    /// disconnect, or an active hard delete.
+    #[allow(clippy::too_many_lines)]
+    pub async fn batch_dismiss(
+        &self,
+        input: BatchDismissInput,
+    ) -> Result<BatchDismissResultView, AppError> {
+        self.ensure_no_purge_in_progress()?;
+        if input.items.is_empty() {
+            return Err(AppError::invalid_request("请选择至少一条待审记忆。"));
+        }
+        if input.items.len() > MAX_BATCH_APPROVE_ITEMS {
+            return Err(AppError::invalid_request(
+                "单次批量驳回最多支持 20 条记忆。",
+            ));
+        }
+
+        let mut seen = HashSet::with_capacity(input.items.len());
+        let mut parsed = Vec::with_capacity(input.items.len());
+        for item in input.items {
+            if item.memory_id.trim().is_empty() || item.version_id.trim().is_empty() {
+                return Err(AppError::invalid_request("记忆 ID 与版本 ID 不能为空。"));
+            }
+            if !seen.insert(item.memory_id.clone()) {
+                return Err(AppError::invalid_request("批量驳回列表包含重复的记忆。"));
+            }
+            let expected_state = parse_expected_state(item.expected_state)?;
+            parsed.push((
+                MemoryId::from_raw(item.memory_id),
+                VersionId::from_raw(item.version_id),
+                expected_state,
+            ));
+        }
+
+        let mut batch_permit = self
+            .gate
+            .authorize_mutate_batch(
+                PromptSpec::batch(PromptAction::BatchDismiss, parsed.len()),
+                parsed.len(),
+            )
+            .await?;
+
+        let mut results = Vec::with_capacity(parsed.len());
+        let mut stopped_on_unknown = false;
+        let mut stop_message: Option<&'static str> = None;
+
+        for (memory_id, version_id, expected_state) in parsed {
+            let mid_str = memory_id.as_str().to_string();
+            if let Some(message) = stop_message {
+                results.push(BatchDismissItemResult {
+                    memory_id: mid_str,
+                    result: BatchDismissItemStatus::NotSubmitted {
+                        message: message.to_string(),
+                    },
+                });
+                continue;
+            }
+
+            let read_permit = ContentReadPermit::from_batch(&batch_permit);
+            let latest_resp = match self
+                .transport
+                .read_review(
+                    &read_permit,
+                    &HumanReviewRequest {
+                        memory_id: Some(memory_id.clone()),
+                        limit: Some(1),
+                        ..HumanReviewRequest::default()
+                    },
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    if is_connection_failure(err.kind) {
+                        stop_message = Some(BATCH_STOPPED_DISCONNECTED);
+                    }
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::Failed {
+                            code: err
+                                .code
+                                .unwrap_or_else(|| "review_fetch_failed".to_string()),
+                            message: err.message,
+                        },
+                    });
+                    continue;
+                }
+            };
+
+            let Some(latest) = latest_resp.items.into_iter().next() else {
+                results.push(BatchDismissItemResult {
+                    memory_id: mid_str,
+                    result: BatchDismissItemStatus::Skipped {
+                        reason: BatchDismissSkipReason::NotPending,
+                        message: "该记忆已不在待审列表中。".to_string(),
+                    },
+                });
+                continue;
+            };
+
+            if latest.head_state != HeadState::Proposed {
+                results.push(BatchDismissItemResult {
+                    memory_id: mid_str,
+                    result: BatchDismissItemStatus::Skipped {
+                        reason: BatchDismissSkipReason::NotProposed,
+                        message: "当前头版本不是待审提议，已跳过。".to_string(),
+                    },
+                });
+                continue;
+            }
+
+            if latest.head_version_id != version_id
+                || latest.head_version_id != expected_state.head_version_id
+                || latest.head_state != expected_state.head_state
+                || latest.effective_version_id != expected_state.effective_version_id
+                || latest.pinned_at.is_some() != expected_state.pinned
+                || latest
+                    .pending_archive_proposal
+                    .as_ref()
+                    .map(|p| &p.review_id)
+                    != expected_state.archive_proposal_review_id.as_ref()
+            {
+                results.push(BatchDismissItemResult {
+                    memory_id: mid_str,
+                    result: BatchDismissItemStatus::Skipped {
+                        reason: BatchDismissSkipReason::StateChanged,
+                        message: "该记忆在打开后发生了变化，已跳过。".to_string(),
+                    },
+                });
+                continue;
+            }
+
+            let Some(item_permit) = batch_permit.take_one() else {
+                results.push(BatchDismissItemResult {
+                    memory_id: mid_str,
+                    result: BatchDismissItemStatus::NotSubmitted {
+                        message: "批量许可额度已用尽，未提交。".to_string(),
+                    },
+                });
+                continue;
+            };
+
+            let req = HumanDismissRequest {
+                memory_id,
+                version_id: version_id.clone(),
+                reason: input.reason.clone(),
+                expected_state: Some(expected_state),
+            };
+            match self.transport.send_dismiss(item_permit, &req).await {
+                Ok(DismissOutcome::Dismissed { version_id, .. }) => {
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::Dismissed {
+                            version_id: version_id.as_str().to_string(),
+                        },
+                    });
+                }
+                Ok(DismissOutcome::NotFound) => {
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::Skipped {
+                            reason: BatchDismissSkipReason::NotPending,
+                            message: "该记忆已不存在或已不在待审列表中。".to_string(),
+                        },
+                    });
+                }
+                Ok(DismissOutcome::NotHead { .. } | DismissOutcome::NotProposed { .. }) => {
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::Skipped {
+                            reason: BatchDismissSkipReason::StateChanged,
+                            message: "该记忆的待审状态已变化，已跳过。".to_string(),
+                        },
+                    });
+                }
+                Ok(DismissOutcome::ValidationFailed(_)) => {
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::Failed {
+                            code: "validation_failed".to_string(),
+                            message: "驳回参数校验未通过。".to_string(),
+                        },
+                    });
+                }
+                Err(err) if err.kind == AppErrorKind::OutcomeUnknown => {
+                    stopped_on_unknown = true;
+                    stop_message = Some(BATCH_STOPPED_UNKNOWN);
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::OutcomeUnknown { error: err },
+                    });
+                }
+                Err(err) => {
+                    if err.code.as_deref() == Some("purge_in_progress") {
+                        stop_message = Some(BATCH_STOPPED_PURGE);
+                    } else if is_connection_failure(err.kind) {
+                        stop_message = Some(BATCH_STOPPED_DISCONNECTED);
+                    }
+                    results.push(BatchDismissItemResult {
+                        memory_id: mid_str,
+                        result: BatchDismissItemStatus::Failed {
+                            code: err.code.unwrap_or_else(|| "request_failed".to_string()),
+                            message: err.message,
+                        },
+                    });
+                }
+            }
+        }
+
+        Ok(BatchDismissResultView {
             results,
             stopped_on_unknown,
         })

@@ -239,6 +239,58 @@ export function batchDisableReason(
   return null;
 }
 
+export function batchDismissDisableReason(
+  item: PendingReviewItemView,
+  selectedCount: number,
+  isSelected: boolean,
+): string | null {
+  if (!item.needs_approval || item.head_state !== "proposed") {
+    return "此条目不处于待驳回的提议状态";
+  }
+  if (!isSelected && selectedCount >= MAX_BATCH_SELECT) {
+    return `一次最多批量驳回 ${MAX_BATCH_SELECT} 条`;
+  }
+  return null;
+}
+
+/**
+ * Prune batch-dismiss selections against the currently visible list (§11.4, §11.5):
+ * drops any entry whose memory vanished from the current filter/list, is no longer dismissible,
+ * or whose version or `expected_state` changed.
+ */
+export function pruneBatchDismissSelection(
+  selected: ReadonlyMap<string, BatchSnapshot>,
+  items: readonly PendingReviewItemView[],
+): { next: Map<string, BatchSnapshot>; removedTitles: string[] } {
+  if (selected.size === 0) {
+    return { next: new Map(), removedTitles: [] };
+  }
+  const byId = new Map(items.map((it) => [it.memory_id, it]));
+  const next = new Map<string, BatchSnapshot>();
+  const removedTitles: string[] = [];
+
+  for (const [id, snap] of selected.entries()) {
+    const live = byId.get(id);
+    if (!live) {
+      removedTitles.push(snap.title);
+      continue;
+    }
+    const dv = resolveDisplayedVersion(live);
+    const liveState = expectedStateFromPending(live);
+    const eligible = batchDismissDisableReason(live, next.size, true) === null;
+    if (
+      !eligible ||
+      dv.versionId !== snap.version_id ||
+      !expectedStatesEqual(liveState, snap.expected_state)
+    ) {
+      removedTitles.push(snap.title);
+      continue;
+    }
+    next.set(id, snap);
+  }
+  return { next, removedTitles };
+}
+
 /**
  * Prune batch-selected snapshots against the currently visible list (Blocking #7):
  * drops any entry whose memory vanished from the current filter/list, is no longer batch-eligible,
@@ -324,6 +376,9 @@ export function collectWhyReasons(
         out.push(dr.label);
       }
     }
+  }
+  if ((item.background ?? false) && !seenCodes.has("background_reflection")) {
+    out.push("这条提议是后台整理归纳的，不会自动生效，需要你批准。");
   }
   if (out.length === 0) {
     if (item.effective_version_id !== null && item.needs_approval) {

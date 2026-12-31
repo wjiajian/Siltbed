@@ -15,23 +15,28 @@ use std::time::Instant;
 
 use siltbed_app::{
     AccessPolicyView, AppError, AppErrorKind, ApproveInput, ApproveOutcomeView, ArchiveInput,
-    ArchiveOutcomeView, BackupResultView, BatchApproveInput, BatchApproveResultView,
-    BatchDismissOutcomeView, ConnectionStatusView, DaemonStatusView, DisableEmbeddingInput,
-    DismissArchiveOutcomeView, DismissInput, DismissOutcomeView, DismissSessionInput,
-    EditAndApproveInput, EditAndApproveOutcomeView, EmbeddingActionResultView,
-    EmbeddingCatalogView, EmbeddingConsentPreviewInput, EmbeddingConsentPreviewView,
-    EmbeddingConsentStateView, EmbeddingConsentSummaryView, EmbeddingProjectsView,
-    EmbeddingStatusView, EventContextInput, EventContextOutcomeView, GrantRemoteConsentInput,
-    ListMemoriesInput, ListSessionsInput, MaintenanceActivityView, MaintenanceOverviewView,
-    MemoriesPageView, MemoryDetailInput, MemoryDetailOutcomeView, MemoryIdReasonInput,
-    ModelDownloadStatusView, PendingReviewsPageView, PinOutcomeView, PresenceStatusView,
-    PurgeExecuteInput, PurgeExecuteOutcomeView, PurgePlanOutcomeView, PurgeTargetInput,
+    ArchiveOutcomeView, AssignReflectSourceInput, BackupResultView, BatchApproveInput,
+    BatchApproveResultView, BatchDismissInput, BatchDismissOutcomeView, BatchDismissResultView,
+    ConnectionStatusView, DaemonStatusView, DisableEmbeddingInput, DismissArchiveOutcomeView,
+    DismissInput, DismissOutcomeView, DismissSessionInput, EditAndApproveInput,
+    EditAndApproveOutcomeView, EmbeddingActionResultView, EmbeddingCatalogView,
+    EmbeddingConsentPreviewInput, EmbeddingConsentPreviewView, EmbeddingConsentStateView,
+    EmbeddingConsentSummaryView, EmbeddingProjectsView, EmbeddingStatusView, EventContextInput,
+    EventContextOutcomeView, GrantReflectConsentInput, GrantRemoteConsentInput, ListMemoriesInput,
+    ListSessionsInput, MaintenanceActivityView, MaintenanceOverviewView, MemoriesPageView,
+    MemoryDetailInput, MemoryDetailOutcomeView, MemoryIdReasonInput, ModelDownloadStatusView,
+    PendingReviewsPageView, PinOutcomeView, PresenceStatusView, PurgeExecuteInput,
+    PurgeExecuteOutcomeView, PurgePlanOutcomeView, PurgeTargetInput, ReflectActionResultView,
+    ReflectConsentPreviewInput, ReflectConsentPreviewView, ReflectConsentRevokeResultView,
+    ReflectConsentView, ReflectEnginesView, ReflectRunResultView, ReflectSaveApiResultView,
+    ReflectSetAgentResultView, ReflectStatusView, ReflectTestResultView, ReflectTestStatusView,
     RemoteProfileView, ResetSourceDirInput, RestoreOutcomeView, ReviewFilterInput,
     RevokeOutcomeView, RevokeRemoteConsentInput, RevokeRemoteConsentResultView,
-    SaveRemoteProviderInput, ScanResultView, SearchInput, SearchResultView, SessionEventsInput,
-    SessionEventsOutcomeView, SessionMemoriesInput, SessionMemoriesOutcomeView, SessionsPageView,
-    SetAccessPolicyInput, SetSourceDirInput, SetSourceDirOutcomeView, SetSourceEnabledInput,
-    SiltbedApp, SourceStatusView, SourcesView, StartModelDownloadInput, UndoSessionExecuteInput,
+    SaveReflectApiInput, SaveRemoteProviderInput, ScanResultView, SearchInput, SearchResultView,
+    SessionEventsInput, SessionEventsOutcomeView, SessionMemoriesInput, SessionMemoriesOutcomeView,
+    SessionsPageView, SetAccessPolicyInput, SetReflectAgentInput, SetSourceDirInput,
+    SetSourceDirOutcomeView, SetSourceEnabledInput, SiltbedApp, SourceStatusView, SourcesView,
+    StartModelDownloadInput, TestReflectEngineInput, UndoSessionExecuteInput,
     UndoSessionOutcomeView, UndoSessionPlanInput, UndoSessionPlanOutcomeView, UnpinOutcomeView,
     UseBuiltinModelInput, UseRemoteProviderInput,
 };
@@ -217,6 +222,14 @@ pub async fn dismiss(
     input: DismissInput,
 ) -> Result<DismissOutcomeView, AppError> {
     run_logged("dismiss", state.app.dismiss(input)).await
+}
+
+#[tauri::command]
+pub async fn batch_dismiss(
+    state: State<'_, DesktopState>,
+    input: BatchDismissInput,
+) -> Result<BatchDismissResultView, AppError> {
+    run_logged("batch_dismiss", state.app.batch_dismiss(input)).await
 }
 
 #[tauri::command]
@@ -516,6 +529,110 @@ pub async fn create_backup(state: State<'_, DesktopState>) -> Result<BackupResul
 #[tauri::command]
 pub async fn trigger_scan(state: State<'_, DesktopState>) -> Result<ScanResultView, AppError> {
     run_logged("trigger_scan", state.app.trigger_scan()).await
+}
+
+// ---------------------------------------------------------------------------
+// R2 Background reflection commands (`docs/REFLECT_PLAN.md` §11.2)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn reflect_status(state: State<'_, DesktopState>) -> Result<ReflectStatusView, AppError> {
+    run_logged("reflect_status", state.app.reflect_status()).await
+}
+
+#[tauri::command]
+pub async fn reflect_engines(
+    state: State<'_, DesktopState>,
+) -> Result<ReflectEnginesView, AppError> {
+    run_logged("reflect_engines", state.app.reflect_engines()).await
+}
+
+#[tauri::command]
+pub async fn reflect_test_status(
+    state: State<'_, DesktopState>,
+) -> Result<ReflectTestStatusView, AppError> {
+    Ok(state.app.reflect_test_status())
+}
+
+#[tauri::command]
+pub async fn reflect_consent_preview(
+    state: State<'_, DesktopState>,
+    input: ReflectConsentPreviewInput,
+) -> Result<ReflectConsentPreviewView, AppError> {
+    run_logged(
+        "reflect_consent_preview",
+        state.app.reflect_consent_preview(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn assign_reflect_source(
+    state: State<'_, DesktopState>,
+    input: AssignReflectSourceInput,
+) -> Result<ReflectActionResultView, AppError> {
+    run_logged(
+        "assign_reflect_source",
+        state.app.assign_reflect_source(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_reflect_agent(
+    state: State<'_, DesktopState>,
+    input: SetReflectAgentInput,
+) -> Result<ReflectSetAgentResultView, AppError> {
+    run_logged("set_reflect_agent", state.app.set_reflect_agent(input)).await
+}
+
+#[tauri::command]
+pub async fn save_reflect_api(
+    state: State<'_, DesktopState>,
+    input: SaveReflectApiInput,
+) -> Result<ReflectSaveApiResultView, AppError> {
+    run_logged("save_reflect_api", state.app.save_reflect_api(input)).await
+}
+
+#[tauri::command]
+pub async fn test_reflect_engine(
+    state: State<'_, DesktopState>,
+    input: TestReflectEngineInput,
+) -> Result<ReflectTestResultView, AppError> {
+    run_logged("test_reflect_engine", state.app.test_reflect_engine(input)).await
+}
+
+#[tauri::command]
+pub async fn cancel_reflect_test(
+    state: State<'_, DesktopState>,
+) -> Result<ReflectTestStatusView, AppError> {
+    run_logged("cancel_reflect_test", state.app.cancel_reflect_test()).await
+}
+
+#[tauri::command]
+pub async fn grant_reflect_consent(
+    state: State<'_, DesktopState>,
+    input: GrantReflectConsentInput,
+) -> Result<ReflectConsentView, AppError> {
+    run_logged(
+        "grant_reflect_consent",
+        state.app.grant_reflect_consent(input),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn revoke_reflect_consent(
+    state: State<'_, DesktopState>,
+) -> Result<ReflectConsentRevokeResultView, AppError> {
+    run_logged("revoke_reflect_consent", state.app.revoke_reflect_consent()).await
+}
+
+#[tauri::command]
+pub async fn run_reflect_now(
+    state: State<'_, DesktopState>,
+) -> Result<ReflectRunResultView, AppError> {
+    run_logged("run_reflect_now", state.app.run_reflect_now()).await
 }
 
 #[tauri::command]

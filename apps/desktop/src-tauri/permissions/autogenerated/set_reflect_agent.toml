@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-reflect-agent"
+description = "Enables the set_reflect_agent command without any pre-configured scope."
+commands.allow = ["set_reflect_agent"]
+
+[[permission]]
+identifier = "deny-set-reflect-agent"
+description = "Denies the set_reflect_agent command without any pre-configured scope."
+commands.deny = ["set_reflect_agent"]

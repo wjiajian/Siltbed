@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reflect-status"
+description = "Enables the reflect_status command without any pre-configured scope."
+commands.allow = ["reflect_status"]
+
+[[permission]]
+identifier = "deny-reflect-status"
+description = "Denies the reflect_status command without any pre-configured scope."
+commands.deny = ["reflect_status"]

@@ -1,9 +1,10 @@
-import type { RemoteProfileView } from "../bindings";
+import type { ReflectApiEngineView, RemoteProfileView } from "../bindings";
 
 export type SettingsSectionId =
   | "access"
   | "sources"
   | "search"
+  | "reflect"
   | "appearance"
   | "status"
   | "maintenance";
@@ -118,4 +119,100 @@ export type RemoteWizardState =
       profile: string;
       selectedCanonicalIds: string[];
       includeEvents: boolean;
+    };
+
+/**
+ * In-memory-only unsaved draft for the Background Reflection custom API form (§11.3, §18.3).
+ *
+ * Security invariant: `api_key` is NEVER stored here or in React state. The password input is
+ * strictly uncontrolled and cleared on every submit attempt.
+ */
+export interface ReflectApiFormDraft {
+  /** `null` when adding a new API engine; existing engine name when editing. */
+  name: string | null;
+  expectedEngineId: string | null;
+  baseUrl: string;
+  model: string;
+  jsonSchema: boolean;
+}
+
+export interface ReflectApiDraftStore {
+  newDraft: ReflectApiFormDraft | null;
+  byName: Record<string, ReflectApiFormDraft>;
+}
+
+export function createEmptyReflectApiDraftStore(): ReflectApiDraftStore {
+  return { newDraft: null, byName: {} };
+}
+
+export function getReflectApiDraft(
+  store: ReflectApiDraftStore,
+  name: string | null,
+): ReflectApiFormDraft | null {
+  if (name === null) {
+    return store.newDraft;
+  }
+  return Object.prototype.hasOwnProperty.call(store.byName, name)
+    ? (store.byName[name] ?? null)
+    : null;
+}
+
+export function setReflectApiDraft(
+  store: ReflectApiDraftStore,
+  name: string | null,
+  draft: ReflectApiFormDraft,
+): ReflectApiDraftStore {
+  if (name === null) {
+    return { ...store, newDraft: draft };
+  }
+  return {
+    ...store,
+    byName: { ...store.byName, [name]: draft },
+  };
+}
+
+export function clearReflectApiDraft(
+  store: ReflectApiDraftStore,
+  name: string | null,
+): ReflectApiDraftStore {
+  if (name === null) {
+    return store.newDraft === null ? store : { ...store, newDraft: null };
+  }
+  if (!Object.prototype.hasOwnProperty.call(store.byName, name)) {
+    return store;
+  }
+  const nextByName = { ...store.byName };
+  delete nextByName[name];
+  return { ...store, byName: nextByName };
+}
+
+export function createEmptyReflectApiDraft(): ReflectApiFormDraft {
+  return {
+    name: null,
+    expectedEngineId: null,
+    baseUrl: "",
+    model: "",
+    jsonSchema: false,
+  };
+}
+
+export function createEditReflectApiDraft(api: ReflectApiEngineView): ReflectApiFormDraft {
+  return {
+    name: api.name,
+    expectedEngineId: api.engine_id,
+    baseUrl: api.base_url,
+    model: api.model,
+    jsonSchema: api.json_schema,
+  };
+}
+
+export type ReflectSubpageState =
+  | null
+  | { kind: "api"; name: string | null }
+  | {
+      kind: "consent";
+      mode: "initial" | "edit_scope" | "reconsent";
+      step: 1 | 2;
+      selectedCanonicalIds: string[];
+      includeBacklog: boolean;
     };

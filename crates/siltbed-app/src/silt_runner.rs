@@ -35,11 +35,18 @@ use crate::d3_types::{
 };
 use crate::error::{AppError, AppErrorKind, translate_error_code};
 use crate::gate::{CriticalPermit, MutatePermit, TightenPermit};
+use crate::reflect_types::{
+    ConfiguredReflectAgentView, InvalidReflectEngineView, ReflectApiEngineView,
+    ReflectConfigSourcesView, ReflectConfigStateView, ReflectConfigSummaryView, ReflectEnginesView,
+    ReflectLocalAgentKindView, ReflectLocalAgentView, ReflectTestResultView, ReflectTestStatusView,
+};
 use crate::sanitize::sanitize_for_display;
 use crate::transport::{RpcTransport, installed_silt_binary};
 
 /// Default timeout for non-download `silt` invocations (§17.4).
 pub(crate) const DEFAULT_SILT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default timeout for `silt reflect test --json` (200s, §11.2).
+pub(crate) const DEFAULT_REFLECT_TEST_TIMEOUT: Duration = Duration::from_secs(200);
 /// Hard cap on stdout bytes read from any single `silt` invocation (1 MiB, §17.4).
 const MAX_SILT_STDOUT_BYTES: usize = 1024 * 1024;
 /// Hard cap on a single JSON progress/result line during download (64 KiB).
@@ -108,6 +115,8 @@ pub(crate) struct RawDaemonResult {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawAddResult {
     pub(crate) remote: RawRemoteProfile,
+    #[serde(default)]
+    pub(crate) old_key_retained: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +127,230 @@ pub(crate) struct AddRemoteParams {
     pub(crate) dimensions: usize,
     pub(crate) min_similarity: f64,
     pub(crate) replace: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Wire JSON structures emitted by `silt reflect … --json` (§11.1)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectConfigSources {
+    #[serde(default)]
+    pub(crate) claude_code: Option<String>,
+    #[serde(default)]
+    pub(crate) codex: Option<String>,
+    #[serde(default)]
+    pub(crate) antigravity: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectConfigSummary {
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    pub(crate) sources: RawReflectConfigSources,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawConfiguredReflectAgent {
+    pub(crate) name: String,
+    pub(crate) program: String,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    pub(crate) engine_id: String,
+    pub(crate) executable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectLocalAgent {
+    pub(crate) kind: String,
+    #[serde(default)]
+    pub(crate) detected: Option<String>,
+    #[serde(default)]
+    pub(crate) configured: Option<RawConfiguredReflectAgent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectApiEngine {
+    pub(crate) name: String,
+    pub(crate) base_url: String,
+    pub(crate) host: String,
+    pub(crate) loopback: bool,
+    pub(crate) model: String,
+    pub(crate) json_schema: bool,
+    pub(crate) key: String,
+    pub(crate) engine_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawInvalidReflectEngine {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectEnginesResult {
+    pub(crate) config: RawReflectConfigSummary,
+    pub(crate) agents: Vec<RawReflectLocalAgent>,
+    pub(crate) apis: Vec<RawReflectApiEngine>,
+    #[serde(default)]
+    pub(crate) invalid_engines: Vec<RawInvalidReflectEngine>,
+    #[serde(default)]
+    pub(crate) all_engine_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectSetAgentResult {
+    pub(crate) agent: RawConfiguredReflectAgent,
+    pub(crate) daemon: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectAddApiResult {
+    pub(crate) api: RawReflectApiEngine,
+    pub(crate) daemon: String,
+    #[serde(default)]
+    pub(crate) old_key_retained: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectAssignResult {
+    pub(crate) daemon: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawReflectTestResult {
+    pub(crate) engine: String,
+    pub(crate) engine_id: String,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) proposals: usize,
+    pub(crate) dropped: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AddReflectApiParams {
+    pub(crate) name: String,
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+    pub(crate) json_schema: bool,
+    pub(crate) replace: bool,
+}
+
+impl RawReflectConfigSummary {
+    pub(crate) fn into_view(self) -> Result<ReflectConfigSummaryView, AppError> {
+        let state = match self.state.as_str() {
+            "absent" => ReflectConfigStateView::Absent,
+            "off" => ReflectConfigStateView::Off,
+            "enabled" => ReflectConfigStateView::Enabled,
+            "invalid" => ReflectConfigStateView::Invalid,
+            "unreadable" => ReflectConfigStateView::Unreadable,
+            _ => return Err(silt_read_error()),
+        };
+        let reason_message = self.reason.as_deref().map(translate_error_code);
+        Ok(ReflectConfigSummaryView {
+            state,
+            reason: self.reason,
+            reason_message,
+            sources: ReflectConfigSourcesView {
+                claude_code: self
+                    .sources
+                    .claude_code
+                    .map(|s| sanitize_for_display(&s).text),
+                codex: self.sources.codex.map(|s| sanitize_for_display(&s).text),
+                antigravity: self
+                    .sources
+                    .antigravity
+                    .map(|s| sanitize_for_display(&s).text),
+            },
+        })
+    }
+}
+
+impl RawConfiguredReflectAgent {
+    pub(crate) fn into_view(self) -> ConfiguredReflectAgentView {
+        ConfiguredReflectAgentView {
+            name: sanitize_for_display(&self.name).text,
+            program: sanitize_for_display(&self.program).text,
+            model: self.model.map(|m| sanitize_for_display(&m).text),
+            engine_id: self.engine_id,
+            executable: self.executable,
+        }
+    }
+}
+
+impl RawReflectLocalAgent {
+    pub(crate) fn into_view(self) -> Result<ReflectLocalAgentView, AppError> {
+        let kind = match self.kind.as_str() {
+            "claude-code" => ReflectLocalAgentKindView::ClaudeCode,
+            "codex" => ReflectLocalAgentKindView::Codex,
+            _ => return Err(silt_read_error()),
+        };
+        Ok(ReflectLocalAgentView {
+            kind,
+            detected: self.detected.map(|p| sanitize_for_display(&p).text),
+            configured: self.configured.map(RawConfiguredReflectAgent::into_view),
+        })
+    }
+}
+
+impl RawReflectApiEngine {
+    pub(crate) fn into_view(self) -> Result<ReflectApiEngineView, AppError> {
+        let key = match self.key.as_str() {
+            "none" => RemoteKeyStateView::None,
+            "ready" => RemoteKeyStateView::Ready,
+            "missing" => RemoteKeyStateView::Missing,
+            "unsafe" => RemoteKeyStateView::Unsafe,
+            _ => return Err(silt_read_error()),
+        };
+        Ok(ReflectApiEngineView {
+            name: sanitize_for_display(&self.name).text,
+            base_url: sanitize_for_display(&self.base_url).text,
+            host: sanitize_for_display(&self.host).text,
+            loopback: self.loopback,
+            model: sanitize_for_display(&self.model).text,
+            json_schema: self.json_schema,
+            key,
+            engine_id: self.engine_id,
+        })
+    }
+}
+
+impl RawInvalidReflectEngine {
+    pub(crate) fn into_view(self) -> InvalidReflectEngineView {
+        let reason_message = translate_error_code(&self.reason);
+        InvalidReflectEngineView {
+            name: sanitize_for_display(&self.name).text,
+            reason: self.reason,
+            reason_message,
+        }
+    }
+}
+
+impl RawReflectEnginesResult {
+    pub(crate) fn into_view(self) -> Result<ReflectEnginesView, AppError> {
+        let config = self.config.into_view()?;
+        let agents = self
+            .agents
+            .into_iter()
+            .map(RawReflectLocalAgent::into_view)
+            .collect::<Result<Vec<_>, _>>()?;
+        let apis = self
+            .apis
+            .into_iter()
+            .map(RawReflectApiEngine::into_view)
+            .collect::<Result<Vec<_>, _>>()?;
+        let invalid_engines = self
+            .invalid_engines
+            .into_iter()
+            .map(RawInvalidReflectEngine::into_view)
+            .collect();
+        Ok(ReflectEnginesView {
+            config,
+            agents,
+            apis,
+            invalid_engines,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +528,7 @@ impl RawRemoteProfile {
             key,
             in_use: self.in_use,
             consented,
+            old_key_retained: false,
         })
     }
 }
@@ -505,13 +739,299 @@ impl Drop for DownloadManager {
 }
 
 // ---------------------------------------------------------------------------
-// SiltRunner (§17.4)
+// Single-instance cancellable `silt reflect test` manager (200s timeout, §11.2)
+// ---------------------------------------------------------------------------
+
+/// Maximum grace period to wait after sending `SIGTERM` to `silt reflect test` so it can kill
+/// its `setsid()`-detached model process group and clean up `<root>/run/reflect/r-*` before
+/// falling back to `SIGKILL` (`r2-be-fix1.md` #1).
+const REFLECT_TEST_TERM_GRACE: Duration = Duration::from_secs(3);
+
+struct ActiveReflectTest {
+    id: u64,
+    engine_name: String,
+    child_pid: Option<u32>,
+    term_sent_at: Option<Instant>,
+    cancelled: bool,
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+struct ReflectTestState {
+    next_id: u64,
+    active: Option<ActiveReflectTest>,
+}
+
+struct ReflectTestManager {
+    state: Arc<StdMutex<ReflectTestState>>,
+}
+
+impl ReflectTestManager {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(StdMutex::new(ReflectTestState {
+                next_id: 0,
+                active: None,
+            })),
+        }
+    }
+
+    fn status(&self) -> ReflectTestStatusView {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.active {
+            Some(ref act) => ReflectTestStatusView::Running {
+                engine_name: sanitize_for_display(&act.engine_name).text,
+            },
+            None => ReflectTestStatusView::Idle,
+        }
+    }
+
+    fn begin(&self, engine_name: &str) -> Result<ReflectTestLease, AppError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.active.is_some() {
+            return Err(AppError::reflect_test_busy());
+        }
+        guard.next_id = guard.next_id.wrapping_add(1);
+        let id = guard.next_id;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+        guard.active = Some(ActiveReflectTest {
+            id,
+            engine_name: engine_name.to_owned(),
+            child_pid: None,
+            term_sent_at: None,
+            cancelled: false,
+            cancel_tx,
+            done_rx,
+        });
+        Ok(ReflectTestLease {
+            state: Arc::clone(&self.state),
+            id,
+            cancel_rx,
+            pid: None,
+            child: None,
+            reaped: true,
+            done_tx,
+        })
+    }
+
+    fn request_cancel(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref mut act) = guard.active {
+            act.cancelled = true;
+            let _ = act.cancel_tx.send(true);
+        }
+    }
+
+    async fn stop_and_wait(&self) -> ReflectTestStatusView {
+        let mut done_rx = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(ref mut act) = guard.active else {
+                return ReflectTestStatusView::Idle;
+            };
+            act.cancelled = true;
+            let _ = act.cancel_tx.send(true);
+            act.done_rx.clone()
+        };
+        let _ = done_rx.wait_for(|&done| done).await;
+        self.status()
+    }
+
+    fn abort_now(&self) {
+        let taken = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active.take().map(|mut act| {
+                act.cancelled = true;
+                let _ = act.cancel_tx.send(true);
+                (act.child_pid, act.term_sent_at, act.done_rx)
+            })
+        };
+        let Some((Some(pid), prev_term_at, done_rx)) = taken else {
+            return;
+        };
+
+        // Always send SIGTERM first so `silt reflect test` can catch it, kill its `setsid()`
+        // model process group, and remove `<root>/run/reflect/r-*` before we ever fall back to
+        // SIGKILL (`r2-be-fix1.md` #1).
+        let term_started = if let Some(ts) = prev_term_at {
+            ts
+        } else {
+            signal_process_group_best_effort(pid, "-TERM");
+            Instant::now()
+        };
+        let remaining = REFLECT_TEST_TERM_GRACE.saturating_sub(term_started.elapsed());
+        let deadline = Instant::now() + remaining;
+        while Instant::now() < deadline {
+            if *done_rx.borrow() || !process_alive_best_effort(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !*done_rx.borrow() && process_alive_best_effort(pid) {
+            signal_process_group_best_effort(pid, "-KILL");
+        }
+    }
+
+    async fn shutdown_with_timeout(&self, timeout: Duration) {
+        if tokio::time::timeout(timeout, self.stop_and_wait())
+            .await
+            .is_err()
+        {
+            self.abort_now();
+        }
+    }
+}
+
+impl Drop for ReflectTestManager {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
+/// RAII lease acquired at the very entry of `test_reflect_engine` so cancellation, pause,
+/// window close, and exit cover config preflight, presence verification, spawning, and execution
+/// without any gap (`docs/REFLECT_PLAN.md` §11.2).
+pub(crate) struct ReflectTestLease {
+    state: Arc<StdMutex<ReflectTestState>>,
+    id: u64,
+    cancel_rx: watch::Receiver<bool>,
+    pid: Option<u32>,
+    child: Option<Child>,
+    reaped: bool,
+    done_tx: watch::Sender<bool>,
+}
+
+impl ReflectTestLease {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    pub(crate) async fn wait_cancelled(&mut self) {
+        let _ = self.cancel_rx.wait_for(|&cancelled| cancelled).await;
+    }
+
+    fn spawn_child(
+        &mut self,
+        cmd: &mut Command,
+    ) -> Result<Option<tokio::process::ChildStdout>, AppError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ref mut act) = guard.active else {
+            return Err(AppError::reflect_test_cancelled());
+        };
+        if act.id != self.id || act.cancelled || *self.cancel_rx.borrow() {
+            return Err(AppError::reflect_test_cancelled());
+        }
+        let mut child = cmd.spawn().map_err(|_| silt_read_error())?;
+        let pid = child.id();
+        act.child_pid = pid;
+        let stdout = child.stdout.take();
+        self.pid = pid;
+        self.child = Some(child);
+        self.reaped = false;
+        Ok(stdout)
+    }
+
+    async fn terminate_and_reap(&mut self) {
+        if let Some(ref mut c) = self.child {
+            terminate_group_and_reap(&self.state, self.id, c, self.pid).await;
+        }
+        self.reaped = true;
+    }
+}
+
+impl Drop for ReflectTestLease {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let prev_term_at = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .active
+                    .as_mut()
+                    .filter(|a| a.id == self.id)
+                    .map(|a| *a.term_sent_at.get_or_insert_with(Instant::now))
+            };
+            let term_started = prev_term_at.unwrap_or_else(Instant::now);
+            if let Some(pid) = self.pid {
+                signal_process_group_best_effort(pid, "-TERM");
+            }
+            let remaining = REFLECT_TEST_TERM_GRACE.saturating_sub(term_started.elapsed());
+            let deadline = Instant::now() + remaining;
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if let Some(ref mut child) = self.child {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        exited = true;
+                        break;
+                    }
+                } else if self.pid.is_none_or(|p| !process_alive_best_effort(p)) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if !exited {
+                if let Some(pid) = self.pid {
+                    signal_process_group_best_effort(pid, "-KILL");
+                }
+                if let Some(ref mut child) = self.child {
+                    let _ = child.start_kill();
+                    let _ = child.try_wait();
+                }
+            }
+        }
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.active.as_ref().is_some_and(|a| a.id == self.id) {
+                guard.active = None;
+            }
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+fn signal_process_group_best_effort(pid: u32, signal: &str) {
+    #[cfg(unix)]
+    {
+        let group_target = format!("-{pid}");
+        let _ = std::process::Command::new("/bin/kill")
+            .args([signal, &group_target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, signal);
+}
+
+fn process_alive_best_effort(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SiltRunner (§17.4, §11.2)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SiltRunner {
     paths: SiltbedPaths,
     command_timeout: Duration,
+    reflect_test_timeout: Duration,
     downloads: DownloadManager,
+    reflect_tests: ReflectTestManager,
     purge_in_progress: Arc<AtomicBool>,
 }
 
@@ -519,12 +1039,15 @@ impl SiltRunner {
     pub(crate) fn new(
         paths: SiltbedPaths,
         command_timeout: Option<Duration>,
+        reflect_test_timeout: Option<Duration>,
         purge_in_progress: Arc<AtomicBool>,
     ) -> Self {
         Self {
             paths,
             command_timeout: command_timeout.unwrap_or(DEFAULT_SILT_TIMEOUT),
+            reflect_test_timeout: reflect_test_timeout.unwrap_or(DEFAULT_REFLECT_TEST_TIMEOUT),
             downloads: DownloadManager::new(),
+            reflect_tests: ReflectTestManager::new(),
             purge_in_progress,
         }
     }
@@ -625,7 +1148,7 @@ impl SiltRunner {
         _permit: CriticalPermit,
         params: &AddRemoteParams,
         api_key: Option<SecretInput>,
-    ) -> Result<RawRemoteProfile, AppError> {
+    ) -> Result<RawAddResult, AppError> {
         self.ensure_no_purge_in_progress()?;
         // Defense-in-depth: never spawn `silt` with `@`, `?`, or `#` in base_url (§17.4).
         if let Err(code) = validate_base_url_and_extract_host(&params.base_url) {
@@ -655,7 +1178,7 @@ impl SiltRunner {
         args.push(&params.profile_name);
 
         let res: RawAddResult = self.run_json_command(&args, api_key, true).await?;
-        Ok(res.remote)
+        Ok(res)
     }
 
     // -----------------------------------------------------------------------
@@ -759,6 +1282,210 @@ impl SiltRunner {
     }
 
     // -----------------------------------------------------------------------
+    // Background reflection `silt reflect … --json` commands (§11.1, §11.2)
+    // -----------------------------------------------------------------------
+
+    pub(crate) async fn reflect_engines(&self) -> Result<RawReflectEnginesResult, AppError> {
+        self.run_json_command(&["reflect", "engines", "--json"], None, false)
+            .await
+    }
+
+    pub(crate) async fn reflect_set_agent(
+        &self,
+        _permit: MutatePermit,
+        kind: &str,
+        model: Option<&str>,
+    ) -> Result<RawReflectSetAgentResult, AppError> {
+        self.ensure_no_purge_in_progress()?;
+        let model_arg = model.map(|m| format!("--model={m}"));
+        let mut args: Vec<&str> = vec!["reflect", "set-agent", "--json"];
+        if let Some(ref m) = model_arg {
+            args.push(m);
+        }
+        args.push("--");
+        args.push(kind);
+        self.run_json_command(&args, None, true).await
+    }
+
+    pub(crate) async fn reflect_add_api(
+        &self,
+        _permit: CriticalPermit,
+        params: &AddReflectApiParams,
+        api_key: Option<SecretInput>,
+    ) -> Result<RawReflectAddApiResult, AppError> {
+        self.ensure_no_purge_in_progress()?;
+        // Defense-in-depth: never spawn `silt` with `@`, `?`, or `#` in base_url (§17.4, §11.2).
+        if let Err(code) = validate_base_url_and_extract_host(&params.base_url) {
+            return Err(AppError::invalid_request_code(code));
+        }
+        let base_url_arg = format!("--base-url={}", params.base_url);
+        let model_arg = format!("--model={}", params.model);
+        let mut args: Vec<&str> = vec!["reflect", "add-api", &base_url_arg, &model_arg, "--json"];
+        if params.json_schema {
+            args.push("--json-schema");
+        }
+        if api_key.is_some() {
+            args.push("--key-stdin");
+        }
+        if params.replace {
+            args.push("--replace");
+        }
+        args.push("--");
+        args.push(&params.name);
+
+        self.run_json_command(&args, api_key, true).await
+    }
+
+    pub(crate) async fn reflect_assign(
+        &self,
+        _permit: MutatePermit,
+        source: &str,
+        engine_or_none: &str,
+        expect_engine_id: Option<&str>,
+    ) -> Result<DaemonReloadStateView, AppError> {
+        self.ensure_no_purge_in_progress()?;
+        let expect_arg = expect_engine_id.map(|eid| format!("--expect-engine-id={eid}"));
+        let mut args: Vec<&str> = vec!["reflect", "assign", "--json"];
+        if let Some(ref e) = expect_arg {
+            args.push(e);
+        }
+        args.push("--");
+        args.push(source);
+        args.push(engine_or_none);
+        let res: RawReflectAssignResult = self.run_json_command(&args, None, true).await?;
+        parse_daemon_reload_state(&res.daemon)
+    }
+
+    pub(crate) fn reflect_test_status(&self) -> ReflectTestStatusView {
+        self.reflect_tests.status()
+    }
+
+    pub(crate) fn begin_reflect_test(
+        &self,
+        engine_name: &str,
+    ) -> Result<ReflectTestLease, AppError> {
+        self.reflect_tests.begin(engine_name)
+    }
+
+    pub(crate) fn request_cancel_reflect_test(&self) {
+        self.reflect_tests.request_cancel();
+    }
+
+    /// Run single-instance `silt reflect test --json --expect-engine-id=... -- <name>` under an
+    /// already-registered [`ReflectTestLease`] with 200-second deadline, process-group isolation,
+    /// and clean cancellation on pause/close/exit (§11.2).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn run_reflect_test_with_lease(
+        &self,
+        _permit: MutatePermit,
+        lease: &mut ReflectTestLease,
+        engine_name: &str,
+        expect_engine_id: &str,
+    ) -> Result<ReflectTestResultView, AppError> {
+        self.ensure_no_purge_in_progress()?;
+        if lease.is_cancelled() {
+            return Err(AppError::reflect_test_cancelled());
+        }
+
+        let expect_arg = format!("--expect-engine-id={expect_engine_id}");
+        let mut cmd = self.build_command(
+            &["reflect", "test", "--json", &expect_arg, "--", engine_name],
+            false,
+        )?;
+        // Never let `Child::drop` bypass SIGTERM with an abrupt SIGKILL; `terminate_group_and_reap`
+        // and `ReflectTestLease::drop` always send SIGTERM first and wait up to 3s.
+        cmd.kill_on_drop(false);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let Some(stdout) = lease.spawn_child(&mut cmd)? else {
+            lease.terminate_and_reap().await;
+            return Err(silt_read_error());
+        };
+
+        let deadline = tokio::time::Instant::now() + self.reflect_test_timeout;
+        let mut buf = Vec::new();
+        let read_fut = async {
+            let mut limited = stdout.take((MAX_SILT_STDOUT_BYTES + 1) as u64);
+            limited.read_to_end(&mut buf).await
+        };
+
+        let read_outcome = tokio::select! {
+            biased;
+            () = lease.wait_cancelled() => {
+                lease.terminate_and_reap().await;
+                return Err(AppError::reflect_test_cancelled());
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                lease.terminate_and_reap().await;
+                return Err(AppError::from_silt_code("timeout"));
+            }
+            res = read_fut => res,
+        };
+
+        if read_outcome.is_err() || buf.len() > MAX_SILT_STDOUT_BYTES {
+            lease.terminate_and_reap().await;
+            return Err(silt_read_error());
+        }
+
+        let mut cancel_rx = lease.cancel_rx.clone();
+        let wait_fut = async {
+            match lease.child.as_mut() {
+                Some(c) => c.wait().await,
+                None => Err(std::io::Error::other("missing child")),
+            }
+        };
+        let status = tokio::select! {
+            biased;
+            () = async { let _ = cancel_rx.wait_for(|&c| c).await; } => {
+                lease.terminate_and_reap().await;
+                return Err(AppError::reflect_test_cancelled());
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                lease.terminate_and_reap().await;
+                return Err(AppError::from_silt_code("timeout"));
+            }
+            res = wait_fut => if let Ok(s) = res {
+                s
+            } else {
+                lease.terminate_and_reap().await;
+                return Err(silt_read_error());
+            }
+        };
+        lease.reaped = true;
+
+        let Ok(stdout_text) = String::from_utf8(buf) else {
+            return Err(silt_read_error());
+        };
+        let raw: RawReflectTestResult = parse_silt_json_output(&stdout_text, status.code(), false)?;
+        Ok(ReflectTestResultView {
+            engine_name: sanitize_for_display(&raw.engine).text,
+            engine_id: raw.engine_id,
+            elapsed_ms: raw.elapsed_ms,
+            proposals: raw.proposals,
+            dropped: raw.dropped,
+        })
+    }
+
+    pub(crate) async fn cancel_reflect_test(
+        &self,
+        _permit: TightenPermit,
+    ) -> ReflectTestStatusView {
+        self.reflect_tests.stop_and_wait().await
+    }
+
+    pub(crate) async fn shutdown_all_with_timeout(&self, timeout: Duration) {
+        let dl = self.downloads.shutdown_with_timeout(timeout);
+        let rt = self.reflect_tests.shutdown_with_timeout(timeout);
+        tokio::join!(dl, rt);
+    }
+
+    pub(crate) fn abort_all_now(&self) {
+        self.downloads.abort_now();
+        self.reflect_tests.abort_now();
+    }
+
+    // -----------------------------------------------------------------------
     // Core bounded JSON command runner
     // -----------------------------------------------------------------------
 
@@ -850,6 +1577,36 @@ impl SiltRunner {
 }
 
 async fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn terminate_group_and_reap(
+    state: &Arc<StdMutex<ReflectTestState>>,
+    test_id: u64,
+    child: &mut Child,
+    pid: Option<u32>,
+) {
+    let term_started = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .active
+            .as_mut()
+            .filter(|a| a.id == test_id)
+            .map_or_else(Instant::now, |a| {
+                *a.term_sent_at.get_or_insert_with(Instant::now)
+            })
+    };
+    if let Some(p) = pid {
+        signal_process_group_best_effort(p, "-TERM");
+    }
+    let remaining = REFLECT_TEST_TERM_GRACE.saturating_sub(term_started.elapsed());
+    if tokio::time::timeout(remaining, child.wait()).await.is_ok() {
+        return;
+    }
+    if let Some(p) = pid {
+        signal_process_group_best_effort(p, "-KILL");
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }

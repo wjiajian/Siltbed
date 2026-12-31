@@ -4,13 +4,13 @@ import { createPresenceGuardedTransport } from "./api/presenceGuard";
 import type {
   AccessPolicyView,
   AppError,
-  BatchApproveResultView,
   ConnectionStatusView,
   DaemonStatusView,
   MaintenanceOverviewView,
   PresenceStatusView,
   PurgeTargetInput,
 } from "./bindings";
+import type { BatchOperationResult } from "./components/BatchResultPanel";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionView } from "./components/ConnectionView";
 import type { DiffDisplayMode } from "./components/DiffBodyView";
@@ -35,6 +35,7 @@ import {
   type PurgeSettledPayload,
   type UndoDialogRequest,
 } from "./hooks/useMaintenance";
+import { useReflectData } from "./hooks/useReflectData";
 import { ConversationsPage } from "./pages/ConversationsPage";
 import { MemoriesPage } from "./pages/MemoriesPage";
 import { PendingReviewsPage } from "./pages/PendingReviewsPage";
@@ -60,6 +61,7 @@ import {
   clearRemoteDraft,
   createEmptyRemoteDraftStore,
   setRemoteDraft,
+  type ReflectSubpageState,
   type RemoteProviderDraftStore,
   type RemoteProviderFormDraft,
   type SettingsSectionId,
@@ -80,10 +82,12 @@ export interface ToastOptions {
 export interface AppInitialOptions {
   initialPage?: AppPage;
   initialSettingsSection?: SettingsSectionId;
+  initialReflectSubpage?: ReflectSubpageState;
   initialFocusMemoryId?: string | null;
   initialConversationTarget?: ConversationTarget | null;
   initialSearchQuery?: string | null;
   initialBatchMode?: boolean;
+  initialBackgroundOnly?: boolean;
   initialEditMode?: boolean;
   initialOutcomeUnknown?: string | null;
   initialPurgeDialog?: PurgeDialogRequest | null;
@@ -277,9 +281,12 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   });
 
   // Batch results owned by App so they survive page switches and are cleared on mask (Blocking #9).
-  const [batchResult, setBatchResult] = useState<BatchApproveResultView | null>(null);
+  const [batchResult, setBatchResult] = useState<BatchOperationResult | null>(null);
   const [batchResultTitles, setBatchResultTitles] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
+  );
+  const [reviewInitialBackgroundOnly, setReviewInitialBackgroundOnly] = useState<boolean>(
+    initialOptions?.initialBackgroundOnly ?? false,
   );
 
   // In-memory-only diff display mode preserved during this app session without writing to disk (§15.3).
@@ -1122,7 +1129,7 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
   );
 
   const handleBatchResultChange = useCallback(
-    (result: BatchApproveResultView | null, titles?: ReadonlyMap<string, string>) => {
+    (result: BatchOperationResult | null, titles?: ReadonlyMap<string, string>) => {
       if (presenceGatedRef.current) {
         setBatchResult(null);
         setBatchResultTitles(new Map());
@@ -1137,6 +1144,10 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     },
     [],
   );
+
+  const handleConsumeReviewInitialBackgroundOnly = useCallback(() => {
+    setReviewInitialBackgroundOnly(false);
+  }, []);
 
   const handleVerifyPresence = async () => {
     if (presenceBusy) return;
@@ -1665,6 +1676,29 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
     }
   }, [isConnected, presenceGated, verifyStashedDraftEntry]);
 
+  const reflect = useReflectData({
+    transport: guardedTransport,
+    isConnected,
+    settingsVisible: page === "settings",
+    reflectSectionActive: page === "settings" && settingsSection === "reflect",
+    pollTick: settingsPollTick,
+    focusTick: settingsFocusTick,
+    reconnectToken,
+    onMutationBusyChange: setMutationBusy,
+    onSettingsMutationComplete: handleMutationComplete,
+    onConnectionIssue: handleConnectionIssue,
+    onOutcomeUnknown: handleOutcomeUnknown,
+    onToast: showToast,
+  });
+
+  const handleGoToPendingFromReflect = useCallback(() => {
+    setReviewRestore(null);
+    setFocusPendingMemoryId(null);
+    setReviewInitialBackgroundOnly(true);
+    setBackStack([]);
+    setPage("review");
+  }, []);
+
   const maintenance = useMaintenance({
     transport: guardedTransport,
     isConnected,
@@ -2037,6 +2071,9 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 onCreateBackup={() => void maintenance.runBackup()}
                 onTriggerScan={() => void maintenance.runScan()}
                 onRetryCleanup={() => void maintenance.runScan({ fromCleanupRetry: true })}
+                reflect={reflect}
+                initialReflectSubpage={initialOptions?.initialReflectSubpage ?? null}
+                onGoToPendingFromReflect={handleGoToPendingFromReflect}
               />
             ) : presenceGated ? (
               <PresenceGateView
@@ -2072,6 +2109,8 @@ export function App({ transport = defaultTransport, initialOptions }: AppProps) 
                 diffViewMode={diffViewMode}
                 onDiffViewModeChange={setDiffViewMode}
                 initialBatchMode={initialOptions?.initialBatchMode}
+                initialBackgroundOnly={reviewInitialBackgroundOnly}
+                onConsumeInitialBackgroundOnly={handleConsumeReviewInitialBackgroundOnly}
                 initialEditMode={initialOptions?.initialEditMode}
               />
             ) : page === "memories" ? (

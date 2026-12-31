@@ -665,6 +665,7 @@ export function createMockUndoSessionPlan(
           hidden_chars: false,
           actions: [{ outcome: "dismiss_head", detail: { version_id: "ver-u2" } }],
           needs_approval: false,
+          background: true,
         },
         {
           memory_id: "mem-undo-3",

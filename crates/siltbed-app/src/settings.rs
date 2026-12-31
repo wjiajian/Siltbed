@@ -707,8 +707,10 @@ impl SiltbedApp {
             .await
             .ok()
             .and_then(|(c, _)| c)
-            .is_some_and(|c| c.spec_id == saved.spec_id);
-        saved.into_view(consented)
+            .is_some_and(|c| c.spec_id == saved.remote.spec_id);
+        let mut view = saved.remote.into_view(consented)?;
+        view.old_key_retained = saved.old_key_retained;
+        Ok(view)
     }
 
     /// Grant explicit remote egress consent for a remote profile (`Critical`, §17.4).
@@ -1238,10 +1240,22 @@ fn config_matches_expected(
 }
 
 pub(crate) fn is_profile_name_taken(list: &RawListResult, candidate: &str) -> bool {
-    list.remotes.iter().any(|r| r.profile == candidate)
-        || list.builtin_profiles.iter().any(|p| p == candidate)
-        || list.invalid_profiles.iter().any(|p| p.name == candidate)
-        || list.config.active_profile.as_deref() == Some(candidate)
+    list.remotes
+        .iter()
+        .any(|r| r.profile.eq_ignore_ascii_case(candidate))
+        || list
+            .builtin_profiles
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(candidate))
+        || list
+            .invalid_profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(candidate))
+        || list
+            .config
+            .active_profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(candidate))
 }
 
 pub(crate) fn choose_next_online_profile_name_with_limit(

@@ -28,6 +28,8 @@ pub mod d4_types;
 mod error;
 pub mod gate;
 mod maintenance;
+mod reflect;
+pub mod reflect_types;
 mod sanitize;
 mod settings;
 mod silt_runner;
@@ -84,24 +86,37 @@ pub use gate::{
     MutatePermit, PRESENCE_WINDOW_MS, PresenceCheck, PresenceFuture, PresenceGate, PresenceOutcome,
     PresenceStatusView, PromptAction, SystemWallClock, TightenPermit, WallClock,
 };
+pub use reflect_types::{
+    AssignReflectSourceInput, ConfiguredReflectAgentView, GrantReflectConsentInput,
+    GrantReflectConsentSourceInput, InvalidReflectEngineView, ReflectActionResultView,
+    ReflectAdditionalPartyProjectView, ReflectApiEngineView, ReflectConfigSourcesView,
+    ReflectConfigStateView, ReflectConfigSummaryView, ReflectConsentPreviewInput,
+    ReflectConsentPreviewView, ReflectConsentRevokeResultView, ReflectConsentSourceView,
+    ReflectConsentView, ReflectEngineKindView, ReflectEnginesView, ReflectLocalAgentKindView,
+    ReflectLocalAgentView, ReflectRunResultView, ReflectSaveApiResultView,
+    ReflectSetAgentResultView, ReflectSourceProviderView, ReflectSourceStatusView,
+    ReflectStatusView, ReflectTestResultView, ReflectTestStatusView, ReflectWorkerStateView,
+    SaveReflectApiInput, SetReflectAgentInput, TestReflectEngineInput,
+};
 pub use types::{
     AccessPolicyView, AgentAccessModeView, AnchorView, ApproveInput, ApproveOutcomeView,
     ArchiveInput, ArchiveOutcomeView, AuthorKindView, BatchApproveInput, BatchApproveItemInput,
     BatchApproveItemResult, BatchApproveItemStatus, BatchApproveResultView, BatchApproveSkipReason,
-    BatchDismissOutcomeView, ConnectionState, ConnectionStatusView, DaemonStatusView,
-    DenialReasonView, DismissArchiveOutcomeView, DismissInput, DismissOutcomeView,
-    DismissSessionInput, EditAndApproveInput, EditAndApproveOutcomeView, EffectiveBasisView,
-    EffectiveVersionReviewView, EventContextInput, EventContextOutcomeView, EventTextView,
-    EventWindowView, EvidenceBriefView, EvidenceSummaryView, ExpectedMemoryStateInput,
-    ExpectedSupersedeTargetInput, HeadStateView, IssueCountView, ListMemoriesInput,
-    MemoriesPageView, MemoryCategoryView, MemoryDetailInput, MemoryDetailOutcomeView,
-    MemoryDetailView, MemoryIdReasonInput, MemoryLifecycleView, MemoryListCursorView,
-    MemoryListItemView, MemoryListStateInput, MemoryProjectFilterInput, MemoryRefView,
-    MemoryScopeView, MemoryStanceView, OpenedVersionView, PendingArchiveProposalView,
-    PendingReviewItemView, PendingReviewsPageView, PinOutcomeView, ProjectAliasKindView,
-    ProjectAliasView, ProjectKindView, ProjectSummaryView, QuotedSpanView, RefKindView,
-    RememberVersionStateView, RestoreOutcomeView, ReviewActionItemView, ReviewActionKindView,
-    ReviewActorView, ReviewCursorView, ReviewFilterInput, RevokeOutcomeView, SourceErrorView,
-    SourceStateView, SupersedeDecisionInput, SupersedeTargetView, TranscriptRoleView,
-    UnpinOutcomeView, VersionHistoryItemView,
+    BatchDismissInput, BatchDismissItemInput, BatchDismissItemResult, BatchDismissItemStatus,
+    BatchDismissOutcomeView, BatchDismissResultView, BatchDismissSkipReason, ConnectionState,
+    ConnectionStatusView, DaemonStatusView, DenialReasonView, DismissArchiveOutcomeView,
+    DismissInput, DismissOutcomeView, DismissSessionInput, EditAndApproveInput,
+    EditAndApproveOutcomeView, EffectiveBasisView, EffectiveVersionReviewView, EventContextInput,
+    EventContextOutcomeView, EventTextView, EventWindowView, EvidenceBriefView,
+    EvidenceSummaryView, ExpectedMemoryStateInput, ExpectedSupersedeTargetInput, HeadStateView,
+    IssueCountView, ListMemoriesInput, MemoriesPageView, MemoryCategoryView, MemoryDetailInput,
+    MemoryDetailOutcomeView, MemoryDetailView, MemoryIdReasonInput, MemoryLifecycleView,
+    MemoryListCursorView, MemoryListItemView, MemoryListStateInput, MemoryProjectFilterInput,
+    MemoryRefView, MemoryScopeView, MemoryStanceView, OpenedVersionView,
+    PendingArchiveProposalView, PendingReviewItemView, PendingReviewsPageView, PinOutcomeView,
+    ProjectAliasKindView, ProjectAliasView, ProjectKindView, ProjectSummaryView, QuotedSpanView,
+    RefKindView, RememberVersionStateView, RestoreOutcomeView, ReviewActionItemView,
+    ReviewActionKindView, ReviewActorView, ReviewCursorView, ReviewFilterInput, RevokeOutcomeView,
+    SourceErrorView, SourceStateView, SupersedeDecisionInput, SupersedeTargetView,
+    TranscriptRoleView, UnpinOutcomeView, VersionHistoryItemView,
 };

@@ -771,6 +771,9 @@ pub struct UndoMemoryPlanView {
     pub hidden_chars: bool,
     pub actions: Vec<UndoActionView>,
     pub needs_approval: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
 }
 
 impl From<UndoMemoryPlan> for UndoMemoryPlanView {
@@ -782,6 +785,7 @@ impl From<UndoMemoryPlan> for UndoMemoryPlanView {
             hidden_chars: title.hidden_chars,
             actions: item.actions.into_iter().map(Into::into).collect(),
             needs_approval: item.needs_approval,
+            background: item.background,
         }
     }
 }
@@ -793,6 +797,9 @@ pub struct UndoSkippedMemoryView {
     pub title: String,
     pub hidden_chars: bool,
     pub reason: UndoSkipReasonView,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
 }
 
 impl From<UndoSkippedMemory> for UndoSkippedMemoryView {
@@ -803,6 +810,7 @@ impl From<UndoSkippedMemory> for UndoSkippedMemoryView {
             title: title.text,
             hidden_chars: title.hidden_chars,
             reason: item.reason.into(),
+            background: item.background,
         }
     }
 }
@@ -847,6 +855,9 @@ pub struct UndoMemoryResultView {
     pub actions: Vec<UndoActionView>,
     pub compensating_version_id: Option<String>,
     pub needs_approval: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
 }
 
 impl From<UndoMemoryResult> for UndoMemoryResultView {
@@ -858,6 +869,7 @@ impl From<UndoMemoryResult> for UndoMemoryResultView {
                 .compensating_version_id
                 .map(|id| id.as_str().to_string()),
             needs_approval: res.needs_approval,
+            background: res.background,
         }
     }
 }

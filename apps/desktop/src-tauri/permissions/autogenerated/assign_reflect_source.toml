@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assign-reflect-source"
+description = "Enables the assign_reflect_source command without any pre-configured scope."
+commands.allow = ["assign_reflect_source"]
+
+[[permission]]
+identifier = "deny-assign-reflect-source"
+description = "Denies the assign_reflect_source command without any pre-configured scope."
+commands.deny = ["assign_reflect_source"]

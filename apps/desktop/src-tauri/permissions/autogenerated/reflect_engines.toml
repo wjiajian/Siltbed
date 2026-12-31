@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reflect-engines"
+description = "Enables the reflect_engines command without any pre-configured scope."
+commands.allow = ["reflect_engines"]
+
+[[permission]]
+identifier = "deny-reflect-engines"
+description = "Denies the reflect_engines command without any pre-configured scope."
+commands.deny = ["reflect_engines"]

@@ -313,7 +313,12 @@ export function UndoSessionDialog({
                     <ul className="purge-preview-list">
                       {state.skipped.map((s) => (
                         <li key={s.memory_id} className="purge-preview-row">
-                          <span className="bidi-isolate">{s.title || s.memory_id}</span>
+                          <span className="bidi-isolate">
+                            {s.title || s.memory_id}
+                            {(s.background ?? false) && (
+                              <span className="reflect-badge reflect-badge-inline">后台整理</span>
+                            )}
+                          </span>
                           <span className="muted">{undoSkipReasonLabel(s.reason)}</span>
                         </li>
                       ))}
@@ -323,7 +328,7 @@ export function UndoSessionDialog({
               )}
 
               <p className="muted">
-                不删除任何内容，归档的以后可以恢复；对话原文不受影响。
+                不删除任何内容，归档的以后可以恢复；对话原文不受影响。撤销后，以后也不再从这段对话整理。
               </p>
             </div>
           ) : state.kind === "planned" ? (
@@ -342,7 +347,12 @@ export function UndoSessionDialog({
                   <ul className="purge-preview-list">
                     {state.plan.memories.map((m) => (
                       <li key={m.memory_id} className="purge-preview-row">
-                        <span className="bidi-isolate">{m.title || m.memory_id}</span>
+                        <span className="bidi-isolate">
+                          {m.title || m.memory_id}
+                          {(m.background ?? false) && (
+                            <span className="reflect-badge reflect-badge-inline">后台整理</span>
+                          )}
+                        </span>
                         <span className="muted">
                           {m.actions.map(undoActionLabel).join("；")}
                         </span>
@@ -361,7 +371,12 @@ export function UndoSessionDialog({
                     <ul className="purge-preview-list">
                       {state.plan.skipped.map((s) => (
                         <li key={s.memory_id} className="purge-preview-row">
-                          <span className="bidi-isolate">{s.title || s.memory_id}</span>
+                          <span className="bidi-isolate">
+                            {s.title || s.memory_id}
+                            {(s.background ?? false) && (
+                              <span className="reflect-badge reflect-badge-inline">后台整理</span>
+                            )}
+                          </span>
                           <span className="muted">{undoSkipReasonLabel(s.reason)}</span>
                         </li>
                       ))}
@@ -371,7 +386,7 @@ export function UndoSessionDialog({
               )}
 
               <p className="muted">
-                不删除任何内容，归档的以后可以恢复；对话原文不受影响。
+                不删除任何内容，归档的以后可以恢复；对话原文不受影响。撤销后，以后也不再从这段对话整理。
               </p>
             </div>
           ) : state.kind === "undone" ? (

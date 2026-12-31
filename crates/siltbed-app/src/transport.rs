@@ -26,11 +26,12 @@ use siltbed_core::api::human::{
     HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanEmbeddingProjectsResponse,
     HumanMaintenanceResponse, HumanMemoriesRequest, HumanMemoriesResponse,
     HumanMemoryHistoryRequest, HumanOpenRequest, HumanPinRequest, HumanPurgePlanRequest,
-    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanRestoreRequest,
+    HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse, HumanReflectConsentSetRequest,
+    HumanReflectRequest, HumanReflectResponse, HumanReflectRunResponse, HumanRestoreRequest,
     HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
     HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
     HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
-    ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
+    ReflectStatus, ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
 };
 use siltbed_core::api::limits::{DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SPAWN_TIMEOUT_MS};
 use siltbed_core::api::memory::{
@@ -45,6 +46,7 @@ use siltbed_core::api::undo::{
 };
 use siltbed_core::ids::{MemoryId, VersionId};
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::reflect::{ReflectConsent, ReflectConsentState};
 use siltbed_human_api::HumanClient;
 use siltbed_rpc::ApiError;
 use tokio::sync::Mutex;
@@ -165,6 +167,31 @@ impl RpcTransport {
             .embedding()
             .await
             .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    /// Read content-free background reflection worker status (`POST /v1/human/reflect`, empty
+    /// preview; contains no project names, titles, bodies, or quotes, §11.2).
+    pub(crate) async fn read_reflect_status(&self) -> Result<ReflectStatus, AppError> {
+        let (client, installed) = self.current_client().await;
+        let resp = client
+            .reflect(&HumanReflectRequest::default())
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))?;
+        Ok(resp.status)
+    }
+
+    /// Validate candidate reflection consent projects/sources against the daemon before prompting
+    /// without returning any project names or statistics to callers (content-free gate, §11.2, §11.5).
+    pub(crate) async fn validate_reflect_consent_scope(
+        &self,
+        req: &HumanReflectRequest,
+    ) -> Result<(), AppError> {
+        let (client, installed) = self.current_client().await;
+        let _ = client
+            .reflect(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))?;
+        Ok(())
     }
 
     /// Read ONLY the content-free summary of active remote embedding consent (empty request;
@@ -338,6 +365,20 @@ impl RpcTransport {
         let (client, installed) = self.current_client().await;
         client
             .embedding_consent(req)
+            .await
+            .map_err(|err| AppError::from_read_api_error(&err, installed))
+    }
+
+    /// Read background reflection consent preview including project names and session/char counts
+    /// (gated by `&ContentReadPermit`, §11.2).
+    pub(crate) async fn read_reflect_preview(
+        &self,
+        _permit: &ContentReadPermit,
+        req: &HumanReflectRequest,
+    ) -> Result<HumanReflectResponse, AppError> {
+        let (client, installed) = self.current_client().await;
+        client
+            .reflect(req)
             .await
             .map_err(|err| AppError::from_read_api_error(&err, installed))
     }
@@ -579,6 +620,46 @@ impl RpcTransport {
         let (client, installed) = self.prepare_mutation().await?;
         client
             .embedding_consent_revoke()
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    // -----------------------------------------------------------------------
+    // R2 background reflection mutations (compile-time permit gated, §11.2)
+    // -----------------------------------------------------------------------
+
+    pub(crate) async fn send_reflect_consent_set(
+        &self,
+        _permit: CriticalPermit,
+        req: &HumanReflectConsentSetRequest,
+    ) -> Result<ReflectConsent, AppError> {
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
+        client
+            .reflect_consent_set(req)
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    /// Revoke background reflection consent directly (`Tighten`, never runs `silt` first,
+    /// allowed even during active purge, §11.2).
+    pub(crate) async fn send_reflect_consent_revoke(
+        &self,
+        _permit: TightenPermit,
+    ) -> Result<ReflectConsentState, AppError> {
+        let (client, installed) = self.prepare_mutation().await?;
+        client
+            .reflect_consent_revoke()
+            .await
+            .map_err(|err| AppError::from_mutation_api_error(&err, installed))
+    }
+
+    pub(crate) async fn send_reflect_run(
+        &self,
+        _permit: MutatePermit,
+    ) -> Result<HumanReflectRunResponse, AppError> {
+        let (client, installed) = self.prepare_non_tighten_mutation().await?;
+        client
+            .reflect_run()
             .await
             .map_err(|err| AppError::from_mutation_api_error(&err, installed))
     }

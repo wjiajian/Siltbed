@@ -35,6 +35,7 @@ export interface ReviewReturnState {
   memoryId: string | null;
   projectFilter: string;
   providerFilter: string;
+  backgroundOnly?: boolean;
   scrollTop: number;
 }
 

@@ -2783,6 +2783,7 @@ exit 1
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         let mut rev = cr.lock().unwrap();
+                        assert_eq!(req.expected_revision, Some(*rev));
                         *rev += 1;
                         let c = EmbeddingConsent {
                             spec_id: req.spec_id,
@@ -3649,6 +3650,7 @@ exit 1
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         let mut rev = cr.lock().unwrap();
+                        assert_eq!(req.expected_revision, Some(*rev));
                         *rev += 1;
                         let c = EmbeddingConsent {
                             spec_id: req.spec_id,

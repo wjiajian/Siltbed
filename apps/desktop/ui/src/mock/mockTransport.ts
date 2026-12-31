@@ -32,6 +32,11 @@ import {
   sliceMockRawEvent,
 } from "./mockSessions";
 import {
+  buildMockReflectConsentPreview,
+  createMockReflectEngines,
+  createMockReflectStatus,
+} from "./mockReflect";
+import {
   buildMockConsentPreview,
   createMockDownloadStatus,
   createMockEmbeddingCatalog,
@@ -103,6 +108,9 @@ function createMockTransport(): DesktopTransport {
     scenario === "d4-result-many-items" ||
     scenario === "d4-result-cleanup-retried" ||
     scenario === "d4-settings-maintenance-error";
+  let mockReflectStatus = createMockReflectStatus(scenario);
+  let mockReflectEngines = createMockReflectEngines(scenario);
+  let mockReflectTestRunning: string | null = null;
 
   function syncSessionMemoryState(
     memoryId: string,
@@ -284,6 +292,7 @@ function createMockTransport(): DesktopTransport {
         if (input.scope && item.scope !== input.scope) return false;
         if (input.project_id && item.project_id !== input.project_id) return false;
         if (input.provider && item.head_provider !== input.provider) return false;
+        if (input.background_only && !(item.background ?? false)) return false;
         if (input.memory_id && item.memory_id !== input.memory_id) return false;
         return true;
       });
@@ -1267,6 +1276,281 @@ function createMockTransport(): DesktopTransport {
         };
       }
       return createMockScanResult(scenario);
+    },
+
+    async batchDismiss(input) {
+      ensureVerifiedForMutation();
+      const dismissedSet = new Set(input.items.map((it) => it.memory_id));
+      pendingItems = pendingItems.filter((it) => !dismissedSet.has(it.memory_id));
+      return {
+        results: input.items.map((item) => ({
+          memory_id: item.memory_id,
+          result: { status: "dismissed", version_id: item.version_id },
+        })),
+        stopped_on_unknown: false,
+      };
+    },
+
+    async reflectStatus() {
+      if (scenario === "reflect-outdated") {
+        throw makeMockError(
+          "route_not_found",
+          "当前守护进程缺少后台整理接口，请运行 silt setup 更新。",
+          "not_found",
+        );
+      }
+      return {
+        ...mockReflectStatus,
+        consent: mockReflectStatus.consent
+          ? {
+              ...mockReflectStatus.consent,
+              sources: mockReflectStatus.consent.sources.map((s) => ({ ...s })),
+              allowed_project_ids: [...mockReflectStatus.consent.allowed_project_ids],
+            }
+          : null,
+        sources: mockReflectStatus.sources.map((s) => ({ ...s })),
+      };
+    },
+
+    async reflectEngines() {
+      if (scenario === "reflect-outdated") {
+        throw makeMockError(
+          "route_not_found",
+          "当前安装的 silt 版本较旧，不支持后台整理。",
+          "silt_outdated",
+        );
+      }
+      return {
+        config: {
+          ...mockReflectEngines.config,
+          sources: { ...mockReflectEngines.config.sources },
+        },
+        agents: mockReflectEngines.agents.map((a) => ({
+          ...a,
+          configured: a.configured ? { ...a.configured } : null,
+        })),
+        apis: mockReflectEngines.apis.map((a) => ({ ...a })),
+        invalid_engines: mockReflectEngines.invalid_engines.map((i) => ({ ...i })),
+      };
+    },
+
+    async reflectTestStatus() {
+      if (mockReflectTestRunning) {
+        return { state: "running", engine_name: mockReflectTestRunning };
+      }
+      return { state: "idle" };
+    },
+
+    async reflectConsentPreview(input) {
+      ensureReadable();
+      return buildMockReflectConsentPreview(
+        mockReflectEngines,
+        mockEmbeddingProjects,
+        input.project_ids,
+        input.include_backlog,
+        mockReflectStatus.consent_revision,
+        input.sources,
+      );
+    },
+
+    async assignReflectSource(input) {
+      ensureVerifiedForMutation();
+      mockReflectEngines = {
+        ...mockReflectEngines,
+        config: {
+          ...mockReflectEngines.config,
+          state: "enabled",
+          sources: {
+            ...mockReflectEngines.config.sources,
+            [input.source]: input.engine_name,
+          },
+        },
+      };
+      if (mockReflectStatus.consent) {
+        mockReflectStatus = {
+          ...mockReflectStatus,
+          state: { state: "consent_mismatch" },
+        };
+      } else {
+        const anyAssigned = Object.values(mockReflectEngines.config.sources).some(
+          (v) => v !== null,
+        );
+        mockReflectStatus = {
+          ...mockReflectStatus,
+          state: anyAssigned ? { state: "awaiting_consent" } : { state: "off" },
+        };
+      }
+      return { daemon: "reloaded" };
+    },
+
+    async setReflectAgent(input) {
+      ensureVerifiedForMutation();
+      const existing = mockReflectEngines.agents.find((a) => a.kind === input.kind);
+      const program =
+        existing?.configured?.program ??
+        existing?.detected ??
+        `/opt/homebrew/bin/${input.kind === "claude-code" ? "claude" : "codex"}`;
+      const updatedAgent = {
+        name: existing?.configured?.name ?? input.kind,
+        program,
+        model: input.model,
+        engine_id: `eid-${input.kind}-${input.model ?? "default"}-${Date.now()}`,
+        executable: true,
+      };
+      mockReflectEngines = {
+        ...mockReflectEngines,
+        agents: mockReflectEngines.agents.map((a) =>
+          a.kind === input.kind ? { ...a, configured: updatedAgent } : a,
+        ),
+      };
+      return {
+        agent: updatedAgent,
+        daemon: "reloaded",
+      };
+    },
+
+    async saveReflectApi(input) {
+      ensureVerifiedForMutation();
+      // Never store or log `input.api_key` in mock state (§11.5, §18.3).
+      let parsed: URL;
+      try {
+        parsed = new URL(input.base_url);
+      } catch {
+        throw makeMockError("invalid_request", "接口地址格式无效。", "invalid_base_url");
+      }
+      const loopback =
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]";
+      if (parsed.protocol !== "https:" && !loopback) {
+        throw makeMockError("invalid_request", "非本机回环地址必须使用 https://。", "insecure_base_url");
+      }
+      const apiName =
+        input.name ??
+        (mockReflectEngines.apis.length === 0
+          ? "api"
+          : `api-${mockReflectEngines.apis.length + 1}`);
+      const prev = mockReflectEngines.apis.find((a) => a.name === apiName);
+      const saved = {
+        name: apiName,
+        base_url: input.base_url,
+        host: parsed.hostname,
+        loopback,
+        model: input.model,
+        json_schema: input.json_schema,
+        key: input.api_key ? ("ready" as const) : prev ? prev.key : ("none" as const),
+        engine_id: `eid-${apiName}-${Date.now()}`,
+      };
+      mockReflectEngines = {
+        ...mockReflectEngines,
+        apis: prev
+          ? mockReflectEngines.apis.map((a) => (a.name === apiName ? saved : a))
+          : [...mockReflectEngines.apis, saved],
+      };
+      return {
+        api: saved,
+        daemon: "reloaded",
+      };
+    },
+
+    async testReflectEngine(input) {
+      ensureVerifiedForMutation();
+      mockReflectTestRunning = input.engine_name;
+      try {
+        return {
+          engine_name: input.engine_name,
+          engine_id: input.expected_engine_id,
+          elapsed_ms: 840,
+          proposals: 1,
+          dropped: 0,
+        };
+      } finally {
+        mockReflectTestRunning = null;
+      }
+    },
+
+    async cancelReflectTest() {
+      mockReflectTestRunning = null;
+      return { state: "idle" };
+    },
+
+    async grantReflectConsent(input) {
+      ensureVerifiedForMutation();
+      const nextRev = mockReflectStatus.consent_revision + 1;
+      const preview = buildMockReflectConsentPreview(
+        mockReflectEngines,
+        mockEmbeddingProjects,
+        input.project_ids,
+        input.include_backlog,
+        nextRev,
+        input.sources.map((s) => s.provider),
+      );
+      const consent = {
+        revision: nextRev,
+        granted_at: Date.now(),
+        include_backlog: input.include_backlog,
+        sources: preview.sources,
+        allowed_project_ids: [...input.project_ids],
+        allowed_project_count: preview.projects.length,
+      };
+      mockReflectStatus = {
+        ...mockReflectStatus,
+        state: { state: "idle" },
+        consent,
+        consent_revision: nextRev,
+        sources: preview.sources.map((s) => ({
+          provider: s.provider,
+          engine_name: mockReflectEngines.config.sources[s.provider] ?? s.destination,
+          engine_id: s.engine_id,
+          engine_kind: s.engine_kind,
+          destination: s.destination,
+          model: s.model,
+          additional_party: preview.additional_party_sources.includes(s.provider),
+          consented: true,
+          consent_mismatch: false,
+          pause_reason: null,
+          pause_reason_message: null,
+          retry_at_ms: null,
+        })),
+      };
+      return consent;
+    },
+
+    async revokeReflectConsent() {
+      const nextRev = mockReflectStatus.consent_revision + 1;
+      mockReflectStatus = {
+        ...mockReflectStatus,
+        state:
+          mockReflectStatus.sources.length > 0 ? { state: "awaiting_consent" } : { state: "off" },
+        consent: null,
+        consent_revision: nextRev,
+        sources: mockReflectStatus.sources.map((s) => ({
+          ...s,
+          consented: false,
+          consent_mismatch: false,
+        })),
+      };
+      return { revision: nextRev };
+    },
+
+    async runReflectNow() {
+      ensureVerifiedForMutation();
+      const accepted = mockReflectStatus.consent !== null;
+      if (accepted) {
+        mockReflectStatus = {
+          ...mockReflectStatus,
+          state: { state: "running" },
+        };
+      }
+      return {
+        accepted,
+        status: {
+          ...mockReflectStatus,
+          consent: mockReflectStatus.consent ? { ...mockReflectStatus.consent } : null,
+          sources: mockReflectStatus.sources.map((s) => ({ ...s })),
+        },
+      };
     },
 
     async getThemePreference() {

@@ -124,13 +124,13 @@ pub fn run() {
                     WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
                 ) {
                     // Invalidate any pending LAContext immediately so macOS dismisses the prompt,
-                    // stop and reap any active model download subprocess within a hard 3s budget
-                    // (§17.4), then exit cleanly without touching memoryd (§12.1).
+                    // stop and reap any active model download or reflect test subprocess within a
+                    // hard 3s budget (§17.4, §11.2), then exit cleanly without touching memoryd.
                     app_on_close.end_verification();
                     presence_on_close.invalidate_all();
                     tauri::async_runtime::block_on(
                         app_on_close
-                            .shutdown_downloads_with_timeout(DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT),
+                            .shutdown_subprocesses_with_timeout(DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT),
                     );
                     app_handle.exit(0);
                 }
@@ -157,6 +157,7 @@ pub fn run() {
             commands::batch_approve,
             commands::edit_and_approve,
             commands::dismiss,
+            commands::batch_dismiss,
             commands::dismiss_session,
             commands::archive,
             commands::dismiss_archive,
@@ -191,6 +192,18 @@ pub fn run() {
             commands::undo_session,
             commands::create_backup,
             commands::trigger_scan,
+            commands::reflect_status,
+            commands::reflect_engines,
+            commands::reflect_test_status,
+            commands::reflect_consent_preview,
+            commands::assign_reflect_source,
+            commands::set_reflect_agent,
+            commands::save_reflect_api,
+            commands::test_reflect_engine,
+            commands::cancel_reflect_test,
+            commands::grant_reflect_consent,
+            commands::revoke_reflect_consent,
+            commands::run_reflect_now,
             commands::get_theme_preference,
             commands::set_theme_preference,
         ])
@@ -202,7 +215,7 @@ pub fn run() {
             app_for_run.end_verification();
             presence_for_run.invalidate_all();
             tauri::async_runtime::block_on(
-                app_for_run.shutdown_downloads_with_timeout(DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT),
+                app_for_run.shutdown_subprocesses_with_timeout(DOWNLOAD_EXIT_SHUTDOWN_TIMEOUT),
             );
         }
     });
@@ -334,6 +347,30 @@ mod tests {
         assert_eq!(
             cap_cmds, handler_cmds,
             "commands in capabilities/main.json must match generate_handler! and AppManifest::commands exactly"
+        );
+    }
+
+    #[test]
+    fn lifecycle_hooks_shutdown_subprocesses_on_close_and_exit() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lib_rs = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read src/lib.rs");
+        let prod_code = lib_rs
+            .split("#[cfg(test)]")
+            .next()
+            .expect("lib.rs has non-test code");
+        assert!(
+            prod_code.contains("WindowEvent::CloseRequested")
+                && prod_code.contains("WindowEvent::Destroyed")
+                && prod_code.contains("RunEvent::ExitRequested")
+                && prod_code.contains("RunEvent::Exit"),
+            "desktop shell must hook window close and app exit events"
+        );
+        let shutdown_calls = prod_code
+            .matches("shutdown_subprocesses_with_timeout")
+            .count();
+        assert!(
+            shutdown_calls >= 2,
+            "both window close and app exit hooks must call shutdown_subprocesses_with_timeout, found {shutdown_calls}"
         );
     }
 

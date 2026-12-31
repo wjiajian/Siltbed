@@ -55,6 +55,7 @@ const ICON_NAMES = [
   "settings",
   "shield_checkmark",
   "shield_lock",
+  "sparkle",
   "target",
   "warning",
   "weather_moon",

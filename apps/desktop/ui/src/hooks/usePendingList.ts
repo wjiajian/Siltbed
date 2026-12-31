@@ -25,11 +25,13 @@ interface UsePendingListParams {
   transport: DesktopTransport;
   projectFilter: string;
   providerFilter: string;
+  backgroundOnly?: boolean;
   refreshToken: number;
   reconnectToken: number;
   submittingRef: React.RefObject<boolean>;
   hasDisplayedItem: () => boolean;
   onFetched: (event: PendingListFetchedEvent) => Promise<void> | void;
+  onBackgroundFilterUnsupported?: () => void;
   onPresenceRequired: () => void;
   onConnectionIssue: (err: AppError) => void;
   onToast: (message: string, severity: "success" | "warning" | "error") => void;
@@ -43,11 +45,13 @@ export function usePendingList({
   transport,
   projectFilter,
   providerFilter,
+  backgroundOnly = false,
   refreshToken,
   reconnectToken,
   submittingRef,
   hasDisplayedItem,
   onFetched,
+  onBackgroundFilterUnsupported,
   onPresenceRequired,
   onConnectionIssue,
   onToast,
@@ -58,6 +62,7 @@ export function usePendingList({
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [pageError, setPageError] = useState<AppError | null>(null);
   const [routeMissing, setRouteMissing] = useState<boolean>(false);
+  const [backgroundFilterUnsupported, setBackgroundFilterUnsupported] = useState<boolean>(false);
 
   const itemsRef = useRef<PendingReviewItemView[]>([]);
   const listReqRef = useRef<number>(0);
@@ -70,6 +75,7 @@ export function usePendingList({
   const lastRefreshTokenRef = useRef<number>(refreshToken);
   const lastReconnectTokenRef = useRef<number>(reconnectToken);
   const onFetchedRef = useRef(onFetched);
+  const onBackgroundFilterUnsupportedRef = useRef(onBackgroundFilterUnsupported);
   const hasDisplayedItemRef = useRef(hasDisplayedItem);
   const onPresenceRequiredRef = useRef(onPresenceRequired);
   const onConnectionIssueRef = useRef(onConnectionIssue);
@@ -81,7 +87,8 @@ export function usePendingList({
 
   useLayoutEffect(() => {
     onFetchedRef.current = onFetched;
-  }, [onFetched]);
+    onBackgroundFilterUnsupportedRef.current = onBackgroundFilterUnsupported;
+  }, [onBackgroundFilterUnsupported, onFetched]);
 
   useLayoutEffect(() => {
     hasDisplayedItemRef.current = hasDisplayedItem;
@@ -108,12 +115,13 @@ export function usePendingList({
         project_id,
         provider: providerFilter === "all" ? null : providerFilter,
         native_session_id: null,
+        ...(backgroundOnly ? { background_only: true } : {}),
         memory_id: null,
         limit: PENDING_PAGE_LIMIT,
         cursor,
       };
     },
-    [projectFilter, providerFilter],
+    [backgroundOnly, projectFilter, providerFilter],
   );
 
   const fetchPages = useCallback(
@@ -196,6 +204,7 @@ export function usePendingList({
         setLoading(true);
         setPageError(null);
         setRouteMissing(false);
+        setBackgroundFilterUnsupported(false);
         loadedPagesRef.current = 1;
       }
 
@@ -214,6 +223,7 @@ export function usePendingList({
           autoRetryUsedRef.current = false;
           setPageError(null);
           setRouteMissing(false);
+          setBackgroundFilterUnsupported(false);
           setItems(fetched.items);
           setNextCursor(fetched.nextCursor);
           // Settle loading as soon as the latest effective request resolves (even if background
@@ -249,7 +259,14 @@ export function usePendingList({
         }
         if (err.kind === "route_not_found") {
           lastLoadFailedRef.current = true;
-          setRouteMissing(true);
+          if (backgroundOnly) {
+            setItems([]);
+            setNextCursor(null);
+            setBackgroundFilterUnsupported(true);
+            onBackgroundFilterUnsupportedRef.current?.();
+          } else {
+            setRouteMissing(true);
+          }
           return;
         }
         lastLoadFailedRef.current = true;
@@ -272,7 +289,7 @@ export function usePendingList({
         }
       }
     },
-    [fetchPages, submittingRef],
+    [backgroundOnly, fetchPages, submittingRef],
   );
 
   // Initial load & filter changes.
@@ -392,6 +409,7 @@ export function usePendingList({
     loadingMore,
     pageError,
     routeMissing,
+    backgroundFilterUnsupported,
     loadList,
     loadMore,
     retryLoad,

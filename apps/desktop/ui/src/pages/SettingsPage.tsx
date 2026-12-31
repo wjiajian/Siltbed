@@ -7,24 +7,34 @@ import type {
   ConnectionStatusView,
   DaemonStatusView,
   MaintenanceOverviewView,
+  ReflectApiEngineView,
   RemoteProfileView,
 } from "../bindings";
 import { Icon } from "../components/Icon";
+import { ReflectApiSubpage } from "../components/settings/ReflectApiSubpage";
+import { ReflectConsentSubpage } from "../components/settings/ReflectConsentSubpage";
 import { RemoteProviderWizard } from "../components/settings/RemoteProviderWizard";
 import { SettingsAccessSection } from "../components/settings/SettingsAccessSection";
 import { SettingsAppearanceSection } from "../components/settings/SettingsAppearanceSection";
 import { SettingsEmbeddingSection } from "../components/settings/SettingsEmbeddingSection";
 import { SettingsMaintenanceSection } from "../components/settings/SettingsMaintenanceSection";
+import { SettingsReflectSection } from "../components/settings/SettingsReflectSection";
 import { SettingsSourcesSection } from "../components/settings/SettingsSourcesSection";
 import { SettingsStatusSection } from "../components/settings/SettingsStatusSection";
 import type { BackupBannerOutcome, ScanBannerOutcome } from "../hooks/useMaintenance";
+import type { ReflectDataController } from "../hooks/useReflectData";
 import { useSettingsData } from "../hooks/useSettingsData";
 import type { FluentIconName } from "../icons/fluentIcons";
 import { summarizeMaintenanceSection } from "../utils/maintenanceFormat";
+import { summarizeReflectSection } from "../utils/reflectFormat";
 import {
+  createEditReflectApiDraft,
   createEditRemoteDraft,
+  createEmptyReflectApiDraft,
   createEmptyRemoteDraft,
+  getReflectApiDraft,
   getRemoteDraft,
+  type ReflectSubpageState,
   type RemoteProviderDraftStore,
   type RemoteProviderFormDraft,
   type RemoteWizardState,
@@ -89,6 +99,10 @@ export interface SettingsPageProps {
   onCreateBackup?(): void;
   onTriggerScan?(): void;
   onRetryCleanup?(): void;
+  // R2 Background Reflection state owned by App's useReflectData hook (§11.3)
+  reflect?: ReflectDataController;
+  initialReflectSubpage?: ReflectSubpageState;
+  onGoToPendingFromReflect?(): void;
 }
 
 interface SectionNavItem {
@@ -143,6 +157,9 @@ export function SettingsPage({
   onCreateBackup,
   onTriggerScan,
   onRetryCleanup,
+  reflect,
+  initialReflectSubpage = null,
+  onGoToPendingFromReflect,
 }: SettingsPageProps) {
   const [wizardEntry, setWizardEntry] = useState<{
     state: Exclude<RemoteWizardState, null>;
@@ -173,6 +190,34 @@ export function SettingsPage({
     wizardEntry.openedAtMaskSeq === maskActivationSeq
       ? wizardEntry.state
       : null;
+
+  const [reflectSubpageEntry, setReflectSubpageEntry] = useState<{
+    state: Exclude<ReflectSubpageState, null>;
+    openedAtMaskSeq: number;
+  } | null>(() => {
+    if (activeSection !== "reflect" || !initialReflectSubpage) {
+      return null;
+    }
+    return {
+      state: initialReflectSubpage,
+      openedAtMaskSeq: maskActivationSeq,
+    };
+  });
+
+  // Synchronously closes any open reflect subpage when masking activates (§11.3).
+  const reflectSubpage: ReflectSubpageState =
+    activeSection === "reflect" &&
+    reflectSubpageEntry !== null &&
+    reflectSubpageEntry.openedAtMaskSeq === maskActivationSeq
+      ? reflectSubpageEntry.state
+      : null;
+
+  const updateReflectSubpage = useCallback(
+    (next: ReflectSubpageState) => {
+      setReflectSubpageEntry(next ? { state: next, openedAtMaskSeq: maskActivationSeq } : null);
+    },
+    [maskActivationSeq],
+  );
 
   const settings = useSettingsData({
     transport,
@@ -286,6 +331,20 @@ export function SettingsPage({
       ),
     },
     {
+      id: "reflect",
+      icon: "sparkle",
+      title: "后台整理",
+      summary: reflect
+        ? summarizeReflectSection({
+            status: reflect.status,
+            statusLoading: reflect.statusLoading,
+            statusError: reflect.statusError,
+            engines: reflect.engines,
+            enginesError: reflect.enginesError,
+          })
+        : "没有读到",
+    },
+    {
       id: "appearance",
       icon: "weather_moon",
       title: "外观",
@@ -310,11 +369,45 @@ export function SettingsPage({
     },
   ];
 
+  const anySettingsBusy = settings.settingsBusy || Boolean(reflect?.mutating);
+
+  const handleOpenAddReflectApi = () => {
+    if (!reflect) return;
+    if (!getReflectApiDraft(reflect.apiDrafts, null)) {
+      reflect.setApiDraft(null, createEmptyReflectApiDraft());
+    }
+    updateReflectSubpage({ kind: "api", name: null });
+  };
+
+  const handleOpenEditReflectApi = (api: ReflectApiEngineView) => {
+    if (!reflect) return;
+    if (!getReflectApiDraft(reflect.apiDrafts, api.name)) {
+      reflect.setApiDraft(api.name, createEditReflectApiDraft(api));
+    }
+    updateReflectSubpage({ kind: "api", name: api.name });
+  };
+
+  const handleOpenReflectConsent = (mode: "initial" | "edit_scope" | "reconsent") => {
+    const existingConsent = reflect?.status?.consent ?? null;
+    updateReflectSubpage({
+      kind: "consent",
+      mode,
+      step: 1,
+      selectedCanonicalIds:
+        mode !== "initial" && existingConsent ? [...existingConsent.allowed_project_ids] : [],
+      includeBacklog:
+        mode !== "initial" && existingConsent ? existingConsent.include_backlog : false,
+    });
+  };
+
   const handleSelectSection = (next: SettingsSectionId) => {
-    if (settings.settingsBusy || next === activeSection) return;
+    if (anySettingsBusy || next === activeSection) return;
     if (activeSection === "search" && wizard !== null) {
       setWizardEntry(null);
       onRemoteStep1ProfileChange(undefined);
+    }
+    if (activeSection === "reflect" && reflectSubpage !== null) {
+      setReflectSubpageEntry(null);
     }
     onSelectSection(next);
   };
@@ -342,7 +435,7 @@ export function SettingsPage({
               type="button"
               className="nav-item settings-nav-item"
               aria-current={current ? "true" : undefined}
-              disabled={settings.settingsBusy}
+              disabled={anySettingsBusy}
               onClick={() => handleSelectSection(item.id)}
             >
               <Icon name={item.icon} />
@@ -429,6 +522,57 @@ export function SettingsPage({
                   void settings.reloadEmbeddingStatus();
                   void settings.reloadConsentSummary();
                 }}
+              />
+            )
+          ) : activeSection === "reflect" && reflect ? (
+            reflectSubpage?.kind === "api" ? (
+              (() => {
+                const existingApi =
+                  reflectSubpage.name !== null
+                    ? (reflect.engines?.apis.find((a) => a.name === reflectSubpage.name) ?? null)
+                    : null;
+                const apiDraft =
+                  getReflectApiDraft(reflect.apiDrafts, reflectSubpage.name) ??
+                  (existingApi
+                    ? createEditReflectApiDraft(existingApi)
+                    : createEmptyReflectApiDraft());
+                return (
+                  <ReflectApiSubpage
+                    draft={apiDraft}
+                    existingApi={existingApi}
+                    busy={anySettingsBusy}
+                    onDraftChange={(next) => reflect.setApiDraft(reflectSubpage.name, next)}
+                    onClearDraft={() => reflect.clearApiDraft(reflectSubpage.name)}
+                    onSaveApi={reflect.saveApi}
+                    onClose={() => updateReflectSubpage(null)}
+                  />
+                );
+              })()
+            ) : reflectSubpage?.kind === "consent" ? (
+              <ReflectConsentSubpage
+                transport={transport}
+                state={reflectSubpage}
+                engines={reflect.engines}
+                busy={anySettingsBusy}
+                presenceGated={presenceGated}
+                presenceBusy={presenceBusy}
+                presenceGateError={presenceGateError}
+                maskEpoch={maskActivationSeq}
+                contentVersion={contentVersion}
+                onStateChange={(next) => updateReflectSubpage(next)}
+                onGrantConsent={reflect.grantConsent}
+                onClose={() => updateReflectSubpage(null)}
+                onVerifyPresence={onVerifyPresence}
+                onConnectionIssue={onConnectionIssue}
+              />
+            ) : (
+              <SettingsReflectSection
+                reflect={reflect}
+                busy={anySettingsBusy}
+                onOpenAddApi={handleOpenAddReflectApi}
+                onOpenEditApi={handleOpenEditReflectApi}
+                onOpenConsent={handleOpenReflectConsent}
+                onGoToPendingReviews={() => onGoToPendingFromReflect?.()}
               />
             )
           ) : activeSection === "appearance" ? (

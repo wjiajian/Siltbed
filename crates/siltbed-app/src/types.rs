@@ -670,6 +670,9 @@ pub struct ReviewFilterInput {
     #[serde(default)]
     pub native_session_id: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background_only: bool,
+    #[serde(default)]
     pub memory_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
@@ -854,6 +857,7 @@ impl From<EffectiveVersionReviewInfo> for EffectiveVersionReviewView {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct PendingReviewItemView {
@@ -891,6 +895,9 @@ pub struct PendingReviewItemView {
     pub pending_supersede: Option<SupersedeTargetView>,
     pub head_evidence: Vec<EvidenceSummaryView>,
     pub effective_evidence_stale: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
     pub hidden_chars: bool,
 }
 
@@ -947,6 +954,7 @@ impl From<PendingReviewItem> for PendingReviewItemView {
             pending_supersede: item.pending_supersede.map(Into::into),
             head_evidence,
             effective_evidence_stale: item.effective_evidence_stale,
+            background: item.background,
             hidden_chars,
         }
     }
@@ -1046,6 +1054,9 @@ pub struct MemoryListItemView {
     #[cfg_attr(test, ts(type = "number | null"))]
     pub approved_at: Option<i64>,
     pub provider: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
     pub hidden_chars: bool,
 }
 
@@ -1079,6 +1090,7 @@ impl From<MemoryListItem> for MemoryListItemView {
             recorded_at: item.recorded_at,
             approved_at: item.approved_at,
             provider: item.provider,
+            background: item.background,
             hidden_chars,
         }
     }
@@ -1181,6 +1193,9 @@ pub struct VersionHistoryItemView {
     pub valid_to: Option<i64>,
     #[cfg_attr(test, ts(type = "number | null"))]
     pub expires_at: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
 }
 
 /// Audit review entry from `memory_reviews`. Never guesses or substitutes a provider.
@@ -1256,6 +1271,9 @@ pub struct OpenedVersionView {
     pub session_id: Option<String>,
     pub refs: Vec<MemoryRefView>,
     pub evidence: Vec<EvidenceBriefView>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub background: bool,
     pub hidden_chars: bool,
 }
 
@@ -1326,6 +1344,7 @@ impl OpenedVersionView {
                 .map(|id| id.as_str().to_string()),
             refs,
             evidence,
+            background: prov.is_some_and(|p| p.background),
             hidden_chars,
         }
     }
@@ -1367,6 +1386,7 @@ impl MemoryDetailView {
                     valid_from: meta.and_then(|m| m.valid_from),
                     valid_to: meta.and_then(|m| m.valid_to),
                     expires_at: meta.and_then(|m| m.expires_at),
+                    background: vp.background,
                 }
             })
             .collect();
@@ -1757,6 +1777,68 @@ pub struct BatchApproveItemResult {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct BatchApproveResultView {
     pub results: Vec<BatchApproveItemResult>,
+    pub stopped_on_unknown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BatchDismissItemInput {
+    pub memory_id: String,
+    pub version_id: String,
+    pub expected_state: ExpectedMemoryStateInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BatchDismissInput {
+    pub items: Vec<BatchDismissItemInput>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum BatchDismissSkipReason {
+    NotPending,
+    StateChanged,
+    NotProposed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BatchDismissItemStatus {
+    Dismissed {
+        version_id: String,
+    },
+    Skipped {
+        reason: BatchDismissSkipReason,
+        message: String,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
+    OutcomeUnknown {
+        error: AppError,
+    },
+    NotSubmitted {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BatchDismissItemResult {
+    pub memory_id: String,
+    pub result: BatchDismissItemStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct BatchDismissResultView {
+    pub results: Vec<BatchDismissItemResult>,
     pub stopped_on_unknown: bool,
 }
 

@@ -320,6 +320,9 @@ pub struct RemoteProfileView {
     pub key: RemoteKeyStateView,
     pub in_use: bool,
     pub consented: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub old_key_retained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

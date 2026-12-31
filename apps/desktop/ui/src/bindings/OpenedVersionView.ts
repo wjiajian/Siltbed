@@ -5,4 +5,4 @@ import type { MemoryCategoryView } from "./MemoryCategoryView";
 import type { MemoryRefView } from "./MemoryRefView";
 import type { MemoryStanceView } from "./MemoryStanceView";
 
-export type OpenedVersionView = { version_id: string, category: MemoryCategoryView, stance: MemoryStanceView, author_kind: AuthorKindView, recorded_at: number, valid_from: number | null, valid_to: number | null, expires_at: number | null, content_hash: string, title: string, body: string, reason: string, provider: string | null, native_session_id: string | null, session_id: string | null, refs: Array<MemoryRefView>, evidence: Array<EvidenceBriefView>, hidden_chars: boolean, };
+export type OpenedVersionView = { version_id: string, category: MemoryCategoryView, stance: MemoryStanceView, author_kind: AuthorKindView, recorded_at: number, valid_from: number | null, valid_to: number | null, expires_at: number | null, content_hash: string, title: string, body: string, reason: string, provider: string | null, native_session_id: string | null, session_id: string | null, refs: Array<MemoryRefView>, evidence: Array<EvidenceBriefView>, background?: boolean, hidden_chars: boolean, };

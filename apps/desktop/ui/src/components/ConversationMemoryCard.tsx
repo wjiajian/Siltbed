@@ -676,6 +676,9 @@ export function ConversationMemoryCard({
             <span className="conv-card-status">
               <Icon name={statusInfo.icon} size={16} />
               <span>{statusInfo.label}</span>
+              {(item.pending?.background ?? item.memory.background ?? false) && (
+                <span className="reflect-badge">后台整理</span>
+              )}
             </span>
             <span className="conv-card-title bidi-isolate">{title}</span>
           </button>

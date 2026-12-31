@@ -15,6 +15,9 @@ import type {
   PendingReviewItemView,
   PresenceStatusView,
   ProjectSummaryView,
+  ReflectConsentPreviewView,
+  ReflectEnginesView,
+  ReflectStatusView,
   RemoteProfileView,
   SourceStatusView,
   SourcesView,
@@ -477,6 +480,79 @@ export function makeConsentPreview(
   };
 }
 
+export function makeReflectEngines(
+  overrides: Partial<ReflectEnginesView> = {},
+): ReflectEnginesView {
+  return {
+    config: {
+      state: "off",
+      reason: null,
+      reason_message: null,
+      sources: { claude_code: null, codex: null, antigravity: null },
+    },
+    agents: [
+      { kind: "claude-code", detected: "/opt/homebrew/bin/claude", configured: null },
+      { kind: "codex", detected: null, configured: null },
+    ],
+    apis: [],
+    invalid_engines: [],
+    ...overrides,
+  };
+}
+
+export function makeReflectStatus(
+  overrides: Partial<ReflectStatusView> = {},
+): ReflectStatusView {
+  return {
+    state: { state: "off" },
+    consent: null,
+    consent_revision: 0,
+    sources: [],
+    daily_limit: 20,
+    pending_limit: 20,
+    reflected_today: 0,
+    waiting_sessions: 0,
+    waiting_new_sessions: 0,
+    waiting_backlog_sessions: 0,
+    pending_proposals: 0,
+    approved_proposals: 0,
+    dismissed_proposals: 0,
+    total_proposals: 0,
+    approval_rate: null,
+    blocked_sessions: 0,
+    failed_sessions: 0,
+    ...overrides,
+  };
+}
+
+export function makeReflectConsentPreview(
+  overrides: Partial<ReflectConsentPreviewView> = {},
+): ReflectConsentPreviewView {
+  return {
+    sources: [
+      {
+        provider: "claude_code",
+        engine_id: "eid-claude-1",
+        engine_kind: "claude-code",
+        destination: "claude",
+        model: "sonnet",
+      },
+    ],
+    additional_party_sources: [],
+    projects: [
+      { project_id: "proj-alpha", name: "示例项目甲", hidden_chars: false },
+      { project_id: "proj-alpha-old", name: "旧项目甲", hidden_chars: false },
+    ],
+    include_backlog: false,
+    sessions: 5,
+    chars: 12400,
+    additional_party_projects: [],
+    consent_revision: 1,
+    all_loopback: false,
+    ...overrides,
+  };
+}
+
 export function createFakeTransport(
   overrides: Partial<DesktopTransport> = {},
 ): MockedTransport {
@@ -566,6 +642,13 @@ export function createFakeTransport(
         version_id: input.version_id,
         superseded_memories: [],
       },
+    })),
+    batchDismiss: vi.fn(async (input) => ({
+      results: input.items.map((it) => ({
+        memory_id: it.memory_id,
+        result: { status: "dismissed" as const, version_id: it.version_id },
+      })),
+      stopped_on_unknown: false,
     })),
     dismissSession: vi.fn(async () => ({
       outcome: "completed" as const,
@@ -727,6 +810,114 @@ export function createFakeTransport(
         blocked: 0,
         unreadable: 0,
         rejected: 0,
+      },
+    })),
+    reflectStatus: vi.fn(async () => ({
+      state: { state: "off" as const },
+      consent: null,
+      consent_revision: 0,
+      sources: [],
+      daily_limit: 20,
+      pending_limit: 20,
+      reflected_today: 0,
+      waiting_sessions: 0,
+      waiting_new_sessions: 0,
+      waiting_backlog_sessions: 0,
+      pending_proposals: 0,
+      approved_proposals: 0,
+      dismissed_proposals: 0,
+      total_proposals: 0,
+      approval_rate: null,
+      blocked_sessions: 0,
+      failed_sessions: 0,
+    })),
+    reflectEngines: vi.fn(async () => ({
+      config: {
+        state: "off" as const,
+        reason: null,
+        reason_message: null,
+        sources: { claude_code: null, codex: null, antigravity: null },
+      },
+      agents: [
+        { kind: "claude-code" as const, detected: null, configured: null },
+        { kind: "codex" as const, detected: null, configured: null },
+      ],
+      apis: [],
+      invalid_engines: [],
+    })),
+    reflectTestStatus: vi.fn(async () => ({ state: "idle" as const })),
+    reflectConsentPreview: vi.fn(async (input) => ({
+      sources: [],
+      additional_party_sources: [],
+      projects: [],
+      include_backlog: input.include_backlog,
+      sessions: 0,
+      chars: 0,
+      additional_party_projects: [],
+      consent_revision: 0,
+      all_loopback: false,
+    })),
+    assignReflectSource: vi.fn(async () => ({ daemon: "reloaded" as const })),
+    setReflectAgent: vi.fn(async (input) => ({
+      agent: {
+        name: input.kind,
+        program: "/opt/homebrew/bin/claude",
+        model: input.model,
+        engine_id: "fake-engine-id",
+        executable: true,
+      },
+      daemon: "reloaded" as const,
+    })),
+    saveReflectApi: vi.fn(async (input) => ({
+      api: {
+        name: input.name ?? "api",
+        base_url: input.base_url,
+        host: "api.example.com",
+        loopback: false,
+        model: input.model,
+        json_schema: input.json_schema,
+        key: input.api_key ? ("ready" as const) : ("none" as const),
+        engine_id: "fake-api-engine-id",
+      },
+      daemon: "reloaded" as const,
+    })),
+    testReflectEngine: vi.fn(async (input) => ({
+      engine_name: input.engine_name,
+      engine_id: input.expected_engine_id,
+      elapsed_ms: 100,
+      proposals: 1,
+      dropped: 0,
+    })),
+    cancelReflectTest: vi.fn(async () => ({ state: "idle" as const })),
+    grantReflectConsent: vi.fn(async (input) => ({
+      revision: input.expected_consent_revision + 1,
+      granted_at: FIXTURE_NOW,
+      include_backlog: input.include_backlog,
+      sources: [],
+      allowed_project_ids: input.project_ids,
+      allowed_project_count: input.project_ids.length,
+    })),
+    revokeReflectConsent: vi.fn(async () => ({ revision: 1 })),
+    runReflectNow: vi.fn(async () => ({
+      accepted: false,
+      status: {
+        state: { state: "off" as const },
+        consent: null,
+        consent_revision: 0,
+        sources: [],
+        daily_limit: 20,
+        pending_limit: 20,
+        reflected_today: 0,
+        waiting_sessions: 0,
+        waiting_new_sessions: 0,
+        waiting_backlog_sessions: 0,
+        pending_proposals: 0,
+        approved_proposals: 0,
+        dismissed_proposals: 0,
+        total_proposals: 0,
+        approval_rate: null,
+        blocked_sessions: 0,
+        failed_sessions: 0,
       },
     })),
     getThemePreference: vi.fn(async () => theme),

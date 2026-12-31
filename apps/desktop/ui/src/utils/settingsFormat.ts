@@ -369,12 +369,12 @@ export function formatDaemonReloadNotice(
       };
     case "outdated":
       return {
-        message: `配置已改为${subject}，但后台服务版本较旧，未能重新加载，请先更新 silt。`,
+        message: `配置已改为${subject}，但后台服务版本较旧，暂未确认新配置已生效，请先更新 silt。`,
         severity: "warning",
       };
     case "failed":
       return {
-        message: `配置已改为${subject}，但通知后台服务重新加载失败，请刷新核对状态。`,
+        message: `配置已改为${subject}，但暂未确认新配置已生效，请刷新核对状态。`,
         severity: "warning",
       };
   }
@@ -424,12 +424,14 @@ export function formatRevokeConsentNotice(
       };
     case "outdated":
       return {
-        message: "已撤销外发同意并已停用配置，但后台服务版本较旧，未能重新加载。",
+        message:
+          "已撤销外发同意并已停用配置，但后台服务版本较旧，暂未确认新配置已生效，请先更新 silt。",
         severity: "warning",
       };
     case "failed":
       return {
-        message: "已撤销外发同意并已停用配置，但通知后台服务重新加载失败，请刷新核对状态。",
+        message:
+          "已撤销外发同意并已停用配置，但暂未确认新配置已生效，请刷新核对状态。",
         severity: "warning",
       };
   }

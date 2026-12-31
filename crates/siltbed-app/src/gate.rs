@@ -87,6 +87,7 @@ pub enum ActionTier {
 pub enum PromptAction {
     Approve,
     BatchApprove,
+    BatchDismiss,
     EditAndApprove,
     Dismiss,
     DismissSession,
@@ -104,12 +105,18 @@ pub enum PromptAction {
     UseBuiltinModel,
     UndoSession,
     CreateBackup,
+    AssignReflectSource,
+    SetReflectAgent,
+    TestReflectEngine,
+    RunReflectNow,
     CriticalHardDelete,
     CriticalRelaxAccess,
     CriticalDisableRequireTerminal,
     CriticalGrantRemoteConsent,
     CriticalEnableRemoteProvider,
     CriticalSaveSecret,
+    CriticalSaveReflectApi,
+    CriticalGrantReflectConsent,
 }
 
 impl PromptAction {
@@ -117,6 +124,7 @@ impl PromptAction {
         match self {
             Self::Approve
             | Self::BatchApprove
+            | Self::BatchDismiss
             | Self::EditAndApprove
             | Self::Dismiss
             | Self::DismissSession
@@ -133,13 +141,19 @@ impl PromptAction {
             | Self::DownloadBuiltinModel
             | Self::UseBuiltinModel
             | Self::UndoSession
-            | Self::CreateBackup => ActionTier::Mutate,
+            | Self::CreateBackup
+            | Self::AssignReflectSource
+            | Self::SetReflectAgent
+            | Self::TestReflectEngine
+            | Self::RunReflectNow => ActionTier::Mutate,
             Self::CriticalHardDelete
             | Self::CriticalRelaxAccess
             | Self::CriticalDisableRequireTerminal
             | Self::CriticalGrantRemoteConsent
             | Self::CriticalEnableRemoteProvider
-            | Self::CriticalSaveSecret => ActionTier::Critical,
+            | Self::CriticalSaveSecret
+            | Self::CriticalSaveReflectApi
+            | Self::CriticalGrantReflectConsent => ActionTier::Critical,
         }
     }
 }
@@ -153,7 +167,16 @@ pub(crate) enum HardDeleteTargetKind {
     Project,
 }
 
-/// Structured detail carried by D3/D4 prompts so Rust formats every word (§17.4, §19.3).
+/// One source line rendered inside a Rust-generated reflection consent dialog (§11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReflectConsentPromptSource {
+    pub(crate) source_label: &'static str,
+    pub(crate) destination: String,
+    pub(crate) model: String,
+    pub(crate) additional_party: bool,
+}
+
+/// Structured detail carried by D3/D4/R2 prompts so Rust formats every word (§17.4, §19.3, §11.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptDetail {
     None,
@@ -196,6 +219,29 @@ pub(crate) enum PromptDetail {
     UndoSession {
         provider: String,
         memories_to_change: usize,
+    },
+    ReflectAssign {
+        source_label: &'static str,
+        target_desc: Option<String>,
+        additional_party: bool,
+    },
+    ReflectSetAgent {
+        kind_label: &'static str,
+        model_label: Option<String>,
+    },
+    ReflectSaveApi {
+        host: String,
+        model_name: String,
+        is_replace: bool,
+    },
+    ReflectTest {
+        is_local_agent: bool,
+        target_desc: String,
+    },
+    ReflectConsent {
+        sources: Vec<ReflectConsentPromptSource>,
+        project_count: usize,
+        include_backlog: bool,
     },
 }
 
@@ -387,6 +433,77 @@ impl PromptSpec {
         }
     }
 
+    pub(crate) fn assign_reflect_source(
+        source_label: &'static str,
+        target_desc: Option<String>,
+        additional_party: bool,
+    ) -> Self {
+        Self {
+            action: PromptAction::AssignReflectSource,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::ReflectAssign {
+                source_label,
+                target_desc,
+                additional_party,
+            },
+        }
+    }
+
+    pub(crate) fn set_reflect_agent(kind_label: &'static str, model_label: Option<String>) -> Self {
+        Self {
+            action: PromptAction::SetReflectAgent,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::ReflectSetAgent {
+                kind_label,
+                model_label,
+            },
+        }
+    }
+
+    pub(crate) fn save_reflect_api(host: String, model_name: String, is_replace: bool) -> Self {
+        Self {
+            action: PromptAction::CriticalSaveReflectApi,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::ReflectSaveApi {
+                host,
+                model_name,
+                is_replace,
+            },
+        }
+    }
+
+    pub(crate) fn test_reflect_engine(is_local_agent: bool, target_desc: String) -> Self {
+        Self {
+            action: PromptAction::TestReflectEngine,
+            count: None,
+            stored_title: None,
+            detail: PromptDetail::ReflectTest {
+                is_local_agent,
+                target_desc,
+            },
+        }
+    }
+
+    pub(crate) fn grant_reflect_consent(
+        sources: Vec<ReflectConsentPromptSource>,
+        project_count: usize,
+        include_backlog: bool,
+    ) -> Self {
+        Self {
+            action: PromptAction::CriticalGrantReflectConsent,
+            count: Some(project_count),
+            stored_title: None,
+            detail: PromptDetail::ReflectConsent {
+                sources,
+                project_count,
+                include_backlog,
+            },
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn render(&self) -> String {
         const MAX_PROMPT_DIR_CHARS: usize = 48;
@@ -537,12 +654,112 @@ impl PromptSpec {
                 let safe_provider = sanitize_prompt_inline(provider);
                 return format!("撤销 {safe_provider} 会话写入的 {memories_to_change} 条记忆");
             }
+            (
+                PromptAction::AssignReflectSource,
+                PromptDetail::ReflectAssign {
+                    source_label,
+                    target_desc,
+                    additional_party,
+                },
+            ) => match target_desc {
+                Some(target) => {
+                    let safe_target = sanitize_prompt_inline(target);
+                    let extra = if *additional_party {
+                        "（多一家会看到）"
+                    } else {
+                        ""
+                    };
+                    return format!("将「{source_label}」的后台整理交给 {safe_target}{extra}");
+                }
+                None => return format!("将「{source_label}」的后台整理设为不整理"),
+            },
+            (
+                PromptAction::SetReflectAgent,
+                PromptDetail::ReflectSetAgent {
+                    kind_label,
+                    model_label,
+                },
+            ) => match model_label {
+                Some(model) => {
+                    let safe_model = sanitize_prompt_inline(model);
+                    return format!("将本机「{kind_label}」的后台整理模型设为 {safe_model}");
+                }
+                None => return format!("将本机「{kind_label}」的后台整理模型设为默认模型"),
+            },
+            (
+                PromptAction::CriticalSaveReflectApi,
+                PromptDetail::ReflectSaveApi {
+                    host,
+                    model_name,
+                    is_replace,
+                },
+            ) => {
+                // Hostname is NEVER elided (§17.4, §11.2).
+                let safe_host = sanitize_prompt_inline(host);
+                let safe_model = sanitize_prompt_inline(model_name);
+                let verb = if *is_replace { "修改" } else { "保存" };
+                return format!(
+                    "{verb}后台整理自定义接口配置（主机：{safe_host}，模型：{safe_model}）"
+                );
+            }
+            (
+                PromptAction::TestReflectEngine,
+                PromptDetail::ReflectTest {
+                    is_local_agent,
+                    target_desc,
+                },
+            ) => {
+                if *is_local_agent {
+                    let safe_prog =
+                        sanitize_prompt_middle_ellipsis(target_desc, MAX_PROMPT_DIR_CHARS);
+                    return format!(
+                        "测试后台整理引擎：运行本机程序 {safe_prog}（仅发送内置样例对话）"
+                    );
+                }
+                let safe_host = sanitize_prompt_inline(target_desc);
+                return format!("测试后台整理引擎：连接主机 {safe_host}（仅发送内置样例对话）");
+            }
+            (
+                PromptAction::CriticalGrantReflectConsent,
+                PromptDetail::ReflectConsent {
+                    sources,
+                    project_count,
+                    include_backlog,
+                },
+            ) => {
+                let scope = if *include_backlog {
+                    "包含以前的对话"
+                } else {
+                    "仅今后新对话"
+                };
+                let parts: Vec<String> = sources
+                    .iter()
+                    .map(|s| {
+                        let safe_dest = sanitize_prompt_inline(&s.destination);
+                        let safe_model = sanitize_prompt_inline(&s.model);
+                        let extra = if s.additional_party {
+                            "，多一家会看到"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{}→{}（模型：{}{extra}）",
+                            s.source_label, safe_dest, safe_model
+                        )
+                    })
+                    .collect();
+                return format!(
+                    "同意后台整理（{project_count} 个项目，{scope}）：{}",
+                    parts.join("；")
+                );
+            }
             _ => {}
         }
 
         let base = match self.action {
             PromptAction::Approve => format!("批准 {} 条记忆", self.count.unwrap_or(1)),
             PromptAction::BatchApprove => format!("批量批准 {} 条记忆", self.count.unwrap_or(1)),
+            PromptAction::BatchDismiss => format!("批量驳回 {} 条记忆", self.count.unwrap_or(1)),
             PromptAction::EditAndApprove => {
                 format!("修改并批准 {} 条记忆", self.count.unwrap_or(1))
             }
@@ -566,6 +783,10 @@ impl PromptSpec {
                 format!("撤销会话写入的 {} 条记忆", self.count.unwrap_or(1))
             }
             PromptAction::CreateBackup => "立即创建本地记忆库备份".to_string(),
+            PromptAction::AssignReflectSource => "修改后台整理来源配置".to_string(),
+            PromptAction::SetReflectAgent => "修改后台整理本机 Agent 模型".to_string(),
+            PromptAction::TestReflectEngine => "测试后台整理引擎（仅发送内置样例）".to_string(),
+            PromptAction::RunReflectNow => "立即触发一轮后台整理".to_string(),
             PromptAction::CriticalHardDelete => {
                 if let Some(n) = self.count {
                     format!("永久删除 {n} 项内容（不可恢复）")
@@ -581,6 +802,8 @@ impl PromptSpec {
             PromptAction::CriticalGrantRemoteConsent => "同意向在线向量服务外发内容".to_string(),
             PromptAction::CriticalEnableRemoteProvider => "切换到在线向量供应商".to_string(),
             PromptAction::CriticalSaveSecret => "保存在线向量服务密钥".to_string(),
+            PromptAction::CriticalSaveReflectApi => "保存后台整理自定义接口配置".to_string(),
+            PromptAction::CriticalGrantReflectConsent => "同意开启后台整理".to_string(),
         };
 
         if let Some(raw_title) = self.stored_title.as_deref() {

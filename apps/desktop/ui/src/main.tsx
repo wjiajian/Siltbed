@@ -11,7 +11,7 @@ import type {
   UndoDialogRequest,
 } from "./hooks/useMaintenance";
 import type { ConversationTarget } from "./utils/navigation";
-import type { SettingsSectionId } from "./utils/settingsDraft";
+import type { ReflectSubpageState, SettingsSectionId } from "./utils/settingsDraft";
 
 function parseMockInitialOptions(): AppInitialOptions | undefined {
   if (!__SILTBED_MOCK_MODE__) {
@@ -52,6 +52,7 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     initialPage = "search";
   } else if (
     scenario.startsWith("settings") ||
+    scenario.startsWith("reflect-") ||
     scenario.startsWith("d4-settings-maintenance") ||
     scenario.startsWith("d4-backup-unknown-")
   ) {
@@ -117,11 +118,14 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     secParam === "access" ||
     secParam === "sources" ||
     secParam === "search" ||
+    secParam === "reflect" ||
     secParam === "appearance" ||
     secParam === "status" ||
     secParam === "maintenance"
   ) {
     initialSettingsSection = secParam;
+  } else if (scenario.startsWith("reflect-")) {
+    initialSettingsSection = "reflect";
   } else if (
     scenario.startsWith("d4-settings-maintenance") ||
     scenario.startsWith("d4-backup-unknown-")
@@ -448,13 +452,44 @@ function parseMockInitialOptions(): AppInitialOptions | undefined {
     initialStashedDraftNotice = "error";
   }
 
+  let initialReflectSubpage: ReflectSubpageState = null;
+  if (scenario === "reflect-subpage-api") {
+    initialReflectSubpage = { kind: "api", name: "api" };
+  } else if (scenario === "reflect-subpage-consent-step1") {
+    initialReflectSubpage = {
+      kind: "consent",
+      mode: "initial",
+      step: 1,
+      selectedCanonicalIds: ["proj-morning-report"],
+      includeBacklog: false,
+    };
+  } else if (scenario === "reflect-subpage-consent-step2") {
+    initialReflectSubpage = {
+      kind: "consent",
+      mode: "initial",
+      step: 2,
+      selectedCanonicalIds: ["proj-morning-report", "proj-mini-site"],
+      includeBacklog: true,
+    };
+  } else if (scenario === "reflect-subpage-consent-loopback") {
+    initialReflectSubpage = {
+      kind: "consent",
+      mode: "initial",
+      step: 2,
+      selectedCanonicalIds: ["proj-morning-report"],
+      includeBacklog: false,
+    };
+  }
+
   return {
     initialPage,
     initialSettingsSection,
+    initialReflectSubpage,
     initialFocusMemoryId,
     initialConversationTarget,
     initialSearchQuery,
     initialBatchMode: scenario === "review-batch",
+    initialBackgroundOnly: scenario === "review-reflect-filter",
     initialEditMode: scenario === "review-edit",
     initialOutcomeUnknown:
       scenario === "outcome-unknown"

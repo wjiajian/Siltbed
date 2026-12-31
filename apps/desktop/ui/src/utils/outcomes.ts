@@ -3,7 +3,9 @@ import type {
   ArchiveOutcomeView,
   BatchApproveItemStatus,
   BatchApproveSkipReason,
+  BatchDismissItemStatus,
   BatchDismissOutcomeView,
+  BatchDismissSkipReason,
   DismissArchiveOutcomeView,
   DismissOutcomeView,
   EditAndApproveOutcomeView,
@@ -687,6 +689,48 @@ export function describeBatchItemStatus(status: BatchApproveItemStatus): {
       };
     case "failed":
       return { label: "未批准", detail: status.message, tone: "error" };
+    case "outcome_unknown":
+      return {
+        label: "结果未知",
+        detail: "请求已发出但未收到完整回复，已停止提交后续条目，请刷新核对。",
+        tone: "error",
+      };
+    case "not_submitted":
+      return { label: "未提交", detail: status.message, tone: "warning" };
+    default:
+      return assertNever(status);
+  }
+}
+
+export function batchDismissSkipReasonLabel(reason: BatchDismissSkipReason): string {
+  switch (reason) {
+    case "not_pending":
+      return "已不在待审状态";
+    case "state_changed":
+      return "内容或状态已变化，需重新查看";
+    case "not_proposed":
+      return "当前不是待审提议";
+    default:
+      return assertNever(reason);
+  }
+}
+
+export function describeBatchDismissItemStatus(status: BatchDismissItemStatus): {
+  label: string;
+  detail: string;
+  tone: "success" | "warning" | "error";
+} {
+  switch (status.status) {
+    case "dismissed":
+      return { label: "已驳回", detail: "已驳回该提议", tone: "success" };
+    case "skipped":
+      return {
+        label: "已跳过",
+        detail: `${batchDismissSkipReasonLabel(status.reason)}（${status.message}）`,
+        tone: "warning",
+      };
+    case "failed":
+      return { label: "未驳回", detail: status.message, tone: "error" };
     case "outcome_unknown":
       return {
         label: "结果未知",

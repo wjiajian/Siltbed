@@ -151,9 +151,37 @@ describe("D3 settings pure utilities", () => {
     expect(formatDaemonReloadNotice("builtin", "qwen3", "unchanged").message).toContain(
       "没有重新加载",
     );
-    expect(formatDaemonReloadNotice("remote", "api.example.com", "outdated").severity).toBe(
-      "warning",
-    );
+    const outdatedNotice = formatDaemonReloadNotice("remote", "api.example.com", "outdated");
+    expect(outdatedNotice.severity).toBe("warning");
+    expect(outdatedNotice.message).toContain("暂未确认新配置已生效");
+    expect(outdatedNotice.message).toContain("请先更新 silt");
+
+    const failedNotice = formatDaemonReloadNotice("disable", "", "failed");
+    expect(failedNotice.severity).toBe("warning");
+    expect(failedNotice.message).toContain("暂未确认新配置已生效");
+    expect(failedNotice.message).toContain("请刷新核对");
+
+    const revokeOutdated = formatRevokeConsentNotice({
+      revoked: true,
+      revision: 2,
+      turned_off: true,
+      daemon: "outdated",
+      off_error: null,
+    });
+    expect(revokeOutdated.severity).toBe("warning");
+    expect(revokeOutdated.message).toContain("暂未确认新配置已生效");
+    expect(revokeOutdated.message).toContain("请先更新 silt");
+
+    const revokeFailed = formatRevokeConsentNotice({
+      revoked: true,
+      revision: 2,
+      turned_off: true,
+      daemon: "failed",
+      off_error: null,
+    });
+    expect(revokeFailed.severity).toBe("warning");
+    expect(revokeFailed.message).toContain("暂未确认新配置已生效");
+    expect(revokeFailed.message).toContain("请刷新核对");
 
     const revokeWithOffErr = formatRevokeConsentNotice({
       revoked: true,
@@ -1271,7 +1299,7 @@ describe("D3 review regressions (Blockers 1, 2, 3, 6, 8 & suggestions)", () => {
     });
     const user = renderSearch(t);
     await user.click(await screen.findByRole("button", { name: /只用关键词.*不加载/ }));
-    await screen.findByText(/通知后台服务重新加载失败/);
+    await screen.findByText(/但暂未确认新配置已生效，请刷新核对状态/);
 
     const kwBtn = screen.getByRole("button", { name: /只用关键词.*不加载/ });
     expect(kwBtn.getAttribute("aria-pressed")).toBe("false");

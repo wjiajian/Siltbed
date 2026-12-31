@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-reflect-api"
+description = "Enables the save_reflect_api command without any pre-configured scope."
+commands.allow = ["save_reflect_api"]
+
+[[permission]]
+identifier = "deny-save-reflect-api"
+description = "Denies the save_reflect_api command without any pre-configured scope."
+commands.deny = ["save_reflect_api"]

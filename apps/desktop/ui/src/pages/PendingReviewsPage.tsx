@@ -3,7 +3,6 @@ import type { ToastOptions } from "../App";
 import type { DesktopTransport } from "../api/types";
 import type {
   AppError,
-  BatchApproveResultView,
   EvidenceSummaryView,
   MemoryDetailView,
   PendingReviewItemView,
@@ -11,7 +10,7 @@ import type {
   SupersedeDecisionInput,
   SupersedeTargetView,
 } from "../bindings";
-import { BatchResultPanel } from "../components/BatchResultPanel";
+import { BatchResultPanel, type BatchOperationResult } from "../components/BatchResultPanel";
 import { RouteMissingView } from "../components/ConnectionView";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
@@ -58,6 +57,7 @@ import {
 import { copyDraftText } from "../utils/copyDraft";
 import {
   batchDisableReason,
+  batchDismissDisableReason,
   checkBodyEndVisible,
   classifyPendingKind,
   collectWhyReasons,
@@ -67,6 +67,7 @@ import {
   hasEvidenceWarning,
   evidenceWarningTitle,
   pendingKindLabel,
+  pruneBatchDismissSelection,
   pruneBatchSelection,
   resolveDisplayedVersion,
   type BatchSnapshot,
@@ -93,15 +94,17 @@ interface PendingReviewsPageProps {
   ): void;
   savedDraft: SavedEditDraft | null;
   onSavedDraftChange(next: SavedEditDraft | null): void;
-  batchResult: BatchApproveResultView | null;
+  batchResult: BatchOperationResult | null;
   batchResultTitles: ReadonlyMap<string, string>;
   onBatchResultChange(
-    result: BatchApproveResultView | null,
+    result: BatchOperationResult | null,
     titles?: ReadonlyMap<string, string>,
   ): void;
   diffViewMode?: DiffDisplayMode;
   onDiffViewModeChange?(mode: DiffDisplayMode): void;
   initialBatchMode?: boolean;
+  initialBackgroundOnly?: boolean;
+  onConsumeInitialBackgroundOnly?(): void;
   initialEditMode?: boolean;
   restoreState?: ReviewReturnState | null;
   onConsumeRestoreState?(): void;
@@ -131,6 +134,8 @@ export function PendingReviewsPage({
   diffViewMode,
   onDiffViewModeChange,
   initialBatchMode = false,
+  initialBackgroundOnly = false,
+  onConsumeInitialBackgroundOnly,
   initialEditMode = false,
   restoreState = null,
   onConsumeRestoreState,
@@ -148,6 +153,9 @@ export function PendingReviewsPage({
       : rawProjectFilter;
   const [providerFilter, setProviderFilter] = useState<string>(
     restoreState?.providerFilter ?? "all",
+  );
+  const [backgroundOnly, setBackgroundOnly] = useState<boolean>(
+    restoreState?.backgroundOnly ?? initialBackgroundOnly,
   );
   const pendingRestoreScrollRef = useRef<number | null>(restoreState?.scrollTop ?? null);
   const restoreTargetMemoryIdRef = useRef<string | null>(restoreState?.memoryId ?? null);
@@ -171,8 +179,11 @@ export function PendingReviewsPage({
     setDiffLayoutTick((n) => n + 1);
   }, []);
 
-  // Multi-select batch approval state (mutually exclusive with editing — Blocking #7).
-  const [batchMode, setBatchMode] = useState<boolean>(initialBatchMode);
+  // Multi-select batch approval or batch dismiss state (mutually exclusive with each other and editing).
+  const [batchMode, setBatchMode] = useState<null | "approve" | "dismiss">(
+    initialBatchMode ? "approve" : null,
+  );
+  const batchModeRef = useRef<null | "approve" | "dismiss">(batchMode);
   const [selectedSnapshots, setSelectedSnapshots] = useState<Map<string, BatchSnapshot>>(
     () => new Map(),
   );
@@ -186,6 +197,7 @@ export function PendingReviewsPage({
   const [pendingConfirm, setPendingConfirm] = useState<
     | { kind: "discard_edit"; onProceed: () => void }
     | { kind: "dismiss_session"; provider: string; nativeSessionId: string }
+    | { kind: "batch_dismiss" }
     | null
   >(null);
 
@@ -282,6 +294,16 @@ export function PendingReviewsPage({
       onConsumeRestoreState?.();
     }
   }, [onConsumeRestoreState, restoreState]);
+
+  useEffect(() => {
+    if (initialBackgroundOnly) {
+      onConsumeInitialBackgroundOnly?.();
+    }
+  }, [initialBackgroundOnly, onConsumeInitialBackgroundOnly]);
+
+  useLayoutEffect(() => {
+    batchModeRef.current = batchMode;
+  }, [batchMode]);
 
   useLayoutEffect(() => {
     initialFocusRef.current = initialFocusMemoryId ?? restoreTargetMemoryIdRef.current;
@@ -410,16 +432,19 @@ export function PendingReviewsPage({
       const { items: fetchedItems, total, isBg, selectNextAfterId, stayOnMemoryId, isCurrent } =
         event;
 
-      if (projectFilter === "all" && providerFilter === "all") {
+      if (projectFilter === "all" && providerFilter === "all" && !backgroundOnly) {
         onPendingTotalChange(total);
       }
 
-      // Blocking #7: Prune any batch selections whose version, hash, or expected_state changed.
-      const pruned = pruneBatchSelection(
-        selectedSnapshotsRef.current,
-        fetchedItems,
-        seenVersionsRef.current,
-      );
+      // Blocking #7 & §11.4: Prune any batch selections whose version, hash, or expected_state changed.
+      const pruned =
+        batchModeRef.current === "dismiss"
+          ? pruneBatchDismissSelection(selectedSnapshotsRef.current, fetchedItems)
+          : pruneBatchSelection(
+              selectedSnapshotsRef.current,
+              fetchedItems,
+              seenVersionsRef.current,
+            );
       if (pruned.removedTitles.length > 0) {
         setSelectedSnapshots(pruned.next);
         onToast(
@@ -510,7 +535,7 @@ export function PendingReviewsPage({
         }
         if (target) {
           prependIfMissing?.(target);
-          setBatchMode(false);
+          setBatchMode(null);
           setSelectedSnapshots(new Map());
           applySelection(target, { preserveSavedDraft: true });
           return;
@@ -610,7 +635,7 @@ export function PendingReviewsPage({
         if (first && initialEditMode && !initialEditAppliedRef.current) {
           initialEditAppliedRef.current = true;
           const d = draftFromDisplayed(resolveDisplayedVersion(first));
-          setBatchMode(false);
+          setBatchMode(null);
           setSelectedSnapshots(new Map());
           updateSavedDraft({
             memoryId: first.memory_id,
@@ -625,6 +650,7 @@ export function PendingReviewsPage({
     },
     [
       applySelection,
+      backgroundOnly,
       initialEditMode,
       onConsumeFocusMemoryId,
       onPendingTotalChange,
@@ -641,6 +667,10 @@ export function PendingReviewsPage({
     onPresenceRequired();
   }, [applySelection, onPresenceRequired]);
 
+  const handleBackgroundFilterUnsupported = useCallback(() => {
+    applySelection(null, { preserveSavedDraft: true });
+  }, [applySelection]);
+
   const {
     items,
     nextCursor,
@@ -648,6 +678,7 @@ export function PendingReviewsPage({
     loadingMore,
     pageError,
     routeMissing,
+    backgroundFilterUnsupported,
     loadList,
     loadMore,
     retryLoad,
@@ -659,11 +690,13 @@ export function PendingReviewsPage({
     transport,
     projectFilter,
     providerFilter,
+    backgroundOnly,
     refreshToken,
     reconnectToken,
     submittingRef,
     hasDisplayedItem: () => displayedItemRef.current !== null,
     onFetched: handleListFetched,
+    onBackgroundFilterUnsupported: handleBackgroundFilterUnsupported,
     onPresenceRequired: handlePresenceRequiredList,
     onConnectionIssue,
     onToast,
@@ -1051,7 +1084,7 @@ export function PendingReviewsPage({
           selfHandledIdsRef.current.add(r.memory_id);
         }
       }
-      onBatchResultChange(result, titles);
+      onBatchResultChange({ kind: "approve", result }, titles);
       if (result.stopped_on_unknown) {
         onOutcomeUnknown("批量批准中途出现结果未知，已停止提交剩余条目，请核对结果。");
       } else {
@@ -1068,6 +1101,49 @@ export function PendingReviewsPage({
     } finally {
       if (mountedRef.current) {
         setSubmitting(false);
+      }
+    }
+  };
+
+  const doBatchDismiss = async () => {
+    if (selectedSnapshots.size === 0 || submitting || editing || batchMode !== "dismiss") {
+      return;
+    }
+    const entries = Array.from(selectedSnapshots.values());
+    const titles = new Map(entries.map((e) => [e.memory_id, e.title]));
+    setSubmitting(true);
+    try {
+      const result = await transport.batchDismiss({
+        items: entries.map((e) => ({
+          memory_id: e.memory_id,
+          version_id: e.version_id,
+          expected_state: e.expected_state,
+        })),
+        reason: null,
+      });
+      for (const r of result.results) {
+        if (r.result.status === "dismissed") {
+          selfHandledIdsRef.current.add(r.memory_id);
+        }
+      }
+      onBatchResultChange({ kind: "dismiss", result }, titles);
+      if (result.stopped_on_unknown) {
+        onOutcomeUnknown("批量驳回中途出现结果未知，已停止提交剩余条目，请核对结果。");
+      } else {
+        const okCount = result.results.filter((r) => r.result.status === "dismissed").length;
+        const msg = `批量驳回完成：已驳回 ${okCount} / ${result.results.length} 条。`;
+        onToast(msg, "success", { neutralWhenMasked: msg });
+      }
+      if (!mountedRef.current) return;
+      setSelectedSnapshots(new Map());
+      onMutationComplete();
+      await loadList({ background: false });
+    } catch (err) {
+      handleOperationError(err);
+    } finally {
+      if (mountedRef.current) {
+        setSubmitting(false);
+        setPendingConfirm(null);
       }
     }
   };
@@ -1111,7 +1187,7 @@ export function PendingReviewsPage({
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
         return;
       }
-      if (submitting || editing || pendingConfirm !== null || batchMode) {
+      if (submitting || editing || pendingConfirm !== null || batchMode !== null) {
         return;
       }
       const checkEl = (node: EventTarget | null): boolean => {
@@ -1200,9 +1276,10 @@ export function PendingReviewsPage({
       memoryId: displayedItemRef.current?.memory_id ?? null,
       projectFilter,
       providerFilter,
+      backgroundOnly,
       scrollTop: detailScrollRef.current?.scrollTop ?? 0,
     };
-  }, [projectFilter, providerFilter]);
+  }, [backgroundOnly, projectFilter, providerFilter]);
 
   const handleOpenEvidenceConversation = useCallback(
     async (ev: EvidenceSummaryView | null) => {
@@ -1402,26 +1479,100 @@ export function PendingReviewsPage({
             </select>
           </label>
 
+          <button
+            type="button"
+            className="btn btn-subtle reflect-filter-btn"
+            aria-pressed={backgroundOnly}
+            disabled={submitting}
+            onClick={() => {
+              const next = !backgroundOnly;
+              guardDirtyAction(() => {
+                updateSavedDraft(null);
+                if (selectedSnapshots.size > 0) {
+                  setSelectedSnapshots(new Map());
+                  onToast("筛选条件已变化，已清空先前的多选勾选。", "warning");
+                }
+                if (!next && batchMode === "dismiss") {
+                  setBatchMode(null);
+                }
+                setBackgroundOnly(next);
+              });
+            }}
+          >
+            后台整理
+          </button>
+
           <span className="list-toolbar-spacer" />
+
+          {backgroundOnly && (
+            <button
+              type="button"
+              className="btn btn-subtle"
+              aria-pressed={batchMode === "dismiss"}
+              disabled={
+                submitting ||
+                editing ||
+                batchMode === "approve" ||
+                backgroundFilterUnsupported
+              }
+              title={
+                editing
+                  ? "正在修改记忆，不能开启批量驳回"
+                  : batchMode === "approve"
+                    ? "正在多选批准，不能同时批量驳回"
+                    : undefined
+              }
+              onClick={() => {
+                if (editing || submitting || batchMode === "approve") return;
+                setBatchMode((prev) => (prev === "dismiss" ? null : "dismiss"));
+                setSelectedSnapshots(new Map());
+              }}
+            >
+              {batchMode === "dismiss" ? "退出批量驳回" : "批量驳回"}
+            </button>
+          )}
 
           <button
             type="button"
             className="btn btn-subtle"
-            aria-pressed={batchMode}
-            disabled={submitting || editing}
-            title={editing ? "正在修改记忆，不能开启多选" : undefined}
+            aria-pressed={batchMode === "approve"}
+            disabled={submitting || editing || batchMode === "dismiss"}
+            title={
+              editing
+                ? "正在修改记忆，不能开启多选"
+                : batchMode === "dismiss"
+                  ? "正在批量驳回，不能同时多选批准"
+                  : undefined
+            }
             onClick={() => {
-              if (editing || submitting) return;
-              setBatchMode((prev) => !prev);
+              if (editing || submitting || batchMode === "dismiss") return;
+              setBatchMode((prev) => (prev === "approve" ? null : "approve"));
               setSelectedSnapshots(new Map());
             }}
           >
-            {batchMode ? "退出多选" : "多选"}
+            {batchMode === "approve" ? "退出多选" : "多选"}
           </button>
         </div>
 
         {loading ? (
           <p className="list-empty">正在读取待审列表…</p>
+        ) : backgroundFilterUnsupported ? (
+          <div className="list-empty">
+            <p className="tone-error">
+              当前后台服务版本较旧，不支持按「后台整理」筛选。请先运行 silt setup 更新。
+            </p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setBatchMode(null);
+                setSelectedSnapshots(new Map());
+                setBackgroundOnly(false);
+              }}
+            >
+              查看全部待审
+            </button>
+          </div>
         ) : pageError ? (
           <div className="list-empty">
             <p className="tone-error">{presentAppError(pageError).body}</p>
@@ -1440,13 +1591,12 @@ export function PendingReviewsPage({
             renderItem={(item) => {
               const kind = classifyPendingKind(item);
               const dv = resolveDisplayedVersion(item);
+              const isBackground = item.background ?? false;
               const isSelected = selectedSnapshots.has(item.memory_id);
-              const disableReason = batchDisableReason(
-                item,
-                seenVersions,
-                selectedSnapshots.size,
-                isSelected,
-              );
+              const disableReason =
+                batchMode === "dismiss"
+                  ? batchDismissDisableReason(item, selectedSnapshots.size, isSelected)
+                  : batchDisableReason(item, seenVersions, selectedSnapshots.size, isSelected);
               const isCurrent = displayedItem?.memory_id === item.memory_id;
               const projName = projectDisplayName(item.scope, item.project_id, projects);
               const submitterLine =
@@ -1458,7 +1608,7 @@ export function PendingReviewsPage({
 
               return (
                 <div className="list-row-wrap">
-                  {batchMode && !editing && (
+                  {batchMode !== null && !editing && (
                     <input
                       type="checkbox"
                       className="checkbox-input"
@@ -1506,7 +1656,10 @@ export function PendingReviewsPage({
                       <span className="list-row-meta ellipsis bidi-isolate">
                         {pendingKindLabel(kind)}，{projName}
                       </span>
-                      <span className="list-row-meta ellipsis">{submitterLine}</span>
+                      <span className="list-row-meta list-row-meta-with-badge">
+                        <span className="list-row-meta-text">{submitterLine}</span>
+                        {isBackground && <span className="reflect-badge">后台整理</span>}
+                      </span>
                     </span>
                     {hasEvidenceWarning(item) && (
                       <span
@@ -1537,7 +1690,7 @@ export function PendingReviewsPage({
           />
         )}
 
-        {batchMode && !editing && (
+        {batchMode === "approve" && !editing && (
           <div className="batch-footer">
             <p className="muted">
               看完正文末尾的新记忆才能勾选，一次最多 20 条。更新已有记忆、取代或归档提议需单独处理。
@@ -1549,6 +1702,22 @@ export function PendingReviewsPage({
               onClick={() => void doBatchApprove()}
             >
               {submitting ? "正在提交…" : `批准所选 ${selectedSnapshots.size} 条`}
+            </button>
+          </div>
+        )}
+
+        {batchMode === "dismiss" && !editing && (
+          <div className="batch-footer">
+            <p className="muted">
+              勾选要一起驳回的后台整理提议，一次最多 20 条，逐条提交并报告结果。
+            </p>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={selectedSnapshots.size === 0 || submitting || editing}
+              onClick={() => setPendingConfirm({ kind: "batch_dismiss" })}
+            >
+              {submitting ? "正在提交…" : `驳回所选 ${selectedSnapshots.size} 条`}
             </button>
           </div>
         )}
@@ -1664,7 +1833,19 @@ export function PendingReviewsPage({
                         ? `当前生效版本（${formatLocalDateTime(displayedVersion.recordedAt)} 记录）`
                         : `${providerLabel(displayedVersion.provider)} ${formatLocalDateTime(displayedVersion.recordedAt)} 提交`}
                   </span>
+                  {(displayedItem.background ?? false) && (
+                    <>
+                      <span>·</span>
+                      <span className="reflect-badge">后台整理</span>
+                    </>
+                  )}
                 </p>
+
+                {(displayedItem.background ?? false) && (
+                  <p className="muted reflect-detail-note">
+                    这条提议是后台整理归纳的，下面是你当时的原话。
+                  </p>
+                )}
 
                 {displayedVersion.stance === "rejected" && (
                   <p className="rejected-banner">
@@ -1963,7 +2144,9 @@ export function PendingReviewsPage({
                               <p className="muted">
                                 {displayedVersion.fromEffective
                                   ? "记忆依据的原话"
-                                  : `${providerLabel(displayedVersion.provider)} 提交时写的原话`}
+                                  : (displayedItem.background ?? false)
+                                    ? "后台整理依据的原话"
+                                    : `${providerLabel(displayedVersion.provider)} 提交时写的原话`}
                               </p>
                               {ev.quote && (
                                 <p className="evidence-quote-text bidi-isolate">「{ev.quote}」</p>
@@ -2147,7 +2330,7 @@ export function PendingReviewsPage({
                   onClick={() => {
                     const d = draftFromDisplayed(displayedVersion);
                     // Blocking #7: entering edit exits batch mode and clears batch checkboxes.
-                    setBatchMode(false);
+                    setBatchMode(null);
                     setSelectedSnapshots(new Map());
                     updateSavedDraft({
                       memoryId: displayedItem.memory_id,
@@ -2313,6 +2496,16 @@ export function PendingReviewsPage({
           onConfirm={() =>
             void doDismissSession(pendingConfirm.provider, pendingConfirm.nativeSessionId)
           }
+          onCancel={() => setPendingConfirm(null)}
+        />
+      )}
+      {pendingConfirm?.kind === "batch_dismiss" && (
+        <ConfirmDialog
+          title={`驳回所选的 ${selectedSnapshots.size} 条待审提议？`}
+          description="将逐条驳回所选的后台整理提议，并显示每一条的结果；遇到结果未知会立刻停止。"
+          confirmLabel="确认批量驳回"
+          busy={submitting}
+          onConfirm={() => void doBatchDismiss()}
           onCancel={() => setPendingConfirm(null)}
         />
       )}

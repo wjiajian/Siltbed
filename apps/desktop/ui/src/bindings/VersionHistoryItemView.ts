@@ -3,4 +3,4 @@ import type { AuthorKindView } from "./AuthorKindView";
 import type { MemoryCategoryView } from "./MemoryCategoryView";
 import type { MemoryStanceView } from "./MemoryStanceView";
 
-export type VersionHistoryItemView = { version_id: string, author_kind: AuthorKindView, provider: string | null, native_session_id: string | null, session_id: string | null, recorded_at: number, category: MemoryCategoryView | null, stance: MemoryStanceView | null, valid_from: number | null, valid_to: number | null, expires_at: number | null, };
+export type VersionHistoryItemView = { version_id: string, author_kind: AuthorKindView, provider: string | null, native_session_id: string | null, session_id: string | null, recorded_at: number, category: MemoryCategoryView | null, stance: MemoryStanceView | null, valid_from: number | null, valid_to: number | null, expires_at: number | null, background?: boolean, };

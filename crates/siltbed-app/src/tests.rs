@@ -7,6 +7,7 @@ mod d3;
 mod d4;
 mod dependencies;
 mod gate;
+mod r2;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};

@@ -32,6 +32,7 @@ import {
   formatRevokeConsentNotice,
   isKeywordOnlyConfirmed,
 } from "../utils/settingsFormat";
+import { withOldKeyRetainedNote } from "../utils/reflectFormat";
 
 const DOWNLOAD_POLL_INTERVAL_MS = 500;
 
@@ -974,8 +975,11 @@ export function useSettingsData({
         const saved = await transport.saveRemoteProvider(input);
         onSettingsMutationComplete();
         await loadEmbeddingCatalog();
-        const msg = "配置已保存，还没有联网。";
-        onToast(msg, "success", { neutralWhenMasked: msg });
+        const notice = withOldKeyRetainedNote(
+          { message: "配置已保存，还没有联网。", severity: "success" },
+          saved.old_key_retained,
+        );
+        onToast(notice.message, notice.severity, { neutralWhenMasked: notice.message });
         return { ok: true, remote: saved };
       } catch (rawErr) {
         const err = handleMutationError(rawErr, {

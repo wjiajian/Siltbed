@@ -2,4 +2,4 @@
 import type { MemoryScopeView } from "./MemoryScopeView";
 import type { ReviewCursorView } from "./ReviewCursorView";
 
-export type ReviewFilterInput = { scope: MemoryScopeView | null, project_id: string | null, provider: string | null, native_session_id: string | null, memory_id: string | null, limit: number | null, cursor: ReviewCursorView | null, };
+export type ReviewFilterInput = { scope: MemoryScopeView | null, project_id: string | null, provider: string | null, native_session_id: string | null, background_only?: boolean, memory_id: string | null, limit: number | null, cursor: ReviewCursorView | null, };
