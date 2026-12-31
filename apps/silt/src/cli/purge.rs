@@ -359,6 +359,15 @@ fn format_purge_report_lines(
         }
     }
 
+    push_cleanup_report_lines(paths, cleanup, &mut lines);
+    lines
+}
+
+fn push_cleanup_report_lines(
+    paths: &SiltbedPaths,
+    cleanup: Option<&PurgeCleanupReport>,
+    lines: &mut Vec<String>,
+) {
     match cleanup {
         Some(c) if c.complete => {
             let vectors_not_reported = is_vectors_not_reported(&c.vectors_cleaned);
@@ -406,10 +415,17 @@ fn format_purge_report_lines(
                         .to_string(),
                 );
             }
-            if !c.undeleted_backups.is_empty() {
+            let (undeleted_files, unverified_dirs) = c.partition_undeleted_backups();
+            if !undeleted_files.is_empty() {
                 lines.push(format!(
                     "  undeleted backups: {}",
-                    c.undeleted_backups.join(", ")
+                    undeleted_files.join(", ")
+                ));
+            }
+            for dir in unverified_dirs {
+                lines.push(format!(
+                    "  unverified backup directory (could not confirm whether all old backups were removed): {}",
+                    terminal::sanitize_inline(dir)
                 ));
             }
             if !c.quarantine_entries.is_empty() {
@@ -426,8 +442,6 @@ fn format_purge_report_lines(
             );
         }
     }
-
-    lines
 }
 
 fn is_vectors_not_reported(status: &CleanupStepStatus) -> bool {
@@ -592,6 +606,91 @@ mod tests {
         assert!(
             !out.contains("Cleanup: deferred") && !out.contains("Cleanup: complete"),
             "must not print deferred or complete: {out}"
+        );
+    }
+
+    #[test]
+    fn incomplete_cleanup_separates_undeleted_backup_files_and_unverified_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
+        let report = sample_report();
+
+        let make_cleanup = |entries: Vec<String>| PurgeCleanupReport {
+            index_caught_up: CleanupStepStatus::Done,
+            index_applied_seq: Some(5),
+            truth_wal_truncated: CleanupStepStatus::Done,
+            index_wal_truncated: CleanupStepStatus::Done,
+            vectors_cleaned: CleanupStepStatus::Done,
+            new_backup: CleanupStepStatus::Done,
+            new_backup_path: None,
+            old_backups_removed: CleanupStepStatus::Failed {
+                reason: "backup_delete_failed",
+            },
+            deleted_backups: Vec::new(),
+            undeleted_backups: entries,
+            pending_flag_cleared: CleanupStepStatus::Skipped {
+                reason: "previous_steps_incomplete",
+            },
+            quarantine_listed: CleanupStepStatus::Done,
+            quarantine_entries: Vec::new(),
+            complete: false,
+        };
+
+        // 1. Directory only: must NOT print `undeleted backups:`, must print a separate line
+        //    explaining that old backups in the directory could not be verified.
+        let dir_only = make_cleanup(vec!["/tmp/sb/backups".to_string()]);
+        let dir_lines = format_purge_report_lines(&paths, &report, Some(&dir_only));
+        let dir_out = dir_lines.join("\n");
+        assert!(
+            !dir_out.contains("undeleted backups:"),
+            "directory-only entry must not emit `undeleted backups:`: {dir_out}"
+        );
+        assert!(
+            dir_lines.iter().any(|l| {
+                l.contains("/tmp/sb/backups")
+                    && l.contains("could not confirm")
+                    && l.contains("old backups")
+            }),
+            "must emit a dedicated unverified-directory line: {dir_out}"
+        );
+
+        // 2. Mix of backup filenames and directory path: files on `undeleted backups:`,
+        //    directory on its own line.
+        let mixed = make_cleanup(vec![
+            "store-1700000000001.db".to_string(),
+            "/tmp/sb/backups".to_string(),
+            "store-1700000000002.db".to_string(),
+        ]);
+        let mixed_lines = format_purge_report_lines(&paths, &report, Some(&mixed));
+        let mixed_out = mixed_lines.join("\n");
+        assert!(
+            mixed_lines
+                .iter()
+                .any(|l| l == "  undeleted backups: store-1700000000001.db, store-1700000000002.db"),
+            "filenames must remain in `undeleted backups:` without dir path: {mixed_out}"
+        );
+        assert!(
+            mixed_lines.iter().any(|l| {
+                !l.contains("undeleted backups:")
+                    && l.contains("/tmp/sb/backups")
+                    && l.contains("could not confirm")
+            }),
+            "directory must be reported on its own line: {mixed_out}"
+        );
+
+        // 3. Filenames only: `undeleted backups:` only, no unverified-directory line.
+        let files_only = make_cleanup(vec!["store-1700000000003.db".to_string()]);
+        let files_lines = format_purge_report_lines(&paths, &report, Some(&files_only));
+        let files_out = files_lines.join("\n");
+        assert!(
+            files_lines
+                .iter()
+                .any(|l| l == "  undeleted backups: store-1700000000003.db"),
+            "filenames-only must print `undeleted backups:`: {files_out}"
+        );
+        assert!(
+            !files_out.contains("could not confirm"),
+            "filenames-only must not print unverified-directory line: {files_out}"
         );
     }
 }

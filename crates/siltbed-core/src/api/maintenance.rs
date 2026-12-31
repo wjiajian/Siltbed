@@ -113,6 +113,24 @@ impl PurgeCleanupReport {
             complete: false,
         }
     }
+
+    /// Partition [`Self::undeleted_backups`] into `(files, unverified_dirs)`.
+    ///
+    /// Entries containing `/` or `\` are directories that could not be read or synced — meaning
+    /// remaining old backups inside them could not be verified — rather than individual backup
+    /// filenames (§19.3). Empty entries are ignored.
+    pub fn partition_undeleted_backups(&self) -> (Vec<&str>, Vec<&str>) {
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for entry in &self.undeleted_backups {
+            if entry.contains('/') || entry.contains('\\') {
+                dirs.push(entry.as_str());
+            } else if !entry.is_empty() {
+                files.push(entry.as_str());
+            }
+        }
+        (files, dirs)
+    }
 }
 
 /// Result returned by `TruthStore::startup_maintenance` (§3.11).
@@ -126,5 +144,29 @@ pub struct StartupMaintenanceReport {
 impl StartupMaintenanceReport {
     pub fn has_pending_purge_cleanup(&self) -> bool {
         self.purge_cleanup_pending.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_undeleted_backups_separates_files_and_dirs() {
+        let mut report = PurgeCleanupReport::preflight_check_failed();
+        report.undeleted_backups = vec![
+            "store-1700000000001.db".to_string(),
+            "/tmp/sb/backups".to_string(),
+            String::new(),
+            r"C:\siltbed\backups".to_string(),
+            "store-1700000000002.db".to_string(),
+        ];
+
+        let (files, dirs) = report.partition_undeleted_backups();
+        assert_eq!(
+            files,
+            vec!["store-1700000000001.db", "store-1700000000002.db"]
+        );
+        assert_eq!(dirs, vec!["/tmp/sb/backups", r"C:\siltbed\backups"]);
     }
 }

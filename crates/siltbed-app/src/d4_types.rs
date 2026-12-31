@@ -539,6 +539,12 @@ impl PurgeCleanupView {
                 reason: "not_reported"
             }
         );
+        let (undeleted_files, unverified_dirs) = report.partition_undeleted_backups();
+        let backups_unverified = !unverified_dirs.is_empty();
+        let undeleted_backups: Vec<String> = undeleted_files
+            .into_iter()
+            .map(|raw| sanitize_for_display(raw).text)
+            .collect();
         let quarantine_ok = report.quarantine_listed.is_done();
         let quarantine_entries: Vec<String> = if quarantine_ok {
             report
@@ -551,15 +557,6 @@ impl PurgeCleanupView {
             // Never surface the full quarantine directory path when listing failed.
             Vec::new()
         };
-        let mut backups_unverified = false;
-        let mut undeleted_backups = Vec::new();
-        for raw in report.undeleted_backups {
-            if raw.contains('/') || raw.contains('\\') {
-                backups_unverified = true;
-            } else if !raw.is_empty() {
-                undeleted_backups.push(sanitize_for_display(&raw).text);
-            }
-        }
         let has_quarantine_entries = !quarantine_entries.is_empty();
 
         let details = PurgeCleanupDetailsView {
