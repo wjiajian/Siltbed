@@ -172,6 +172,9 @@ pub struct PurgePlanRows<'a> {
     pub deleted_event_ids: &'a [String],
     pub deleted_memory_version_ids: &'a [String],
     pub scrubbed_project_ids: &'a [String],
+    /// `(project_id, field, value)` for the name (`name`) and every alias (its kind) that will be
+    /// cleared, so a project emptied or renamed since the preview changes the token.
+    pub scrubbed_project_rows: &'a [(String, String, String)],
     pub scrubbed_session_ids: &'a [String],
     pub unparented_child_session_ids: &'a [String],
     pub purged_evidence_rows: &'a [(String, i64, String)],
@@ -239,6 +242,12 @@ pub fn compute_purge_plan_token(
     h.update_list_len(rows.scrubbed_project_ids.len());
     for pid in rows.scrubbed_project_ids {
         h.update_str(pid);
+    }
+    h.update_list_len(rows.scrubbed_project_rows.len());
+    for (pid, field, value) in rows.scrubbed_project_rows {
+        h.update_str(pid);
+        h.update_str(field);
+        h.update_str(value);
     }
     h.update_list_len(rows.scrubbed_session_ids.len());
     for sid in rows.scrubbed_session_ids {

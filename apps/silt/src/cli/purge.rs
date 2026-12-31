@@ -542,4 +542,28 @@ mod tests {
             "must prompt to update or restart memoryd when vectors/ has files: {out_with_files}"
         );
     }
+
+    #[test]
+    fn preflight_check_failed_report_prints_incomplete_not_deferred() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path().join("sb"));
+        let report = sample_report();
+        let cleanup = PurgeCleanupReport::preflight_check_failed();
+
+        let out = format_purge_report_lines(&paths, &report, Some(&cleanup)).join("\n");
+        assert!(
+            out.contains("Cleanup: incomplete"),
+            "must print incomplete cleanup: {out}"
+        );
+        assert!(
+            out.contains("index=skipped(cleanup_check_failed)")
+                && out.contains("truth_wal=skipped(cleanup_check_failed)")
+                && out.contains("pending_cleared=skipped(cleanup_check_failed)"),
+            "must print skipped(cleanup_check_failed) for steps: {out}"
+        );
+        assert!(
+            !out.contains("Cleanup: deferred") && !out.contains("Cleanup: complete"),
+            "must not print deferred or complete: {out}"
+        );
+    }
 }

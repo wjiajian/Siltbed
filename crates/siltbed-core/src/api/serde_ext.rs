@@ -257,6 +257,7 @@ pub(crate) fn intern_cleanup_reason(reason: &str) -> &'static str {
     const KNOWN_REASONS: &[&str] = &[
         "nothing_pending",
         "not_reported",
+        "cleanup_check_failed",
         "new_backup_not_created",
         "previous_steps_incomplete",
         "backup_delete_failed",

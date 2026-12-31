@@ -775,7 +775,13 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
     assert_roundtrip(&HumanPurgePlanResponse {
         outcome: PurgePlanOutcome::Planned(plan.clone()),
         events_sharing_text: Some(2),
+        token_binds_project_names: true,
     });
+    // Older daemon payloads omitting `token_binds_project_names` must default to `false`.
+    let legacy_plan_resp: HumanPurgePlanResponse =
+        serde_json::from_str(r#"{"outcome":{"outcome":"not_found"},"events_sharing_text":null}"#)
+            .expect("deserialize legacy purge plan response");
+    assert!(!legacy_plan_resp.token_binds_project_names);
     assert_roundtrip(&HumanPurgeRequest {
         target: PurgeTarget::Memory(MemoryId::from_raw("m-1")),
         plan_token: plan.plan_token.clone(),
@@ -784,6 +790,7 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         outcome: PurgeOutcome::PlanChanged(plan),
         cleanup: Some(cleanup),
     });
+    assert_roundtrip(&PurgeCleanupReport::preflight_check_failed());
     let err_brief = SourceErrorBrief {
         provider: "codex".to_string(),
         error_code: "io_error".to_string(),

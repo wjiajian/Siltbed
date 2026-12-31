@@ -11,13 +11,14 @@ use siltbed_core::api::human::{
     HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest, HumanDismissRequest,
     HumanDismissSessionRequest, HumanEditRequest, HumanEmbeddingConsentRequest,
     HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest, HumanEmbeddingProjectsResponse,
-    HumanMemoriesRequest, HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest,
-    HumanPageRequest, HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse,
-    HumanPurgeRequest, HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest,
-    HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
-    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
-    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MemoryHistoryOutcome,
-    ScanReport, SessionEventsOutcome, SessionMemoriesOutcome, SourceStatusItem,
+    HumanMaintenanceResponse, HumanMemoriesRequest, HumanMemoriesResponse,
+    HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
+    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
+    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRevokeRequest, HumanSessionEventsRequest, HumanSessionMemoriesRequest,
+    HumanSessionsRequest, HumanSessionsResponse, HumanSourceSetRequest, HumanSourcesResponse,
+    HumanUnpinRequest, MemoryHistoryOutcome, ScanReport, SessionEventsOutcome,
+    SessionMemoriesOutcome, SourceStatusItem,
 };
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, BatchDismissOutcome, DismissArchiveOutcome, DismissOutcome,
@@ -369,6 +370,14 @@ impl HumanClient {
     pub async fn status(&self) -> Result<DaemonStatus, ApiError> {
         self.connector
             .post_json(routes::HUMAN_STATUS, &EmptyRequest {})
+            .await
+    }
+
+    /// Read backup list, quarantine entry names, and pending purge-cleanup timestamp without
+    /// acquiring the maintenance lock (`POST /v1/human/maintenance`, §19.1).
+    pub async fn maintenance(&self) -> Result<HumanMaintenanceResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_MAINTENANCE, &EmptyRequest {})
             .await
     }
 

@@ -123,6 +123,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(routes::HUMAN_PURGE, post(human::handle_purge))
         // Human maintenance routes
         .route(routes::HUMAN_STATUS, post(human::handle_status))
+        .route(routes::HUMAN_MAINTENANCE, post(human::handle_maintenance))
         .route(routes::HUMAN_BACKUP, post(human::handle_backup))
         .route(routes::HUMAN_SCAN, post(human::handle_scan))
         .route(routes::HUMAN_SHUTDOWN, post(human::handle_shutdown))

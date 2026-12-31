@@ -1619,6 +1619,23 @@ pub(crate) fn list_quarantine_entries(paths: &SiltbedPaths) -> Result<Vec<PathBu
     Ok(entries)
 }
 
+/// List entry names (never full paths) inside `<root>/quarantine/` in deterministic order (§19.1).
+pub fn list_quarantine_names(paths: &SiltbedPaths) -> Result<Vec<String>, StoreError> {
+    if !validate_existing_dir(paths.root(), "root_dir")? {
+        return Ok(Vec::new());
+    }
+    let entries = list_quarantine_entries(paths)?;
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// Format `<root>/backups/` filename `store-<13-digit now_ms>.db`.
 pub(crate) fn format_backup_filename(now_ms: i64) -> Result<String, StoreError> {
     if !(0..=MAX_BACKUP_TIMESTAMP_MS).contains(&now_ms) {

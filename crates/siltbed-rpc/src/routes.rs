@@ -62,6 +62,7 @@ pub const HUMAN_PURGE: &str = "/v1/human/purge";
 
 // Human maintenance routes
 pub const HUMAN_STATUS: &str = "/v1/human/status";
+pub const HUMAN_MAINTENANCE: &str = "/v1/human/maintenance";
 pub const HUMAN_BACKUP: &str = "/v1/human/backup";
 pub const HUMAN_SCAN: &str = "/v1/human/scan";
 pub const HUMAN_SHUTDOWN: &str = "/v1/human/shutdown";

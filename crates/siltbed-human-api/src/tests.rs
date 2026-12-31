@@ -267,6 +267,7 @@ fn start_fake_server(
                 Json(HumanPurgePlanResponse {
                     outcome: PurgePlanOutcome::NotFound,
                     events_sharing_text: None,
+                    token_binds_project_names: true,
                 })
             }),
         )

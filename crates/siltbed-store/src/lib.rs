@@ -29,7 +29,8 @@ mod wal_check;
 
 pub use backup::{
     BackupInfo, BackupOutcome, DEFAULT_BACKUP_KEEP, MAX_BACKUP_TIMESTAMP_MS, RestoreReport,
-    RotateBackupsReport, create_backup, list_backups, restore_backup, rotate_backups,
+    RotateBackupsReport, create_backup, list_backups, list_quarantine_names, restore_backup,
+    rotate_backups,
 };
 pub use egress::{
     AuthorizedDocumentGroup, AuthorizedQueryBatch, ConsentValidationError, DocumentGroupItem,

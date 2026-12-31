@@ -18,16 +18,18 @@ use siltbed_core::api::human::{
     HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
     HumanDismissRequest, HumanDismissSessionRequest, HumanEditRequest,
     HumanEmbeddingConsentRequest, HumanEmbeddingConsentResponse, HumanEmbeddingConsentSetRequest,
-    HumanEmbeddingProjectsResponse, HumanMemoriesRequest, HumanMemoriesResponse,
-    HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
-    HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
-    HumanRevokeRequest, HumanSessionEventsRequest, HumanSessionMemoriesRequest,
-    HumanSessionsRequest, HumanSessionsResponse, HumanSourceSetRequest, HumanSourcesResponse,
-    HumanUnpinRequest, MemoryHistoryOutcome, ReviewCursor, ScanReport, SessionEventsOutcome,
+    HumanEmbeddingProjectsResponse, HumanMaintenanceResponse, HumanMemoriesRequest,
+    HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
+    HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
+    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
+    HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
+    HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
+    HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MAX_MAINTENANCE_BACKUPS,
+    MaintenanceBackupItem, MemoryHistoryOutcome, ReviewCursor, ScanReport, SessionEventsOutcome,
     SessionMemoriesOutcome, SourceSetAction, SourceSetting, SourceStatusItem,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
+use siltbed_core::api::maintenance::PurgeCleanupReport;
 use siltbed_core::api::memory::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
     DismissArchiveOutcome, DismissOutcome, PendingReviewItem, PinOutcome, RememberOutcome,
@@ -53,8 +55,9 @@ use siltbed_core::trust::WriteActor;
 use siltbed_rpc::RPC_VERSION;
 use siltbed_rpc::routes::error_codes;
 use siltbed_store::{
-    ConsentValidationError, ProjectIdentity, SourceProviderStats, compute_egress_scope_stats,
-    count_events_sharing_text, finish_purge, list_embedding_projects, validate_consent_projects,
+    ConsentValidationError, ProjectIdentity, SourceProviderStats, StoreError, TruthStore,
+    compute_egress_scope_stats, count_events_sharing_text, finish_purge, list_backups,
+    list_embedding_projects, list_quarantine_names, validate_consent_projects,
 };
 use tracing::warn;
 
@@ -1233,6 +1236,7 @@ pub(crate) async fn handle_purge_plan(
     Ok(Json(HumanPurgePlanResponse {
         outcome,
         events_sharing_text,
+        token_binds_project_names: true,
     }))
 }
 
@@ -1240,6 +1244,18 @@ pub(crate) async fn handle_purge(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<HumanPurgeRequest>,
 ) -> Result<Json<HumanPurgeResponse>, HttpError> {
+    // A received purge runs to the end even if the client disconnects while it is still waiting
+    // for the maintenance lock: dropping this handler must not drop the request (§19.4).
+    tokio::spawn(run_purge(state, req))
+        .await
+        .map_err(|_| HttpError::internal())?
+        .map(Json)
+}
+
+async fn run_purge(
+    state: AppState,
+    req: HumanPurgeRequest,
+) -> Result<HumanPurgeResponse, HttpError> {
     // Lock order (§3.13, §4.5): maintenance_lock -> writer job -> index_lock -> vectors_lock.
     let guard = state.maintenance.lock().await;
     let now_ms = state.now_ms();
@@ -1269,7 +1285,7 @@ pub(crate) async fn handle_purge(
                                     code = store_error_code(&err),
                                     "finish_purge failed after purge commit"
                                 );
-                                None
+                                Some(PurgeCleanupReport::preflight_check_failed())
                             }
                         }
                     }),
@@ -1290,7 +1306,7 @@ pub(crate) async fn handle_purge(
         state.record_api_write_seq(seq);
     }
 
-    Ok(Json(response))
+    Ok(response)
 }
 
 pub(crate) async fn handle_status(
@@ -1322,6 +1338,76 @@ pub(crate) async fn handle_status(
         memory_imports: state.collector.memory_imports(),
         access_policy: Some(state.access_policy()),
         embedding: Some(state.vectors.status()),
+    }))
+}
+
+fn maintenance_dir_error_code(err: &StoreError) -> &'static str {
+    match err {
+        StoreError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
+            "permission_denied"
+        }
+        other => store_error_code(other),
+    }
+}
+
+/// Read-only maintenance overview (`POST /v1/human/maintenance`, §19.1).
+///
+/// Deliberately does NOT acquire `state.maintenance.lock()` so it returns promptly even while a
+/// long purge or backup is running. Directory read failures are isolated per directory and never
+/// conflated with an empty list.
+pub(crate) async fn handle_maintenance(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<HumanMaintenanceResponse>, HttpError> {
+    let paths = state.paths.clone();
+    let (backups_res, quarantine_res) =
+        tokio::task::spawn_blocking(move || (list_backups(&paths), list_quarantine_names(&paths)))
+            .await
+            .map_err(|_| HttpError::internal())?;
+
+    let cleanup_pending_since = state
+        .readers
+        .with_truth(TruthStore::purge_cleanup_pending)
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    let (backups, backups_total, backups_error) = match backups_res {
+        Ok(list) => {
+            let total = list.len();
+            let items = list
+                .into_iter()
+                .take(MAX_MAINTENANCE_BACKUPS)
+                .map(|b| MaintenanceBackupItem {
+                    file_name: b.file_name,
+                    timestamp_ms: b.timestamp_ms,
+                    size_bytes: b.size_bytes,
+                })
+                .collect();
+            (Some(items), Some(total), None)
+        }
+        Err(err) => {
+            let code = maintenance_dir_error_code(&err);
+            warn!(code, "maintenance backups directory read failed");
+            (None, None, Some(code.to_string()))
+        }
+    };
+
+    let (quarantine, quarantine_error) = match quarantine_res {
+        Ok(names) => (Some(names), None),
+        Err(err) => {
+            let code = maintenance_dir_error_code(&err);
+            warn!(code, "maintenance quarantine directory read failed");
+            (None, Some(code.to_string()))
+        }
+    };
+
+    Ok(Json(HumanMaintenanceResponse {
+        backups,
+        backups_total,
+        backups_error,
+        quarantine,
+        quarantine_error,
+        cleanup_pending_since,
     }))
 }
 

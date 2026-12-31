@@ -88,6 +88,33 @@ pub struct PurgeCleanupReport {
     pub complete: bool,
 }
 
+impl PurgeCleanupReport {
+    /// Report emitted when `finish_purge` fails its pre-flight checks before touching any files
+    /// (§19.3). Every step is marked `Skipped { reason: "cleanup_check_failed" }` and `complete`
+    /// is `false`, distinguishing pre-flight check failure from `None` (index not open yet).
+    pub fn preflight_check_failed() -> Self {
+        let skipped = CleanupStepStatus::Skipped {
+            reason: "cleanup_check_failed",
+        };
+        Self {
+            index_caught_up: skipped.clone(),
+            index_applied_seq: None,
+            truth_wal_truncated: skipped.clone(),
+            index_wal_truncated: skipped.clone(),
+            vectors_cleaned: skipped.clone(),
+            new_backup: skipped.clone(),
+            new_backup_path: None,
+            old_backups_removed: skipped.clone(),
+            deleted_backups: Vec::new(),
+            undeleted_backups: Vec::new(),
+            pending_flag_cleared: skipped.clone(),
+            quarantine_listed: skipped,
+            quarantine_entries: Vec::new(),
+            complete: false,
+        }
+    }
+}
+
 /// Result returned by `TruthStore::startup_maintenance` (§3.11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartupMaintenanceReport {

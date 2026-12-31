@@ -2344,3 +2344,80 @@ async fn d1_review_cli_output_is_byte_for_byte_unchanged_with_head_provider_and_
 
     daemon.stop();
 }
+
+#[tokio::test]
+async fn pty_purge_preflight_cleanup_check_failure_prints_incomplete_and_exits_zero() {
+    let env = TestEnv::new("cli-pre");
+    let cwd = env.home.join("repo-pre").to_str().unwrap().to_string();
+    let mut daemon = env.spawn_daemon();
+    let agent = env.agent();
+    let human = env.human();
+    wait_daemon_ready(&human).await;
+    wait_index_ready(&human).await;
+
+    let RememberOutcome::Written { state: mem, .. } = agent
+        .remember(&remember_req(
+            &cwd,
+            "sess-pre-check",
+            Scope::Project,
+            "Preflight CLI Title",
+            "Preflight CLI Body",
+            Some("pre/cli"),
+            None,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Written");
+    };
+    let mid = mem.memory_id.as_str().to_string();
+
+    // Wait until the index thread has caught up to the seeded memory so it is idle before rename.
+    for _ in 0..100 {
+        let st = human.status().await.unwrap();
+        if st.index_ready && st.index_lag == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Move index.db away after index_ready so finish_purge fails preflight check.
+    let moved = env.home.join("moved-index.db");
+    std::fs::rename(env.paths.index_db(), &moved).unwrap();
+
+    let mut pty = env.spawn_pty(&["purge", "memory", &mid]);
+    pty.wait_for_output(
+        "Type 'delete' to permanently purge:",
+        Duration::from_secs(5),
+    );
+    pty.send_line("delete");
+    let res = pty.finish(Duration::from_secs(10));
+    assert!(
+        res.status.success(),
+        "purge committed and should exit 0 even when cleanup is incomplete: stdout={} stderr={}",
+        res.stdout,
+        res.stderr
+    );
+    assert!(
+        res.stdout.contains("Purge complete:"),
+        "stdout={}",
+        res.stdout
+    );
+    assert!(
+        res.stdout.contains("Cleanup: incomplete")
+            && res.stdout.contains("skipped(cleanup_check_failed)"),
+        "must report incomplete cleanup with cleanup_check_failed: stdout={}",
+        res.stdout
+    );
+    assert!(
+        !res.stdout.contains("Cleanup: deferred"),
+        "must not misreport preflight failure as deferred: stdout={}",
+        res.stdout
+    );
+    assert!(
+        human.status().await.unwrap().store.purge_cleanup_pending,
+        "purge_cleanup_pending must stay set"
+    );
+
+    daemon.stop();
+}

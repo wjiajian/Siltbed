@@ -73,6 +73,8 @@ struct InternalPurgePlan {
     /// All version IDs of every memory in `memories_to_delete`, in deterministic order (§3.13).
     deleted_memory_version_ids: Vec<String>,
     projects_to_scrub: BTreeSet<String>,
+    /// `(project_id, field, value)` of every project name and alias that will be cleared.
+    scrubbed_project_rows: Vec<(String, String, String)>,
     /// Sessions that were linked to deleted events and stay, but lose their title, metadata and
     /// issues for good.
     surviving_sessions: BTreeSet<String>,
@@ -133,6 +135,7 @@ impl InternalPurgePlan {
             deleted_event_ids: &self.event_ids_to_delete,
             deleted_memory_version_ids: &self.deleted_memory_version_ids,
             scrubbed_project_ids: &scrubbed_project_ids,
+            scrubbed_project_rows: &self.scrubbed_project_rows,
             scrubbed_session_ids: &scrubbed_session_ids,
             unparented_child_session_ids: &self.unparented_child_sessions,
             purged_evidence_rows: &purged_evidence_rows,
@@ -630,6 +633,7 @@ fn build_purge_plan(
     let deleted_memory_version_ids =
         collect_deleted_memory_version_ids(conn, &seeds.memories_to_delete)?;
     let unparented_child_sessions = collect_unparented_child_sessions(conn, &seeds.session_ids)?;
+    let scrubbed_project_rows = collect_scrubbed_project_rows(conn, &seeds.projects_to_scrub)?;
 
     Ok(Some(InternalPurgePlan {
         sessions_to_delete,
@@ -637,6 +641,7 @@ fn build_purge_plan(
         memories_to_delete: deleted_notices,
         deleted_memory_version_ids,
         projects_to_scrub: seeds.projects_to_scrub,
+        scrubbed_project_rows,
         surviving_sessions: events.surviving_sessions,
         unparented_child_sessions,
         sessions_with_text,
@@ -682,6 +687,28 @@ fn seed_purge_target(
         }
     }
     Ok(true)
+}
+
+/// Read the names and aliases a project purge will clear, in deterministic order.
+fn collect_scrubbed_project_rows(
+    conn: &Connection,
+    projects_to_scrub: &BTreeSet<String>,
+) -> Result<Vec<(String, String, String)>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT 'name', name FROM projects WHERE id = ?1
+         UNION ALL
+         SELECT kind, value FROM project_aliases WHERE project_id = ?1
+         ORDER BY 1, 2",
+    )?;
+    let mut out = Vec::new();
+    for pid in projects_to_scrub {
+        let rows = stmt.query_map(params![pid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            let (field, value): (String, String) = row?;
+            out.push((pid.clone(), field, value));
+        }
+    }
+    Ok(out)
 }
 
 fn row_exists(conn: &Connection, sql: &str, id: &str) -> Result<bool, StoreError> {
@@ -2228,6 +2255,49 @@ mod plan_token_tests {
         };
         assert_eq!(report.memories_deleted, 1);
         assert_eq!(report.superseded_archived, vec![s1.memory_id]);
+    }
+
+    #[test]
+    fn purge_planned_rejects_stale_token_when_the_project_was_emptied_or_renamed_meanwhile() {
+        let mut store = TruthStore::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO projects(id, name, kind, created_at)
+                 VALUES ('p-1', 'demo', 'dir', 1);
+                 INSERT INTO project_aliases(kind, value, project_id)
+                 VALUES ('cwd', '/tmp/demo', 'p-1');",
+            )
+            .unwrap();
+        let target = PurgeTarget::Project(ProjectId::from_raw("p-1"));
+        let plan = |store: &TruthStore| match store.plan_purge(&target).unwrap() {
+            PurgePlanOutcome::Planned(plan) => plan,
+            PurgePlanOutcome::NotFound => panic!("expected plan"),
+        };
+
+        let before = plan(&store);
+        store
+            .connection()
+            .execute("UPDATE projects SET name = 'renamed' WHERE id = 'p-1'", [])
+            .unwrap();
+        let renamed = plan(&store);
+        assert_ne!(before.plan_token, renamed.plan_token);
+
+        // Another client empties the project while this one still waits for verification.
+        assert!(matches!(
+            store
+                .purge_planned(&target, &renamed.plan_token, 3_000)
+                .unwrap(),
+            PurgeOutcome::Purged(_)
+        ));
+        let snap = table_snapshot(&store);
+        assert!(matches!(
+            store
+                .purge_planned(&target, &renamed.plan_token, 3_001)
+                .unwrap(),
+            PurgeOutcome::PlanChanged(_)
+        ));
+        assert_eq!(table_snapshot(&store), snap);
     }
 
     #[test]

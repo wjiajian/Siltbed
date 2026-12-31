@@ -297,6 +297,10 @@ pub struct HumanPurgePlanResponse {
     pub outcome: PurgePlanOutcome,
     /// Number of surviving events sharing deleted text, or `None` if uncounted (> 200 target events, §3.6).
     pub events_sharing_text: Option<usize>,
+    /// Whether `plan_token` binds project names and aliases (§19.3).
+    /// Older daemons omit this field (`false` via `serde(default)`).
+    #[serde(default)]
+    pub token_binds_project_names: bool,
 }
 
 /// Request payload for `POST /v1/human/purge`.
@@ -657,6 +661,44 @@ pub struct ScanReport {
     pub source_errors: Vec<SourceErrorBrief>,
     #[serde(default)]
     pub memory_imports: MemoryImportSummary,
+}
+
+/// Maximum number of backup summaries returned by `POST /v1/human/maintenance` (§19.1).
+pub const MAX_MAINTENANCE_BACKUPS: usize = 50;
+
+/// Single backup summary returned by `POST /v1/human/maintenance` (no paths, §19.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceBackupItem {
+    pub file_name: String,
+    pub timestamp_ms: i64,
+    pub size_bytes: u64,
+}
+
+/// Response payload for `POST /v1/human/maintenance` (§19.1).
+///
+/// When reading a directory fails, the corresponding list/total stays `None` (never empty `[]` or
+/// `0`) and the fixed `*_error` code is set instead, so callers never mistake unreadable state for
+/// "no backups" or "no quarantine entries".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanMaintenanceResponse {
+    /// Newest first, capped at [`MAX_MAINTENANCE_BACKUPS`]; `None` when `backups_error` is set.
+    #[serde(default)]
+    pub backups: Option<Vec<MaintenanceBackupItem>>,
+    /// Total number of verified backup files; `None` when `backups_error` is set.
+    #[serde(default)]
+    pub backups_total: Option<usize>,
+    /// Fixed error code when `<root>/backups/` could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backups_error: Option<String>,
+    /// Entry names inside `<root>/quarantine/` (no paths); `None` when `quarantine_error` is set.
+    #[serde(default)]
+    pub quarantine: Option<Vec<String>>,
+    /// Fixed error code when `<root>/quarantine/` could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_error: Option<String>,
+    /// Timestamp (Unix ms) when an unfinished purge cleanup began, if any.
+    #[serde(default)]
+    pub cleanup_pending_since: Option<i64>,
 }
 
 /// Persisted setting for one conversation source (`store.db` table `source_settings`, §8.2).

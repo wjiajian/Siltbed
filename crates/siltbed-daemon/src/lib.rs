@@ -1891,4 +1891,349 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn maintenance_route_reports_backups_quarantine_errors_and_pending_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use siltbed_core::api::human::{HumanAccessSetRequest, MAX_MAINTENANCE_BACKUPS};
+        use siltbed_core::model::AgentAccessMode;
+        use siltbed_human_api::HumanClient;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sbmnt-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = SiltbedPaths::from_root(dir.path().join("r"));
+        let empty_home = dir.path().join("empty_home");
+        let config =
+            DaemonConfig::new(paths.clone()).with_homes(vendor_homes_from_home(Some(&empty_home)));
+        let bound = BoundDaemon::bind_with_config(config).unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            bound
+                .serve_until(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+
+        let human = HumanClient::new(paths.clone());
+
+        // 1. Empty store: zero backups, zero quarantine entries, no pending cleanup.
+        let empty = human.maintenance().await.unwrap();
+        assert_eq!(empty.backups, Some(Vec::new()));
+        assert_eq!(empty.backups_total, Some(0));
+        assert_eq!(empty.backups_error, None);
+        assert_eq!(empty.quarantine, Some(Vec::new()));
+        assert_eq!(empty.quarantine_error, None);
+        assert_eq!(empty.cleanup_pending_since, None);
+
+        // 2. More than 50 backups -> newest 50 returned, total = 55; plus quarantine names.
+        fs::create_dir_all(paths.backups_dir()).unwrap();
+        fs::set_permissions(paths.backups_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        for i in 1..=55i64 {
+            let ts = 1_700_000_000_000 + i;
+            let name = format!("store-{ts:013}.db");
+            let file_path = paths.backups_dir().join(name);
+            let payload = vec![b'x'; usize::try_from(i).unwrap()];
+            fs::write(&file_path, payload).unwrap();
+        }
+        fs::create_dir_all(paths.quarantine_dir().join("store-1700000000001")).unwrap();
+        fs::create_dir_all(paths.quarantine_dir().join("store-1700000000002")).unwrap();
+
+        let full = human.maintenance().await.unwrap();
+        let backups = full.backups.as_ref().expect("backups readable");
+        assert_eq!(backups.len(), MAX_MAINTENANCE_BACKUPS);
+        assert_eq!(full.backups_total, Some(55));
+        assert_eq!(full.backups_error, None);
+        assert_eq!(backups[0].file_name, "store-1700000000055.db");
+        assert_eq!(backups[0].timestamp_ms, 1_700_000_000_055);
+        assert_eq!(backups[0].size_bytes, 55);
+        assert_eq!(backups[49].file_name, "store-1700000000006.db");
+        assert_eq!(
+            full.quarantine.as_deref(),
+            Some(
+                &[
+                    "store-1700000000001".to_string(),
+                    "store-1700000000002".to_string(),
+                ][..]
+            )
+        );
+        for name in full.quarantine.as_ref().unwrap() {
+            assert!(
+                !name.contains('/'),
+                "quarantine name must not contain path: {name}"
+            );
+        }
+
+        // 3. Unreadable backups dir: backups + total are None, error set; quarantine unaffected.
+        fs::set_permissions(paths.backups_dir(), fs::Permissions::from_mode(0o000)).unwrap();
+        let bad_backups = human.maintenance().await.unwrap();
+        fs::set_permissions(paths.backups_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(bad_backups.backups, None);
+        assert_eq!(bad_backups.backups_total, None);
+        assert_eq!(
+            bad_backups.backups_error.as_deref(),
+            Some("permission_denied")
+        );
+        assert_eq!(
+            bad_backups.quarantine.as_deref(),
+            Some(
+                &[
+                    "store-1700000000001".to_string(),
+                    "store-1700000000002".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(bad_backups.quarantine_error, None);
+
+        // 4. Unreadable quarantine dir: quarantine is None, error set; backups unaffected.
+        fs::set_permissions(paths.quarantine_dir(), fs::Permissions::from_mode(0o000)).unwrap();
+        let bad_q = human.maintenance().await.unwrap();
+        fs::set_permissions(paths.quarantine_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(bad_q.quarantine, None);
+        assert_eq!(bad_q.quarantine_error.as_deref(), Some("permission_denied"));
+        assert_eq!(bad_q.backups_total, Some(55));
+        assert_eq!(bad_q.backups_error, None);
+
+        // 5. Available under all 3 agent access modes.
+        for mode in [
+            AgentAccessMode::HumanOnly,
+            AgentAccessMode::WriteOnly,
+            AgentAccessMode::Full,
+        ] {
+            human
+                .access_set(&HumanAccessSetRequest {
+                    agent_mode: Some(mode),
+                    require_terminal: None,
+                })
+                .await
+                .unwrap();
+            let resp = human.maintenance().await.unwrap();
+            assert_eq!(resp.backups_total, Some(55));
+        }
+
+        let _ = shutdown_tx.send(());
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn maintenance_route_returns_promptly_during_purge_and_reports_pending_cleanup() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use siltbed_core::api::human::{HumanPurgePlanRequest, HumanPurgeRequest};
+        use siltbed_core::api::memory::RememberOutcome;
+        use siltbed_core::api::purge::{PurgeOutcome, PurgePlanOutcome, PurgeTarget};
+        use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
+        use siltbed_core::trust::WriteActor;
+        use siltbed_human_api::HumanClient;
+        use siltbed_store::RememberRequest;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sbmntb-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = SiltbedPaths::from_root(dir.path().join("r"));
+        let empty_home = dir.path().join("empty_home");
+        let config =
+            DaemonConfig::new(paths.clone()).with_homes(vendor_homes_from_home(Some(&empty_home)));
+        let bound = BoundDaemon::bind_with_config(config).unwrap();
+
+        let (writer, writer_thread) = crate::writer::spawn(bound.truth).unwrap();
+        let readers = ReaderPool::new(bound.config.paths.clone(), bound.identity.clone());
+        let (index, index_thread) = crate::index_thread::spawn(
+            bound.config.paths.clone(),
+            bound.identity.clone(),
+            readers.clone(),
+            &writer,
+            bound.config.index_retry_initial,
+            bound.config.index_retry_max,
+        )
+        .unwrap();
+        let (vectors, vector_thread) =
+            crate::vector_thread::spawn(&bound.config, bound.identity.clone(), &writer).unwrap();
+        let maintenance = Maintenance::new(
+            &bound.config,
+            writer.clone(),
+            index.clone(),
+            vectors.clone(),
+            readers.clone(),
+        );
+        let (collector, collector_thread) = crate::collect::spawn(
+            CollectorConfig {
+                paths: bound.config.paths.clone(),
+                home: bound.config.home.clone(),
+                homes: bound.config.homes.clone(),
+                clock: Arc::clone(&bound.config.clock),
+            },
+            writer.clone(),
+        )
+        .unwrap();
+        let shutdown_notify = Arc::new(Notify::new());
+        let state = AppState {
+            paths: bound.config.paths.clone(),
+            home: bound.config.home.clone(),
+            homes: bound.config.homes.clone(),
+            clock: Arc::clone(&bound.config.clock),
+            pid: std::process::id(),
+            sqlite_version: Arc::clone(&bound.sqlite_version),
+            store_schema_version: bound.store_schema_version,
+            writer: writer.clone(),
+            index: index.clone(),
+            vectors: vectors.clone(),
+            readers,
+            maintenance: maintenance.clone(),
+            collector,
+            access_policy: Arc::new(AccessPolicyCell::new(bound.initial_access_policy)),
+            last_api_write_seq: Arc::new(AtomicI64::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::clone(&shutdown_notify),
+            test_gate: Arc::new(crate::state::InFlightTestGate::default()),
+        };
+        let handler_state = state.clone();
+        let router = crate::routes::build_router(state);
+        let listener = bound.listener;
+        let _guard = bound.guard;
+        let server_shutdown = Arc::clone(&shutdown_notify);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    server_shutdown.notified().await;
+                })
+                .await;
+        });
+
+        // Perform a real truth-store purge without `finish_purge` so `purge_cleanup_pending` is set.
+        let second_id = writer
+            .run(Priority::High, |truth| {
+                let seed = RememberRequest {
+                    actor: WriteActor::Human,
+                    provider: None,
+                    native_session_id: None,
+                    scope: Scope::Global,
+                    project_id: None,
+                    origin_project_id: None,
+                    lifecycle: Lifecycle::Durable,
+                    topic_key: None,
+                    memory_id: None,
+                    expected_version: None,
+                    supersedes_memory_id: None,
+                    supersede_decision: None,
+                    category: Category::Fact,
+                    stance: Stance::Affirmed,
+                    title: "Pending cleanup seed".into(),
+                    body: "Seed body for pending cleanup test".into(),
+                    reason: "test".into(),
+                    quote: None,
+                    unverified_quote: None,
+                    git_branch: None,
+                    refs: Vec::new(),
+                    confidence: 1.0,
+                    valid_from: None,
+                    valid_to: None,
+                    expires_at: None,
+                    idempotency_key: None,
+                    allow_global_policy_override: false,
+                };
+                let RememberOutcome::Written { state, .. } = truth.remember(&seed, 1_000)? else {
+                    panic!("expected written memory");
+                };
+                let PurgeOutcome::Purged(_) =
+                    truth.purge(&PurgeTarget::Memory(state.memory_id), 1_700_001_234_567)?
+                else {
+                    panic!("expected purged outcome");
+                };
+                let RememberOutcome::Written { state, .. } = truth.remember(
+                    &RememberRequest {
+                        title: "Deleted after the client disconnects".into(),
+                        ..seed
+                    },
+                    2_000,
+                )?
+                else {
+                    panic!("expected written memory");
+                };
+                Ok(state.memory_id)
+            })
+            .await
+            .unwrap();
+
+        // Hold both `maintenance.lock()` and a long-running writer job (simulating a 21s purge).
+        let maint_guard = maintenance.lock().await;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer_job = writer.enqueue(Priority::High, move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let human = HumanClient::new(paths.clone());
+        let started = Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(2), human.maintenance())
+            .await
+            .expect("maintenance must not block on maintenance_lock or writer")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "maintenance took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(resp.cleanup_pending_since, Some(1_700_001_234_567));
+        assert_eq!(resp.backups_total, Some(0));
+
+        let _ = release_tx.send(());
+        let _ = writer_job.await;
+
+        // A received purge still completes when the client disconnects while the request waits for
+        // the maintenance lock: dropping the handler future must not drop the deletion (§19.4).
+        let target = PurgeTarget::Memory(second_id);
+        let plan_req = HumanPurgePlanRequest {
+            target: target.clone(),
+        };
+        let PurgePlanOutcome::Planned(plan) = human.purge_plan(&plan_req).await.unwrap().outcome
+        else {
+            panic!("expected purge plan");
+        };
+        let abandoned = crate::routes::human::handle_purge(
+            axum::extract::State(handler_state),
+            crate::error::StrictJson(HumanPurgeRequest {
+                target,
+                plan_token: plan.plan_token,
+            }),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), abandoned)
+                .await
+                .is_err(),
+            "the purge must still be waiting for the maintenance lock"
+        );
+        drop(maint_guard);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(
+            human.purge_plan(&plan_req).await.unwrap().outcome,
+            PurgePlanOutcome::NotFound
+        ) {
+            assert!(Instant::now() < deadline, "abandoned purge never completed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown_notify.notify_waiters();
+        server.await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            collector_thread.shut_down();
+            writer_thread.shut_down();
+            vector_thread.shut_down();
+            index_thread.shut_down();
+        })
+        .await
+        .unwrap();
+    }
 }
