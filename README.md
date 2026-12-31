@@ -30,6 +30,7 @@ Siltbed/
 │   ├── siltbed-core/         # 无 I/O 领域模型、信任门控、CJK 预算器
 │   ├── siltbed-adapters/     # Claude Code / Codex / Antigravity 日志解析、T3 作者判定
 │   ├── siltbed-embed/        # 可选的本地向量模型与下载（默认不启用，无数据库依赖）
+│   ├── siltbed-reflect/      # 可选的后台整理：排版提示、调用本机 Agent 或自定义接口、核对引文（默认不启用，无数据库依赖）
 │   ├── siltbed-store/        # SQLite >= 3.51.3 迁移、store.db / index.db 存取
 │   ├── siltbed-rpc/          # /v1 路径、错误码与 UDS 连接
 │   ├── siltbed-api/          # AgentApi 客户端
@@ -45,6 +46,7 @@ Siltbed/
 │   ├── ROADMAP.md            # Phase 0 实测清单与 1A/1B/2/3 路线图
 │   ├── PHASE_1A_PLAN.md      # Phase 1A 里程碑、进度、设计决策与验收
 │   ├── PHASE_3_PLAN.md       # 桌面客户端的方案、规格与进度
+│   ├── REFLECT_PLAN.md       # 后台整理的方案、规格与进度
 │   ├── VENDOR_FORMATS.md     # 三家日志格式与作者判定的实测规范
 │   ├── PRIOR_ART.md          # 先行研究对照与 Clean-Room 合规声明
 │   └── adr/                  # 架构决策记录（ADR-0001 ~ ADR-0005）
@@ -81,6 +83,7 @@ pnpm tauri build --bundles app   # 打包 Siltbed.app
 - Phase 0 实测清单与路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
 - Phase 1A 实施方案与进度：[docs/PHASE_1A_PLAN.md](docs/PHASE_1A_PLAN.md)
 - 桌面客户端方案与进度：[docs/PHASE_3_PLAN.md](docs/PHASE_3_PLAN.md)
+- 后台整理方案与进度：[docs/REFLECT_PLAN.md](docs/REFLECT_PLAN.md)
 - 厂商日志格式与作者判定：[docs/VENDOR_FORMATS.md](docs/VENDOR_FORMATS.md)
 - 先行项目对照与合规声明：[docs/PRIOR_ART.md](docs/PRIOR_ART.md)
 

@@ -2,7 +2,7 @@
 
 本文档定义 `store.db`（真相库）与 `index.db`（可重建衍生索引库）的精确表结构、约束、触发器与运行期不变量。可选的向量库 `vectors/<规格哈希>.db` 见 [MODULES_AND_ACCESS.md](MODULES_AND_ACCESS.md) §4.5。
 
-> **迁移纪律**：在首个真实用户数据入库前，[0001_init.sql](../crates/siltbed-store/migrations/0001_init.sql) 可原地迭代；投入真实使用后，仅允许按 `PRAGMA user_version` 递增追加迁移脚本。**2026-12-25 起库里已有真实数据，`0001_init.sql` 不得再改**；`0002_memory_imports.sql` 也已用于真实数据，同样不得再改；当前版本为 3（[0003_access_policy.sql](../crates/siltbed-store/migrations/0003_access_policy.sql)）。`index.db` 永不做原地迁移，任何元信息不匹配直接整库重建。
+> **迁移纪律**：在首个真实用户数据入库前，[0001_init.sql](../crates/siltbed-store/migrations/0001_init.sql) 可原地迭代；投入真实使用后，仅允许按 `PRAGMA user_version` 递增追加迁移脚本。**2026-12-25 起库里已有真实数据，`0001_init.sql` 不得再改**；`0002_memory_imports.sql` 也已用于真实数据，同样不得再改；`0003`–`0005` 同样不得再改；当前版本为 6（[0006_reflect.sql](../crates/siltbed-store/migrations/0006_reflect.sql)，后台整理的同意与进度，见 [REFLECT_PLAN](REFLECT_PLAN.md) §10.1）。`index.db` 永不做原地迁移，任何元信息不匹配直接整库重建。
 
 ---
 
