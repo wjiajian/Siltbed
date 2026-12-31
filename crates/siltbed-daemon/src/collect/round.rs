@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use serde::Deserialize;
 use siltbed_adapters::t3::{attribute, enrich};
 use siltbed_adapters::{
     AdapterError, AdapterVersions, DiscoveredSource, ParseLimits, SOURCES, SessionMeta,
@@ -16,15 +17,17 @@ use siltbed_adapters::{
 use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief, SourceSetting};
 use siltbed_core::ingest::{MAX_INGEST_BATCH_EVENTS, NormalizedEvent, SourceCursor, is_t3_verdict};
 use siltbed_core::model::TranscriptRole;
+use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::reflect::ReflectEngineKind;
 use siltbed_core::t3::{T3Session, T3Sessions};
 use siltbed_store::{
     AttributionCandidate, EnsureProjectOutcome, IngestBatch, IngestOutcome, ProjectIdentity,
     SessionInput, SourceFile, StoreError, T3Reader, T3Unavailable, TruthStore,
+    is_cwd_inside_reflect_run_dir_path,
 };
 use tracing::warn;
 
 use crate::clock::Clock;
-use crate::collect::CollectError;
 #[cfg(test)]
 use crate::collect::CollectorTestHooks;
 use crate::collect::claude_memory::ClaudeMemoryImporter;
@@ -34,6 +37,7 @@ use crate::collect::logic::{
     should_check_attribution, should_submit_batch, sort_sources_by_mtime_desc,
 };
 use crate::collect::watch::DirWatcher;
+use crate::collect::{CollectError, ReflectCollectorHooks};
 use crate::writer::{Priority, WriterError, WriterHandle};
 
 /// Outcome of a provider-scoped collector writer job (§8.3).
@@ -231,6 +235,7 @@ impl T3Cache {
 pub(crate) struct CollectorRunner {
     ro_truth: TruthStore,
     writer: WriterHandle,
+    reflect_run_dir: String,
     home: Option<PathBuf>,
     homes: VendorHomes,
     clock: Clock,
@@ -239,6 +244,8 @@ pub(crate) struct CollectorRunner {
     shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
     shared_memory_imports: Arc<Mutex<MemoryImportSummary>>,
     watcher: Arc<Mutex<DirWatcher>>,
+    reflect_hooks: ReflectCollectorHooks,
+    notified_leaked_locators: HashSet<(String, String)>,
     backoff: HashMap<(String, String), BackoffEntry>,
     root_dir_errors: HashMap<String, &'static str>,
     t3_cache: T3Cache,
@@ -253,6 +260,7 @@ impl CollectorRunner {
     pub(crate) fn new(
         ro_truth: TruthStore,
         writer: WriterHandle,
+        paths: &SiltbedPaths,
         home: Option<PathBuf>,
         homes: VendorHomes,
         clock: Clock,
@@ -261,11 +269,14 @@ impl CollectorRunner {
         shared_errors: Arc<Mutex<Vec<SourceErrorBrief>>>,
         shared_memory_imports: Arc<Mutex<MemoryImportSummary>>,
         watcher: Arc<Mutex<DirWatcher>>,
+        reflect_hooks: ReflectCollectorHooks,
         #[cfg(test)] test_hooks: Arc<CollectorTestHooks>,
     ) -> Self {
+        let reflect_run_dir = paths.reflect_run_dir().to_string_lossy().into_owned();
         Self {
             ro_truth,
             writer,
+            reflect_run_dir,
             home,
             homes,
             clock,
@@ -274,6 +285,8 @@ impl CollectorRunner {
             shared_errors,
             shared_memory_imports,
             watcher,
+            reflect_hooks,
+            notified_leaked_locators: HashSet::new(),
             backoff: HashMap::new(),
             root_dir_errors: HashMap::new(),
             t3_cache: T3Cache::new(),
@@ -372,6 +385,9 @@ impl CollectorRunner {
         match outcome {
             Ok(mut report) => {
                 report.source_errors = self.snapshot_errors();
+                if let Some(cb) = &self.reflect_hooks.on_round_end {
+                    cb();
+                }
                 Ok(report)
             }
             Err(err) => Err(err),
@@ -658,7 +674,7 @@ impl CollectorRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn drain_source_batches(
-        &self,
+        &mut self,
         source: &DiscoveredSource,
         expected_root_dir: Option<&str>,
         reader: &mut dyn siltbed_adapters::TranscriptReader,
@@ -671,6 +687,7 @@ impl CollectorRunner {
         let mut expected_cursor = stored.map(|st| st.cursor.clone());
         let mut is_first_batch = true;
         let mut batches = 0usize;
+        let reflect_kind = reflect_kind_for_provider(source.provider);
 
         loop {
             self.check_can_run()?;
@@ -682,6 +699,26 @@ impl CollectorRunner {
                     }));
                 }
             };
+
+            // Ignore any Claude Code / Codex transcript whose `cwd` falls under `<root>/run/reflect/`
+            // (§10.4): do not ingest any session/events, do not create a project, do not record a
+            // source error; advance the source cursor to EOF and notify the reflect worker once.
+            if is_first_batch
+                && let Some(kind) = reflect_kind
+                && self.is_leaked_reflect_transcript(source, &parsed)
+            {
+                return self.ignore_leaked_reflect_source(
+                    source,
+                    kind,
+                    expected_root_dir,
+                    reader,
+                    parsed,
+                    expected_cursor,
+                    file_before,
+                    current_versions,
+                );
+            }
+
             let batch_reread =
                 is_first_batch && (parsed.restarted || plan == ReadPlan::RereadFromStart);
 
@@ -755,6 +792,94 @@ impl CollectorRunner {
                 }));
             }
         }
+    }
+
+    fn is_leaked_reflect_transcript(
+        &self,
+        source: &DiscoveredSource,
+        first_batch: &siltbed_adapters::ParseBatch,
+    ) -> bool {
+        if let Some(cwd) = first_batch.session.as_ref().and_then(|s| s.cwd.as_deref()) {
+            return is_cwd_inside_reflect_run_dir_path(cwd, &self.reflect_run_dir);
+        }
+        // `cwd` was absent from the head lines parsed by the adapter (e.g. appeared on a later
+        // line in Claude Code or after line 0 in Codex): inspect the full transcript before
+        // ingesting a single event so a leaked reflect session is never half-ingested (§10.4).
+        file_contains_reflect_run_cwd(&source.path, &self.reflect_run_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ignore_leaked_reflect_source(
+        &mut self,
+        source: &DiscoveredSource,
+        kind: ReflectEngineKind,
+        expected_root_dir: Option<&str>,
+        reader: &mut dyn siltbed_adapters::TranscriptReader,
+        first_batch: siltbed_adapters::ParseBatch,
+        expected_cursor: Option<SourceCursor>,
+        file_before: SourceFile,
+        current_versions: AdapterVersions,
+    ) -> Result<SourceAttempt, CollectError> {
+        let mut last = first_batch;
+        while !last.at_end {
+            self.check_can_run()?;
+            match reader.next_batch(&self.limits) {
+                Ok(next) => last = next,
+                Err(_) => break,
+            }
+        }
+
+        let cursor_only = IngestBatch {
+            provider: source.provider.to_owned(),
+            locator: source.locator.clone(),
+            expected_cursor,
+            next_cursor: last.next.cursor.clone(),
+            fingerprint: last.next.fingerprint.clone(),
+            parser_version: last.parser_version,
+            author_rule_version: current_versions.author_rule,
+            file: last.at_end.then_some(file_before),
+            reread: false,
+            sessions: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let now_ms = (self.clock)();
+        let outcome =
+            self.run_provider_ingest_job(source.provider, expected_root_dir, move |truth| {
+                truth.ingest_batch(&cursor_only, now_ms)
+            })?;
+
+        match outcome {
+            ProviderJobOutcome::SkippedDisabled => {
+                return Ok(SourceAttempt::Finished(SourceIngestStatus::Disabled));
+            }
+            ProviderJobOutcome::Ran(IngestOutcome::CursorConflict { .. }) => {
+                return Ok(SourceAttempt::Conflict { batches: 0 });
+            }
+            ProviderJobOutcome::Ran(IngestOutcome::InvalidBatch(_)) => {
+                return Ok(SourceAttempt::Finished(SourceIngestStatus::Failed {
+                    code: "invalid_batch",
+                }));
+            }
+            ProviderJobOutcome::Ran(IngestOutcome::Applied(_)) => {}
+        }
+
+        let leak_key = (source.provider.to_owned(), source.locator.clone());
+        if self.notified_leaked_locators.insert(leak_key) {
+            warn!(
+                code = "session_left_behind",
+                provider = source.provider,
+                engine_kind = kind.as_str(),
+                "ignored transcript under reflect run directory and paused engine"
+            );
+            if let Some(cb) = &self.reflect_hooks.on_session_left_behind {
+                cb(kind);
+            }
+        }
+
+        Ok(SourceAttempt::Finished(SourceIngestStatus::Done {
+            batches: 0,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1921,5 +2046,105 @@ fn log_t3_unavailable(err: T3Unavailable) {
     };
     if err != T3Unavailable::NotInstalled {
         warn!(code, "T3 database unavailable; skipping attribution");
+    }
+}
+
+fn reflect_kind_for_provider(provider: &str) -> Option<ReflectEngineKind> {
+    match provider {
+        "claude_code" => Some(ReflectEngineKind::ClaudeCode),
+        "codex" => Some(ReflectEngineKind::Codex),
+        _ => None,
+    }
+}
+
+const MAX_CWD_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CWD_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct CwdProbeLine {
+    cwd: Option<String>,
+    payload: Option<CwdProbePayload>,
+}
+
+#[derive(Deserialize)]
+struct CwdProbePayload {
+    cwd: Option<String>,
+}
+
+/// Stream a JSONL (or `.jsonl.zst`) transcript looking for any top-level `cwd` or `payload.cwd`
+/// inside `reflect_run_dir`, bounded by [`MAX_CWD_SCAN_BYTES`].
+fn file_contains_reflect_run_cwd(path: &Path, reflect_run_dir: &str) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let is_zst = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
+    if is_zst {
+        let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {
+            return false;
+        };
+        scan_reader_for_reflect_cwd(decoder.take(MAX_CWD_SCAN_BYTES), reflect_run_dir)
+    } else {
+        scan_reader_for_reflect_cwd(file.take(MAX_CWD_SCAN_BYTES), reflect_run_dir)
+    }
+}
+
+fn scan_reader_for_reflect_cwd<R: Read>(reader: R, reflect_run_dir: &str) -> bool {
+    let mut buf_reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    loop {
+        line_buf.clear();
+        match read_bounded_line(&mut buf_reader, &mut line_buf, MAX_CWD_LINE_BYTES) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                if !line_buf.windows(5).any(|w| w == b"\"cwd\"") {
+                    continue;
+                }
+                let Ok(probe) = serde_json::from_slice::<CwdProbeLine>(&line_buf) else {
+                    continue;
+                };
+                if let Some(cwd) = probe.cwd.as_deref()
+                    && is_cwd_inside_reflect_run_dir_path(cwd, reflect_run_dir)
+                {
+                    return true;
+                }
+                if let Some(cwd) = probe.payload.and_then(|p| p.cwd)
+                    && is_cwd_inside_reflect_run_dir_path(&cwd, reflect_run_dir)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if out.len() + take <= max_bytes {
+                out.extend_from_slice(&available[..nl]);
+            }
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let len = available.len();
+        if out.len() + len <= max_bytes {
+            out.extend_from_slice(available);
+        }
+        reader.consume(len);
+        total += len;
     }
 }

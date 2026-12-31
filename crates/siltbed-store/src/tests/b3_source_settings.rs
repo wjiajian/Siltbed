@@ -166,7 +166,7 @@ fn create_populated_store_at_version(paths: &SiltbedPaths, target_version: u32) 
 
 #[test]
 fn upgrade_from_v1_v2_v3_v4_to_v5_preserves_rows_and_enables_all_three_sources() {
-    assert_eq!(STORE_SCHEMA_VERSION, 5);
+    assert_eq!(STORE_SCHEMA_VERSION, 6);
     for from_ver in [1u32, 2, 3, 4] {
         let (_tmp, paths) = make_temp_paths(&format!("sbs5v{from_ver}"));
         create_populated_store_at_version(&paths, from_ver);
@@ -208,7 +208,7 @@ fn upgrade_from_v1_v2_v3_v4_to_v5_preserves_rows_and_enables_all_three_sources()
         };
 
         let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_500).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 5);
+        assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
         assert_eq!(dump_tables(upgraded.connection(), &tables), before);
         let settings = upgraded.source_settings().unwrap();
         assert_eq!(
@@ -460,7 +460,7 @@ fn restore_old_v4_backup_treats_absent_source_settings_as_defaults_merged_with_c
     assert_eq!(report.disabled_sources, vec!["codex"]);
 
     let restored = TruthStore::open_or_init_at(&paths, 1_700_000_023_100).unwrap();
-    assert_eq!(restored.schema_version().unwrap(), 5);
+    assert_eq!(restored.schema_version().unwrap(), STORE_SCHEMA_VERSION);
     let settings = restored.source_settings().unwrap();
     let get = |p: &str| settings.iter().find(|s| s.provider == p).unwrap().clone();
     assert!(get("claude_code").enabled);

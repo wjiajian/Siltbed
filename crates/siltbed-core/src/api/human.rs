@@ -20,10 +20,14 @@ use crate::api::serde_ext;
 use crate::ids::{EventId, MemoryId, ProjectId, SessionId, VersionId};
 use crate::model::{
     AgentAccessMode, AuthorKind, Category, EffectiveBasis, HeadState, Lifecycle, ParseEnumError,
-    Scope, Stance, TranscriptRole,
+    Scope, SourceProvider, Stance, TranscriptRole,
 };
 pub use crate::own_words::{AddedKind, OwnWords, OwnWordsPart};
 use crate::recall::{ExcludeSession, RecallLayer, RecallProjectFilter};
+use crate::reflect::{
+    REFLECT_DAILY_SESSION_LIMIT, REFLECT_PENDING_PROPOSAL_LIMIT, ReflectConsent,
+    ReflectConsentSource, ReflectEngineKind,
+};
 
 const fn default_human_recall_layer() -> RecallLayer {
     RecallLayer::All
@@ -43,6 +47,11 @@ const fn default_human_recall_limit() -> usize {
 pub struct HumanReviewRequest {
     #[serde(default)]
     pub filter: PendingReviewFilter,
+    /// When true, return only pending items produced by background reflection (§11.2, §11.4).
+    /// Carried on this `deny_unknown_fields` request so older daemons reject it explicitly
+    /// instead of silently returning unfiltered items.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_only: bool,
     /// Only this memory, if it is pending.
     #[serde(default)]
     pub memory_id: Option<MemoryId>,
@@ -473,6 +482,11 @@ pub struct EmbeddingStatus {
     pub query_state: Option<EmbeddingQueryState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<EmbeddingRemoteStatus>,
+    /// Set only by `POST /v1/human/embedding_reload`: `Some(true)` when the worker confirmed the
+    /// reloaded configuration was applied within the wait cap, `Some(false)` on timeout, and
+    /// `None` on ordinary status reads or responses from older daemons (§11.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_applied: Option<bool>,
 }
 
 impl EmbeddingStatus {
@@ -490,6 +504,7 @@ impl EmbeddingStatus {
             file_bytes: 0,
             query_state: None,
             remote: None,
+            reload_applied: None,
         }
     }
 
@@ -509,6 +524,7 @@ impl EmbeddingStatus {
             file_bytes: 0,
             query_state: None,
             remote: None,
+            reload_applied: None,
         }
     }
 }
@@ -580,6 +596,8 @@ pub struct HumanEmbeddingConsentSetRequest {
     pub project_ids: Vec<ProjectId>,
     #[serde(default)]
     pub include_events: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
 }
 
 /// Why a project cannot be selected for remote embedding egress (§17.3).
@@ -844,6 +862,7 @@ pub struct HumanMemoriesRequest {
 
 /// Single summary row returned by `POST /v1/human/memories` (§11.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MemoryListItem {
     pub memory_id: MemoryId,
     pub version_id: VersionId,
@@ -869,6 +888,9 @@ pub struct MemoryListItem {
     pub recorded_at: i64,
     pub approved_at: Option<i64>,
     pub provider: Option<String>,
+    /// True when the listed version was produced by background reflection (`docs/REFLECT_PLAN.md` §10.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Response payload for `POST /v1/human/memories` (§11.1).
@@ -995,6 +1017,9 @@ pub struct MemoryVersionProvenance {
     pub native_session_id: Option<String>,
     pub session_id: Option<SessionId>,
     pub recorded_at: i64,
+    /// True when this version was produced by background reflection (`docs/REFLECT_PLAN.md` §11.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Single audit record from `memory_reviews` returned by `POST /v1/human/memory_history` (§11.1).
@@ -1351,4 +1376,201 @@ pub struct SessionMemoriesPage {
 pub enum SessionMemoriesOutcome {
     Found(SessionMemoriesPage),
     SessionNotFound,
+}
+
+/// High-level state of the background reflection worker (`docs/REFLECT_PLAN.md` §10.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReflectWorkerState {
+    Off,
+    ConfigInvalid {
+        reason: String,
+    },
+    AwaitingConsent,
+    ConsentMismatch,
+    HumanOnly,
+    PausedPendingLimit,
+    PausedDailyLimit {
+        #[serde(default)]
+        retry_at_ms: Option<i64>,
+    },
+    Paused {
+        reason: String,
+        #[serde(default)]
+        retry_at_ms: Option<i64>,
+    },
+    Running,
+    Idle,
+}
+
+/// Per-source engine status inside [`ReflectStatus`] (zero titles, bodies, prompts, or stderr).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectSourceStatus {
+    pub provider: SourceProvider,
+    pub engine_name: String,
+    pub engine_id: String,
+    pub engine_kind: ReflectEngineKind,
+    pub destination: String,
+    pub model: String,
+    /// True if routing this source through its configured engine exposes conversations to an
+    /// additional party beyond the original provider (§2).
+    #[serde(default)]
+    pub additional_party: bool,
+    /// True iff active consent covers this source with the exact current `engine_id`.
+    pub consented: bool,
+    /// True iff active consent mentions this source but with a different `engine_id`.
+    #[serde(default)]
+    pub consent_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<i64>,
+}
+
+/// Snapshot of background reflection state and counts (`POST /v1/human/reflect`, §10.5).
+///
+/// Strictly free of conversation titles, bodies, prompts, quotes, and stderr fragments (§4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReflectStatus {
+    pub state: ReflectWorkerState,
+    #[serde(default)]
+    pub consent: Option<ReflectConsent>,
+    pub consent_revision: i64,
+    #[serde(default)]
+    pub sources: Vec<ReflectSourceStatus>,
+    pub daily_limit: usize,
+    pub pending_limit: usize,
+    pub reflected_today: usize,
+    pub waiting_sessions: usize,
+    pub waiting_new_sessions: usize,
+    pub waiting_backlog_sessions: usize,
+    pub pending_proposals: usize,
+    pub approved_proposals: usize,
+    pub dismissed_proposals: usize,
+    pub total_proposals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_rate: Option<f64>,
+    pub blocked_sessions: usize,
+    pub failed_sessions: usize,
+    /// Set only by `POST /v1/human/reflect_reload`: `Some(true)` when the worker confirmed the
+    /// reloaded configuration was applied within the wait cap, `Some(false)` on timeout, and
+    /// `None` on ordinary status reads or responses from older daemons (§11.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_applied: Option<bool>,
+}
+
+impl ReflectStatus {
+    /// Disabled background reflection status (default when unconfigured).
+    pub const fn off(consent_revision: i64) -> Self {
+        Self {
+            state: ReflectWorkerState::Off,
+            consent: None,
+            consent_revision,
+            sources: Vec::new(),
+            daily_limit: REFLECT_DAILY_SESSION_LIMIT,
+            pending_limit: REFLECT_PENDING_PROPOSAL_LIMIT,
+            reflected_today: 0,
+            waiting_sessions: 0,
+            waiting_new_sessions: 0,
+            waiting_backlog_sessions: 0,
+            pending_proposals: 0,
+            approved_proposals: 0,
+            dismissed_proposals: 0,
+            total_proposals: 0,
+            approval_rate: None,
+            blocked_sessions: 0,
+            failed_sessions: 0,
+            reload_applied: None,
+        }
+    }
+}
+
+/// Optional consent preview selector sent inside [`HumanReflectRequest`] (`POST /v1/human/reflect`, §10.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanReflectPreviewRequest {
+    /// Sources to preview; when `None`, previews all sources configured in `[reflect]`.
+    #[serde(default)]
+    pub sources: Option<Vec<SourceProvider>>,
+    /// Project IDs to preview; when `None`, resolves `cwd`/`git_remote`/`git_common_dir` or falls
+    /// back to active consent's projects.
+    #[serde(default)]
+    pub project_ids: Option<Vec<ProjectId>>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
+    #[serde(default)]
+    pub git_common_dir: Option<String>,
+    #[serde(default)]
+    pub include_backlog: bool,
+}
+
+/// Request payload for `POST /v1/human/reflect` (§10.5, §10.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanReflectRequest {
+    #[serde(default)]
+    pub preview: Option<HumanReflectPreviewRequest>,
+}
+
+/// One project that will expose conversations to an additional party under a candidate consent (§2, §10.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectAdditionalPartyProject {
+    pub project_id: ProjectId,
+    pub name: String,
+    pub sources: Vec<SourceProvider>,
+    pub sessions: usize,
+}
+
+/// Scope preview returned alongside [`ReflectStatus`] when `preview` is requested on `POST /v1/human/reflect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectConsentPreview {
+    pub sources: Vec<ReflectConsentSource>,
+    #[serde(default)]
+    pub additional_party_sources: Vec<SourceProvider>,
+    #[serde(default)]
+    pub resolved_projects: Vec<ProjectSummary>,
+    pub include_backlog: bool,
+    pub sessions: usize,
+    pub chars: usize,
+    #[serde(default)]
+    pub additional_party_projects: Vec<ReflectAdditionalPartyProject>,
+}
+
+/// Response payload for `POST /v1/human/reflect` (§10.5, §10.6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HumanReflectResponse {
+    pub status: ReflectStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ReflectConsentPreview>,
+}
+
+/// One caller-verified `(provider, engine_id)` binding in [`HumanReflectConsentSetRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanReflectConsentSetSource {
+    pub provider: SourceProvider,
+    pub engine_id: String,
+}
+
+/// Full-replacement consent grant request for `POST /v1/human/reflect_consent_set` (§10.6).
+///
+/// Every source must carry the exact `engine_id` the caller observed; the daemon rejects the
+/// request with `reflect_engine_mismatch` if its live config differs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanReflectConsentSetRequest {
+    pub sources: Vec<HumanReflectConsentSetSource>,
+    pub project_ids: Vec<ProjectId>,
+    #[serde(default)]
+    pub include_backlog: bool,
+    pub expected_revision: i64,
+}
+
+/// Response payload for `POST /v1/human/reflect_run` (§10.5, §10.6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HumanReflectRunResponse {
+    pub accepted: bool,
+    pub status: ReflectStatus,
 }

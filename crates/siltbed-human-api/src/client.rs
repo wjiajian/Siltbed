@@ -14,10 +14,11 @@ use siltbed_core::api::human::{
     HumanMaintenanceResponse, HumanMemoriesRequest, HumanMemoriesResponse,
     HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest, HumanPinRequest,
     HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
+    HumanRecallRequest, HumanReflectConsentSetRequest, HumanReflectRequest, HumanReflectResponse,
+    HumanReflectRunResponse, HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse,
     HumanRevokeRequest, HumanSessionEventsRequest, HumanSessionMemoriesRequest,
     HumanSessionsRequest, HumanSessionsResponse, HumanSourceSetRequest, HumanSourcesResponse,
-    HumanUnpinRequest, MemoryHistoryOutcome, ScanReport, SessionEventsOutcome,
+    HumanUnpinRequest, MemoryHistoryOutcome, ReflectStatus, ScanReport, SessionEventsOutcome,
     SessionMemoriesOutcome, SourceStatusItem,
 };
 use siltbed_core::api::memory::{
@@ -33,6 +34,7 @@ use siltbed_core::api::undo::{
     UndoSessionPlanOutcome,
 };
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::reflect::{ReflectConsent, ReflectConsentState};
 use siltbed_rpc::{ApiError, Connector, routes};
 
 #[derive(Debug, Clone)]
@@ -329,6 +331,45 @@ impl HumanClient {
     pub async fn embedding_projects(&self) -> Result<HumanEmbeddingProjectsResponse, ApiError> {
         self.connector
             .post_json(routes::HUMAN_EMBEDDING_PROJECTS, &EmptyRequest {})
+            .await
+    }
+
+    /// Read background reflection status and optional consent preview via `POST /v1/human/reflect` (§10.5, §10.6).
+    pub async fn reflect(
+        &self,
+        req: &HumanReflectRequest,
+    ) -> Result<HumanReflectResponse, ApiError> {
+        self.connector.post_json(routes::HUMAN_REFLECT, req).await
+    }
+
+    /// Grant/replace background reflection consent via `POST /v1/human/reflect_consent_set` (§10.6).
+    pub async fn reflect_consent_set(
+        &self,
+        req: &HumanReflectConsentSetRequest,
+    ) -> Result<ReflectConsent, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_REFLECT_CONSENT_SET, req)
+            .await
+    }
+
+    /// Revoke active background reflection consent via `POST /v1/human/reflect_consent_revoke` (§10.6).
+    pub async fn reflect_consent_revoke(&self) -> Result<ReflectConsentState, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_REFLECT_CONSENT_REVOKE, &EmptyRequest {})
+            .await
+    }
+
+    /// Clear engine pauses and trigger an immediate background reflection pass via `POST /v1/human/reflect_run` (§10.6).
+    pub async fn reflect_run(&self) -> Result<HumanReflectRunResponse, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_REFLECT_RUN, &EmptyRequest {})
+            .await
+    }
+
+    /// Re-read `[reflect]` from `config.toml` and reload the reflection worker via `POST /v1/human/reflect_reload` (§10.6).
+    pub async fn reflect_reload(&self) -> Result<ReflectStatus, ApiError> {
+        self.connector
+            .post_json(routes::HUMAN_REFLECT_RELOAD, &EmptyRequest {})
             .await
     }
 

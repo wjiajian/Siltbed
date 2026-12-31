@@ -126,6 +126,7 @@ pub enum ConsentValidationError {
         project_id: ProjectId,
         reason: &'static str,
     },
+    ConsentChanged,
     Store(String),
 }
 
@@ -749,7 +750,22 @@ fn check_entity_in_snapshot(
 ///
 /// Fail-closed: any missing row, cycle, depth overflow, or SQLite error returns `false`.
 pub(crate) fn is_project_allowed(conn: &Connection, grant: &EgressGrant, project_id: &str) -> bool {
-    if !grant.allowed_projects.contains(project_id) {
+    is_project_allowed_in_set(conn, &grant.allowed_projects, project_id)
+}
+
+/// Check whether `project_id` is allowed under `allowed_projects` (§4.7, §10.3):
+/// - ID is in `allowed_projects`
+/// - `no_egress = 0`
+/// - `kind != 'unsorted'`
+/// - If merged into another project, its final canonical target satisfies the exact same rules.
+///
+/// Fail-closed: any missing row, cycle, depth overflow, or SQLite error returns `false`.
+pub(crate) fn is_project_allowed_in_set(
+    conn: &Connection,
+    allowed_projects: &BTreeSet<String>,
+    project_id: &str,
+) -> bool {
+    if !allowed_projects.contains(project_id) {
         return false;
     }
     let Ok(Some((kind_s, no_egress, merged_into))) = conn
@@ -774,7 +790,7 @@ pub(crate) fn is_project_allowed(conn: &Connection, grant: &EgressGrant, project
         let Ok(canonical) = resolve_merged_project(conn, project_id) else {
             return false;
         };
-        if !grant.allowed_projects.contains(&canonical) {
+        if !allowed_projects.contains(&canonical) {
             return false;
         }
         let Ok(Some((c_kind, c_no_egress))) = conn
@@ -800,26 +816,58 @@ pub(crate) fn is_project_allowed(conn: &Connection, grant: &EgressGrant, project
 /// Requires at least one linked session, every linked session to have a non-null `project_id`,
 /// and every such project to satisfy [`is_project_allowed`]. Fail-closed on any error.
 fn is_event_allowed_by_projects(conn: &Connection, grant: &EgressGrant, event_id: &str) -> bool {
+    is_event_allowed_in_set(conn, &grant.allowed_projects, event_id)
+}
+
+/// Shared event-level project egress check reused by both remote embeddings and reflection (§4.7, §10.3, §10.8).
+///
+/// Checks EVERY copy of the message sharing `(provider, dedupe_key)` across all sessions, even
+/// when copies have different timestamps and therefore distinct `events.id` rows. Fail-closed if
+/// `event_id` has no linked session or if any linked session of any copy belongs to a disallowed,
+/// unsorted, `no_egress`, or unassigned project.
+pub(crate) fn is_event_allowed_in_set(
+    conn: &Connection,
+    allowed_projects: &BTreeSet<String>,
+    event_id: &str,
+) -> bool {
+    let Ok(Some((provider, dedupe_key))) = conn
+        .prepare_cached("SELECT provider, dedupe_key FROM events WHERE id = ?1")
+        .and_then(|mut s| {
+            s.query_row([event_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+        })
+    else {
+        return false;
+    };
+
     let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT s.project_id
-         FROM session_events se
+        "SELECT se.event_id, s.project_id
+         FROM events e
+         JOIN session_events se ON se.event_id = e.id
          LEFT JOIN sessions s ON s.id = se.session_id
-         WHERE se.event_id = ?1",
+         WHERE e.provider = ?1 AND e.dedupe_key = ?2",
     ) else {
         return false;
     };
-    let Ok(mut rows) = stmt.query([event_id]) else {
+    let Ok(mut rows) = stmt.query(params![provider, dedupe_key]) else {
         return false;
     };
-    let mut count = 0usize;
+    let mut saw_self = false;
     loop {
         match rows.next() {
             Ok(Some(row)) => {
-                count += 1;
-                let Ok(Some(pid)) = row.get::<_, Option<String>>(0) else {
+                let Ok(se_eid) = row.get::<_, String>(0) else {
                     return false;
                 };
-                if !is_project_allowed(conn, grant, &pid) {
+                if se_eid == event_id {
+                    saw_self = true;
+                }
+                let Ok(Some(pid)) = row.get::<_, Option<String>>(1) else {
+                    return false;
+                };
+                if !is_project_allowed_in_set(conn, allowed_projects, &pid) {
                     return false;
                 }
             }
@@ -827,7 +875,22 @@ fn is_event_allowed_by_projects(conn: &Connection, grant: &EgressGrant, event_id
             Err(_) => return false,
         }
     }
-    count > 0
+    saw_self
+}
+
+/// Shared memory-level egress check reused by background reflection when attaching existing
+/// effective project memories (§4.7, §10.3).
+pub(crate) fn is_memory_egress_allowed_in_set(
+    conn: &Connection,
+    allowed_projects: &BTreeSet<String>,
+    memory_id: &str,
+    redactor_override: Option<RedactorConfig>,
+) -> bool {
+    let grant = EgressGrant::for_preview(allowed_projects.clone(), false);
+    matches!(
+        check_memory_in_snapshot(conn, &grant, memory_id, redactor_override),
+        EgressDecision::Allow(_)
+    )
 }
 
 fn check_event_in_snapshot(
@@ -1090,14 +1153,14 @@ fn load_memory_evidence_event_ids(
     rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
 }
 
-fn text_is_secret_free(text: &str, redactor_override: Option<RedactorConfig>) -> bool {
+pub(crate) fn text_is_secret_free(text: &str, redactor_override: Option<RedactorConfig>) -> bool {
     match redact_text_with(redactor_override, text) {
         Ok(res) => res.redaction_count() == 0,
         Err(_) => false,
     }
 }
 
-fn validate_single_consent_project(
+pub(crate) fn validate_single_consent_project(
     conn: &Connection,
     pid: &ProjectId,
     selected: &BTreeSet<String>,
@@ -1307,10 +1370,6 @@ pub(crate) fn set_embedding_consent_in_tx(
     }
     unique_ids.sort();
 
-    for pid in &unique_ids {
-        validate_single_consent_project(tx, pid, &seen)?;
-    }
-
     let current_rev: i64 = tx
         .query_row(
             "SELECT revision FROM embedding_consent WHERE singleton = 1",
@@ -1320,6 +1379,16 @@ pub(crate) fn set_embedding_consent_in_tx(
         .optional()
         .map_err(|err| ConsentValidationError::Store(err.to_string()))?
         .unwrap_or(0);
+    if let Some(expected) = req.expected_revision
+        && current_rev != expected
+    {
+        return Err(ConsentValidationError::ConsentChanged);
+    }
+
+    for pid in &unique_ids {
+        validate_single_consent_project(tx, pid, &seen)?;
+    }
+
     let next_rev = current_rev.checked_add(1).ok_or_else(|| {
         ConsentValidationError::Store("embedding_consent.revision overflow".to_owned())
     })?;
@@ -1368,6 +1437,6 @@ pub(crate) fn set_embedding_consent_in_tx(
     })
 }
 
-fn is_valid_hex64(s: &str) -> bool {
+pub(crate) fn is_valid_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

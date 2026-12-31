@@ -233,7 +233,7 @@ fn upgrade_from_v1_v2_v3_to_v4_preserves_rows_and_starts_without_consent() {
 
         let upgraded = TruthStore::open_or_init_at(&paths, 1_700_000_000_000).unwrap();
         assert_eq!(upgraded.schema_version().unwrap(), STORE_SCHEMA_VERSION);
-        assert_eq!(STORE_SCHEMA_VERSION, 5);
+        assert_eq!(STORE_SCHEMA_VERSION, 6);
         assert_eq!(
             dump_tables(upgraded.connection(), &tables),
             before,
@@ -279,6 +279,7 @@ fn restore_backup_voids_consent_and_advances_revision_including_corrupt_current(
                 model: "embed-1".into(),
                 project_ids: vec![proj.project_id.clone()],
                 include_events: true,
+                expected_revision: None,
             },
             2_000,
         )
@@ -302,6 +303,7 @@ fn restore_backup_voids_consent_and_advances_revision_including_corrupt_current(
                 model: "embed-1".into(),
                 project_ids: vec![proj.project_id.clone()],
                 include_events: false,
+                expected_revision: None,
             },
             4_000,
         )
@@ -587,6 +589,7 @@ fn egress_rules_and_query_authorization_enforce_all_boundaries() {
                 model: "embed-1".into(),
                 project_ids: vec![p_allowed.clone()],
                 include_events: true,
+                expected_revision: None,
             },
             2_000,
         )
@@ -1188,6 +1191,7 @@ fn merged_project_raw_id_is_checked_across_exact_borrowed_ancestor_and_multi_ali
                 model: "embed-1".into(),
                 project_ids: vec![p_allowed.clone()],
                 include_events: false,
+                expected_revision: None,
             },
             2_000,
         )
@@ -1349,6 +1353,7 @@ fn authorize_document_group_drops_earlier_clean_segment_when_later_segment_of_sa
                 model: "embed-1".into(),
                 project_ids: vec![proj.project_id.clone()],
                 include_events: false,
+                expected_revision: None,
             },
             2_000,
         )
@@ -1500,6 +1505,7 @@ fn memory_written_from_other_session_is_withheld_until_matching_allowed_session_
                 model: "embed-1".into(),
                 project_ids: vec![p_a.clone()],
                 include_events: false,
+                expected_revision: None,
             },
             2_000,
         )
@@ -1760,4 +1766,177 @@ fn memory_written_from_other_session_is_withheld_until_matching_allowed_session_
         ),
         Ok(EgressDecision::Withhold(WithholdReason::Unapproved))
     ));
+}
+
+#[test]
+fn shared_message_copies_with_different_event_ids_are_withheld_by_vector_egress_and_use_index() {
+    let (_tmp, paths) = make_temp_paths("sbe4dup");
+    let mut truth = TruthStore::open_or_init_at(&paths, 1_000).unwrap();
+
+    let EnsureProjectOutcome::Resolved(p_allowed) = truth
+        .ensure_project(
+            &ProjectIdentity {
+                cwd: Some("/work/dup-allowed".into()),
+                ..ProjectIdentity::default()
+            },
+            1_000,
+        )
+        .unwrap()
+    else {
+        panic!("expected allowed project");
+    };
+    let EnsureProjectOutcome::Resolved(p_denied) = truth
+        .ensure_project(
+            &ProjectIdentity {
+                cwd: Some("/work/dup-denied".into()),
+                ..ProjectIdentity::default()
+            },
+            1_000,
+        )
+        .unwrap()
+    else {
+        panic!("expected denied project");
+    };
+
+    let consent = truth
+        .set_embedding_consent(
+            &HumanEmbeddingConsentSetRequest {
+                spec_id: spec_id_a(),
+                endpoint: "https://api.example.com/v1".into(),
+                model: "embed-1".into(),
+                project_ids: vec![p_allowed.project_id.clone()],
+                include_events: true,
+                expected_revision: None,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    // Same `(provider, dedupe_key)` ingested into two sessions with DIFFERENT `occurred_at`
+    // -> produces two distinct `events.id` rows! One is in `p_allowed`, one is in `p_denied`.
+    for (loc, nsid, pid, ts) in [
+        (
+            "/tmp/dup-a.jsonl",
+            "sess-dup-a",
+            p_allowed.project_id.clone(),
+            3_000,
+        ),
+        (
+            "/tmp/dup-b.jsonl",
+            "sess-dup-b",
+            p_denied.project_id.clone(),
+            3_001,
+        ),
+    ] {
+        truth
+            .ingest_batch(
+                &IngestBatch {
+                    provider: "claude_code".into(),
+                    locator: loc.into(),
+                    expected_cursor: None,
+                    next_cursor: SourceCursor {
+                        byte_offset: 64,
+                        item: 0,
+                    },
+                    fingerprint: None,
+                    parser_version: 1,
+                    author_rule_version: 1,
+                    file: None,
+                    reread: false,
+                    sessions: vec![SessionInput {
+                        native_session_id: nsid.into(),
+                        project_id: Some(pid),
+                        parent_native_session_id: None,
+                        parent_from_t3: false,
+                        title: None,
+                        cwd: None,
+                        vendor_meta: None,
+                        started_at: Some(ts),
+                        last_event_at: Some(ts),
+                    }],
+                    events: vec![NormalizedEvent {
+                        provider: "claude_code".into(),
+                        native_session_id: nsid.into(),
+                        dedupe_key: "shared-dedupe-key".into(),
+                        native_event_id: None,
+                        ordinal: 0,
+                        role: TranscriptRole::User,
+                        author_kind: AuthorKind::Human,
+                        author_basis: "test".into(),
+                        author_rule_version: 1,
+                        origin_kind: siltbed_core::model::OriginKind::Direct,
+                        text: "Shared message copied across allowed and denied projects.".into(),
+                        quoted_spans: vec![],
+                        t3_quoted_spans: vec![],
+                        actions: vec![],
+                        vendor_meta: serde_json::json!({}),
+                        parser_version: 1,
+                        occurred_at: Some(ts),
+                    }],
+                    issues: vec![],
+                },
+                ts,
+            )
+            .unwrap();
+    }
+
+    let event_ids: Vec<String> = truth
+        .connection()
+        .prepare("SELECT id FROM events WHERE provider = 'claude_code' AND dedupe_key = 'shared-dedupe-key' ORDER BY occurred_at ASC")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        event_ids.len(),
+        2,
+        "distinct timestamps must create 2 event rows sharing (provider, dedupe_key)"
+    );
+
+    // Even the copy linked to `p_allowed` MUST be withheld because its sibling copy is in `p_denied`.
+    for eid in &event_ids {
+        assert!(
+            matches!(
+                check_entity_egress_in_truth(
+                    &truth,
+                    &spec_id_a(),
+                    consent.revision,
+                    &VectorEntity::Event(EventId::from_raw(eid.clone())),
+                ),
+                Ok(EgressDecision::Withhold(WithholdReason::Unapproved))
+            ),
+            "event copy {eid} must be withheld when another copy with same (provider, dedupe_key) is in a disallowed project"
+        );
+    }
+
+    // Verify the exact lookup query uses existing indexes (`ix_events_key_id` & `ix_se_event`) with zero table SCAN.
+    let plan_lines: Vec<String> = truth
+        .connection()
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT se.event_id, s.project_id
+             FROM events e
+             JOIN session_events se ON se.event_id = e.id
+             LEFT JOIN sessions s ON s.id = se.session_id
+             WHERE e.provider = 'claude_code' AND e.dedupe_key = 'shared-dedupe-key'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let plan_joined = plan_lines.join(" | ");
+    assert!(
+        !plan_joined.contains("SCAN "),
+        "egress dedupe_key lookup must use indexes, got plan: {plan_joined}"
+    );
+    assert!(
+        plan_joined.contains("ix_events_key"),
+        "expected events (provider, dedupe_key) index in plan: {plan_joined}"
+    );
+    assert!(
+        plan_joined.contains("ix_se_event"),
+        "expected session_events(event_id) index in plan: {plan_joined}"
+    );
 }

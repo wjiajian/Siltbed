@@ -15,6 +15,7 @@ mod open;
 mod projects;
 mod purge;
 mod queries;
+mod reflect;
 mod search;
 mod sessions;
 pub mod t3;
@@ -63,6 +64,7 @@ pub use purge::{
     PurgeTarget, RetainedMemoryNotice, RetainedMemoryReason, SUPERSEDER_PURGED_REASON,
 };
 pub use queries::PageSnapshot;
+pub use reflect::{ReflectPreviewScopeStats, is_cwd_inside_reflect_run_dir_path};
 pub use search::{
     EventHit, EventSessionRef, MemoryHit, RecallHit, RecallHitItem, RecallOutcome, RecallRequest,
     RecallResult, SemanticRecallInput, count_events_sharing_text, recall, recall_with_semantic,
@@ -73,9 +75,19 @@ pub use siltbed_core::model::{AgentAccessMode, SourceProvider};
 pub use siltbed_core::recall::{
     ExcludeSession, RecallInvalidReason, RecallLayer, RecallProjectFilter, RecallTrustTier, Snippet,
 };
+pub use siltbed_core::reflect::{
+    ReflectAbortReason, ReflectCandidate, ReflectCandidatesRequest, ReflectCandidatesResponse,
+    ReflectConsent, ReflectConsentSetRequest, ReflectConsentSource, ReflectConsentState,
+    ReflectConsentValidationError, ReflectDropReason, ReflectDroppedProposal, ReflectEngineKind,
+    ReflectExistingMemory, ReflectMaterial, ReflectMaterialChunk, ReflectMaterialOutcome,
+    ReflectMaterialRequest, ReflectProposalInput, ReflectSessionRecord, ReflectSessionState,
+    ReflectStatusCounts, ReflectStatusCountsRequest, ReflectTurn, ReflectWrittenProposal,
+    WriteReflectProposalsOutcome, WriteReflectProposalsReport, WriteReflectProposalsRequest,
+};
 pub use t3::{T3Reader, T3Unavailable};
 pub use truth::{
-    StoreIdentity, TruthStore, probe_access_policy, probe_embedding_consent, probe_source_settings,
+    StoreIdentity, TruthStore, probe_access_policy, probe_embedding_consent, probe_reflect_consent,
+    probe_source_settings,
 };
 pub use types::{
     ApproveOutcome, ArchiveOutcome, ArchiveRequest, BatchDismissOutcome, BootstrapQuery,
@@ -104,7 +116,7 @@ use thiserror::Error;
 
 /// Minimum required SQLite version (3.51.3 fixes a WAL corruption defect in 3.7.0..=3.51.2).
 pub const MIN_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
-pub const STORE_SCHEMA_VERSION: u32 = 5;
+pub const STORE_SCHEMA_VERSION: u32 = 6;
 pub const INDEX_RENDER_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]

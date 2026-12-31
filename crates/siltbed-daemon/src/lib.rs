@@ -16,6 +16,7 @@ mod error;
 mod index_thread;
 mod maintenance;
 mod readers;
+pub mod reflect_thread;
 mod routes;
 mod state;
 mod vector_thread;
@@ -23,11 +24,13 @@ pub mod writer;
 
 pub use config::{
     DEFAULT_BACKUP_CHECK_INTERVAL, DEFAULT_BACKUP_INITIAL_DELAY, DEFAULT_BACKUP_MIN_AGE_MS,
-    DEFAULT_INDEX_RETRY_INITIAL, DEFAULT_INDEX_RETRY_MAX, DEFAULT_SHUTDOWN_GRACE,
+    DEFAULT_INDEX_RETRY_INITIAL, DEFAULT_INDEX_RETRY_MAX, DEFAULT_REFLECT_CALL_TIMEOUT,
+    DEFAULT_REFLECT_RETRY_INITIAL, DEFAULT_REFLECT_RETRY_MAX, DEFAULT_SHUTDOWN_GRACE,
     DEFAULT_SWEEP_INTERVAL, DEFAULT_VECTOR_BATCH_DEADLINE, DEFAULT_VECTOR_BATCH_TOKEN_BUDGET,
     DEFAULT_VECTOR_IDLE_UNLOAD, DEFAULT_VECTOR_MAX_WAIT, DEFAULT_VECTOR_MIN_PENDING,
     DEFAULT_VECTOR_REMOTE_REST, DEFAULT_VECTOR_RETRY_INITIAL, DEFAULT_VECTOR_RETRY_MAX,
-    DaemonConfig, EmbedderFactory, default_embedder_factory, vendor_homes_from_home,
+    DaemonConfig, EmbedderFactory, ReflectEngineFactory, default_embedder_factory,
+    default_reflect_engine_factory, vendor_homes_from_home,
 };
 pub use error::DaemonError;
 
@@ -44,7 +47,7 @@ use siltbed_store::{StoreIdentity, TruthStore, assert_sqlite_version};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
-use crate::collect::CollectorConfig;
+use crate::collect::{CollectorConfig, ReflectCollectorHooks};
 use crate::error::store_error_code;
 use crate::maintenance::Maintenance;
 use crate::readers::ReaderPool;
@@ -221,6 +224,22 @@ impl BoundDaemon {
             }
         };
 
+        // 2c. Optional background reflection worker (stays dormant when unconfigured or unconsented).
+        let (reflect, reflect_thread) =
+            match reflect_thread::spawn(&config, writer.clone(), Some(readers.clone())) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        writer_thread.shut_down();
+                        vector_thread.shut_down();
+                        index_thread.shut_down();
+                    })
+                    .await;
+                    drop(guard);
+                    return Err(DaemonError::Io(err));
+                }
+            };
+
         // 3. Collector thread (seam implemented by M4 block 4).
         let collector_config = CollectorConfig {
             paths: config.paths.clone(),
@@ -228,10 +247,24 @@ impl BoundDaemon {
             homes: config.homes.clone(),
             clock: Arc::clone(&config.clock),
         };
-        let (collector, collector_thread) = match collect::spawn(collector_config, writer.clone()) {
+        let reflect_for_round = reflect.clone();
+        let reflect_for_leak = reflect.clone();
+        let (collector, collector_thread) = match collect::spawn_with_reflect_hooks(
+            collector_config,
+            writer.clone(),
+            ReflectCollectorHooks {
+                on_round_end: Some(Arc::new(move || {
+                    reflect_for_round.wake();
+                })),
+                on_session_left_behind: Some(Arc::new(move |kind| {
+                    reflect_for_leak.notify_session_left_behind(kind);
+                })),
+            },
+        ) {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = tokio::task::spawn_blocking(move || {
+                    reflect_thread.shut_down();
                     writer_thread.shut_down();
                     vector_thread.shut_down();
                     index_thread.shut_down();
@@ -266,6 +299,7 @@ impl BoundDaemon {
             writer,
             index,
             vectors,
+            reflect,
             readers,
             collector,
             maintenance,
@@ -317,11 +351,12 @@ impl BoundDaemon {
             }
         }
 
-        // Ordered teardown (§3.13, §4.5): maintenance -> collector -> writer (drains High, drops Low)
-        // -> vector worker -> indexer -> reader pool -> unlink socket -> release flock.
+        // Ordered teardown (§3.13, §4.5, §10.5): maintenance -> collector -> reflect -> writer
+        // (drains High, drops Low) -> vector worker -> indexer -> reader pool -> unlink socket -> flock.
         maintenance_task.shut_down().await;
         let _ = tokio::task::spawn_blocking(move || {
             collector_thread.shut_down();
+            reflect_thread.shut_down();
             writer_thread.shut_down();
             vector_thread.shut_down();
             index_thread.shut_down();
@@ -709,6 +744,8 @@ mod tests {
         )
         .unwrap();
         let (vectors, vector_thread) = vector_thread::spawn(&config, identity, &writer).unwrap();
+        let (reflect, _reflect_thread) =
+            reflect_thread::spawn(&config, writer.clone(), Some(readers.clone())).unwrap();
         let (collector, collector_thread) = collect::spawn(
             CollectorConfig {
                 paths: paths.clone(),
@@ -739,6 +776,7 @@ mod tests {
             writer,
             index,
             vectors,
+            reflect,
             readers,
             collector,
             maintenance,
@@ -1567,6 +1605,8 @@ mod tests {
         )
         .unwrap();
         let (vectors, vector_thread) = vector_thread::spawn(&config, identity, &writer).unwrap();
+        let (reflect, _reflect_thread) =
+            reflect_thread::spawn(&config, writer.clone(), Some(readers.clone())).unwrap();
         let (collector, collector_thread) = collect::spawn(
             CollectorConfig {
                 paths: paths.clone(),
@@ -1598,6 +1638,7 @@ mod tests {
             writer: writer.clone(),
             index: index.clone(),
             vectors,
+            reflect,
             readers,
             collector,
             maintenance,
@@ -2063,6 +2104,8 @@ mod tests {
             vectors.clone(),
             readers.clone(),
         );
+        let (reflect, _reflect_thread) =
+            reflect_thread::spawn(&bound.config, writer.clone(), Some(readers.clone())).unwrap();
         let (collector, collector_thread) = crate::collect::spawn(
             CollectorConfig {
                 paths: bound.config.paths.clone(),
@@ -2085,6 +2128,7 @@ mod tests {
             writer: writer.clone(),
             index: index.clone(),
             vectors: vectors.clone(),
+            reflect,
             readers,
             maintenance: maintenance.clone(),
             collector,
@@ -2232,6 +2276,1123 @@ mod tests {
             writer_thread.shut_down();
             vector_thread.shut_down();
             index_thread.shut_down();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reflect_writer_halted_stops_all_further_model_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use siltbed_core::ingest::{NormalizedEvent, SourceCursor};
+        use siltbed_core::model::{AuthorKind, OriginKind, SourceProvider, TranscriptRole};
+        use siltbed_core::reflect::{
+            REFLECT_QUIET_MS, ReflectConsentSetRequest, ReflectConsentSource, ReflectEngineKind,
+            compute_reflect_engine_id,
+        };
+        use siltbed_reflect::ReflectEngine;
+        use siltbed_reflect::error::ReflectError;
+        use siltbed_store::{EnsureProjectOutcome, IngestBatch, ProjectIdentity, SessionInput};
+
+        struct CountingEngine(Arc<AtomicUsize>);
+        impl ReflectEngine for CountingEngine {
+            fn complete_with_cancel(
+                &self,
+                _prompt: &str,
+                _schema: &serde_json::Value,
+                _deadline: Instant,
+                _cancel: &Arc<AtomicBool>,
+            ) -> Result<String, ReflectError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(r#"{"items":[]}"#.to_owned())
+            }
+        }
+
+        let (_tmp, paths) = short_temp_paths();
+        let now_ms: i64 = 1_760_000_000_000;
+        fs::create_dir_all(paths.root()).unwrap();
+        fs::write(
+            paths.config_file(),
+            "version = 1\n[reflect]\nclaude_code = \"claude\"\n[reflect.engines.claude]\nkind = \"claude-code\"\nprogram = \"/opt/fake/claude\"\n",
+        )
+        .unwrap();
+
+        {
+            let mut truth = TruthStore::open_or_init_at(&paths, now_ms).unwrap();
+            let EnsureProjectOutcome::Resolved(proj) = truth
+                .ensure_project(
+                    &ProjectIdentity {
+                        cwd: Some("/work/halt".into()),
+                        ..ProjectIdentity::default()
+                    },
+                    now_ms,
+                )
+                .unwrap()
+            else {
+                panic!("expected project");
+            };
+            truth
+                .ingest_batch(
+                    &IngestBatch {
+                        provider: "claude_code".into(),
+                        locator: "/synthetic/halt.jsonl".into(),
+                        expected_cursor: None,
+                        next_cursor: SourceCursor {
+                            byte_offset: 64,
+                            item: 0,
+                        },
+                        fingerprint: None,
+                        parser_version: 1,
+                        author_rule_version: 1,
+                        file: None,
+                        reread: false,
+                        sessions: vec![SessionInput {
+                            native_session_id: "nat-halt-1".into(),
+                            parent_native_session_id: None,
+                            parent_from_t3: false,
+                            project_id: Some(proj.project_id.clone()),
+                            title: None,
+                            cwd: Some("/work/halt".into()),
+                            vendor_meta: None,
+                            started_at: Some(now_ms - REFLECT_QUIET_MS - 60_000),
+                            last_event_at: Some(now_ms - REFLECT_QUIET_MS - 60_000),
+                        }],
+                        events: vec![NormalizedEvent {
+                            provider: "claude_code".into(),
+                            native_session_id: "nat-halt-1".into(),
+                            native_event_id: Some("ev-h1".into()),
+                            dedupe_key: "dk-h1".into(),
+                            ordinal: 0,
+                            role: TranscriptRole::User,
+                            author_kind: AuthorKind::Human,
+                            origin_kind: OriginKind::Direct,
+                            author_basis: "user_message".into(),
+                            text: "Always prefer safe code.".into(),
+                            actions: vec![],
+                            quoted_spans: vec![],
+                            t3_quoted_spans: vec![],
+                            vendor_meta: serde_json::Value::Null,
+                            occurred_at: Some(now_ms - REFLECT_QUIET_MS - 60_000),
+                            parser_version: 1,
+                            author_rule_version: 1,
+                        }],
+                        issues: vec![],
+                    },
+                    now_ms,
+                )
+                .unwrap();
+            let eid = compute_reflect_engine_id(
+                ReflectEngineKind::ClaudeCode,
+                "/opt/fake/claude",
+                "default",
+            );
+            truth
+                .set_reflect_consent(
+                    &ReflectConsentSetRequest {
+                        sources: vec![ReflectConsentSource {
+                            provider: SourceProvider::ClaudeCode,
+                            engine_id: eid,
+                            engine_kind: ReflectEngineKind::ClaudeCode,
+                            destination: "claude".into(),
+                            model: "default".into(),
+                        }],
+                        project_ids: vec![proj.project_id],
+                        include_backlog: true,
+                        expected_revision: None,
+                    },
+                    now_ms,
+                )
+                .unwrap();
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_f = Arc::clone(&calls);
+        let cfg = DaemonConfig::new(paths.clone())
+            .with_clock(Arc::new(move || now_ms))
+            .with_reflect_engine_factory(Arc::new(move |_, _| {
+                Arc::new(CountingEngine(Arc::clone(&calls_f)))
+            }));
+
+        let truth = TruthStore::open_or_init_at(&paths, now_ms).unwrap();
+        let (writer, writer_thread) = writer::spawn(truth).unwrap();
+        writer.halt("simulated_corrupt");
+
+        let (reflect, reflect_thread) = reflect_thread::spawn(&cfg, writer.clone(), None).unwrap();
+
+        let _ = reflect.reload().await;
+        let (accepted, _) = reflect.run_now().await;
+        assert!(
+            !accepted,
+            "reflect_run must not accept when writer is halted"
+        );
+        reflect.wake();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "reflect worker must make zero model calls while writer is halted"
+        );
+
+        tokio::task::spawn_blocking(move || {
+            reflect_thread.shut_down();
+            writer_thread.shut_down();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reflect_pause_sending_guard_blocks_new_sends_while_writer_blocked_and_never_leaks() {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use siltbed_core::api::human::{
+            HumanAccessSetRequest, HumanArchiveRequest, HumanPurgePlanRequest, HumanPurgeRequest,
+        };
+        use siltbed_core::api::memory::RememberOutcome;
+        use siltbed_core::api::purge::{PurgePlanOutcome, PurgeTarget};
+        use siltbed_core::api::rpc::EmptyRequest;
+        use siltbed_core::ingest::{NormalizedEvent, SourceCursor};
+        use siltbed_core::model::{
+            AgentAccessMode, AuthorKind, Category, Lifecycle, OriginKind, Scope, SourceProvider,
+            Stance, TranscriptRole,
+        };
+        use siltbed_core::reflect::{
+            REFLECT_QUIET_MS, ReflectConsentSetRequest, ReflectConsentSource, ReflectEngineKind,
+            compute_reflect_engine_id,
+        };
+        use siltbed_core::trust::WriteActor;
+        use siltbed_reflect::ReflectEngine;
+        use siltbed_reflect::error::ReflectError;
+        use siltbed_store::{
+            EnsureProjectOutcome, IngestBatch, ProjectIdentity, RememberRequest, SessionInput,
+        };
+
+        struct CountingEngine(Arc<AtomicUsize>);
+        impl ReflectEngine for CountingEngine {
+            fn complete_with_cancel(
+                &self,
+                _prompt: &str,
+                _schema: &serde_json::Value,
+                _deadline: Instant,
+                _cancel: &Arc<AtomicBool>,
+            ) -> Result<String, ReflectError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(r#"{"items":[]}"#.to_owned())
+            }
+        }
+
+        let (_tmp, paths) = short_temp_paths();
+        let t0: i64 = 1_760_000_000_000;
+        let clock = Arc::new(AtomicI64::new(t0));
+        let clock_fn: crate::clock::Clock = {
+            let c = Arc::clone(&clock);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+
+        fs::create_dir_all(paths.root()).unwrap();
+        fs::write(
+            paths.config_file(),
+            "version = 1\n[reflect]\nclaude_code = \"claude\"\n[reflect.engines.claude]\nkind = \"claude-code\"\nprogram = \"/opt/fake/claude\"\n",
+        )
+        .unwrap();
+
+        let (proj_id, mem_a, mem_b) = {
+            let mut truth = TruthStore::open_or_init_at(&paths, t0).unwrap();
+            let EnsureProjectOutcome::Resolved(proj) = truth
+                .ensure_project(
+                    &ProjectIdentity {
+                        cwd: Some("/work/guard".into()),
+                        ..ProjectIdentity::default()
+                    },
+                    t0,
+                )
+                .unwrap()
+            else {
+                panic!("expected project");
+            };
+            // Seed 3 sessions that become quiet at staggered times:
+            // s1 quiet at t0 + 10m; s2 quiet at t0 + 3h; s3 quiet at t0 + 6h; s4 quiet at t0 + 9h.
+            for (idx, offset_ms) in [
+                (1, -REFLECT_QUIET_MS + 10 * 60_000),
+                (2, -REFLECT_QUIET_MS + 3 * 3_600_000),
+                (3, -REFLECT_QUIET_MS + 6 * 3_600_000),
+                (4, -REFLECT_QUIET_MS + 9 * 3_600_000),
+            ] {
+                let ts = t0 + offset_ms;
+                truth
+                    .ingest_batch(
+                        &IngestBatch {
+                            provider: "claude_code".into(),
+                            locator: format!("/synthetic/guard-{idx}.jsonl"),
+                            expected_cursor: None,
+                            next_cursor: SourceCursor {
+                                byte_offset: 64,
+                                item: 0,
+                            },
+                            fingerprint: None,
+                            parser_version: 1,
+                            author_rule_version: 1,
+                            file: None,
+                            reread: false,
+                            sessions: vec![SessionInput {
+                                native_session_id: format!("nat-guard-{idx}"),
+                                parent_native_session_id: None,
+                                parent_from_t3: false,
+                                project_id: Some(proj.project_id.clone()),
+                                title: None,
+                                cwd: Some("/work/guard".into()),
+                                vendor_meta: None,
+                                started_at: Some(ts),
+                                last_event_at: Some(ts),
+                            }],
+                            events: vec![NormalizedEvent {
+                                provider: "claude_code".into(),
+                                native_session_id: format!("nat-guard-{idx}"),
+                                native_event_id: Some(format!("ev-g{idx}")),
+                                dedupe_key: format!("dk-g{idx}"),
+                                ordinal: 0,
+                                role: TranscriptRole::User,
+                                author_kind: AuthorKind::Human,
+                                origin_kind: OriginKind::Direct,
+                                author_basis: "user_message".into(),
+                                text: format!("Guard test message {idx}."),
+                                actions: vec![],
+                                quoted_spans: vec![],
+                                t3_quoted_spans: vec![],
+                                vendor_meta: serde_json::Value::Null,
+                                occurred_at: Some(ts),
+                                parser_version: 1,
+                                author_rule_version: 1,
+                            }],
+                            issues: vec![],
+                        },
+                        t0,
+                    )
+                    .unwrap();
+            }
+            let make_mem = |truth: &mut TruthStore, title: &str| {
+                let RememberOutcome::Written { state, .. } = truth
+                    .remember(
+                        &RememberRequest {
+                            actor: WriteActor::Human,
+                            provider: None,
+                            native_session_id: None,
+                            scope: Scope::Global,
+                            project_id: None,
+                            origin_project_id: None,
+                            lifecycle: Lifecycle::Durable,
+                            topic_key: None,
+                            memory_id: None,
+                            expected_version: None,
+                            supersedes_memory_id: None,
+                            supersede_decision: None,
+                            category: Category::Fact,
+                            stance: Stance::Affirmed,
+                            title: title.into(),
+                            body: "Memory body for guard test.".into(),
+                            reason: "test".into(),
+                            quote: None,
+                            unverified_quote: None,
+                            git_branch: None,
+                            refs: Vec::new(),
+                            confidence: 1.0,
+                            valid_from: None,
+                            valid_to: None,
+                            expires_at: None,
+                            idempotency_key: None,
+                            allow_global_policy_override: false,
+                        },
+                        t0,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected written memory");
+                };
+                state.memory_id
+            };
+            let m1 = make_mem(&mut truth, "Guard mem 1");
+            let m2 = make_mem(&mut truth, "Guard mem 2");
+            let eid = compute_reflect_engine_id(
+                ReflectEngineKind::ClaudeCode,
+                "/opt/fake/claude",
+                "default",
+            );
+            truth
+                .set_reflect_consent(
+                    &ReflectConsentSetRequest {
+                        sources: vec![ReflectConsentSource {
+                            provider: SourceProvider::ClaudeCode,
+                            engine_id: eid,
+                            engine_kind: ReflectEngineKind::ClaudeCode,
+                            destination: "claude".into(),
+                            model: "default".into(),
+                        }],
+                        project_ids: vec![proj.project_id.clone()],
+                        include_backlog: true,
+                        expected_revision: None,
+                    },
+                    t0,
+                )
+                .unwrap();
+            (proj.project_id, m1, m2)
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_f = Arc::clone(&calls);
+        let config = DaemonConfig::new(paths.clone())
+            .with_clock(Arc::clone(&clock_fn))
+            .with_reflect_engine_factory(Arc::new(move |_, _| {
+                Arc::new(CountingEngine(Arc::clone(&calls_f)))
+            }));
+        let bound = BoundDaemon::bind_with_config(config).unwrap();
+        let (writer, writer_thread) = writer::spawn(bound.truth).unwrap();
+        let readers = ReaderPool::new(bound.config.paths.clone(), bound.identity.clone());
+        let (index, index_thread) = index_thread::spawn(
+            bound.config.paths.clone(),
+            bound.identity.clone(),
+            readers.clone(),
+            &writer,
+            bound.config.index_retry_initial,
+            bound.config.index_retry_max,
+        )
+        .unwrap();
+        let (vectors, vector_thread) =
+            vector_thread::spawn(&bound.config, bound.identity.clone(), &writer).unwrap();
+        let maintenance = Maintenance::new(
+            &bound.config,
+            writer.clone(),
+            index.clone(),
+            vectors.clone(),
+            readers.clone(),
+        );
+        let (reflect, reflect_thread) =
+            reflect_thread::spawn(&bound.config, writer.clone(), Some(readers.clone())).unwrap();
+        let (collector, collector_thread) = crate::collect::spawn(
+            CollectorConfig {
+                paths: bound.config.paths.clone(),
+                home: bound.config.home.clone(),
+                homes: bound.config.homes.clone(),
+                clock: Arc::clone(&bound.config.clock),
+            },
+            writer.clone(),
+        )
+        .unwrap();
+        let shutdown_notify = Arc::new(Notify::new());
+        let state = AppState {
+            paths: bound.config.paths.clone(),
+            home: bound.config.home.clone(),
+            homes: bound.config.homes.clone(),
+            clock: Arc::clone(&bound.config.clock),
+            pid: std::process::id(),
+            sqlite_version: Arc::clone(&bound.sqlite_version),
+            store_schema_version: bound.store_schema_version,
+            writer: writer.clone(),
+            index: index.clone(),
+            vectors: vectors.clone(),
+            reflect: reflect.clone(),
+            readers,
+            maintenance: maintenance.clone(),
+            collector,
+            access_policy: Arc::new(AccessPolicyCell::new(bound.initial_access_policy)),
+            last_api_write_seq: Arc::new(AtomicI64::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::clone(&shutdown_notify),
+            test_gate: Arc::new(crate::state::InFlightTestGate::default()),
+        };
+
+        // --- Part 1: Block writer, start `handle_reflect_consent_revoke`, advance clock so s1 is
+        // quiet, wake worker -> 0 calls while blocked AND 0 calls after writer unblocks! ---
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let blocker = writer.enqueue(Priority::High, move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let revoke_task = tokio::spawn(crate::routes::human::handle_reflect_consent_revoke(
+            axum::extract::State(state.clone()),
+            crate::error::StrictJson(EmptyRequest {}),
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Advance clock so s1 is quiet and wake worker while revoke is STILL waiting on writer!
+        clock.store(t0 + 20 * 60_000, Ordering::SeqCst);
+        reflect.wake();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "must NOT start any reflect call while revoke is queued on writer"
+        );
+
+        let _ = release_tx.send(());
+        let _ = blocker.await;
+        let _ = revoke_task.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "must still have 0 calls after revoke commits"
+        );
+
+        // --- Part 2: Re-grant consent (s1 already quiet -> reflect s1 -> calls == 1), then block
+        // writer, invoke `handle_archive(mem_a)` and DROP the handler future (client disconnect!).
+        // Advance clock so s2 is quiet: 0 new calls while writer blocked; once writer unblocks,
+        // guard drops cleanly (no leak!) and s2 IS reflected (calls == 2)! ---
+        let eid =
+            compute_reflect_engine_id(ReflectEngineKind::ClaudeCode, "/opt/fake/claude", "default");
+        let eid_for_set = eid.clone();
+        let pid_for_set = proj_id.clone();
+        writer
+            .run(Priority::High, move |truth| {
+                truth
+                    .set_reflect_consent(
+                        &ReflectConsentSetRequest {
+                            sources: vec![ReflectConsentSource {
+                                provider: SourceProvider::ClaudeCode,
+                                engine_id: eid_for_set,
+                                engine_kind: ReflectEngineKind::ClaudeCode,
+                                destination: "claude".into(),
+                                model: "default".into(),
+                            }],
+                            project_ids: vec![pid_for_set],
+                            include_backlog: true,
+                            expected_revision: None,
+                        },
+                        t0 + 20 * 60_000,
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        reflect.notify_consent_updated();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "s1 did not reflect");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel::<()>();
+        let blocker2 = writer.enqueue(Priority::High, move |_| {
+            let _ = entered2_tx.send(());
+            let _ = release2_rx.recv();
+            Ok(())
+        });
+        tokio::task::spawn_blocking(move || entered2_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let disconnected_archive = crate::routes::human::handle_archive(
+            axum::extract::State(state.clone()),
+            crate::error::StrictJson(HumanArchiveRequest {
+                memory_id: mem_a,
+                expected_version: None,
+                reason: "client disconnects mid-queue".into(),
+                expected_state: None,
+            }),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), disconnected_archive)
+                .await
+                .is_err(),
+            "archive must block on writer and be dropped on disconnect"
+        );
+
+        // Advance clock so s2 becomes quiet while disconnected archive is still queued in writer!
+        clock.store(t0 + 4 * 3_600_000, Ordering::SeqCst);
+        reflect.wake();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "must NOT start s2 while queued archive holds pause guard"
+        );
+
+        // Unblock writer -> archive finishes and releases guard -> s2 MUST proceed (no leak)!
+        let _ = release2_tx.send(());
+        let _ = blocker2.await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "pause guard leaked after client disconnect; s2 never reflected"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // --- Part 3: Purge waiting on `maintenance.lock()` blocks s3, then releases cleanly! ---
+        let plan_resp = crate::routes::human::handle_purge_plan(
+            axum::extract::State(state.clone()),
+            crate::error::StrictJson(HumanPurgePlanRequest {
+                target: PurgeTarget::Memory(mem_b.clone()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let PurgePlanOutcome::Planned(plan) = plan_resp.outcome else {
+            panic!("expected purge plan");
+        };
+        let maint_guard = maintenance.lock().await;
+        let disconnected_purge = crate::routes::human::handle_purge(
+            axum::extract::State(state.clone()),
+            crate::error::StrictJson(HumanPurgeRequest {
+                target: PurgeTarget::Memory(mem_b),
+                plan_token: plan.plan_token,
+            }),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), disconnected_purge)
+                .await
+                .is_err(),
+            "purge must wait on maintenance lock"
+        );
+        clock.store(t0 + 7 * 3_600_000, Ordering::SeqCst);
+        reflect.wake();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "must NOT start s3 while purge waits on maintenance lock"
+        );
+        drop(maint_guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "pause guard leaked after purge; s3 never reflected"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // --- Part 4: `access_set(HumanOnly)` while writer blocked prevents s4 both during & after! ---
+        let (entered4_tx, entered4_rx) = mpsc::channel();
+        let (release4_tx, release4_rx) = mpsc::channel::<()>();
+        let blocker4 = writer.enqueue(Priority::High, move |_| {
+            let _ = entered4_tx.send(());
+            let _ = release4_rx.recv();
+            Ok(())
+        });
+        tokio::task::spawn_blocking(move || entered4_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let access_task = tokio::spawn(crate::routes::human::handle_access_set(
+            axum::extract::State(state.clone()),
+            crate::error::StrictJson(HumanAccessSetRequest {
+                agent_mode: Some(AgentAccessMode::HumanOnly),
+                require_terminal: None,
+            }),
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        clock.store(t0 + 10 * 3_600_000, Ordering::SeqCst);
+        reflect.wake();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "must NOT start s4 while human_only switch is queued on writer"
+        );
+        let _ = release4_tx.send(());
+        let _ = blocker4.await;
+        let _ = access_task.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "must still have 0 new calls after human_only commits"
+        );
+
+        drop(bound.guard);
+        tokio::task::spawn_blocking(move || {
+            collector_thread.shut_down();
+            reflect_thread.shut_down();
+            writer_thread.shut_down();
+            vector_thread.shut_down();
+            index_thread.shut_down();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reflect_session_left_behind_cancels_in_flight_is_sticky_and_retries_from_sample() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+        use std::sync::{Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        use siltbed_core::ingest::{NormalizedEvent, SourceCursor};
+        use siltbed_core::model::{AuthorKind, OriginKind, SourceProvider, TranscriptRole};
+        use siltbed_core::reflect::{
+            REFLECT_QUIET_MS, ReflectConsentSetRequest, ReflectConsentSource, ReflectEngineKind,
+            compute_reflect_engine_id,
+        };
+        use siltbed_reflect::ReflectEngine;
+        use siltbed_reflect::error::ReflectError;
+        use siltbed_store::{EnsureProjectOutcome, IngestBatch, ProjectIdentity, SessionInput};
+
+        struct StickyEngine {
+            call_n: Arc<AtomicUsize>,
+            kinds: Arc<Mutex<Vec<&'static str>>>,
+            entered: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            release: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+            observed_cancel: Arc<AtomicBool>,
+        }
+        impl ReflectEngine for StickyEngine {
+            fn complete_with_cancel(
+                &self,
+                prompt: &str,
+                _schema: &serde_json::Value,
+                _deadline: Instant,
+                cancel: &Arc<AtomicBool>,
+            ) -> Result<String, ReflectError> {
+                let n = self.call_n.fetch_add(1, Ordering::SeqCst);
+                let is_sample = prompt.contains("每次提交前都先跑 cargo fmt");
+                self.kinds
+                    .lock()
+                    .unwrap()
+                    .push(if is_sample { "SAMPLE" } else { "REAL" });
+                if n == 1 {
+                    // First real call: block so `notify_session_left_behind` fires mid-flight!
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        self.observed_cancel.store(true, Ordering::SeqCst);
+                    }
+                    // Even if a stale call returned `Ok`, it MUST NOT clear `session_left_behind`!
+                }
+                Ok(r#"{"items":[]}"#.to_owned())
+            }
+        }
+
+        let (tmp, paths) = short_temp_paths();
+        let fake_prog = tmp.path().join("fake-claude-sticky");
+        fs::write(&fake_prog, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&fake_prog, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let t0: i64 = 1_760_000_000_000;
+        let clock = Arc::new(AtomicI64::new(t0));
+        let clock_fn: crate::clock::Clock = {
+            let c = Arc::clone(&clock);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+
+        fs::create_dir_all(paths.root()).unwrap();
+        fs::write(
+            paths.config_file(),
+            format!(
+                "version = 1\n[reflect]\nclaude_code = \"claude\"\n[reflect.engines.claude]\nkind = \"claude-code\"\nprogram = \"{}\"\n",
+                fake_prog.display()
+            ),
+        )
+        .unwrap();
+
+        {
+            let mut truth = TruthStore::open_or_init_at(&paths, t0).unwrap();
+            let EnsureProjectOutcome::Resolved(proj) = truth
+                .ensure_project(
+                    &ProjectIdentity {
+                        cwd: Some("/work/sticky".into()),
+                        ..ProjectIdentity::default()
+                    },
+                    t0,
+                )
+                .unwrap()
+            else {
+                panic!("expected project");
+            };
+            truth
+                .ingest_batch(
+                    &IngestBatch {
+                        provider: "claude_code".into(),
+                        locator: "/synthetic/sticky.jsonl".into(),
+                        expected_cursor: None,
+                        next_cursor: SourceCursor {
+                            byte_offset: 64,
+                            item: 0,
+                        },
+                        fingerprint: None,
+                        parser_version: 1,
+                        author_rule_version: 1,
+                        file: None,
+                        reread: false,
+                        sessions: vec![SessionInput {
+                            native_session_id: "nat-sticky".into(),
+                            parent_native_session_id: None,
+                            parent_from_t3: false,
+                            project_id: Some(proj.project_id.clone()),
+                            title: None,
+                            cwd: Some("/work/sticky".into()),
+                            vendor_meta: None,
+                            started_at: Some(t0 - REFLECT_QUIET_MS - 60_000),
+                            last_event_at: Some(t0 - REFLECT_QUIET_MS - 60_000),
+                        }],
+                        events: vec![NormalizedEvent {
+                            provider: "claude_code".into(),
+                            native_session_id: "nat-sticky".into(),
+                            native_event_id: Some("ev-st1".into()),
+                            dedupe_key: "dk-st1".into(),
+                            ordinal: 0,
+                            role: TranscriptRole::User,
+                            author_kind: AuthorKind::Human,
+                            origin_kind: OriginKind::Direct,
+                            author_basis: "user_message".into(),
+                            text: "STICKY_REAL_MESSAGE always verify.".into(),
+                            actions: vec![],
+                            quoted_spans: vec![],
+                            t3_quoted_spans: vec![],
+                            vendor_meta: serde_json::Value::Null,
+                            occurred_at: Some(t0 - REFLECT_QUIET_MS - 60_000),
+                            parser_version: 1,
+                            author_rule_version: 1,
+                        }],
+                        issues: vec![],
+                    },
+                    t0,
+                )
+                .unwrap();
+            let eid = compute_reflect_engine_id(
+                ReflectEngineKind::ClaudeCode,
+                &fake_prog.display().to_string(),
+                "default",
+            );
+            truth
+                .set_reflect_consent(
+                    &ReflectConsentSetRequest {
+                        sources: vec![ReflectConsentSource {
+                            provider: SourceProvider::ClaudeCode,
+                            engine_id: eid,
+                            engine_kind: ReflectEngineKind::ClaudeCode,
+                            destination: "claude".into(),
+                            model: "default".into(),
+                        }],
+                        project_ids: vec![proj.project_id],
+                        include_backlog: true,
+                        expected_revision: None,
+                    },
+                    t0,
+                )
+                .unwrap();
+        }
+
+        let (real_entered_tx, real_entered_rx) = mpsc::channel::<()>();
+        let (real_release_tx, real_release_rx) = mpsc::channel::<()>();
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let kinds = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let call_n = Arc::new(AtomicUsize::new(0));
+
+        let entered_slot = Arc::new(Mutex::new(Some(real_entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(real_release_rx)));
+        let cfg = DaemonConfig::new(paths.clone())
+            .with_clock(Arc::clone(&clock_fn))
+            .with_reflect_engine_factory({
+                let call_n = Arc::clone(&call_n);
+                let kinds = Arc::clone(&kinds);
+                let entered = Arc::clone(&entered_slot);
+                let release = Arc::clone(&release_slot);
+                let observed_cancel = Arc::clone(&observed_cancel);
+                Arc::new(move |_, _| {
+                    Arc::new(StickyEngine {
+                        call_n: Arc::clone(&call_n),
+                        kinds: Arc::clone(&kinds),
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        observed_cancel: Arc::clone(&observed_cancel),
+                    })
+                })
+            })
+            .with_reflect_probe_local_agents(true);
+
+        let truth = TruthStore::open_or_init_at(&paths, t0).unwrap();
+        let (writer, writer_thread) = writer::spawn(truth).unwrap();
+        let (reflect, reflect_thread) = reflect_thread::spawn(&cfg, writer.clone(), None).unwrap();
+
+        // Wait until sample passed and REAL call #1 is in flight.
+        tokio::task::spawn_blocking(move || {
+            real_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+        // Fire `notify_session_left_behind` mid-flight -> MUST set cancel flag AND keep pause sticky!
+        reflect.notify_session_left_behind(ReflectEngineKind::ClaudeCode);
+        let _ = real_release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !observed_cancel.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "notify_session_left_behind must cancel in-flight call"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let st = reflect.status();
+        assert_eq!(
+            st.sources[0].pause_reason.as_deref(),
+            Some("session_left_behind"),
+            "session_left_behind pause must remain sticky after in-flight call finishes"
+        );
+        assert_eq!(kinds.lock().unwrap().as_slice(), &["SAMPLE", "REAL"]);
+
+        // Advance clock past backoff expiry (10m) and wake -> retry MUST start from SAMPLE again!
+        clock.fetch_add(11 * 60_000, Ordering::SeqCst);
+        reflect.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reflect.status().reflected_today < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "expected session to reflect after pause expiry + fresh sample"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            kinds.lock().unwrap().as_slice(),
+            &["SAMPLE", "REAL", "SAMPLE", "REAL"],
+            "retry after session_left_behind expiry must start from sample probe again"
+        );
+
+        tokio::task::spawn_blocking(move || {
+            reflect_thread.shut_down();
+            writer_thread.shut_down();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reflect_session_check_incomplete_pauses_ordinarily_without_sticky_reset() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use siltbed_core::ingest::{NormalizedEvent, SourceCursor};
+        use siltbed_core::model::{AuthorKind, OriginKind, SourceProvider, TranscriptRole};
+        use siltbed_core::reflect::{
+            REFLECT_QUIET_MS, ReflectConsentSetRequest, ReflectConsentSource, ReflectEngineKind,
+            compute_reflect_engine_id,
+        };
+        use siltbed_reflect::ReflectEngine;
+        use siltbed_reflect::error::ReflectError;
+        use siltbed_store::{EnsureProjectOutcome, IngestBatch, ProjectIdentity, SessionInput};
+
+        struct IncompleteOnceEngine {
+            call_n: Arc<AtomicUsize>,
+            kinds: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl ReflectEngine for IncompleteOnceEngine {
+            fn complete_with_cancel(
+                &self,
+                prompt: &str,
+                _schema: &serde_json::Value,
+                _deadline: Instant,
+                _cancel: &Arc<AtomicBool>,
+            ) -> Result<String, ReflectError> {
+                let is_sample = prompt.contains("每次提交前都先跑 cargo fmt");
+                self.kinds
+                    .lock()
+                    .unwrap()
+                    .push(if is_sample { "SAMPLE" } else { "REAL" });
+                let n = self.call_n.fetch_add(1, Ordering::SeqCst);
+                if !is_sample && n == 1 {
+                    return Err(ReflectError::SessionCheckIncomplete);
+                }
+                Ok(r#"{"items":[]}"#.to_owned())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("sbr1inc")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = SiltbedPaths::from_root(dir.path().join("s"));
+        std::fs::create_dir_all(paths.root()).unwrap();
+
+        let prog = dir.path().join("fake-claude-inc");
+        std::fs::write(&prog, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            format!(
+                "version = 1\n[reflect]\nclaude_code = \"claude\"\n[reflect.engines.claude]\nkind = \"claude-code\"\nprogram = \"{}\"\n",
+                prog.display()
+            ),
+        )
+        .unwrap();
+
+        let t0: i64 = 1_760_000_000_000;
+        let clock = Arc::new(AtomicI64::new(t0));
+        let clock_fn: Arc<dyn Fn() -> i64 + Send + Sync> = {
+            let c = Arc::clone(&clock);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+
+        {
+            let mut truth = TruthStore::open_or_init_at(&paths, t0).unwrap();
+            let EnsureProjectOutcome::Resolved(resolved) = truth
+                .ensure_project(
+                    &ProjectIdentity {
+                        cwd: Some("/work/inc".into()),
+                        ..ProjectIdentity::default()
+                    },
+                    t0,
+                )
+                .unwrap()
+            else {
+                panic!("expected resolved project");
+            };
+            let batch = IngestBatch {
+                provider: "claude_code".into(),
+                locator: "/synthetic/inc.jsonl".into(),
+                expected_cursor: None,
+                next_cursor: SourceCursor {
+                    byte_offset: 64,
+                    item: 0,
+                },
+                fingerprint: None,
+                parser_version: 1,
+                author_rule_version: 1,
+                file: None,
+                reread: false,
+                sessions: vec![SessionInput {
+                    native_session_id: "nat-inc".into(),
+                    parent_native_session_id: None,
+                    parent_from_t3: false,
+                    project_id: Some(resolved.project_id.clone()),
+                    title: None,
+                    cwd: Some("/work/inc".into()),
+                    vendor_meta: None,
+                    started_at: Some(t0 - REFLECT_QUIET_MS - 60_000),
+                    last_event_at: Some(t0 - REFLECT_QUIET_MS - 60_000),
+                }],
+                events: vec![NormalizedEvent {
+                    provider: "claude_code".into(),
+                    native_session_id: "nat-inc".into(),
+                    native_event_id: Some("e-inc".into()),
+                    dedupe_key: "dk-inc".into(),
+                    ordinal: 0,
+                    role: TranscriptRole::User,
+                    author_kind: AuthorKind::Human,
+                    origin_kind: OriginKind::Direct,
+                    author_basis: "user_message".into(),
+                    text: "Check incomplete pause semantics.".into(),
+                    actions: vec![],
+                    quoted_spans: vec![],
+                    t3_quoted_spans: vec![],
+                    vendor_meta: serde_json::Value::Null,
+                    occurred_at: Some(t0 - REFLECT_QUIET_MS - 60_000),
+                    parser_version: 1,
+                    author_rule_version: 1,
+                }],
+                issues: vec![],
+            };
+            truth.ingest_batch(&batch, t0).unwrap();
+            let eid = compute_reflect_engine_id(
+                ReflectEngineKind::ClaudeCode,
+                &prog.display().to_string(),
+                "default",
+            );
+            truth
+                .set_reflect_consent(
+                    &ReflectConsentSetRequest {
+                        sources: vec![ReflectConsentSource {
+                            provider: SourceProvider::ClaudeCode,
+                            engine_id: eid,
+                            engine_kind: ReflectEngineKind::ClaudeCode,
+                            destination: "claude".into(),
+                            model: "default".into(),
+                        }],
+                        project_ids: vec![resolved.project_id],
+                        include_backlog: true,
+                        expected_revision: None,
+                    },
+                    t0,
+                )
+                .unwrap();
+        }
+
+        let kinds = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let call_n = Arc::new(AtomicUsize::new(0));
+
+        let cfg = DaemonConfig::new(paths.clone())
+            .with_clock(Arc::clone(&clock_fn))
+            .with_reflect_engine_factory({
+                let call_n = Arc::clone(&call_n);
+                let kinds = Arc::clone(&kinds);
+                Arc::new(move |_, _| {
+                    Arc::new(IncompleteOnceEngine {
+                        call_n: Arc::clone(&call_n),
+                        kinds: Arc::clone(&kinds),
+                    })
+                })
+            })
+            .with_reflect_probe_local_agents(true);
+
+        let truth = TruthStore::open_or_init_at(&paths, t0).unwrap();
+        let (writer, writer_thread) = writer::spawn(truth).unwrap();
+        let (reflect, reflect_thread) = reflect_thread::spawn(&cfg, writer.clone(), None).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reflect
+            .status()
+            .sources
+            .first()
+            .and_then(|s| s.pause_reason.as_deref())
+            != Some("session_check_incomplete")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "expected ordinary pause with session_check_incomplete, got {:?}",
+                reflect.status()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(kinds.lock().unwrap().as_slice(), &["SAMPLE", "REAL"]);
+
+        // Advance past ordinary 10m pause expiry -> retries directly WITHOUT forced sample reset!
+        clock.fetch_add(11 * 60_000, Ordering::SeqCst);
+        reflect.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reflect.status().reflected_today < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "expected retry after pause expiry"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            kinds.lock().unwrap().as_slice(),
+            &["SAMPLE", "REAL", "REAL"],
+            "session_check_incomplete is an ordinary (non-sticky) pause and does not force re-probe"
+        );
+        assert!(reflect.status().sources[0].pause_reason.is_none());
+
+        tokio::task::spawn_blocking(move || {
+            reflect_thread.shut_down();
+            writer_thread.shut_down();
         })
         .await
         .unwrap();

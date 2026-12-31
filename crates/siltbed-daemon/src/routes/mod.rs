@@ -37,6 +37,7 @@ use crate::state::{AppState, RECALL_INDEX_WAIT_TIMEOUT};
 use crate::vector_thread::PreparedSemantic;
 
 /// Build the complete `/v1/*` Axum router with strict header/body validation (§3.14).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
         .route(routes::HELLO, get(handle_hello))
@@ -114,6 +115,21 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             routes::HUMAN_EMBEDDING_PROJECTS,
             post(human::handle_embedding_projects),
+        )
+        // Human background reflection routes (§10.6)
+        .route(routes::HUMAN_REFLECT, post(human::handle_reflect))
+        .route(
+            routes::HUMAN_REFLECT_CONSENT_SET,
+            post(human::handle_reflect_consent_set),
+        )
+        .route(
+            routes::HUMAN_REFLECT_CONSENT_REVOKE,
+            post(human::handle_reflect_consent_revoke),
+        )
+        .route(routes::HUMAN_REFLECT_RUN, post(human::handle_reflect_run))
+        .route(
+            routes::HUMAN_REFLECT_RELOAD,
+            post(human::handle_reflect_reload),
         )
         // Human conversation source routes
         .route(routes::HUMAN_SOURCES, post(human::handle_sources))

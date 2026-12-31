@@ -20,8 +20,10 @@ use siltbed_core::api::human::{
     HumanBackupRequest, HumanBackupResponse, HumanBootstrapRequest, HumanDismissArchiveRequest,
     HumanDismissRequest, HumanDismissSessionRequest, HumanOpenRequest, HumanPinRequest,
     HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest, HumanPurgeResponse,
-    HumanRestoreRequest, HumanReviewRequest, HumanReviewResponse, HumanRevokeRequest,
-    HumanUnpinRequest, MemoryImportSummary, ScanReport,
+    HumanReflectConsentSetRequest, HumanReflectConsentSetSource, HumanReflectRequest,
+    HumanReflectResponse, HumanReflectRunResponse, HumanRestoreRequest, HumanReviewRequest,
+    HumanReviewResponse, HumanRevokeRequest, HumanUnpinRequest, MemoryImportSummary, ReflectStatus,
+    ScanReport,
 };
 use siltbed_core::api::limits::MAX_RESPONSE_BODY_BYTES;
 use siltbed_core::api::memory::{
@@ -44,6 +46,9 @@ use siltbed_core::ids::{MemoryId, ProjectId, VersionId};
 use siltbed_core::model::{Category, Lifecycle, Scope, Stance};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::recall::RecallLayer;
+use siltbed_core::reflect::{
+    ReflectConsent, ReflectConsentSource, ReflectConsentState, ReflectEngineKind,
+};
 use siltbed_rpc::{ApiError, routes};
 use tokio::sync::oneshot;
 
@@ -322,6 +327,59 @@ fn start_fake_server(
         .route(
             routes::HUMAN_EMBEDDING_RELOAD,
             post(|Json(_req): Json<EmptyRequest>| async move { Json(EmbeddingStatus::off()) }),
+        )
+        .route(
+            routes::HUMAN_REFLECT,
+            post(|Json(_req): Json<HumanReflectRequest>| async move {
+                Json(HumanReflectResponse {
+                    status: ReflectStatus::off(0),
+                    preview: None,
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_REFLECT_CONSENT_SET,
+            post(|Json(req): Json<HumanReflectConsentSetRequest>| async move {
+                Json(ReflectConsent {
+                    revision: 1,
+                    granted_at: 1_000,
+                    include_backlog: req.include_backlog,
+                    sources: req
+                        .sources
+                        .into_iter()
+                        .map(|s| ReflectConsentSource {
+                            provider: s.provider,
+                            engine_id: s.engine_id,
+                            engine_kind: ReflectEngineKind::ClaudeCode,
+                            destination: "claude".into(),
+                            model: "default".into(),
+                        })
+                        .collect(),
+                    allowed_projects: req.project_ids,
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_REFLECT_CONSENT_REVOKE,
+            post(|Json(_req): Json<EmptyRequest>| async move {
+                Json(ReflectConsentState {
+                    active: None,
+                    revision: 2,
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_REFLECT_RUN,
+            post(|Json(_req): Json<EmptyRequest>| async move {
+                Json(HumanReflectRunResponse {
+                    accepted: false,
+                    status: ReflectStatus::off(2),
+                })
+            }),
+        )
+        .route(
+            routes::HUMAN_REFLECT_RELOAD,
+            post(|Json(_req): Json<EmptyRequest>| async move { Json(ReflectStatus::off(2)) }),
         )
         .route(
             routes::HUMAN_BACKUP,
@@ -683,6 +741,33 @@ async fn agent_and_human_clients_cover_all_routes_and_verify_version_once() {
         human.embedding_reload().await.unwrap(),
         EmbeddingStatus::off()
     );
+    assert_eq!(
+        human
+            .reflect(&HumanReflectRequest::default())
+            .await
+            .unwrap()
+            .status,
+        ReflectStatus::off(0)
+    );
+    assert_eq!(
+        human
+            .reflect_consent_set(&HumanReflectConsentSetRequest {
+                sources: vec![HumanReflectConsentSetSource {
+                    provider: siltbed_core::model::SourceProvider::ClaudeCode,
+                    engine_id: "a".repeat(64),
+                }],
+                project_ids: vec![ProjectId::from_raw("p-1")],
+                include_backlog: false,
+                expected_revision: 0,
+            })
+            .await
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(human.reflect_consent_revoke().await.unwrap().revision, 2);
+    assert!(!human.reflect_run().await.unwrap().accepted);
+    assert_eq!(human.reflect_reload().await.unwrap(), ReflectStatus::off(2));
     assert_eq!(
         human
             .backup(&HumanBackupRequest::default())

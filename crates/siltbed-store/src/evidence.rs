@@ -693,3 +693,55 @@ WHERE mv.provider = ?1
         )
   )
 ";
+
+/// Background reflection counterpart to [`RETRY_EVIDENCE_SQL`]: scans `ix_reflect_outputs_anchor`
+/// by `ro.anchor_at` instead of `mv.recorded_at` so stale/unmatched evidence on older reflected
+/// sessions is still re-checked whenever its source message changes (`REFLECT_PLAN.md` §10.2).
+pub(crate) const RETRY_REFLECT_EVIDENCE_SQL: &str = "
+SELECT e.version_id, e.ord
+FROM reflect_outputs ro
+CROSS JOIN memory_versions mv ON mv.id = ro.version_id
+CROSS JOIN memory_evidence e ON e.version_id = mv.id
+CROSS JOIN memories m ON m.id = mv.memory_id
+WHERE ro.anchor_at >= ?3
+  AND ro.anchor_at <= ?4
+  AND mv.provider = ?1
+  AND e.source_state IN ('pending', 'unmatched', 'stale')
+  AND m.archived_at IS NULL
+  AND m.superseded_by IS NULL
+  AND NOT (m.head_version_id = mv.id AND m.head_state = 'dismissed')
+  AND EXISTS (
+      SELECT 1
+      FROM events ev INDEXED BY ix_events_key_id
+      WHERE ev.provider = ?1
+        AND ev.dedupe_key = ?2
+        AND ev.role = 'user'
+        AND ev.author_kind = 'human'
+        AND ev.occurred_at IS NOT NULL
+        AND ro.anchor_at >= ev.occurred_at - ?6
+        AND ro.anchor_at <= ev.occurred_at + ?5
+        AND (
+            (mv.native_session_id IS NOT NULL AND EXISTS (
+                SELECT 1
+                FROM sessions s
+                CROSS JOIN session_events se
+                  ON se.session_id = s.id AND se.event_id = ev.id
+                WHERE s.provider = ev.provider
+                  AND s.native_session_id = mv.native_session_id
+                  AND s.project_id IS CASE m.scope WHEN 'project' THEN m.project_id
+                                                   ELSE mv.origin_project_id END
+            ))
+            OR
+            (mv.native_session_id IS NULL AND EXISTS (
+                SELECT 1
+                FROM session_events se
+                CROSS JOIN sessions s ON s.id = se.session_id
+                WHERE se.event_id = ev.id
+                  AND s.provider = ev.provider
+                  AND s.project_id IS NOT NULL
+                  AND s.project_id = CASE m.scope WHEN 'project' THEN m.project_id
+                                                  ELSE mv.origin_project_id END
+            ))
+        )
+  )
+";

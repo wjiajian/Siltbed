@@ -1146,6 +1146,7 @@ min_similarity = 0.5
             model: "test-embed-v1".into(),
             project_ids: vec![project_id.clone()],
             include_events: true,
+            expected_revision: Some(0),
         })
         .await
         .unwrap();

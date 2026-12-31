@@ -480,7 +480,9 @@ async fn use_and_off_json_cover_expect_spec_consent_and_daemon_states_without_re
                         )
                             .into_response()
                     } else {
-                        Json(EmbeddingStatus::off()).into_response()
+                        let mut st = EmbeddingStatus::off();
+                        st.reload_applied = Some(true);
+                        Json(st).into_response()
                     }
                 }
             }),
@@ -786,13 +788,15 @@ model = \"multilingual-e5-small\"
         "profile_not_remote"
     );
 
-    // `key_in_use` when another profile references `file:online` and `--key-stdin` is passed.
+    // `key_in_use` when another profile references `file:online` and `--key-stdin` is passed
+    // on the SAME origin (in-place overwrite is refused, §11.2, §17.2).
+    let same_origin_v2 = format!("http://127.0.0.1:{}/v2", addr.port());
     let key_in_use = env.run_with_stdin(
         &[
             "embedding",
             "add",
             "online",
-            "--base-url=https://api2.example.com/v1",
+            &format!("--base-url={same_origin_v2}"),
             "--model=m2",
             "--dimensions=1024",
             "--min-similarity=0.6",
@@ -836,7 +840,6 @@ model = \"multilingual-e5-small\"
 
     // Replacing WITHOUT `--key-stdin` on the SAME origin (only changing path, model, dimensions,
     // min_similarity) keeps `api_key = "file:online"`, `max_tokens`, `query_prefix`, and comments.
-    let same_origin_v2 = format!("http://127.0.0.1:{}/v2", addr.port());
     let replaced_ok = env.run(&[
         "embedding",
         "add",
@@ -861,6 +864,36 @@ model = \"multilingual-e5-small\"
     assert_eq!(
         config::active_profile_name(&cfg_replaced).as_deref(),
         Some("local")
+    );
+
+    // Replacing WITH `--key-stdin` on a CHANGED origin rotates to a fresh secret file (`online-2`),
+    // keeping `file:online` untouched for `other_sharing` and surfacing `old_key_retained: true`.
+    let rotated = env.run_with_stdin(
+        &[
+            "embedding",
+            "add",
+            "online",
+            "--base-url=https://api2.example.com/v1",
+            "--model=m3",
+            "--dimensions=1024",
+            "--min-similarity=0.6",
+            "--replace",
+            "--key-stdin",
+            "--json",
+        ],
+        b"rotated-origin-secret\n",
+    );
+    assert!(rotated.status.success());
+    let rot_json = &parse_json_lines(&rotated)[0];
+    assert_eq!(rot_json["ok"], true);
+    assert_eq!(rot_json["old_key_retained"], true);
+    assert_eq!(
+        fs::read_to_string(env.paths.secrets_dir().join("online")).unwrap(),
+        secret_val
+    );
+    assert_eq!(
+        fs::read_to_string(env.paths.secrets_dir().join("online-2")).unwrap(),
+        "rotated-origin-secret"
     );
 
     stop.store(true, Ordering::Release);
@@ -1077,7 +1110,7 @@ fn json_invalid_arguments_returns_json_error_without_stderr_and_respects_help_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_json_use_and_off_against_older_protocol_daemon_match_baseline_78b8cb2() {
+async fn non_json_use_and_off_against_older_protocol_daemon_report_outdated() {
     let env = CliEnv::new("sbj6");
     fs::create_dir_all(env.paths.run_dir()).unwrap();
     let sock = env.paths.validated_daemon_socket().unwrap();
@@ -1109,32 +1142,36 @@ async fn non_json_use_and_off_against_older_protocol_daemon_match_baseline_78b8c
     // Seed ready built-in model so `silt embedding use` can succeed.
     create_sized_placeholder_model(&env.paths.models_dir(), MODEL_E5);
 
-    // 1. Non-`--json` `silt embedding off` against older-protocol daemon matches 78b8cb2 byte-for-byte.
+    // 1. Non-`--json` `silt embedding off` against older-protocol daemon reports outdated on stderr
+    //    and MUST NOT claim the daemon is not running (§11.2).
     let off_out = env.run(&["embedding", "off"]);
     assert!(off_out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&off_out.stdout),
-        "向量补算已处于关闭状态。\n守护进程当前未运行，配置将在下次启动守护进程时生效。\n"
+    let off_stdout = String::from_utf8_lossy(&off_out.stdout);
+    let off_stderr = String::from_utf8_lossy(&off_out.stderr);
+    assert_eq!(off_stdout, "已保存关闭配置（配置文件中未开启向量补算）。\n");
+    assert!(
+        !off_stdout.contains("未运行") && !off_stderr.contains("未运行"),
+        "old-protocol daemon must not be reported as not running: stdout={off_stdout:?} stderr={off_stderr:?}"
     );
     assert!(
-        off_out.stderr.is_empty(),
-        "non-json off against old-protocol daemon must match 78b8cb2 (empty stderr), got: {}",
-        String::from_utf8_lossy(&off_out.stderr)
+        off_stderr.contains("旧版"),
+        "non-json off against old-protocol daemon must report outdated version on stderr, got: {off_stderr:?}"
     );
 
-    // 2. Non-`--json` `silt embedding use` against older-protocol daemon matches 78b8cb2 byte-for-byte.
+    // 2. Non-`--json` `silt embedding use` against older-protocol daemon reports outdated on stderr
+    //    and MUST NOT claim the daemon is not running (§11.2).
     let use_out = env.run(&["embedding", "use", MODEL_E5]);
     assert!(use_out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&use_out.stdout),
-        format!(
-            "已将向量模型配置为 {MODEL_E5}。\n守护进程当前未运行，配置将在下次启动守护进程时生效。\n"
-        )
+    let use_stdout = String::from_utf8_lossy(&use_out.stdout);
+    let use_stderr = String::from_utf8_lossy(&use_out.stderr);
+    assert_eq!(use_stdout, format!("已保存向量模型配置 {MODEL_E5}。\n"));
+    assert!(
+        !use_stdout.contains("未运行") && !use_stderr.contains("未运行"),
+        "old-protocol daemon must not be reported as not running: stdout={use_stdout:?} stderr={use_stderr:?}"
     );
     assert!(
-        use_out.stderr.is_empty(),
-        "non-json use against old-protocol daemon must match 78b8cb2 (empty stderr), got: {}",
-        String::from_utf8_lossy(&use_out.stderr)
+        use_stderr.contains("旧版"),
+        "non-json use against old-protocol daemon must report outdated version on stderr, got: {use_stderr:?}"
     );
 
     // 3. Meanwhile `--json` `silt embedding off --json` STILL reports `daemon: "outdated"` without replacing!
@@ -1231,7 +1268,11 @@ min_similarity = 0.55
         )
         .route(
             "/v1/human/embedding_reload",
-            post(|| async { Json(siltbed_core::api::human::EmbeddingStatus::off()) }),
+            post(|| async {
+                let mut st = siltbed_core::api::human::EmbeddingStatus::off();
+                st.reload_applied = Some(true);
+                Json(st)
+            }),
         );
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let srv = tokio::spawn(async move {
@@ -1288,6 +1329,216 @@ min_similarity = 0.55
     assert!(ok_use.status.success());
     assert_eq!(parse_json_lines(&ok_use)[0]["ok"], true);
     assert_eq!(parse_json_lines(&ok_use)[0]["daemon"], "reloaded");
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_queued_use_respects_revocation_scope_change_and_timeout() {
+    use std::sync::atomic::AtomicU8;
+
+    let env = CliEnv::new("sbj8");
+    fs::create_dir_all(env.paths.run_dir()).unwrap();
+
+    let cfg_v1 = "\
+version = 1
+
+[embedding.online]
+kind = \"openai-compatible\"
+base_url = \"https://api.example.com/v1\"
+model = \"embed-v1\"
+dimensions = 1536
+min_similarity = 0.55
+";
+    fs::write(env.paths.config_file(), cfg_v1).unwrap();
+    let list_out = env.run(&["embedding", "list", "--json"]);
+    let spec_v1 = parse_json_lines(&list_out)[0]["remotes"][0]["spec_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Consent mode served by mock daemon:
+    // 0 = active (rev 7, [p1])
+    // 1 = revoked (rev 8, None)
+    // 2 = scope changed (rev 8, [p1, p2], same spec_id)
+    // 3 = stall past locked 2s recheck cap
+    let sock = env.paths.validated_daemon_socket().unwrap();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let mode = Arc::new(AtomicU8::new(0));
+    let requested = Arc::new(AtomicBool::new(false));
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let req_srv = Arc::clone(&requested);
+    let count_srv = Arc::clone(&call_count);
+    let spec_srv = spec_v1.clone();
+
+    let router = Router::new()
+        .route(
+            "/v1/hello",
+            get(|| async {
+                Json(HelloResponse {
+                    service: "siltbed-memoryd".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    rpc_version: RPC_VERSION,
+                    store_schema_version: 5,
+                    sqlite_version: "3.51.3".into(),
+                    pid: std::process::id(),
+                })
+            }),
+        )
+        .route(
+            "/v1/human/embedding_consent",
+            post(move || {
+                let m = Arc::clone(&mode_srv);
+                let r = Arc::clone(&req_srv);
+                let c = Arc::clone(&count_srv);
+                let sp = spec_srv.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    r.store(true, Ordering::SeqCst);
+                    let cur = m.load(Ordering::SeqCst);
+                    if cur == 3 && n >= 1 {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                    }
+                    let (consent, revision) = match cur {
+                        1 => (None, 8),
+                        2 => (
+                            Some(siltbed_core::api::human::EmbeddingConsent {
+                                spec_id: sp,
+                                endpoint: "https://api.example.com/v1".into(),
+                                model: "embed-v1".into(),
+                                allowed_projects: vec![
+                                    siltbed_core::ids::ProjectId::from_raw("p1"),
+                                    siltbed_core::ids::ProjectId::from_raw("p2"),
+                                ],
+                                include_events: false,
+                                granted_at: 100,
+                                revision: 8,
+                            }),
+                            8,
+                        ),
+                        _ => (
+                            Some(siltbed_core::api::human::EmbeddingConsent {
+                                spec_id: sp,
+                                endpoint: "https://api.example.com/v1".into(),
+                                model: "embed-v1".into(),
+                                allowed_projects: vec![siltbed_core::ids::ProjectId::from_raw(
+                                    "p1",
+                                )],
+                                include_events: false,
+                                granted_at: 100,
+                                revision: 7,
+                            }),
+                            7,
+                        ),
+                    };
+                    Json(siltbed_core::api::human::HumanEmbeddingConsentResponse {
+                        consent,
+                        revision,
+                        resolved_projects: Vec::new(),
+                        stats: siltbed_core::api::human::EgressScopeStats::default(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/v1/human/embedding_reload",
+            post(|| async {
+                let mut st = siltbed_core::api::human::EmbeddingStatus::off();
+                st.reload_applied = Some(true);
+                Json(st)
+            }),
+        );
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    // Helper: hold `config.lock` until the unlocked consent RPC arrives, switch mode, then release.
+    let run_queued = |new_mode: u8, args: &[&str]| {
+        mode.store(0, Ordering::SeqCst);
+        requested.store(false, Ordering::SeqCst);
+        call_count.store(0, Ordering::SeqCst);
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(env.paths.root().join("config.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        let before = env.paths.config_file();
+        let req_flag = Arc::clone(&requested);
+        let mode_flag = Arc::clone(&mode);
+        let transition = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !req_flag.load(Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(fs::read_to_string(&before).unwrap(), cfg_v1);
+            mode_flag.store(new_mode, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+        let out = env.run(args);
+        transition.join().unwrap();
+        out
+    };
+
+    // 1. With `--expect-consent-revision=7`, revocation during lock wait -> `config_changed`.
+    let spec_arg = format!("--expect-spec={spec_v1}");
+    let out_rev = run_queued(
+        1,
+        &[
+            "embedding",
+            "use",
+            "online",
+            &spec_arg,
+            "--expect-consent-revision=7",
+            "--json",
+        ],
+    );
+    assert!(!out_rev.status.success());
+    let parsed_rev = parse_json_lines(&out_rev);
+    assert_eq!(parsed_rev[0]["code"], "config_changed");
+    assert_eq!(fs::read_to_string(env.paths.config_file()).unwrap(), cfg_v1);
+
+    // 2. Without `--expect-consent-revision`, revocation during lock wait -> `consent_required`.
+    let out_no_rev = run_queued(1, &["embedding", "use", "online", "--json"]);
+    assert!(!out_no_rev.status.success());
+    let parsed_no_rev = parse_json_lines(&out_no_rev);
+    assert_eq!(parsed_no_rev[0]["code"], "consent_required");
+    assert_eq!(fs::read_to_string(env.paths.config_file()).unwrap(), cfg_v1);
+
+    // 3. Without `--expect-consent-revision`, consent content changed during lock wait -> `config_changed`.
+    let out_scope = run_queued(2, &["embedding", "use", "online", "--json"]);
+    assert!(!out_scope.status.success());
+    let parsed_scope = parse_json_lines(&out_scope);
+    assert_eq!(parsed_scope[0]["code"], "config_changed");
+    assert_eq!(fs::read_to_string(env.paths.config_file()).unwrap(), cfg_v1);
+
+    // 4. Locked consent recheck stalls past the 2-second cap -> fails promptly, config untouched.
+    mode.store(3, Ordering::SeqCst);
+    requested.store(false, Ordering::SeqCst);
+    call_count.store(0, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let out_timeout = env.run(&["embedding", "use", "online", "--json"]);
+    let elapsed = started.elapsed();
+    assert!(!out_timeout.status.success(), "{out_timeout:?}");
+    let parsed_timeout = parse_json_lines(&out_timeout);
+    assert_eq!(parsed_timeout[0]["code"], "daemon_error");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "locked consent recheck should time out within ~2s, took {elapsed:?}"
+    );
+    assert_eq!(fs::read_to_string(env.paths.config_file()).unwrap(), cfg_v1);
 
     let _ = stop_tx.send(());
     let _ = srv.await;

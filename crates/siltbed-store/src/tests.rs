@@ -35,6 +35,7 @@ mod m3_t3;
 mod m4_store;
 mod page;
 mod query_plans;
+mod r1_reflect;
 mod randomized;
 mod regressions;
 mod regressions_r2;

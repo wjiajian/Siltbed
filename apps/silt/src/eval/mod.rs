@@ -922,6 +922,7 @@ mod tests {
                         file_bytes: 4096,
                         query_state: Some(EmbeddingQueryState::Ready),
                         remote: None,
+                        reload_applied: None,
                     })
                 }),
             )
@@ -1073,6 +1074,7 @@ mod tests {
                             file_bytes: 4096,
                             query_state: qs,
                             remote: None,
+                            reload_applied: None,
                         })
                     }
                 }),

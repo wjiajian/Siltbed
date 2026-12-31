@@ -868,6 +868,7 @@ async fn real_daemon_operations_edit_and_approve_sanitization_and_all_denial_lab
         PromotionDenialReason::QuoteNotFullSentence,
         PromotionDenialReason::QuestionSentenceForbidden,
         PromotionDenialReason::MissingPersistentIntent,
+        PromotionDenialReason::BackgroundReflection,
     ] {
         assert_ne!(denial_reason_label(reason), "");
     }
@@ -2220,6 +2221,7 @@ fn fake_pending_item(memory_id: &str, version_id: &str, hash: [u8; 32]) -> Pendi
         pending_supersede: None,
         head_evidence: Vec::new(),
         effective_evidence_stale: false,
+        background: false,
     }
 }
 

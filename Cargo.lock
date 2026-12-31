@@ -2250,6 +2250,7 @@ dependencies = [
  "siltbed-embed",
  "siltbed-human-api",
  "siltbed-mcp",
+ "siltbed-reflect",
  "siltbed-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -2328,12 +2329,14 @@ dependencies = [
  "siltbed-core",
  "siltbed-embed",
  "siltbed-human-api",
+ "siltbed-reflect",
  "siltbed-rpc",
  "siltbed-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -2381,6 +2384,22 @@ dependencies = [
  "siltbed-core",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "siltbed-reflect"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "siltbed-core",
+ "siltbed-embed",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml_edit",
  "tracing",
 ]
 

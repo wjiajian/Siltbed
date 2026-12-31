@@ -204,6 +204,7 @@ struct RestoreInputs {
     new_epoch: i64,
     merged_policy: AccessPolicy,
     new_consent_revision: i64,
+    new_reflect_consent_revision: i64,
     merged_sources: Vec<SourceSetting>,
 }
 
@@ -211,6 +212,7 @@ struct ExistingStoreProbe {
     epoch: Option<i64>,
     policy: AccessPolicy,
     consent_revision: i64,
+    reflect_consent_revision: i64,
     sources: Vec<SourceSetting>,
 }
 
@@ -222,6 +224,7 @@ pub(crate) struct VerifiedStoreMeta {
     pub store_epoch: i64,
     pub access_policy: AccessPolicy,
     pub consent_revision: i64,
+    pub reflect_consent_revision: i64,
     pub source_settings: Vec<SourceSetting>,
 }
 
@@ -614,6 +617,7 @@ fn restore_backup_inner(
         inputs.new_epoch,
         inputs.merged_policy,
         inputs.new_consent_revision,
+        inputs.new_reflect_consent_revision,
         &inputs.merged_sources,
     )?;
 
@@ -767,6 +771,7 @@ fn validate_restore_inputs_and_epoch(
             epoch: None,
             policy: AccessPolicy::strictest_unknown(),
             consent_revision: 0,
+            reflect_consent_revision: 0,
             sources: crate::truth::all_disabled_source_settings(),
         }
     };
@@ -787,6 +792,13 @@ fn validate_restore_inputs_and_epoch(
         .ok_or(StoreError::CorruptData {
             context: "embedding_consent.revision",
         })?;
+    let new_reflect_consent_revision = verified
+        .reflect_consent_revision
+        .max(current.reflect_consent_revision)
+        .checked_add(1)
+        .ok_or(StoreError::CorruptData {
+            context: "reflect_consent.revision",
+        })?;
     // Source settings restore merge (§8.2): disabled if either side disabled; directory from current.
     let merged_sources = verified
         .source_settings
@@ -806,20 +818,22 @@ fn validate_restore_inputs_and_epoch(
         new_epoch,
         merged_policy,
         new_consent_revision,
+        new_reflect_consent_revision,
         merged_sources,
     })
 }
 
 /// Upgrade the staged backup copy to [`STORE_SCHEMA_VERSION`], bump `store_epoch`, persist the
-/// stricter merged `access_policy`, void remote `embedding_consent` with `new_consent_revision`,
-/// apply merged `source_settings`, and return any `purge_cleanup_pending` timestamp (§3.5, §3.11,
-/// §4.7, §8.2).
+/// stricter merged `access_policy`, void remote `embedding_consent` and `reflect_consent` with
+/// bumped revisions, apply merged `source_settings`, and return any `purge_cleanup_pending`
+/// timestamp (§3.5, §3.11, §4.7, §8.2, `REFLECT_PLAN` §10.1).
 fn stage_backup_with_epoch(
     backup: &Path,
     tmp_path: &Path,
     new_epoch: i64,
     merged_policy: AccessPolicy,
     new_consent_revision: i64,
+    new_reflect_consent_revision: i64,
     merged_sources: &[SourceSetting],
 ) -> Result<Option<i64>, StoreError> {
     copy_and_edit(backup, tmp_path, |tx| {
@@ -852,6 +866,7 @@ fn stage_backup_with_epoch(
         }
         crate::truth::write_access_policy_in_tx(tx, merged_policy)?;
         crate::egress::write_voided_embedding_consent_in_tx(tx, new_consent_revision)?;
+        crate::reflect::write_voided_reflect_consent_in_tx(tx, new_reflect_consent_revision)?;
         crate::truth::replace_source_settings_in_tx(tx, merged_sources)?;
         read_purge_cleanup_pending(tx)
     })
@@ -1826,6 +1841,11 @@ fn verify_versioned_backup_tables(
         verified.source_settings = crate::truth::read_source_settings_in_conn(conn)
             .map_err(|err| map_table_corrupt(err, "missing_or_corrupt_source_settings"))?;
     }
+    if user_version >= 6 {
+        let reflect_state = crate::reflect::read_reflect_consent_in_conn(conn)
+            .map_err(|err| map_table_corrupt(err, "missing_or_corrupt_reflect_consent"))?;
+        verified.reflect_consent_revision = reflect_state.revision;
+    }
     Ok(())
 }
 
@@ -1890,6 +1910,7 @@ pub(crate) fn verify_required_meta(
         store_epoch,
         access_policy: AccessPolicy::default_full(),
         consent_revision: 0,
+        reflect_consent_revision: 0,
         source_settings: crate::truth::default_source_settings(),
     })
 }
@@ -2255,6 +2276,7 @@ fn collect_existing_store_files(paths: &SiltbedPaths) -> Result<Vec<&'static str
 /// [`AccessPolicy::strictest_unknown`] and all sources disabled whenever the current store is
 /// absent, unreadable, unrecognized, or contains corrupt schema/values, while propagating genuine
 /// I/O or lock errors (§3.5, §4.7, §8.2).
+#[allow(clippy::too_many_lines)]
 fn try_read_existing_epoch_and_policy(
     paths: &SiltbedPaths,
 ) -> Result<ExistingStoreProbe, StoreError> {
@@ -2262,6 +2284,7 @@ fn try_read_existing_epoch_and_policy(
         epoch,
         policy: AccessPolicy::strictest_unknown(),
         consent_revision: 0,
+        reflect_consent_revision: 0,
         sources: crate::truth::all_disabled_source_settings(),
     };
     let root = paths.root();
@@ -2328,6 +2351,7 @@ fn try_read_existing_epoch_and_policy(
             epoch,
             policy,
             consent_revision: 0,
+            reflect_consent_revision: 0,
             sources,
         });
     }
@@ -2355,10 +2379,19 @@ fn try_read_existing_epoch_and_policy(
             crate::truth::all_disabled_source_settings,
         )?
     };
+    let reflect_consent_revision = if ver >= 6 {
+        probe_or_default(
+            crate::reflect::read_reflect_consent_in_conn(&conn).map(|s| s.revision),
+            || 0,
+        )?
+    } else {
+        0
+    };
     Ok(ExistingStoreProbe {
         epoch,
         policy,
         consent_revision,
+        reflect_consent_revision,
         sources,
     })
 }

@@ -343,6 +343,9 @@ fn open_raw_pty() -> (OwnedFd, OwnedFd) {
 
 /// Generous so that a busy machine does not look like a hang.
 const PTY_EXIT_LIMIT: Duration = Duration::from_secs(60);
+/// Debug builds copy and hash the whole `silt` binary before some prompts, which takes well over five
+/// seconds on a busy machine. The wait returns as soon as the text appears.
+const PTY_PROMPT_LIMIT: Duration = Duration::from_secs(60);
 
 struct PtyResult {
     status: std::process::ExitStatus,
@@ -821,7 +824,7 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
 
     // 2. Interactive PTY: switch to `human-only`, check `status` & `doctor`.
     let mut pty = env.spawn_pty(&["access", "set", "human-only"], None);
-    pty.wait_for("Apply this access mode change?", Duration::from_secs(5));
+    pty.wait_for("Apply this access mode change?", PTY_PROMPT_LIMIT);
     pty.send_line("y");
     let res = pty.finish(PTY_EXIT_LIMIT);
     assert!(res.status.success(), "{}\n{}", res.stdout, res.stderr);
@@ -907,10 +910,7 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
     // 5. Enable `require_terminal = on` interactively, verify `recall`/`open`/`review`/`preview`
     //    all fail in piped mode with ZERO content leaked, and succeed in PTY!
     let mut pty_rt = env.spawn_pty(&["access", "require-terminal", "on"], None);
-    pty_rt.wait_for(
-        "Apply this require_terminal change?",
-        Duration::from_secs(5),
-    );
+    pty_rt.wait_for("Apply this require_terminal change?", PTY_PROMPT_LIMIT);
     pty_rt.send_line("y");
     assert!(pty_rt.finish(PTY_EXIT_LIMIT).status.success());
 
@@ -950,8 +950,8 @@ async fn cli_access_require_terminal_preview_eval_status_and_doctor() {
     // 6. Relaxing (`human-only -> full`) prints a warning about consequences; cancelling keeps
     //    `human-only`.
     let mut pty_relax = env.spawn_pty(&["access", "set", "full"], None);
-    pty_relax.wait_for("Warning:", Duration::from_secs(5));
-    pty_relax.wait_for("Apply this access mode change?", Duration::from_secs(5));
+    pty_relax.wait_for("Warning:", PTY_PROMPT_LIMIT);
+    pty_relax.wait_for("Apply this access mode change?", PTY_PROMPT_LIMIT);
     pty_relax.send_line("n");
     let relax_res = pty_relax.finish(PTY_EXIT_LIMIT);
     assert!(!relax_res.status.success());
@@ -1007,7 +1007,7 @@ fn setup_first_install_prompt_yes_rules_failure_stop_and_human_only_client_remov
     //    Choose `3` (human-only) -> plan shows setting `human-only`, installs program + symlink,
     //    and leaves all three client configs completely untouched!
     let mut pty1 = env.spawn_setup_pty(&["setup"], None);
-    pty1.wait_for("Select mode [1/2/3]", Duration::from_secs(5));
+    pty1.wait_for("Select mode [1/2/3]", PTY_PROMPT_LIMIT);
     // Verify the setup plan has NOT been printed yet before the prompt!
     {
         let so_far = String::from_utf8_lossy(&pty1.buf.lock().unwrap()).into_owned();
@@ -1018,7 +1018,7 @@ fn setup_first_install_prompt_yes_rules_failure_stop_and_human_only_client_remov
     }
     pty1.send_line("3");
     pty1.wait_for("silt setup plan (install):", Duration::from_secs(5));
-    pty1.wait_for("Apply these changes?", Duration::from_secs(5));
+    pty1.wait_for("Apply these changes?", PTY_PROMPT_LIMIT);
     pty1.send_line("y");
     let res1 = pty1.finish(PTY_EXIT_LIMIT);
     assert!(res1.status.success(), "{}\n{}", res1.stdout, res1.stderr);
@@ -1098,7 +1098,7 @@ fn setup_first_install_prompt_yes_rules_failure_stop_and_human_only_client_remov
     //    entries stay intact!
     let mut pty_full = env.spawn_setup_pty(&["setup", "--agent-access", "full"], None);
     pty_full.wait_for("WARNING (relaxing):", Duration::from_secs(5));
-    pty_full.wait_for("Apply these changes?", Duration::from_secs(5));
+    pty_full.wait_for("Apply these changes?", PTY_PROMPT_LIMIT);
     pty_full.send_line("y");
     let res_full = pty_full.finish(PTY_EXIT_LIMIT);
     assert!(

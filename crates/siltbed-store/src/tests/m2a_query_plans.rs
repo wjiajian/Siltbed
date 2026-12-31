@@ -18,7 +18,7 @@ use super::{base_project_req, event_id, insert_event, insert_project, unwrap_wri
 use crate::evidence::{
     BOUND_EVIDENCE_SQL, CANDIDATE_EVENTS_BY_PROJECT_SQL, CANDIDATE_EVENTS_WITH_SESSION_SQL,
     MESSAGE_HUMAN_TIME_RANGE_SQL, READINGS_BY_PROJECT_SQL, READINGS_WITH_SESSION_SQL,
-    RETRY_EVIDENCE_SQL,
+    RETRY_EVIDENCE_SQL, RETRY_REFLECT_EVIDENCE_SQL,
 };
 use crate::projects::UNASSIGNED_SESSIONS_BY_CWD_SQL;
 use crate::purge::{DELETE_SESSION_ISSUES_SQL, SESSION_HAS_TEXT_SQL};
@@ -163,6 +163,18 @@ fn verify_queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
         (
             "verify_events_time_window_retry",
             RETRY_EVIDENCE_SQL,
+            vec![
+                Value::Text("claude_code".into()),
+                Value::Text("dk-0".into()),
+                Value::Integer(0),
+                Value::Integer(100_000),
+                Value::Integer(10_000),
+                Value::Integer(10_000),
+            ],
+        ),
+        (
+            "verify_events_time_window_retry_reflect",
+            RETRY_REFLECT_EVIDENCE_SQL,
             vec![
                 Value::Text("claude_code".into()),
                 Value::Text("dk-0".into()),

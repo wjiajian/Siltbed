@@ -150,5 +150,6 @@ pub(crate) const fn denial_reason_label(reason: PromotionDenialReason) -> &'stat
         PromotionDenialReason::QuoteNotFullSentence => "原话不是完整的一句话",
         PromotionDenialReason::QuestionSentenceForbidden => "原话是疑问句，不会自动生效",
         PromotionDenialReason::MissingPersistentIntent => "原话里没有明确的长期记住意图",
+        PromotionDenialReason::BackgroundReflection => "这条记忆来自后台整理，需要你亲自批准",
     }
 }

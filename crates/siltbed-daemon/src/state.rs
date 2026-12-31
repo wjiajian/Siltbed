@@ -21,6 +21,7 @@ use crate::error::HttpError;
 use crate::index_thread::IndexHandle;
 use crate::maintenance::Maintenance;
 use crate::readers::{ReadError, ReaderPool};
+use crate::reflect_thread::ReflectHandle;
 use crate::vector_thread::VectorHandle;
 use crate::writer::WriterHandle;
 
@@ -125,6 +126,7 @@ pub(crate) struct AppState {
     pub(crate) writer: WriterHandle,
     pub(crate) index: IndexHandle,
     pub(crate) vectors: VectorHandle,
+    pub(crate) reflect: ReflectHandle,
     pub(crate) readers: ReaderPool,
     pub(crate) collector: CollectorHandle,
     pub(crate) maintenance: Maintenance,

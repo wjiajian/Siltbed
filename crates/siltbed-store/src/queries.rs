@@ -391,7 +391,8 @@ impl TruthStore {
 }
 
 /// SQL used by `query_page_scope`; kept `pub(crate)` for `EXPLAIN QUERY PLAN` tests.
-pub(crate) const PAGE_SCOPE_SQL: &str = "
+pub(crate) const PAGE_SCOPE_SQL: &str = concat!(
+    "
 SELECT
     m.id, m.scope, m.project_id, m.lifecycle, m.topic_key, m.head_state, m.effective_basis,
     m.pinned_at, m.archived_at, m.superseded_by, v.expires_at,
@@ -408,10 +409,15 @@ WHERE m.scope = ?1
   AND (v.expires_at IS NULL OR v.expires_at > ?3)
   AND (v.valid_from IS NULL OR v.valid_from <= ?3)
   AND (v.valid_to IS NULL OR v.valid_to > ?3)
-";
+  AND ",
+    crate::reflect::agent_visible_version_sql!(),
+    "
+"
+);
 
 /// SQL used by `query_bootstrap_scope`; kept public to crate tests for `EXPLAIN QUERY PLAN` assertions.
-pub(crate) const BOOTSTRAP_SCOPE_SQL: &str = "
+pub(crate) const BOOTSTRAP_SCOPE_SQL: &str = concat!(
+    "
 SELECT
     m.id, m.scope, m.project_id, m.lifecycle, m.head_state, m.effective_basis, m.pinned_at,
     m.archived_at, m.superseded_by, v.expires_at,
@@ -431,7 +437,11 @@ WHERE m.scope = ?1
   AND (v.expires_at IS NULL OR v.expires_at > ?3)
   AND (v.valid_from IS NULL OR v.valid_from <= ?3)
   AND (v.valid_to IS NULL OR v.valid_to > ?3)
-";
+  AND ",
+    crate::reflect::agent_visible_version_sql!(),
+    "
+"
+);
 
 fn query_bootstrap_scope(
     conn: &Connection,
@@ -873,6 +883,7 @@ fn has_unreviewed_stale_evidence(
     Ok(stale.is_some())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn load_review_item_if_pending(
     conn: &Connection,
     memory_id: &str,
@@ -951,6 +962,19 @@ pub(crate) fn load_review_item_if_pending(
         None => None,
     };
 
+    let background = crate::reflect::is_version_reflect_output(conn, &raw.head_version_id)?
+        || (effective_evidence_stale
+            && raw
+                .effective_version_id
+                .as_deref()
+                .map(|vid| crate::reflect::is_version_reflect_output(conn, vid))
+                .transpose()?
+                .unwrap_or(false));
+
+    if filter.background_only && !background {
+        return Ok(None);
+    }
+
     Ok(Some(PendingReviewItem {
         memory_id: MemoryId::from_raw(raw.memory_id),
         scope,
@@ -981,6 +1005,7 @@ pub(crate) fn load_review_item_if_pending(
         pending_supersede,
         head_evidence,
         effective_evidence_stale,
+        background,
     }))
 }
 
@@ -1064,13 +1089,15 @@ fn hydrate_bootstrap_entry(
     // M1-03 & M1-27 / §3.2 & §3.9: re-verify live event fingerprint, author, role, provider,
     // session, project, time window, and non-pasted span in the same read snapshot; skip on any mismatch.
     let verified_quote = if effective_basis == Some(EffectiveBasis::HumanVerbatim) {
+        let anchor_at = crate::reflect::load_reflect_anchor_at(conn, &raw.version_id)?
+            .unwrap_or(raw.recorded_at);
         let origin = QuoteOrigin {
             scope,
             project_id: raw.project_id.as_deref(),
             origin_project_id: raw.origin_project_id.as_deref(),
             provider: raw.provider.as_deref(),
             native_session_id: raw.native_session_id.as_deref(),
-            recorded_at: raw.recorded_at,
+            recorded_at: anchor_at,
         };
         match load_reverified_verbatim_excerpt(conn, &raw.version_id, &origin)? {
             Some(excerpt) => Some(excerpt),
@@ -1432,6 +1459,7 @@ pub(crate) fn hydrate_memory_list_item(
         now_ms,
     );
     let approved_at = load_version_last_approved_at(conn, &raw.memory_id, &raw.version_id)?;
+    let background = crate::reflect::is_version_reflect_output(conn, &raw.version_id)?;
 
     Ok(MemoryListItem {
         memory_id: MemoryId::from_raw(raw.memory_id.clone()),
@@ -1458,6 +1486,7 @@ pub(crate) fn hydrate_memory_list_item(
         recorded_at: raw.recorded_at,
         approved_at,
         provider: raw.provider.clone(),
+        background,
     })
 }
 

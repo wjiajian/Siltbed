@@ -5,12 +5,13 @@ use std::process::ExitCode;
 use clap::Args;
 use siltbed_api::ApiError;
 use siltbed_core::api::backup::BackupOutcome;
-use siltbed_core::api::human::HumanBackupRequest;
+use siltbed_core::api::human::{HumanBackupRequest, HumanReflectRequest};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_human_api::HumanClient;
 
 use crate::cli::embedding;
 use crate::cli::format::{format_ts, human_client, is_route_not_found, report_api_error};
+use crate::cli::reflect;
 use crate::cli::source;
 use crate::cli::terminal;
 
@@ -21,6 +22,7 @@ pub struct BackupArgs {
     pub keep: Option<usize>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
     let client = human_client(paths);
     let status = match client.status().await {
@@ -63,6 +65,16 @@ pub async fn run_status(paths: &SiltbedPaths) -> ExitCode {
         "embedding: {}",
         embedding::format_status_line(status.embedding.as_ref())
     ));
+    match client.reflect(&HumanReflectRequest::default()).await {
+        Ok(resp) => terminal::println(&format!(
+            "reflect:  {}",
+            reflect::format_status_line(&resp.status)
+        )),
+        Err(err) if is_route_not_found(&err) => terminal::println(
+            "reflect:  unsupported (running memoryd is an older version without reflect support)",
+        ),
+        Err(_) => terminal::println("reflect:  ERROR (failed to read reflect status)"),
+    }
     match client.sources().await {
         Ok(resp) => {
             if let Some(line) = source::format_status_summary_line(&resp.sources) {

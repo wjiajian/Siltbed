@@ -64,6 +64,8 @@ pub enum SecretError {
     InvalidName,
     #[error("secret file is missing")]
     Missing,
+    #[error("secret file already exists")]
+    AlreadyExists,
     #[error("secret path must not be a symlink or non-regular file")]
     Symlink,
     #[error("secret directory or file has unsafe permissions (expected 0700 dir / 0600 file)")]
@@ -90,6 +92,7 @@ impl SecretError {
         match self {
             Self::InvalidName => "invalid_secret_name",
             Self::Missing => "secret_missing",
+            Self::AlreadyExists => "key_in_use",
             Self::Symlink => "secret_symlink",
             Self::UnsafePermissions => "secret_unsafe_permissions",
             Self::InvalidContent => "secret_invalid_content",
@@ -130,6 +133,38 @@ pub fn inspect_secret_status(secrets_dir: &Path, name: &str) -> SecretFileStatus
         Err(SecretError::Missing) => SecretFileStatus::Missing,
         Err(_) => SecretFileStatus::Unsafe,
     }
+}
+
+/// List entry file names currently present under `<secrets_dir>` without opening or reading any
+/// secret file contents. Returns an empty list if `<secrets_dir>` does not exist yet.
+pub fn list_secret_entry_names(secrets_dir: &Path) -> Result<Vec<String>, SecretError> {
+    match fs::symlink_metadata(secrets_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(SecretError::Io {
+                reason: "stat_secrets_dir",
+                source,
+            });
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(SecretError::Symlink);
+            }
+        }
+    }
+    let rd = fs::read_dir(secrets_dir).map_err(|source| SecretError::Io {
+        reason: "read_secrets_dir",
+        source,
+    })?;
+    let mut names = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|source| SecretError::Io {
+            reason: "read_secrets_dir_entry",
+            source,
+        })?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
 }
 
 /// In-memory snapshot of a prior secret file used exclusively to roll back if a subsequent
@@ -345,6 +380,72 @@ pub fn write_secret(secrets_dir: &Path, name: &str, value: &str) -> Result<(), S
     write_secret_with_sync(secrets_dir, name, value, fsync_dir_io)
 }
 
+/// Create `<secrets_dir>/<name>` exclusively (`O_CREAT | O_EXCL`, mode `0600`), failing with
+/// [`SecretError::AlreadyExists`] if the file (or a case-equivalent entry on case-insensitive
+/// filesystems) already exists (`docs/REFLECT_PLAN.md` §11.2).
+pub fn write_secret_create_new(
+    secrets_dir: &Path,
+    name: &str,
+    value: &str,
+) -> Result<(), SecretError> {
+    write_secret_create_new_with_sync(secrets_dir, name, value, fsync_dir_io)
+}
+
+fn write_secret_create_new_with_sync(
+    secrets_dir: &Path,
+    name: &str,
+    value: &str,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), SecretError> {
+    if !validate_secret_name(name) {
+        return Err(SecretError::InvalidName);
+    }
+    let trimmed = value.trim_end_matches(['\r', '\n']);
+    validate_secret_value(trimmed)?;
+
+    ensure_private_secrets_dir(secrets_dir)?;
+    let dest = secrets_dir.join(name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+
+    let mut file = match opts.open(&dest) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(SecretError::AlreadyExists);
+        }
+        Err(source) => {
+            return Err(SecretError::Io {
+                reason: "create_new_secret_file",
+                source,
+            });
+        }
+    };
+
+    let write_res = (|| -> Result<(), SecretError> {
+        file.write_all(trimmed.as_bytes())
+            .map_err(|source| SecretError::Io {
+                reason: "write_secret_new",
+                source,
+            })?;
+        file.sync_all().map_err(|source| SecretError::Io {
+            reason: "sync_secret_new",
+            source,
+        })?;
+        drop(file);
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&dest);
+        return Err(err);
+    }
+
+    sync_dir(secrets_dir).map_err(|source| SecretError::WriteUnconfirmed { source })
+}
+
 fn write_secret_with_sync(
     secrets_dir: &Path,
     name: &str,
@@ -548,10 +649,16 @@ fn ensure_private_secrets_dir(dir: &Path) -> Result<(), SecretError> {
                 builder.recursive(true);
                 #[cfg(unix)]
                 builder.mode(0o700);
-                builder.create(parent).map_err(|source| SecretError::Io {
-                    reason: "create_secrets_parent",
-                    source,
-                })?;
+                match builder.create(parent) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(source) => {
+                        return Err(SecretError::Io {
+                            reason: "create_secrets_parent",
+                            source,
+                        });
+                    }
+                }
             }
             Err(source) => {
                 return Err(SecretError::Io {
@@ -567,50 +674,63 @@ fn ensure_private_secrets_dir(dir: &Path) -> Result<(), SecretError> {
         }
     }
 
-    match fs::symlink_metadata(dir) {
+    let meta = match fs::symlink_metadata(dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
-            builder.create(dir).map_err(|source| SecretError::Io {
-                reason: "create_secrets_dir",
-                source,
-            })?;
-            #[cfg(unix)]
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                SecretError::Io {
-                    reason: "chmod_secrets_dir",
-                    source,
-                }
-            })?;
-            if let Some(parent) = dir.parent() {
-                let _ = fsync_dir(parent);
-            }
-            Ok(())
-        }
-        Err(source) => Err(SecretError::Io {
-            reason: "stat_secrets_dir",
-            source,
-        }),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(SecretError::Symlink);
-            }
-            #[cfg(unix)]
-            {
-                let mode = meta.permissions().mode() & 0o777;
-                if (mode & 0o077) != 0 {
-                    fs::set_permissions(dir, fs::Permissions::from_mode(mode & !0o077)).map_err(
+            match builder.create(dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(
                         |source| SecretError::Io {
                             reason: "chmod_secrets_dir",
                             source,
                         },
                     )?;
+                    if let Some(parent) = dir.parent() {
+                        let _ = fsync_dir(parent);
+                    }
+                    return Ok(());
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::symlink_metadata(dir)
+                    .map_err(|source| SecretError::Io {
+                        reason: "stat_secrets_dir",
+                        source,
+                    })?,
+                Err(source) => {
+                    return Err(SecretError::Io {
+                        reason: "create_secrets_dir",
+                        source,
+                    });
                 }
             }
-            Ok(())
+        }
+        Err(source) => {
+            return Err(SecretError::Io {
+                reason: "stat_secrets_dir",
+                source,
+            });
+        }
+        Ok(meta) => meta,
+    };
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SecretError::Symlink);
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & !0o077)).map_err(
+                |source| SecretError::Io {
+                    reason: "chmod_secrets_dir",
+                    source,
+                },
+            )?;
         }
     }
+    Ok(())
 }
 
 fn create_temp_secret_file(dir: &Path, name: &str) -> Result<(PathBuf, File), SecretError> {
@@ -794,5 +914,48 @@ mod tests {
         assert_eq!(err.code(), "write_unconfirmed");
         // File was already replaced on disk despite sync failure.
         assert_eq!(read_secret(&secrets, "k").unwrap().as_str(), key_val);
+    }
+
+    #[test]
+    fn write_secret_create_new_is_exclusive_under_concurrent_writers() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = tmp.path().join("secrets");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let d1 = secrets.clone();
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            write_secret_create_new(&d1, "race", "secret-writer-1")
+        });
+        let d2 = secrets.clone();
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            write_secret_create_new(&d2, "race", "secret-writer-2")
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let exists_count = usize::from(matches!(r1, Err(SecretError::AlreadyExists)))
+            + usize::from(matches!(r2, Err(SecretError::AlreadyExists)));
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent creator must win: {r1:?} vs {r2:?}"
+        );
+        assert_eq!(
+            exists_count, 1,
+            "loser must get AlreadyExists: {r1:?} vs {r2:?}"
+        );
+        let stored = read_secret(&secrets, "race").unwrap();
+        let expected = if r1.is_ok() {
+            "secret-writer-1"
+        } else {
+            "secret-writer-2"
+        };
+        assert_eq!(stored.as_str(), expected);
     }
 }

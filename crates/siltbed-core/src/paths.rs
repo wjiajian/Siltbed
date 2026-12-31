@@ -76,6 +76,11 @@ impl SiltbedPaths {
         self.root.join("run")
     }
 
+    /// Ephemeral working directories created when running local reflect engines (§10.4).
+    pub fn reflect_run_dir(&self) -> PathBuf {
+        self.run_dir().join("reflect")
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
     }

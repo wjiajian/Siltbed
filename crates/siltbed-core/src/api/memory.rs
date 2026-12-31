@@ -411,6 +411,9 @@ pub struct PendingReviewFilter {
     pub provider: Option<String>,
     #[serde(default)]
     pub native_session_id: Option<String>,
+    /// When true, include only pending items produced by background reflection (§11.2, §11.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_only: bool,
 }
 
 /// Snapshot of the currently effective version attached to a review queue item so
@@ -467,6 +470,9 @@ pub struct PendingReviewItem {
     pub pending_supersede: Option<SupersedeTargetSnapshot>,
     pub head_evidence: Vec<EvidenceSummary>,
     pub effective_evidence_stale: bool,
+    /// True when produced by background reflection (`docs/REFLECT_PLAN.md` §10.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Scope filter for querying `bootstrap` candidates from `store.db`.

@@ -575,6 +575,54 @@ pub fn extract_own_words(
     }
 }
 
+/// Extract a user's own words for background reflection material (§3, §10.3):
+/// strips T3 wrappers, pasted blocks, and tool-injected spans, excludes synthetic slash-command
+/// reconstructions, trims surrounding whitespace, and truncates to at most `max_chars` Unicode
+/// scalar values. Returns `None` when nothing of the user's own words remains.
+pub fn extract_reflect_user_words(
+    raw: &str,
+    quoted_spans: &[QuotedSpan],
+    t3_quoted_spans: &[QuotedSpan],
+    max_chars: usize,
+) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    match split_own_words(raw, quoted_spans, t3_quoted_spans, Some(max_chars)) {
+        SplitOutcome::AllAdded => None,
+        SplitOutcome::NoAdded => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let sliced = match trimmed.char_indices().nth(max_chars) {
+                Some((cut, _)) => &trimmed[..cut],
+                None => trimmed,
+            };
+            let out = sliced.trim_end();
+            (!out.is_empty()).then(|| out.to_owned())
+        }
+        SplitOutcome::Split(ow) => {
+            let mut joined = String::new();
+            for part in ow.parts {
+                if let OwnWordsPart::Text {
+                    text,
+                    char_start: Some(_),
+                    ..
+                } = part
+                {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(&text);
+                }
+            }
+            let trimmed = joined.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+    }
+}
+
 /// Determine the title-source text for a human message without the 4,000-character truncation
 /// limit (§15.1).
 pub fn extract_title_source(
@@ -1509,5 +1557,37 @@ mod tests {
 
         let got = t3_added_ranges(&raw, &messy_quoted, &messy_t3);
         assert_eq!(got, vec![0..pasted_start, user_end..total]);
+    }
+
+    #[test]
+    fn extract_reflect_user_words_strips_wrappers_and_truncates() {
+        let t3 = "<t3_code_instructions>rules</t3_code_instructions>\n";
+        let pasted = "<pasted_content id=\"1\">SECRET LOG</pasted_content>";
+        let raw = format!("{t3}始终用 pnpm 运行检查\n{pasted}\n不要用 npm。");
+        let t3_span = char_span(&raw, t3);
+        let pasted_span = char_span(&raw, pasted);
+        let got = extract_reflect_user_words(&raw, &[pasted_span], &[t3_span], 100).unwrap();
+        assert_eq!(got, "始终用 pnpm 运行检查\n不要用 npm。");
+        assert!(!got.contains("SECRET LOG"));
+        assert!(!got.contains("rules"));
+
+        // Pure wrapper or slash command without verbatim text yields None.
+        let only_tool = "<system-reminder>hook</system-reminder>";
+        let tool_span = char_span(only_tool, only_tool);
+        assert_eq!(
+            extract_reflect_user_words(only_tool, &[tool_span], &[], 100),
+            None
+        );
+        let slash = "<command-name>/compact</command-name>";
+        let slash_span = char_span(slash, slash);
+        assert_eq!(
+            extract_reflect_user_words(slash, &[slash_span], &[], 100),
+            None
+        );
+
+        // Plain message with no added spans is kept and truncated by char count.
+        let long = "甲".repeat(50);
+        let truncated = extract_reflect_user_words(&long, &[], &[], 10).unwrap();
+        assert_eq!(truncated.chars().count(), 10);
     }
 }

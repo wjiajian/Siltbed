@@ -10,7 +10,10 @@ pub mod secrets;
 
 use std::time::Instant;
 
-pub use http::{HttpEmbedError, HttpEmbedder};
+pub use http::{
+    HttpClientError, HttpEmbedError, HttpEmbedder, HttpJsonEndpoint, post_json,
+    post_json_cancellable,
+};
 pub use local::LocalEmbedder;
 pub use siltbed_core::embedding::{EmbedKind, EmbedSpec, Pooling, VerifiedEgressTexts};
 use thiserror::Error;

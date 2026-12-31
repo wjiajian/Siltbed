@@ -324,18 +324,24 @@ pub(crate) struct VersionRow {
     pub(crate) provider: Option<String>,
     pub(crate) native_session_id: Option<String>,
     pub(crate) recorded_at: i64,
+    /// Anchor timestamp from `reflect_outputs.anchor_at` when produced by background reflection (§10.1, §10.2).
+    pub(crate) reflect_anchor_at: Option<i64>,
     pub(crate) content_hash: [u8; 32],
 }
 
 impl VersionRow {
-    fn quote_origin<'a>(&'a self, mem: &'a MemoryRow) -> QuoteOrigin<'a> {
+    pub(crate) const fn is_background_reflection(&self) -> bool {
+        self.reflect_anchor_at.is_some()
+    }
+
+    pub(crate) fn quote_origin<'a>(&'a self, mem: &'a MemoryRow) -> QuoteOrigin<'a> {
         QuoteOrigin {
             scope: mem.scope,
             project_id: mem.project_id.as_deref(),
             origin_project_id: self.origin_project_id.as_deref(),
             provider: self.provider.as_deref(),
             native_session_id: self.native_session_id.as_deref(),
-            recorded_at: self.recorded_at,
+            recorded_at: self.reflect_anchor_at.unwrap_or(self.recorded_at),
         }
     }
 }
@@ -350,15 +356,15 @@ struct EvidenceRow {
 }
 
 pub(crate) struct RedactedRemember {
-    title: String,
-    body: String,
-    reason: String,
-    quote: Option<String>,
-    unverified_quote: Option<String>,
-    refs: Vec<(RefKind, String)>,
-    sanitized_git_branch: Option<String>,
-    effective_expires_at: Option<i64>,
-    effective_origin_project_id: Option<ProjectId>,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) reason: String,
+    pub(crate) quote: Option<String>,
+    pub(crate) unverified_quote: Option<String>,
+    pub(crate) refs: Vec<(RefKind, String)>,
+    pub(crate) sanitized_git_branch: Option<String>,
+    pub(crate) effective_expires_at: Option<i64>,
+    pub(crate) effective_origin_project_id: Option<ProjectId>,
 }
 
 impl RedactedRemember {
@@ -1144,6 +1150,15 @@ impl TruthStore {
         let Some(mem) = load_memory(&tx, req.memory_id.as_str())? else {
             return Ok(ArchiveOutcome::NotFound);
         };
+        if req.actor == WriteActor::Agent
+            && crate::reflect::is_memory_hidden_from_agent(
+                &tx,
+                &mem.id,
+                mem.effective_version_id.as_deref(),
+            )?
+        {
+            return Ok(ArchiveOutcome::NotFound);
+        }
         if mem.archived_at.is_some() {
             return Ok(ArchiveOutcome::AlreadyArchived);
         }
@@ -1944,6 +1959,15 @@ fn resolve_remember_target(
         let Some(existing) = load_memory(tx, mid.as_str())? else {
             return Ok(TargetPlan::EarlyReturn(RememberOutcome::NotFound));
         };
+        if req.actor == WriteActor::Agent
+            && crate::reflect::is_memory_hidden_from_agent(
+                tx,
+                &existing.id,
+                existing.effective_version_id.as_deref(),
+            )?
+        {
+            return Ok(TargetPlan::EarlyReturn(RememberOutcome::NotFound));
+        }
         return plan_update(tx, req, redacted, existing);
     }
 
@@ -1961,7 +1985,7 @@ fn resolve_remember_target(
             (Some(owner), None) => {
                 // M1-12: dedupe ONLY if the matched version is currently head/effective on the active owner!
                 let d_hash = compute_dedupe(req, redacted, Some(tk), None, None);
-                if let Some(dup) = find_active_dedupe_on_memory(tx, &owner, &d_hash)? {
+                if let Some(dup) = find_active_dedupe_on_memory(tx, &owner, &d_hash, req.actor)? {
                     return Ok(TargetPlan::EarlyReturn(dup));
                 }
                 return Ok(TargetPlan::EarlyReturn(RememberOutcome::TopicConflict {
@@ -1976,7 +2000,7 @@ fn resolve_remember_target(
             }
             (None, None) => {
                 let d_hash = compute_dedupe(req, redacted, Some(tk), None, None);
-                if let Some(dup) = find_any_active_dedupe(tx, &d_hash)? {
+                if let Some(dup) = find_any_active_dedupe(tx, &d_hash, req.actor)? {
                     return Ok(TargetPlan::EarlyReturn(dup));
                 }
                 return Ok(TargetPlan::Create { dedupe: d_hash });
@@ -1990,7 +2014,7 @@ fn resolve_remember_target(
         )));
     }
     let d_hash = compute_dedupe(req, redacted, None, None, None);
-    if let Some(dup) = find_any_active_dedupe(tx, &d_hash)? {
+    if let Some(dup) = find_any_active_dedupe(tx, &d_hash, req.actor)? {
         return Ok(TargetPlan::EarlyReturn(dup));
     }
     Ok(TargetPlan::Create { dedupe: d_hash })
@@ -2041,7 +2065,7 @@ fn plan_update(
     );
 
     // Active-only dedupe: only matches a version that is STILL head or effective on `existing` (M1-12).
-    if let Some(dup) = find_active_dedupe_on_memory(tx, &existing, &d_hash)? {
+    if let Some(dup) = find_active_dedupe_on_memory(tx, &existing, &d_hash, req.actor)? {
         return Ok(TargetPlan::EarlyReturn(dup));
     }
 
@@ -2097,22 +2121,31 @@ fn find_active_dedupe_on_memory(
     tx: &Transaction<'_>,
     mem: &MemoryRow,
     dedupe: &[u8; 32],
+    actor: WriteActor,
 ) -> Result<Option<RememberOutcome>, StoreError> {
     if mem.archived_at.is_some() || mem.superseded_by.is_some() {
         return Ok(None);
     }
     let matched_vid: Option<String> = tx
         .query_row(
-            "SELECT id FROM memory_versions
-             WHERE dedupe_hash = ?1
-               AND memory_id = ?2
-               AND (id = ?3 OR id = ?4)
-             LIMIT 1",
+            concat!(
+                "SELECT v.id
+                 FROM memory_versions v
+                 JOIN memories m ON m.id = v.memory_id
+                 WHERE v.dedupe_hash = ?1
+                   AND v.memory_id = ?2
+                   AND (v.id = ?3 OR v.id = ?4)
+                   AND (?5 OR ",
+                crate::reflect::agent_visible_version_sql!(),
+                ")
+                 LIMIT 1"
+            ),
             params![
                 dedupe.as_slice(),
                 mem.id,
                 mem.head_version_id,
                 mem.effective_version_id.as_deref().unwrap_or(""),
+                actor == WriteActor::Human,
             ],
             |r| r.get(0),
         )
@@ -2126,19 +2159,25 @@ fn find_active_dedupe_on_memory(
 fn find_any_active_dedupe(
     tx: &Transaction<'_>,
     dedupe: &[u8; 32],
+    actor: WriteActor,
 ) -> Result<Option<RememberOutcome>, StoreError> {
     let row: Option<(String, String)> = tx
         .query_row(
-            "SELECT m.id, mv.id
-             FROM memory_versions mv
-             JOIN memories m ON m.id = mv.memory_id
-             WHERE mv.dedupe_hash = ?1
-               AND m.archived_at IS NULL
-               AND m.superseded_by IS NULL
-               AND (mv.id = m.head_version_id OR mv.id = m.effective_version_id)
-             ORDER BY mv.recorded_at DESC, mv.id ASC
-             LIMIT 1",
-            params![dedupe.as_slice()],
+            concat!(
+                "SELECT m.id, v.id
+                 FROM memory_versions v
+                 JOIN memories m ON m.id = v.memory_id
+                 WHERE v.dedupe_hash = ?1
+                   AND m.archived_at IS NULL
+                   AND m.superseded_by IS NULL
+                   AND (v.id = m.head_version_id OR v.id = m.effective_version_id)
+                   AND (?2 OR ",
+                crate::reflect::agent_visible_version_sql!(),
+                ")
+                 ORDER BY v.recorded_at DESC, v.id ASC
+                 LIMIT 1"
+            ),
+            params![dedupe.as_slice(), actor == WriteActor::Human],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -2175,6 +2214,17 @@ fn validate_supersede_on_remember(
             ValidationFailure::SupersedeTargetNotFound,
         )));
     };
+    if req.actor == WriteActor::Agent
+        && crate::reflect::is_memory_hidden_from_agent(
+            tx,
+            &target.id,
+            target.effective_version_id.as_deref(),
+        )?
+    {
+        return Ok(Err(RememberOutcome::ValidationFailed(
+            ValidationFailure::SupersedeTargetNotFound,
+        )));
+    }
     // M1-19 / §3.3: both memories must share identical scope and project_id.
     if target.scope != req.scope
         || target.project_id.as_deref() != req.project_id.as_ref().map(ProjectId::as_str)
@@ -3487,6 +3537,7 @@ fn put_to_gate(
             quote,
             body: &ver.body,
             allow_global_policy_override: false,
+            background_reflection: ver.is_background_reflection(),
         });
         let first_match =
             || quote.and_then(|quote| locate_quote(&reading.text, quote).into_iter().next());
@@ -3516,6 +3567,59 @@ fn put_to_gate(
         span,
         decision,
     })
+}
+
+/// Directly bind a newly written background-reflection version's evidence row (`ord = 0`) to a
+/// known verified event inside the caller's write transaction, running `put_to_gate` so the
+/// `background_reflection` denial reason and `gate_version` are persisted through the single
+/// canonical trust-gate entry point (`docs/REFLECT_PLAN.md` §10.2).
+pub(crate) fn bind_reflect_evidence_in_tx(
+    tx: &Transaction<'_>,
+    mem: &MemoryRow,
+    ver: &VersionRow,
+    testimony: &Testimony,
+    event_id: &str,
+    verified_span: QuotedSpan,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let Some(ev_row) = load_evidence_row(tx, &ver.id, 0)? else {
+        return Err(StoreError::CorruptData {
+            context: "reflect.memory_evidence",
+        });
+    };
+    let verdict = put_to_gate(tx, mem, ver, &ev_row, testimony, false)?;
+    debug_assert_eq!(
+        verdict.decision.eligibility,
+        BootstrapEligibility::ProposedOnly
+    );
+    debug_assert!(
+        verdict
+            .decision
+            .reasons
+            .contains(&PromotionDenialReason::BackgroundReflection)
+    );
+    let reading = testimony
+        .readings
+        .iter()
+        .find(|r| r.events.iter().any(|(id, _)| id == event_id))
+        .ok_or(StoreError::CorruptData {
+            context: "reflect.testimony_reading",
+        })?;
+    let stamp = testimony.stamp_for(reading);
+    let denial_json = serialize_denial_reasons(&verdict.decision.reasons)?;
+    update_matched_evidence(
+        tx,
+        &MatchedEvidenceUpdate {
+            version_id: &ver.id,
+            ord: 0,
+            event_id: reading.preferred_event_id(),
+            stamp: &stamp,
+            span: verified_span,
+            denial_reasons_json: &denial_json,
+            gate_version: verdict.decision.gate_version,
+            checked_at: now_ms,
+        },
+    )
 }
 
 fn finish_reverify_verbatim_tx(
@@ -3946,10 +4050,12 @@ pub(crate) fn load_version(
 ) -> Result<Option<VersionRow>, StoreError> {
     let raw = conn
         .query_row(
-            "SELECT id, memory_id, supersedes_memory_id, origin_project_id, stance, body,
-                    provider, native_session_id, recorded_at, content_hash
-             FROM memory_versions
-             WHERE id = ?1",
+            "SELECT mv.id, mv.memory_id, mv.supersedes_memory_id, mv.origin_project_id, mv.stance, mv.body,
+                    mv.provider, mv.native_session_id, mv.recorded_at, mv.content_hash,
+                    ro.anchor_at
+             FROM memory_versions mv
+             LEFT JOIN reflect_outputs ro ON ro.version_id = mv.id
+             WHERE mv.id = ?1",
             params![version_id],
             |r| {
                 Ok((
@@ -3963,6 +4069,7 @@ pub(crate) fn load_version(
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, i64>(8)?,
                     r.get::<_, Vec<u8>>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
                 ))
             },
         )
@@ -3979,6 +4086,7 @@ pub(crate) fn load_version(
         native_session_id,
         recorded_at,
         hash_blob,
+        reflect_anchor_at,
     )) = raw
     else {
         return Ok(None);
@@ -3997,6 +4105,7 @@ pub(crate) fn load_version(
         provider,
         native_session_id,
         recorded_at,
+        reflect_anchor_at,
         content_hash,
     }))
 }

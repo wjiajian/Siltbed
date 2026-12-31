@@ -5,7 +5,7 @@
 //! so validation, config editing, secret rollback, and daemon reload semantics never diverge.
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::ExitCode;
@@ -24,44 +24,26 @@ use siltbed_embed::files::{self, FileState, FilesError, Progress};
 use siltbed_embed::secrets::{self, SecretError, SecretFileStatus};
 use siltbed_human_api::HumanClient;
 
+pub(crate) use crate::cli::config_store::{
+    CommitSecretError, ConfigFileError, ConfigStoreLock, DaemonReloadFailure, DaemonReloadOutcome,
+    MAX_SECRET_CREATE_RETRIES, ReplacedSecretTarget, ZeroizingSecret,
+    cleanup_replaced_secret_after_reload, commit_config_with_optional_secret_hooks,
+    emit_json_error, human_client_no_replace, is_daemon_definitely_not_running,
+    read_config_text_strict_typed, read_secret_from_stdin, write_config_text_atomic,
+    write_json_line, write_secret_mode,
+};
+#[cfg(test)]
+use crate::cli::config_store::{
+    MAX_SECRET_STDIN_BYTES, read_secret_from_reader, write_config_text_atomic_with_sync,
+};
 use crate::cli::embedding::{
-    describe_config_reason, format_secret_error, format_status_summary,
-    report_embedding_route_error,
+    describe_config_reason, format_status_summary, report_embedding_route_error,
 };
 use crate::cli::format::{human_client, is_route_not_found};
 use crate::cli::terminal;
-use crate::setup::ledger::{ensure_private_dir, fsync_dir, write_sibling_temp_file};
 
-pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
-const CONFIG_FILE_MODE: u32 = 0o600;
 const JSON_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Typed failure reading or atomically replacing `<root>/config.toml`, carrying fixed codes
-/// without ever leaking paths or raw OS error strings into JSON output.
-#[derive(Debug, Clone)]
-pub(crate) struct ConfigFileError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-    pub(crate) after_replace: bool,
-}
-
-impl ConfigFileError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            after_replace: false,
-        }
-    }
-
-    fn write_unconfirmed(message: impl Into<String>) -> Self {
-        Self {
-            code: "write_unconfirmed",
-            message: message.into(),
-            after_replace: true,
-        }
-    }
-}
+const LOCKED_CONSENT_RECHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Snapshot of `config.toml`, built-in models, remote profiles, and invalid profiles shared by
 /// both `silt embedding list` and `silt embedding list --json`.
@@ -113,29 +95,11 @@ pub(crate) struct InvalidProfileJson {
     pub(crate) reason: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DaemonReloadOutcome {
-    Reloaded,
-    NotRunning,
-    Outdated,
-    Failed,
-}
-
-impl DaemonReloadOutcome {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Reloaded => "reloaded",
-            Self::NotRunning => "not_running",
-            Self::Outdated => "outdated",
-            Self::Failed => "failed",
-        }
-    }
-}
-
+#[derive(Debug)]
 pub(crate) struct DaemonReloadReport {
     pub(crate) outcome: DaemonReloadOutcome,
     pub(crate) status: Option<EmbeddingStatus>,
-    pub(crate) error: Option<ApiError>,
+    pub(crate) failure: Option<DaemonReloadFailure>,
 }
 
 /// Parameters for `silt embedding add` (§17.2).
@@ -150,222 +114,20 @@ pub(crate) struct AddRemoteArgs<'a> {
     pub(crate) json: bool,
 }
 
-/// Preallocated maximum line size for `--key-stdin` (matches `siltbed-embed`'s 16 KiB file cap
-/// plus trailing `\r\n`) so reading never reallocates unzeroed secret copies on the heap.
-const MAX_SECRET_STDIN_BYTES: usize = 16 * 1024 + 2;
-
-/// Drop-zeroing secret line buffer that never leaks its contents in `Debug`.
-struct ZeroizingSecret {
-    bytes: Vec<u8>,
-}
-
-impl ZeroizingSecret {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(capacity),
-        }
-    }
-
-    fn strip_trailing_line_endings(&mut self) {
-        while let Some(last) = self.bytes.last_mut() {
-            if matches!(*last, b'\n' | b'\r') {
-                #[allow(unsafe_code)]
-                unsafe {
-                    std::ptr::write_volatile(last, 0);
-                }
-                self.bytes.pop();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
-        std::str::from_utf8(&self.bytes)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-}
-
-impl std::fmt::Debug for ZeroizingSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ZeroizingSecret([REDACTED])")
-    }
-}
-
-impl Drop for ZeroizingSecret {
-    fn drop(&mut self) {
-        for byte in &mut self.bytes {
-            #[allow(unsafe_code)]
-            unsafe {
-                std::ptr::write_volatile(byte, 0);
-            }
-        }
-        self.bytes.clear();
-    }
-}
-
-/// Write one JSON line to `writer` and flush immediately (§17.1).
-fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
-}
-
-pub(crate) fn emit_json_error(code: &str) -> ExitCode {
-    #[derive(Serialize)]
-    struct ErrorLine<'a> {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        code: &'a str,
-    }
-    let mut out = io::stdout().lock();
-    let _ = write_json_line(
-        &mut out,
-        &ErrorLine {
-            kind: "error",
-            code,
-        },
-    );
-    ExitCode::FAILURE
-}
-
-/// Construct a `HumanClient` that spawns the daemon ONLY if absent and NEVER replaces a running
-/// daemon (§4, §17.1).
-pub(crate) fn human_client_no_replace(paths: &SiltbedPaths) -> HumanClient {
-    let client = HumanClient::new(paths.clone());
-    match std::env::current_exe() {
-        Ok(exe) => client.with_daemon_executable_if_absent(exe),
-        Err(_) => client.with_no_replace(),
-    }
-}
-
-/// Read `<root>/config.toml` strictly without creating files or following symlinks.
-pub(crate) fn read_config_text_strict_typed(
-    paths: &SiltbedPaths,
-) -> Result<Option<String>, ConfigFileError> {
-    let path = paths.config_file();
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(ConfigFileError::new(
-                "config_unreadable",
-                format!("无法访问 config.toml（{}）", err.kind()),
-            ));
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(ConfigFileError::new(
-            "unsafe_config_path",
-            "config.toml 必须是常规文件，不能是符号链接或目录",
-        ));
-    }
-    if meta.len() > MAX_CONFIG_FILE_BYTES {
-        return Err(ConfigFileError::new(
-            "config_too_large",
-            "config.toml 超过大小上限",
-        ));
-    }
-    let bytes = fs::read(&path).map_err(|err| {
-        ConfigFileError::new(
-            "config_unreadable",
-            format!("读取 config.toml 失败（{}）", err.kind()),
-        )
-    })?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| ConfigFileError::new("invalid_utf8", "config.toml 不是有效的 UTF-8 文本"))
-}
-
-/// Atomically write `content` to `<root>/config.toml` with mode `0600` and symlink protection.
-pub(crate) fn write_config_text_atomic(
-    paths: &SiltbedPaths,
-    content: &str,
-) -> Result<(), ConfigFileError> {
-    write_config_text_atomic_with_sync(paths, content, |dir| {
-        fsync_dir(dir).map_err(|err| err.to_string())
-    })
-}
-
-fn write_config_text_atomic_with_sync(
-    paths: &SiltbedPaths,
-    content: &str,
-    sync_dir: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), ConfigFileError> {
-    ensure_private_dir(paths.root()).map_err(|err| {
-        ConfigFileError::new("config_write_failed", format!("准备配置目录失败：{err}"))
-    })?;
-
-    let cfg_path = paths.config_file();
-    ensure_not_symlink_or_dir_typed(&cfg_path)?;
-
-    let tmp_path = write_sibling_temp_file(paths.root(), content.as_bytes(), CONFIG_FILE_MODE)
-        .map_err(|err| {
-            ConfigFileError::new(
-                "config_write_failed",
-                format!("写入临时配置文件失败：{err}"),
-            )
-        })?;
-
-    if let Err(err) = ensure_not_symlink_or_dir_typed(&cfg_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, &cfg_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigFileError::new(
-            "config_write_failed",
-            format!("替换 config.toml 失败（{}）", err.kind()),
-        ));
-    }
-
-    // `config.toml` has ALREADY been replaced on disk; a subsequent directory sync failure
-    // must be surfaced as `write_unconfirmed` (§17.1, §17.2).
-    sync_dir(paths.root()).map_err(|err| {
-        ConfigFileError::write_unconfirmed(format!("替换 config.toml 后同步配置目录失败：{err}"))
-    })?;
-    Ok(())
-}
-
 /// Read, transform, and atomically replace `<root>/config.toml`, returning the updated text.
 fn update_config_file_typed_with_writer(
     paths: &SiltbedPaths,
+    lock: &ConfigStoreLock,
     edit: impl FnOnce(&str) -> Result<String, ConfigError>,
     write_config: impl FnOnce(&SiltbedPaths, &str) -> Result<(), ConfigFileError>,
 ) -> Result<String, ConfigFileError> {
-    let existing = read_config_text_strict_typed(paths)?.unwrap_or_default();
-    let updated = edit(&existing).map_err(|err| {
-        ConfigFileError::new(
-            err.code(),
-            format!(
-                "config.toml 无法解析（{}），原文件未被修改",
-                describe_config_reason(err.code())
-            ),
-        )
-    })?;
-    write_config(paths, &updated)?;
-    Ok(updated)
-}
-
-pub(crate) fn ensure_not_symlink_or_dir_typed(path: &Path) -> Result<(), ConfigFileError> {
-    match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(ConfigFileError::new(
-            "config_unreadable",
-            format!("检查 config.toml 失败（{}）", err.kind()),
-        )),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-            Err(ConfigFileError::new(
-                "unsafe_config_path",
-                "config.toml 是符号链接或非常规文件，拒绝覆盖",
-            ))
-        }
-        Ok(_) => Ok(()),
-    }
+    crate::cli::config_store::update_config_file_typed_with_writer(
+        paths,
+        lock,
+        describe_config_reason,
+        edit,
+        write_config,
+    )
 }
 
 pub(crate) fn build_remote_profile_json(
@@ -715,49 +477,75 @@ pub(crate) fn run_download_json(
     reporter.finish_result(model, res)
 }
 
-/// Notify a running daemon to reload embedding config without ever spawning or replacing it (§4, §17.1).
-pub(crate) async fn reload_running_daemon(paths: &SiltbedPaths, json: bool) -> DaemonReloadReport {
-    if !paths.daemon_socket().exists() {
-        return DaemonReloadReport {
-            outcome: DaemonReloadOutcome::NotRunning,
-            status: None,
-            error: None,
-        };
+/// Notify a running daemon to reload embedding config without ever spawning or replacing it
+/// (§4, §11.2, §17.1).
+pub(crate) async fn reload_running_daemon(paths: &SiltbedPaths, _json: bool) -> DaemonReloadReport {
+    match fs::symlink_metadata(paths.daemon_socket()) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return DaemonReloadReport {
+                outcome: DaemonReloadOutcome::NotRunning,
+                status: None,
+                failure: None,
+            };
+        }
+        Err(err) => {
+            return DaemonReloadReport {
+                outcome: DaemonReloadOutcome::Failed,
+                status: None,
+                failure: Some(DaemonReloadFailure::SocketCheckFailed(err.kind())),
+            };
+        }
     }
 
-    // In `--json` mode, use `with_no_replace()` so an older-protocol daemon surfaces distinctly
-    // as `outdated` without replacing it (§4, §17.1). In non-`--json` mode, preserve baseline
-    // 78b8cb2 behavior (`HumanClient::new`, which never spawns and reports `NotRunning`).
-    let client = if json {
-        HumanClient::new(paths.clone()).with_no_replace()
-    } else {
-        HumanClient::new(paths.clone())
-    };
+    // Always use `with_no_replace()` in both `--json` and text modes so an older-protocol daemon
+    // surfaces distinctly as `outdated` instead of being misreported as not running (§11.2).
+    let client = HumanClient::new(paths.clone()).with_no_replace();
     match client.embedding_reload().await {
-        Ok(status) => DaemonReloadReport {
-            outcome: DaemonReloadOutcome::Reloaded,
-            status: Some(status),
-            error: None,
-        },
-        Err(ApiError::DaemonUnavailable { .. }) => DaemonReloadReport {
-            outcome: DaemonReloadOutcome::NotRunning,
-            status: None,
-            error: None,
-        },
+        Ok(status) => {
+            let (outcome, failure) = match status.reload_applied {
+                Some(true) => (DaemonReloadOutcome::Reloaded, None),
+                Some(false) => (
+                    DaemonReloadOutcome::Failed,
+                    Some(DaemonReloadFailure::TimedOut),
+                ),
+                None => (DaemonReloadOutcome::Outdated, None),
+            };
+            DaemonReloadReport {
+                outcome,
+                status: Some(status),
+                failure,
+            }
+        }
+        Err(err @ ApiError::DaemonUnavailable { .. }) => {
+            if is_daemon_definitely_not_running(paths) {
+                DaemonReloadReport {
+                    outcome: DaemonReloadOutcome::NotRunning,
+                    status: None,
+                    failure: None,
+                }
+            } else {
+                DaemonReloadReport {
+                    outcome: DaemonReloadOutcome::Failed,
+                    status: None,
+                    failure: Some(DaemonReloadFailure::Rpc(err)),
+                }
+            }
+        }
         Err(err @ ApiError::DaemonOutdated { .. }) => DaemonReloadReport {
             outcome: DaemonReloadOutcome::Outdated,
             status: None,
-            error: Some(err),
+            failure: Some(DaemonReloadFailure::Rpc(err)),
         },
         Err(err) if is_route_not_found(&err) => DaemonReloadReport {
             outcome: DaemonReloadOutcome::Outdated,
             status: None,
-            error: Some(err),
+            failure: Some(DaemonReloadFailure::Rpc(err)),
         },
         Err(err) => DaemonReloadReport {
             outcome: DaemonReloadOutcome::Failed,
             status: None,
-            error: Some(err),
+            failure: Some(DaemonReloadFailure::Rpc(err)),
         },
     }
 }
@@ -777,16 +565,31 @@ pub(crate) fn print_reload_report_text(report: &DaemonReloadReport) {
         }
         DaemonReloadOutcome::Outdated => {
             terminal::eprintln(
-                "提示：配置已保存，但运行中的旧版 memoryd 不支持向量重新加载接口；请运行 `silt stop` 重启守护进程或通过 `silt setup` 更新后生效。",
+                "提示：配置已保存，但运行中的旧版 memoryd 版本过旧，无法确认向量重新加载；请运行 `silt stop` 重启守护进程或通过 `silt setup` 更新后生效。",
             );
         }
-        DaemonReloadOutcome::Failed => {
-            if let Some(ref err) = report.error {
+        DaemonReloadOutcome::Failed => match report.failure {
+            Some(DaemonReloadFailure::TimedOut) => {
+                terminal::eprintln(
+                    "提示：配置已保存，但等待守护进程应用向量配置超时，暂未能确认已生效；请稍后检查或重启守护进程。",
+                );
+            }
+            Some(DaemonReloadFailure::SocketCheckFailed(kind)) => {
                 terminal::eprintln(&format!(
-                    "提示：配置已保存，但通知守护进程重新加载失败（{err}）；配置将在重启守护进程后生效。"
+                    "提示：配置已保存，但无法确认后台状态（检查守护进程套接字失败：{kind}）；请稍后检查或重启守护进程。"
                 ));
             }
-        }
+            Some(DaemonReloadFailure::Rpc(ref err)) => {
+                terminal::eprintln(&format!(
+                    "提示：配置已保存，但通知守护进程重新加载失败（{err}）；暂未能确认新配置已生效，请稍后检查或重启守护进程。"
+                ));
+            }
+            None => {
+                terminal::eprintln(
+                    "提示：配置已保存，但无法确认后台状态；请稍后检查或重启守护进程。",
+                );
+            }
+        },
     }
 }
 
@@ -922,29 +725,37 @@ async fn execute_use_with_writer(
                 }
             }
 
-            let updated = match explicit_profile.as_deref() {
-                Some(profile) => update_config_file_typed_with_writer(
-                    paths,
-                    |text| {
-                        // Re-verify kind and model on the final text being written (§17.1).
-                        match config::parse_profile(text, profile)? {
-                            Some(ConfiguredProfile::Builtin { model: latest, .. })
-                                if latest.name == model.name =>
-                            {
-                                config::with_profile(text, profile)
+            let updated = {
+                let lock = ConfigStoreLock::acquire(paths).map_err(|err| UseError::Code {
+                    code: err.code,
+                    message: err.message,
+                })?;
+                match explicit_profile.as_deref() {
+                    Some(profile) => update_config_file_typed_with_writer(
+                        paths,
+                        &lock,
+                        |text| {
+                            // Re-verify kind and model on the final text being written (§17.1).
+                            match config::parse_profile(text, profile)? {
+                                Some(ConfiguredProfile::Builtin { model: latest, .. })
+                                    if latest.name == model.name =>
+                                {
+                                    config::with_profile(text, profile)
+                                }
+                                _ => Err(ConfigError::InvalidStructure {
+                                    reason: "config_changed",
+                                }),
                             }
-                            _ => Err(ConfigError::InvalidStructure {
-                                reason: "config_changed",
-                            }),
-                        }
-                    },
-                    write_config,
-                ),
-                None => update_config_file_typed_with_writer(
-                    paths,
-                    |text| config::with_builtin(text, model),
-                    write_config,
-                ),
+                        },
+                        write_config,
+                    ),
+                    None => update_config_file_typed_with_writer(
+                        paths,
+                        &lock,
+                        |text| config::with_builtin(text, model),
+                        write_config,
+                    ),
+                }
             }
             .map_err(|err| UseError::Code {
                 code: err.code,
@@ -978,13 +789,13 @@ async fn execute_use_with_writer(
             } else {
                 human_client(paths)
             };
-            let resp = client
+            let first_resp = client
                 .embedding_consent(&HumanEmbeddingConsentRequest::default())
                 .await
                 .map_err(UseError::Api)?;
 
             if let Some(expected_rev) = expect_consent_revision
-                && resp.revision != expected_rev
+                && first_resp.revision != expected_rev
             {
                 return Err(UseError::Code {
                     code: "config_changed",
@@ -995,7 +806,7 @@ async fn execute_use_with_writer(
                 });
             }
 
-            let matched = resp
+            let matched = first_resp
                 .consent
                 .as_ref()
                 .is_some_and(|c| c.spec_id == expected_spec_id);
@@ -1011,27 +822,142 @@ async fn execute_use_with_writer(
 
             let profile_name = cfg.profile_name.clone();
             let expected_spec_for_write = expected_spec_id.clone();
-            update_config_file_typed_with_writer(
-                paths,
-                |text| {
-                    // Re-verify kind and spec_id on the exact final text being written (§17.1).
-                    match config::parse_profile(text, &profile_name)? {
-                        Some(ConfiguredProfile::OpenAiCompatible(latest))
-                            if latest.spec().id() == expected_spec_for_write =>
-                        {
-                            config::with_profile(text, &profile_name)
-                        }
-                        _ => Err(ConfigError::InvalidStructure {
-                            reason: "config_changed",
-                        }),
+            {
+                let lock = ConfigStoreLock::acquire(paths).map_err(|err| UseError::Code {
+                    code: err.code,
+                    message: err.message,
+                })?;
+
+                // Re-read config.toml under `ConfigStoreLock` before re-querying daemon consent
+                // (`docs/REFLECT_PLAN.md` §11.2).
+                let locked_text = read_config_text_strict_typed(paths)
+                    .map_err(|err| UseError::Code {
+                        code: err.code,
+                        message: err.message,
+                    })?
+                    .ok_or_else(|| UseError::Code {
+                        code: "config_changed",
+                        message: format!("配置 `{profile_name}` 已不存在，配置未修改。"),
+                    })?;
+                match config::parse_profile(&locked_text, &profile_name) {
+                    Ok(Some(ConfiguredProfile::OpenAiCompatible(latest)))
+                        if latest.spec().id() == expected_spec_for_write => {}
+                    Ok(_) => {
+                        return Err(UseError::Code {
+                            code: "config_changed",
+                            message: format!("配置 `{profile_name}` 的规格已变化，配置未修改。"),
+                        });
                     }
-                },
-                write_config,
-            )
-            .map_err(|err| UseError::Code {
-                code: err.code,
-                message: err.message,
-            })?;
+                    Err(err) => {
+                        return Err(UseError::Code {
+                            code: err.code(),
+                            message: format!(
+                                "config.toml 无法解析（{}），原文件未被修改",
+                                describe_config_reason(err.code())
+                            ),
+                        });
+                    }
+                }
+
+                // Re-verify consent against the daemon under the lock (strict 2-second cap;
+                // daemon never takes `ConfigStoreLock`).
+                let locked_client = client
+                    .with_request_timeout(LOCKED_CONSENT_RECHECK_TIMEOUT)
+                    .with_spawn_timeout(LOCKED_CONSENT_RECHECK_TIMEOUT);
+                let locked_resp = tokio::time::timeout(
+                    LOCKED_CONSENT_RECHECK_TIMEOUT,
+                    locked_client.embedding_consent(&HumanEmbeddingConsentRequest::default()),
+                )
+                .await
+                .map_err(|_| {
+                    UseError::Api(ApiError::Timeout {
+                        timeout: LOCKED_CONSENT_RECHECK_TIMEOUT,
+                    })
+                })?
+                .map_err(UseError::Api)?;
+
+                if let Some(expected_rev) = expect_consent_revision {
+                    if locked_resp.revision != expected_rev {
+                        return Err(UseError::Code {
+                            code: "config_changed",
+                            message: format!(
+                                "配置 `{}` 对应的外发同意修订号已变化，配置未修改。",
+                                cfg.profile_name
+                            ),
+                        });
+                    }
+                    if locked_resp
+                        .consent
+                        .as_ref()
+                        .is_none_or(|c| c.spec_id != expected_spec_id)
+                    {
+                        return Err(UseError::Code {
+                            code: "consent_required",
+                            message: format!(
+                                "尚未同意向主机 {}（配置 `{}`，模型 {}）外发内容，配置未修改。请先运行 `silt embedding allow {}`。",
+                                cfg.host, cfg.profile_name, cfg.model, cfg.profile_name
+                            ),
+                        });
+                    }
+                    if locked_resp.consent != first_resp.consent {
+                        return Err(UseError::Code {
+                            code: "config_changed",
+                            message: format!(
+                                "配置 `{}` 对应的外发同意状态已变化，配置未修改。",
+                                cfg.profile_name
+                            ),
+                        });
+                    }
+                } else {
+                    if locked_resp
+                        .consent
+                        .as_ref()
+                        .is_none_or(|c| c.spec_id != expected_spec_id)
+                    {
+                        return Err(UseError::Code {
+                            code: "consent_required",
+                            message: format!(
+                                "尚未同意向主机 {}（配置 `{}`，模型 {}）外发内容，配置未修改。请先运行 `silt embedding allow {}`。",
+                                cfg.host, cfg.profile_name, cfg.model, cfg.profile_name
+                            ),
+                        });
+                    }
+                    if locked_resp.revision != first_resp.revision
+                        || locked_resp.consent != first_resp.consent
+                    {
+                        return Err(UseError::Code {
+                            code: "config_changed",
+                            message: format!(
+                                "配置 `{}` 对应的外发同意状态已变化，配置未修改。",
+                                cfg.profile_name
+                            ),
+                        });
+                    }
+                }
+
+                update_config_file_typed_with_writer(
+                    paths,
+                    &lock,
+                    |text| {
+                        // Re-verify kind and spec_id on the exact final text being written (§17.1).
+                        match config::parse_profile(text, &profile_name)? {
+                            Some(ConfiguredProfile::OpenAiCompatible(latest))
+                                if latest.spec().id() == expected_spec_for_write =>
+                            {
+                                config::with_profile(text, &profile_name)
+                            }
+                            _ => Err(ConfigError::InvalidStructure {
+                                reason: "config_changed",
+                            }),
+                        }
+                    },
+                    write_config,
+                )
+                .map_err(|err| UseError::Code {
+                    code: err.code,
+                    message: err.message,
+                })?;
+            }
 
             let reload = reload_running_daemon(paths, json).await;
             Ok(UseSuccess {
@@ -1089,13 +1015,23 @@ pub(crate) async fn run_use_cmd(
                 }
                 ExitCode::SUCCESS
             } else {
+                let confirmed = ok.reload.outcome == DaemonReloadOutcome::Reloaded;
                 if let Some(host) = ok.remote_host {
-                    terminal::println(&format!(
-                        "已将向量配置切换为 `{}`（内容会发到 {}，模型 {}）。",
-                        ok.profile, host, ok.model
-                    ));
-                } else {
+                    if confirmed {
+                        terminal::println(&format!(
+                            "已将向量配置切换为 `{}`（内容会发到 {}，模型 {}）。",
+                            ok.profile, host, ok.model
+                        ));
+                    } else {
+                        terminal::println(&format!(
+                            "已保存向量配置 `{}`（内容会发到 {}，模型 {}）。",
+                            ok.profile, host, ok.model
+                        ));
+                    }
+                } else if confirmed {
                     terminal::println(&format!("已将向量模型配置为 {}。", ok.model));
+                } else {
+                    terminal::println(&format!("已保存向量模型配置 {}。", ok.model));
                 }
                 print_reload_report_text(&ok.reload);
                 ExitCode::SUCCESS
@@ -1127,37 +1063,45 @@ async fn execute_off_with_writer(
     json: bool,
     write_config: impl FnOnce(&SiltbedPaths, &str) -> Result<(), ConfigFileError>,
 ) -> Result<OffSuccess, ConfigFileError> {
-    let cfg_path = paths.config_file();
-    let exists = match fs::symlink_metadata(&cfg_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let write_res: Result<bool, ConfigFileError> = (|| {
+        let lock = ConfigStoreLock::acquire(paths)?;
+        let cfg_path = paths.config_file();
+        let exists = match fs::symlink_metadata(&cfg_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ConfigFileError::new(
+                        "unsafe_config_path",
+                        "config.toml 是符号链接或非常规文件，拒绝修改以保护本机文件。",
+                    ));
+                }
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => {
                 return Err(ConfigFileError::new(
-                    "unsafe_config_path",
-                    "config.toml 是符号链接或非常规文件，拒绝修改以保护本机文件。",
+                    "config_unreadable",
+                    format!("无法检查 config.toml（{}）。", err.kind()),
                 ));
             }
-            true
+        };
+
+        if exists {
+            update_config_file_typed_with_writer(paths, &lock, config::with_off, write_config)?;
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Ok(exists)
+    })();
+
+    let exists = match write_res {
+        Ok(existed) => existed,
         Err(err) => {
-            return Err(ConfigFileError::new(
-                "config_unreadable",
-                format!("无法检查 config.toml（{}）。", err.kind()),
-            ));
+            // If config.toml was ALREADY replaced before directory sync failed, still notify the
+            // running daemon to reload off before surfacing `write_unconfirmed` (§17.1).
+            if err.after_replace {
+                let _ = reload_running_daemon(paths, json).await;
+            }
+            return Err(err);
         }
     };
-
-    if exists
-        && let Err(err) =
-            update_config_file_typed_with_writer(paths, config::with_off, write_config)
-    {
-        // If config.toml was ALREADY replaced before directory sync failed, still notify the
-        // running daemon to reload off before surfacing `write_unconfirmed` (§17.1).
-        if err.after_replace {
-            let _ = reload_running_daemon(paths, json).await;
-        }
-        return Err(err);
-    }
     let reload = reload_running_daemon(paths, json).await;
     Ok(OffSuccess {
         existed: exists,
@@ -1191,12 +1135,24 @@ pub(crate) async fn run_off_cmd(paths: &SiltbedPaths, json: bool) -> ExitCode {
                 }
                 ExitCode::SUCCESS
             } else {
+                let confirmed = ok.reload.outcome == DaemonReloadOutcome::Reloaded;
                 if ok.existed {
-                    terminal::println(
-                        "已关闭向量补算（已算好的向量库文件仍保留，再次开启可继续使用；下次硬删除时会被清理）。",
-                    );
-                } else {
+                    if confirmed {
+                        terminal::println(
+                            "已关闭向量补算（已算好的向量库文件仍保留，再次开启可继续使用；下次硬删除时会被清理）。",
+                        );
+                    } else {
+                        terminal::println(
+                            "已保存关闭配置（已算好的向量库文件仍保留，再次开启可继续使用；下次硬删除时会被清理）。",
+                        );
+                    }
+                } else if matches!(
+                    ok.reload.outcome,
+                    DaemonReloadOutcome::Reloaded | DaemonReloadOutcome::NotRunning
+                ) {
                     terminal::println("向量补算已处于关闭状态。");
+                } else {
+                    terminal::println("已保存关闭配置（配置文件中未开启向量补算）。");
                 }
                 print_reload_report_text(&ok.reload);
                 ExitCode::SUCCESS
@@ -1213,73 +1169,10 @@ pub(crate) async fn run_off_cmd(paths: &SiltbedPaths, json: bool) -> ExitCode {
     }
 }
 
-fn read_secret_from_reader<R: BufRead>(
-    reader: &mut R,
-) -> Result<ZeroizingSecret, (&'static str, String)> {
-    // Preallocate the full bounded capacity inside `ZeroizingSecret` so reading never reallocates
-    // unzeroed copies on the heap and any early error wipes all read bytes on drop.
-    let mut secret = ZeroizingSecret::with_capacity(MAX_SECRET_STDIN_BYTES);
-    let mut read_any = false;
-    loop {
-        let available = reader.fill_buf().map_err(|err| {
-            (
-                "key_read_failed",
-                format!("读取密钥输入失败（{}）。", err.kind()),
-            )
-        })?;
-        if available.is_empty() {
-            break;
-        }
-        read_any = true;
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if secret.bytes.len() + take > MAX_SECRET_STDIN_BYTES {
-                reader.consume(take);
-                return Err(("secret_too_large", "密钥长度超过上限。".to_owned()));
-            }
-            secret.bytes.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            break;
-        }
-        let len = available.len();
-        if secret.bytes.len() + len > MAX_SECRET_STDIN_BYTES {
-            reader.consume(len);
-            return Err(("secret_too_large", "密钥长度超过上限。".to_owned()));
-        }
-        secret.bytes.extend_from_slice(available);
-        reader.consume(len);
-    }
-
-    secret.strip_trailing_line_endings();
-    if !read_any || secret.is_empty() {
-        return Err(("key_empty", "密钥不能为空。".to_owned()));
-    }
-    let secret_str = secret.as_str().map_err(|_| {
-        (
-            "secret_invalid_content",
-            "密钥内容不是有效的 UTF-8 文本。".to_owned(),
-        )
-    })?;
-    if let Err(err) = secrets::validate_secret_input(secret_str) {
-        let code = if matches!(err, SecretError::InvalidContent) && secret.is_empty() {
-            "key_empty"
-        } else {
-            err.code()
-        };
-        return Err((code, format_secret_error(&err).to_owned()));
-    }
-    Ok(secret)
-}
-
-fn read_secret_from_stdin() -> Result<ZeroizingSecret, (&'static str, String)> {
-    let mut stdin = io::stdin().lock();
-    read_secret_from_reader(&mut stdin)
-}
-
-fn execute_add_remote(
+async fn execute_add_remote(
     paths: &SiltbedPaths,
     args: &AddRemoteArgs<'_>,
-) -> Result<RemoteProfileJson, (&'static str, String)> {
+) -> Result<(RemoteProfileJson, Option<DaemonReloadReport>, bool), (&'static str, String)> {
     // Step 1: validate every input & read optional secret before touching disk (§17.2).
     let dimensions = usize::try_from(args.dimensions).map_err(|_| {
         (
@@ -1294,117 +1187,174 @@ fn execute_add_remote(
         None
     };
 
-    execute_add_remote_with_hooks(
+    let (remote, replaced_secret) = match execute_add_remote_with_hooks_detailed(
         paths,
         args,
         dimensions,
         secret.as_ref(),
-        secrets::write_secret,
+        write_secret_mode,
         write_config_text_atomic,
         secrets::restore_secret_from_rollback,
-    )
+    ) {
+        Ok(ok) => ok,
+        Err((code, msg, after_replace)) => {
+            if after_replace {
+                let _ = reload_running_daemon(paths, args.json).await;
+            }
+            return Err((code, msg));
+        }
+    };
+
+    let reload = if replaced_secret.is_some() {
+        Some(reload_running_daemon(paths, args.json).await)
+    } else {
+        None
+    };
+    let old_key_retained = match reload.as_ref() {
+        Some(r) => cleanup_replaced_secret_after_reload(paths, replaced_secret.as_ref(), r.outcome),
+        None => false,
+    };
+
+    Ok((remote, reload, old_key_retained))
 }
 
+#[cfg(test)]
 fn execute_add_remote_with_hooks(
     paths: &SiltbedPaths,
     args: &AddRemoteArgs<'_>,
     dimensions: usize,
     secret: Option<&ZeroizingSecret>,
-    write_secret_fn: impl FnOnce(&Path, &str, &str) -> Result<(), SecretError>,
-    write_config_fn: impl FnOnce(&SiltbedPaths, &str) -> Result<(), ConfigFileError>,
-    restore_secret_fn: impl FnOnce(
+    mut write_secret_fn: impl FnMut(&Path, &str, &str) -> Result<(), SecretError>,
+    write_config_fn: impl FnMut(&SiltbedPaths, &str) -> Result<(), ConfigFileError>,
+    restore_secret_fn: impl FnMut(
         &Path,
         &str,
         Option<secrets::SecretRollback>,
     ) -> Result<(), SecretError>,
 ) -> Result<RemoteProfileJson, (&'static str, String)> {
-    let existing_text = read_config_text_strict_typed(paths)
-        .map_err(|err| (err.code, err.message))?
-        .unwrap_or_default();
-
-    let upserted = config::upsert_openai_compatible(
-        &existing_text,
-        &UpsertOpenAiCompatibleInput {
-            name: args.name,
-            base_url: args.base_url,
-            model: args.model,
-            dimensions,
-            min_similarity: args.min_similarity,
-            replace: args.replace,
-            set_api_key: args.key_stdin,
-        },
+    execute_add_remote_with_hooks_detailed(
+        paths,
+        args,
+        dimensions,
+        secret,
+        move |dir, name, val, _create_new| write_secret_fn(dir, name, val),
+        write_config_fn,
+        restore_secret_fn,
     )
-    .map_err(|err| (err.code(), describe_config_reason(err.code()).to_owned()))?;
-
-    ensure_not_symlink_or_dir_typed(&paths.config_file()).map_err(|err| (err.code, err.message))?;
-
-    // Step 2: snapshot prior secret (if any) and write new secret before writing config (§17.2).
-    let mut rollback_state = None;
-    if let (Some(secret_name), Some(secret_val)) = (upserted.secret_name.as_deref(), secret) {
-        let secret_str = secret_val.as_str().map_err(|_| {
-            (
-                "secret_invalid_content",
-                "密钥内容不是有效的 UTF-8 文本。".to_owned(),
-            )
-        })?;
-        let prior = secrets::snapshot_secret_for_rollback(&paths.secrets_dir(), secret_name)
-            .map_err(|err| (err.code(), format_secret_error(&err).to_owned()))?;
-        let had_prior = prior.is_some();
-        if let Err(err) = write_secret_fn(&paths.secrets_dir(), secret_name, secret_str) {
-            if err.is_after_replace() {
-                // Secret file WAS replaced before directory sync failed: restore prior secret so
-                // secret and config stay paired; if restore also fails, report `write_unconfirmed`.
-                if restore_secret_fn(&paths.secrets_dir(), secret_name, prior).is_err() {
-                    return Err((
-                        "write_unconfirmed",
-                        "密钥写入后同步失败且恢复原密钥失败，结果未知。".to_owned(),
-                    ));
-                }
-                return Err((
-                    "secret_io_error",
-                    if had_prior {
-                        "密钥写入后目录同步失败，但已恢复原来的密钥，配置没有改。"
-                    } else {
-                        "密钥写入后目录同步失败，已撤销本次密钥写入，配置没有改。"
-                    }
-                    .to_owned(),
-                ));
-            }
-            return Err((err.code(), format_secret_error(&err).to_owned()));
-        }
-        rollback_state = Some((secret_name.to_owned(), prior));
-    }
-
-    // Step 3: atomically write config.toml; distinguish pre-replace vs post-replace failure (§17.2).
-    if let Err(err) = write_config_fn(paths, &upserted.config_text) {
-        if err.after_replace {
-            // `config.toml` has ALREADY been replaced on disk: keep BOTH new files paired and
-            // surface `write_unconfirmed` without rolling back the matching secret.
-            return Err(("write_unconfirmed", err.message));
-        }
-        if let Some((secret_name, prior)) = rollback_state {
-            let undone = if prior.is_some() {
-                "已恢复原来的密钥"
-            } else {
-                "已撤销本次密钥写入"
-            };
-            if restore_secret_fn(&paths.secrets_dir(), &secret_name, prior).is_err() {
-                return Err((
-                    "write_unconfirmed",
-                    "配置文件写入失败且恢复原密钥失败，结果未知。".to_owned(),
-                ));
-            }
-            return Err((err.code, format!("{}（{undone}）", err.message)));
-        }
-        return Err((err.code, err.message));
-    }
-
-    Ok(build_remote_profile_json(paths, &upserted.profile, false))
+    .map(|(remote, _replaced)| remote)
+    .map_err(|(code, msg, _after_replace)| (code, msg))
 }
 
-pub(crate) fn run_add_cmd(paths: &SiltbedPaths, args: &AddRemoteArgs<'_>) -> ExitCode {
-    match execute_add_remote(paths, args) {
-        Ok(remote) => {
+#[allow(clippy::too_many_arguments)]
+fn execute_add_remote_with_hooks_detailed(
+    paths: &SiltbedPaths,
+    args: &AddRemoteArgs<'_>,
+    dimensions: usize,
+    secret: Option<&ZeroizingSecret>,
+    write_secret_fn: impl FnMut(&Path, &str, &str, bool) -> Result<(), SecretError>,
+    write_config_fn: impl FnMut(&SiltbedPaths, &str) -> Result<(), ConfigFileError>,
+    restore_secret_fn: impl FnMut(
+        &Path,
+        &str,
+        Option<secrets::SecretRollback>,
+    ) -> Result<(), SecretError>,
+) -> Result<(RemoteProfileJson, Option<ReplacedSecretTarget>), (&'static str, String, bool)> {
+    execute_add_remote_with_hooks_timeout(
+        paths,
+        args,
+        dimensions,
+        secret,
+        crate::cli::config_store::CONFIG_LOCK_TIMEOUT,
+        write_secret_fn,
+        write_config_fn,
+        restore_secret_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_add_remote_with_hooks_timeout(
+    paths: &SiltbedPaths,
+    args: &AddRemoteArgs<'_>,
+    dimensions: usize,
+    secret: Option<&ZeroizingSecret>,
+    lock_timeout: Duration,
+    mut write_secret_fn: impl FnMut(&Path, &str, &str, bool) -> Result<(), SecretError>,
+    mut write_config_fn: impl FnMut(&SiltbedPaths, &str) -> Result<(), ConfigFileError>,
+    mut restore_secret_fn: impl FnMut(
+        &Path,
+        &str,
+        Option<secrets::SecretRollback>,
+    ) -> Result<(), SecretError>,
+) -> Result<(RemoteProfileJson, Option<ReplacedSecretTarget>), (&'static str, String, bool)> {
+    let lock = ConfigStoreLock::acquire_with_timeout(paths, lock_timeout)
+        .map_err(|err| (err.code, err.message, false))?;
+    for _ in 0..MAX_SECRET_CREATE_RETRIES {
+        let existing_text = read_config_text_strict_typed(paths)
+            .map_err(|err| (err.code, err.message, false))?
+            .unwrap_or_default();
+
+        let upserted = config::upsert_openai_compatible_with_secrets_dir(
+            &existing_text,
+            &UpsertOpenAiCompatibleInput {
+                name: args.name,
+                base_url: args.base_url,
+                model: args.model,
+                dimensions,
+                min_similarity: args.min_similarity,
+                replace: args.replace,
+                set_api_key: args.key_stdin,
+            },
+            Some(&paths.secrets_dir()),
+        )
+        .map_err(|err| {
+            (
+                err.code(),
+                describe_config_reason(err.code()).to_owned(),
+                false,
+            )
+        })?;
+
+        // Record the old secret file's identity under the lock BEFORE replacing config.toml (§11.2).
+        let replaced_target = upserted
+            .replaced_secret_name
+            .clone()
+            .map(|old_name| ReplacedSecretTarget::capture(paths, &lock, old_name));
+
+        match commit_config_with_optional_secret_hooks(
+            paths,
+            &lock,
+            &upserted.config_text,
+            upserted.secret_name.as_deref(),
+            upserted.secret_create_new,
+            secret,
+            &mut write_secret_fn,
+            &mut write_config_fn,
+            &mut restore_secret_fn,
+        ) {
+            Ok(()) => {
+                return Ok((
+                    build_remote_profile_json(paths, &upserted.profile, false),
+                    replaced_target,
+                ));
+            }
+            Err(CommitSecretError::RetryCreateNew) => {}
+            Err(CommitSecretError::Fatal {
+                code,
+                message,
+                after_replace,
+            }) => return Err((code, message, after_replace)),
+        }
+    }
+    Err((
+        "key_in_use",
+        "并发写入导致未能分配可用的新密钥文件名，请重试。".to_owned(),
+        false,
+    ))
+}
+
+pub(crate) async fn run_add_cmd(paths: &SiltbedPaths, args: &AddRemoteArgs<'_>) -> ExitCode {
+    match execute_add_remote(paths, args).await {
+        Ok((remote, reload, old_key_retained)) => {
             if args.json {
                 #[derive(Serialize)]
                 struct AddOk<'a> {
@@ -1412,6 +1362,7 @@ pub(crate) fn run_add_cmd(paths: &SiltbedPaths, args: &AddRemoteArgs<'_>) -> Exi
                     kind: &'static str,
                     ok: bool,
                     remote: &'a RemoteProfileJson,
+                    old_key_retained: bool,
                 }
                 let mut out = io::stdout().lock();
                 if write_json_line(
@@ -1420,6 +1371,7 @@ pub(crate) fn run_add_cmd(paths: &SiltbedPaths, args: &AddRemoteArgs<'_>) -> Exi
                         kind: "result",
                         ok: true,
                         remote: &remote,
+                        old_key_retained,
                     },
                 )
                 .is_err()
@@ -1432,6 +1384,19 @@ pub(crate) fn run_add_cmd(paths: &SiltbedPaths, args: &AddRemoteArgs<'_>) -> Exi
                     "已保存配置 `{}`（主机 {}，模型 {}，{} 维；尚未启用，未联网）。",
                     remote.profile, remote.host, remote.model, remote.dimensions
                 ));
+                if let Some(ref r) = reload
+                    && matches!(
+                        r.outcome,
+                        DaemonReloadOutcome::Outdated | DaemonReloadOutcome::Failed
+                    )
+                {
+                    print_reload_report_text(r);
+                }
+                if old_key_retained {
+                    terminal::eprintln(
+                        "提示：未能确认后台已切换到新配置（或仍有其他配置引用），原密钥文件已保留。",
+                    );
+                }
                 ExitCode::SUCCESS
             }
         }
@@ -1561,6 +1526,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn add_remote_rolls_back_secret_on_config_write_failure() {
         let tmp = tempfile::Builder::new()
             .prefix("sbrb")
@@ -1642,7 +1608,7 @@ mod tests {
         .unwrap();
         let args_repl = AddRemoteArgs {
             name: "online",
-            base_url: "https://api2.example.com/v1",
+            base_url: "https://api.example.com/v2",
             model: "m2",
             dimensions: 1024,
             min_similarity: 0.6,
@@ -1666,6 +1632,30 @@ mod tests {
             fs::read_to_string(paths.secrets_dir().join("online")).unwrap(),
             original_secret,
             "existing secret must be restored verbatim on config write failure"
+        );
+
+        // Case 3: replacing on a CHANGED origin writes a fresh secret file (`online-2`); on
+        // config write failure, only `online-2` is removed and `online` stays untouched (§11.2).
+        let args_changed_origin = AddRemoteArgs {
+            base_url: "https://api2.example.com/v1",
+            ..args_repl
+        };
+        let err3 = execute_add_remote_with_hooks(
+            &paths,
+            &args_changed_origin,
+            1024,
+            Some(&repl_buf),
+            secrets::write_secret,
+            failing_writer,
+            secrets::restore_secret_from_rollback,
+        )
+        .unwrap_err();
+        assert_eq!(err3.0, "config_write_failed");
+        assert!(err3.1.contains("已撤销本次密钥写入"), "got: {}", err3.1);
+        assert!(!paths.secrets_dir().join("online-2").exists());
+        assert_eq!(
+            fs::read_to_string(paths.secrets_dir().join("online")).unwrap(),
+            original_secret
         );
     }
 
@@ -1706,7 +1696,7 @@ mod tests {
 
         let args_v2 = AddRemoteArgs {
             name: "online",
-            base_url: "https://api2.example.com/v1",
+            base_url: "https://api1.example.com/v2",
             model: "m2",
             dimensions: 1024,
             min_similarity: 0.6,
@@ -1855,7 +1845,7 @@ mod tests {
         assert!(
             fs::read_to_string(paths.config_file())
                 .unwrap()
-                .contains("https://api2.example.com/v1"),
+                .contains("https://api1.example.com/v2"),
             "replaced config must remain on disk"
         );
     }
@@ -1901,7 +1891,11 @@ mod tests {
                 "/v1/human/embedding_reload",
                 post(move || {
                     rc.fetch_add(1, Ordering::SeqCst);
-                    async { Json(EmbeddingStatus::off()) }
+                    async {
+                        let mut st = EmbeddingStatus::off();
+                        st.reload_applied = Some(true);
+                        Json(st)
+                    }
                 }),
             );
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -1972,5 +1966,49 @@ mod tests {
         let empty_err =
             read_secret_from_reader(&mut io::Cursor::new(b"\r\n".as_slice())).unwrap_err();
         assert_eq!(empty_err.0, "key_empty");
+    }
+
+    #[test]
+    fn add_remote_times_out_with_config_busy_leaving_config_and_secrets_untouched() {
+        let tmp = tempfile::Builder::new()
+            .prefix("sbbusy")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = SiltbedPaths::from_root(tmp.path().join("s"));
+        let sentinel_cfg = "version = 1\n# untouched\n";
+        write_config_text_atomic(&paths, sentinel_cfg).unwrap();
+        let secret =
+            read_secret_from_reader(&mut io::Cursor::new(b"sk-busy-test\n".as_slice())).unwrap();
+
+        let _held = ConfigStoreLock::acquire(&paths).unwrap();
+        let err = execute_add_remote_with_hooks_timeout(
+            &paths,
+            &AddRemoteArgs {
+                name: "busy-embed",
+                base_url: "https://busy.example/v1",
+                model: "embed-1",
+                dimensions: 256,
+                min_similarity: 0.5,
+                key_stdin: true,
+                replace: false,
+                json: true,
+            },
+            256,
+            Some(&secret),
+            Duration::from_millis(60),
+            write_secret_mode,
+            write_config_text_atomic,
+            secrets::restore_secret_from_rollback,
+        )
+        .expect_err("embedding add must time out with config_busy when lock is held");
+        assert_eq!(err.0, "config_busy");
+        assert_eq!(
+            fs::read_to_string(paths.config_file()).unwrap(),
+            sentinel_cfg
+        );
+        assert!(
+            !paths.secrets_dir().exists(),
+            "busy timeout must not create secrets dir or any secret file"
+        );
     }
 }

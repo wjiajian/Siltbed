@@ -300,6 +300,12 @@ impl TruthStore {
             commit_seq = Some(append_change_log(&tx, "memory", mid, "upsert")?);
         }
 
+        // 3.5 Mark surviving source sessions (version sessions + evidence sessions) of every
+        //     hard-deleted memory permanently `blocked` in `reflect_sessions` in the SAME
+        //     transaction, for ALL memories (not just background reflections, §10.2).
+        let sessions_to_block = collect_reflect_sessions_to_block(&tx, &plan)?;
+        crate::reflect::mark_reflect_sessions_blocked_in_tx(&tx, &sessions_to_block, now_ms)?;
+
         // 4. Hard-delete memories (`DEFERRABLE INITIALLY DEFERRED` + `ON DELETE CASCADE`).
         {
             let mut del_stmt = tx.prepare_cached("DELETE FROM memories WHERE id = ?1")?;
@@ -535,6 +541,60 @@ fn delete_sessions_and_their_issues(
         issues_deleted += delete_issues_of_session(tx, &sess.provider, &sess.native_session_id)?;
     }
     Ok(issues_deleted)
+}
+
+/// Collect every surviving session that contributed a version or evidence event to any memory
+/// being hard-deleted, so those sessions are marked `blocked` in `reflect_sessions` atomically
+/// before rows are deleted (`docs/REFLECT_PLAN.md` §10.2).
+fn collect_reflect_sessions_to_block(
+    tx: &Transaction<'_>,
+    plan: &InternalPurgePlan,
+) -> Result<BTreeSet<String>, StoreError> {
+    if plan.memories_to_delete.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let deleting_sessions: HashSet<&str> = plan
+        .sessions_to_delete
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    let mut out = BTreeSet::new();
+
+    let mut ver_stmt = tx.prepare_cached(
+        "SELECT DISTINCT s.id
+         FROM memory_versions mv
+         JOIN sessions s
+           ON s.provider = mv.provider
+          AND s.native_session_id = mv.native_session_id
+         WHERE mv.memory_id = ?1
+           AND mv.provider IS NOT NULL
+           AND mv.native_session_id IS NOT NULL",
+    )?;
+    let mut ev_stmt = tx.prepare_cached(
+        "SELECT DISTINCT se.session_id
+         FROM memory_versions mv
+         JOIN memory_evidence me ON me.version_id = mv.id
+         JOIN session_events se ON se.event_id = me.event_id
+         WHERE mv.memory_id = ?1
+           AND me.event_id IS NOT NULL",
+    )?;
+
+    for notice in &plan.memories_to_delete {
+        let mid = notice.memory_id.as_str();
+        for row in ver_stmt.query_map([mid], |r| r.get::<_, String>(0))? {
+            let sid = row?;
+            if !deleting_sessions.contains(sid.as_str()) {
+                out.insert(sid);
+            }
+        }
+        for row in ev_stmt.query_map([mid], |r| r.get::<_, String>(0))? {
+            let sid = row?;
+            if !deleting_sessions.contains(sid.as_str()) {
+                out.insert(sid);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Default)]

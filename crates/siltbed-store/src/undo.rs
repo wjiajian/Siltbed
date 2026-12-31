@@ -118,6 +118,21 @@ impl TruthStore {
             })?;
 
         let report = execute_undo_plan_tx(&tx, &plan, &audit_reason, &device_id, now_ms)?;
+        // Mark the undone session permanently `blocked` for background reflection in the SAME
+        // transaction so new messages in this session are never re-reflected (§10.8).
+        if let Some(session_id) = tx
+            .prepare_cached(
+                "SELECT id FROM sessions WHERE provider = ?1 AND native_session_id = ?2",
+            )?
+            .query_row(params![provider, native_session_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            let mut blocked = BTreeSet::new();
+            blocked.insert(session_id);
+            crate::reflect::mark_reflect_sessions_blocked_in_tx(&tx, &blocked, now_ms)?;
+        }
         tx.commit()?;
         Ok(UndoSessionOutcome::Undone(report))
     }
@@ -178,6 +193,7 @@ fn build_undo_plan(
         now_ms,
         session_memory_ids: &session_versions.memory_ids,
         u_set: &session_versions.u_set,
+        background_memory_ids: &session_versions.background_memory_ids,
         restore_candidates: &restore_candidates,
         planned_by_id: BTreeMap::new(),
         skipped_by_id: BTreeMap::new(),
@@ -215,6 +231,7 @@ struct UndoPlanContext<'a> {
     now_ms: i64,
     session_memory_ids: &'a BTreeSet<String>,
     u_set: &'a HashSet<String>,
+    background_memory_ids: &'a HashSet<String>,
     restore_candidates: &'a BTreeMap<String, String>,
     planned_by_id: BTreeMap<String, UndoMemoryPlan>,
     skipped_by_id: BTreeMap<String, UndoSkippedMemory>,
@@ -225,6 +242,7 @@ struct SessionVersions {
     memory_ids: BTreeSet<String>,
     u_set: HashSet<String>,
     u_memory_ids: BTreeSet<String>,
+    background_memory_ids: HashSet<String>,
 }
 
 fn collect_session_versions(
@@ -235,23 +253,29 @@ fn collect_session_versions(
     let mut memory_ids = BTreeSet::new();
     let mut u_set = HashSet::new();
     let mut u_memory_ids = BTreeSet::new();
+    let mut background_memory_ids = HashSet::new();
 
     let mut stmt = conn.prepare(
-        "SELECT id, memory_id, author_kind
-         FROM memory_versions
-         WHERE provider = ?1 AND native_session_id = ?2
-         ORDER BY memory_id ASC, id ASC",
+        "SELECT mv.id, mv.memory_id, mv.author_kind,
+                EXISTS (SELECT 1 FROM reflect_outputs ro WHERE ro.version_id = mv.id)
+         FROM memory_versions mv
+         WHERE mv.provider = ?1 AND mv.native_session_id = ?2
+         ORDER BY mv.memory_id ASC, mv.id ASC",
     )?;
     let rows = stmt.query_map(params![provider, native_session_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, bool>(3)?,
         ))
     })?;
     for row in rows {
-        let (vid, mid, author_kind) = row?;
+        let (vid, mid, author_kind, is_bg) = row?;
         memory_ids.insert(mid.clone());
+        if is_bg {
+            background_memory_ids.insert(mid.clone());
+        }
         if author_kind == "agent" && !is_version_human_confirmed(conn, &mid, &vid)? {
             u_set.insert(vid);
             u_memory_ids.insert(mid);
@@ -261,6 +285,7 @@ fn collect_session_versions(
         memory_ids,
         u_set,
         u_memory_ids,
+        background_memory_ids,
     })
 }
 
@@ -275,9 +300,10 @@ fn plan_session_memories_first_pass(ctx: &mut UndoPlanContext<'_>) -> Result<(),
         };
         if mem.archived_at.is_some() {
             let title = load_version_title(ctx.conn, &mem.head_version_id)?;
+            let bg = ctx.background_memory_ids.contains(&mem.id);
             ctx.skipped_by_id.insert(
                 mem.id.clone(),
-                make_skipped(ctx.conn, &mem, title, UndoSkipReason::AlreadyArchived)?,
+                make_skipped(ctx.conn, &mem, title, UndoSkipReason::AlreadyArchived, bg)?,
             );
             continue;
         }
@@ -303,15 +329,19 @@ fn plan_session_memories_first_pass(ctx: &mut UndoPlanContext<'_>) -> Result<(),
                     ctx.will_be_archived.insert(mem.id.clone());
                 }
                 let title = load_version_title(ctx.conn, &mem.head_version_id)?;
+                let bg = ctx.background_memory_ids.contains(&mem.id);
                 ctx.planned_by_id.insert(
                     mem.id.clone(),
-                    make_planned(ctx.conn, &mem, title, actions, needs_approval)?,
+                    make_planned(ctx.conn, &mem, title, actions, needs_approval, bg)?,
                 );
             }
             ActiveMemoryPlan::Skipped(reason) => {
                 let title = load_version_title(ctx.conn, &mem.head_version_id)?;
-                ctx.skipped_by_id
-                    .insert(mem.id.clone(), make_skipped(ctx.conn, &mem, title, reason)?);
+                let bg = ctx.background_memory_ids.contains(&mem.id);
+                ctx.skipped_by_id.insert(
+                    mem.id.clone(),
+                    make_skipped(ctx.conn, &mem, title, reason, bg)?,
+                );
             }
         }
     }
@@ -324,9 +354,10 @@ fn plan_superseded_session_memory(
 ) -> Result<(), StoreError> {
     let Some(superseder_id) = ctx.restore_candidates.get(&mem.id) else {
         let title = load_version_title(ctx.conn, &mem.head_version_id)?;
+        let bg = ctx.background_memory_ids.contains(&mem.id);
         ctx.skipped_by_id.insert(
             mem.id.clone(),
-            make_skipped(ctx.conn, mem, title, UndoSkipReason::AlreadySuperseded)?,
+            make_skipped(ctx.conn, mem, title, UndoSkipReason::AlreadySuperseded, bg)?,
         );
         return Ok(());
     };
@@ -351,10 +382,11 @@ fn plan_superseded_session_memory(
         }];
         full_actions.append(&mut actions);
         let title = load_version_title(ctx.conn, &mem.head_version_id)?;
+        let bg = ctx.background_memory_ids.contains(&mem.id);
         ctx.will_be_archived.insert(mem.id.clone());
         ctx.planned_by_id.insert(
             mem.id.clone(),
-            make_planned(ctx.conn, mem, title, full_actions, needs_approval)?,
+            make_planned(ctx.conn, mem, title, full_actions, needs_approval, bg)?,
         );
     }
     // Non-archive restore candidates are resolved in the second pass with topic checks.
@@ -396,10 +428,17 @@ fn plan_restore_candidates_second_pass(ctx: &mut UndoPlanContext<'_>) -> Result<
         };
 
         let title = load_version_title(ctx.conn, &target_mem.head_version_id)?;
+        let bg = ctx.background_memory_ids.contains(&target_mem.id);
         if topic_conflict {
             ctx.skipped_by_id.insert(
                 target_mem.id.clone(),
-                make_skipped(ctx.conn, &target_mem, title, UndoSkipReason::TopicConflict)?,
+                make_skipped(
+                    ctx.conn,
+                    &target_mem,
+                    title,
+                    UndoSkipReason::TopicConflict,
+                    bg,
+                )?,
             );
             continue;
         }
@@ -440,7 +479,7 @@ fn plan_restore_candidates_second_pass(ctx: &mut UndoPlanContext<'_>) -> Result<
 
         ctx.planned_by_id.insert(
             target_mem.id.clone(),
-            make_planned(ctx.conn, &target_mem, title, actions, needs_approval)?,
+            make_planned(ctx.conn, &target_mem, title, actions, needs_approval, bg)?,
         );
     }
     Ok(())
@@ -779,6 +818,7 @@ fn execute_single_memory_tx(
             actions: item.actions.clone(),
             compensating_version_id,
             needs_approval: item.needs_approval,
+            background: item.background,
         },
         commit_seq,
     ))
@@ -1215,6 +1255,7 @@ fn make_planned(
     title: String,
     actions: Vec<UndoAction>,
     needs_approval: bool,
+    background: bool,
 ) -> Result<UndoMemoryPlan, StoreError> {
     let latest_review_seq = latest_review_seq(conn, &mem.id)?;
     Ok(UndoMemoryPlan {
@@ -1236,6 +1277,7 @@ fn make_planned(
         latest_review_seq,
         actions,
         needs_approval,
+        background,
     })
 }
 
@@ -1244,6 +1286,7 @@ fn make_skipped(
     mem: &MemoryRow,
     title: String,
     reason: UndoSkipReason,
+    background: bool,
 ) -> Result<UndoSkippedMemory, StoreError> {
     let latest_review_seq = latest_review_seq(conn, &mem.id)?;
     Ok(UndoSkippedMemory {
@@ -1264,5 +1307,6 @@ fn make_skipped(
             .as_ref()
             .map(|id| MemoryId::from_raw(id.clone())),
         latest_review_seq,
+        background,
     })
 }

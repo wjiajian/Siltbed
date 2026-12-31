@@ -22,6 +22,7 @@ use siltbed_embed::secrets::{self, SecretError};
 use siltbed_embed::{Embedder, HttpEmbedder, LocalEmbedder};
 use siltbed_store::probe_embedding_consent;
 
+use crate::cli::config_store::ConfigStoreLock;
 use crate::cli::embedding_json::{
     AddRemoteArgs, collect_list_snapshot, read_config_text_strict_typed, run_add_cmd,
     run_download_json, run_list_json, run_off_cmd, run_use_cmd,
@@ -207,19 +208,22 @@ pub async fn run_embedding(paths: &SiltbedPaths, args: EmbeddingArgs) -> ExitCod
             key_stdin,
             replace,
             json,
-        } => run_add_cmd(
-            paths,
-            &AddRemoteArgs {
-                name: &name,
-                base_url: &base_url,
-                model: &model,
-                dimensions,
-                min_similarity,
-                key_stdin,
-                replace,
-                json,
-            },
-        ),
+        } => {
+            run_add_cmd(
+                paths,
+                &AddRemoteArgs {
+                    name: &name,
+                    base_url: &base_url,
+                    model: &model,
+                    dimensions,
+                    min_similarity,
+                    key_stdin,
+                    replace,
+                    json,
+                },
+            )
+            .await
+        }
         EmbeddingSubcommand::Status => run_status(paths).await,
         EmbeddingSubcommand::Key(key_args) => run_key(paths, key_args),
         EmbeddingSubcommand::Allow {
@@ -552,6 +556,13 @@ fn run_key(paths: &SiltbedPaths, args: EmbeddingKeyArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let _lock = match ConfigStoreLock::acquire(paths) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    terminal::eprintln(&format!("错误：{}", err.message));
+                    return ExitCode::FAILURE;
+                }
+            };
             match secrets::write_secret(&paths.secrets_dir(), &name, &value) {
                 Ok(()) => {
                     terminal::println(&format!(
@@ -575,6 +586,13 @@ fn run_key(paths: &SiltbedPaths, args: EmbeddingKeyArgs) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
+            let _lock = match ConfigStoreLock::acquire(paths) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    terminal::eprintln(&format!("错误：{}", err.message));
+                    return ExitCode::FAILURE;
+                }
+            };
             match secrets::remove_secret(&paths.secrets_dir(), &name) {
                 Ok(true) => {
                     terminal::println(&format!("已删除密钥 `{name}`。"));
@@ -724,6 +742,7 @@ async fn run_allow(
         model: cfg.model.clone(),
         project_ids,
         include_events: include_conversations,
+        expected_revision: Some(preview.revision),
     };
     match client.embedding_consent_set(&set_req).await {
         Ok(consent) => {
@@ -783,6 +802,14 @@ pub(crate) fn report_embedding_route_error(err: &ApiError) -> ExitCode {
     if is_route_not_found(err) {
         terminal::eprintln(
             "错误：运行中的旧版 memoryd 不支持向量状态接口；请运行 `silt stop` 重启守护进程或通过 `silt setup` 更新。",
+        );
+        return ExitCode::FAILURE;
+    }
+    if let ApiError::Remote { code, .. } = err
+        && code == siltbed_api::routes::error_codes::CONSENT_CHANGED
+    {
+        terminal::eprintln(
+            "错误（consent_changed）：外发同意状态在别处发生了变化，请重新运行命令核对后再确认。",
         );
         return ExitCode::FAILURE;
     }
@@ -1119,6 +1146,7 @@ pub(crate) fn format_secret_error(err: &SecretError) -> &'static str {
     match err {
         SecretError::InvalidName => "密钥名称不合法（只允许 [A-Za-z0-9_-]{1,64}）",
         SecretError::Missing => "密钥文件不存在",
+        SecretError::AlreadyExists => "目标密钥文件已存在",
         SecretError::Symlink => "拒绝符号链接或非常规文件",
         SecretError::UnsafePermissions => "目录或文件权限不安全（要求目录 0700、文件 0600）",
         SecretError::InvalidContent => "密钥内容为空或包含非法控制字符",

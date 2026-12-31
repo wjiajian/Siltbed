@@ -419,6 +419,7 @@ async fn cli_shows_query_state_recall_fallback_notice_and_eval_semantic_report()
                         file_bytes: 4096,
                         query_state: qs,
                         remote: None,
+                        reload_applied: None,
                     })
                 }
             }),
@@ -463,6 +464,7 @@ async fn cli_shows_query_state_recall_fallback_notice_and_eval_semantic_report()
                             file_bytes: 4096,
                             query_state: qs,
                             remote: None,
+                            reload_applied: None,
                         }),
                     })
                 }
@@ -891,6 +893,7 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
                         requests_sent: 0,
                         chars_sent: 0,
                     }),
+                    reload_applied: Some(true),
                 })
             }),
         )
@@ -919,6 +922,7 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
                         requests_sent: 0,
                         chars_sent: 0,
                     }),
+                    reload_applied: None,
                 })
             }),
         )
@@ -970,6 +974,7 @@ async fn remote_embedding_cli_keys_list_test_use_allow_revoke_status_and_doctor(
                             requests_sent: 0,
                             chars_sent: 0,
                         }),
+                        reload_applied: None,
                     }),
                 })
             }),
@@ -1290,6 +1295,7 @@ async fn cli_silt_recall_and_mcp_recall_enforce_real_caller_cwd_for_remote_egres
             model: "m-cli".into(),
             project_ids: vec![p_a.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();

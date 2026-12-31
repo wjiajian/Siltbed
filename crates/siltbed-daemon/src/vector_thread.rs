@@ -739,6 +739,7 @@ pub(crate) fn spawn(
                 EmbeddingQueryState::Uncalibrated
             }),
             remote: None,
+            reload_applied: None,
         },
         EmbeddingChoice::OpenAiCompatible(cfg) => EmbeddingStatus {
             state: EmbeddingState::AwaitingConsent,
@@ -762,6 +763,7 @@ pub(crate) fn spawn(
                 requests_sent: 0,
                 chars_sent: 0,
             }),
+            reload_applied: None,
         },
     };
     let (status_tx, _) = watch::channel(initial_status);
@@ -1603,12 +1605,17 @@ impl VectorHandle {
             self.shared.notify_model_event();
         }
 
-        let _ = tokio::time::timeout(RELOAD_WAIT_CAP, async {
-            let _ = applied_rx.wait_for(|&applied| applied >= target_seq).await;
-        })
-        .await;
+        let applied = matches!(
+            tokio::time::timeout(RELOAD_WAIT_CAP, async {
+                applied_rx.wait_for(|&applied| applied >= target_seq).await
+            })
+            .await,
+            Ok(Ok(_))
+        );
 
-        self.status()
+        let mut status = self.status();
+        status.reload_applied = Some(applied);
+        status
     }
 
     /// Wait briefly for the worker thread to observe the latest consent update/revocation so
@@ -1834,6 +1841,7 @@ impl WorkerState {
                 file_bytes: self.last_progress.file_bytes,
                 query_state,
                 remote,
+                reload_applied: None,
             },
             None => match &self.choice {
                 EmbeddingChoice::Off => EmbeddingStatus::off(),
@@ -1850,6 +1858,7 @@ impl WorkerState {
                     file_bytes: self.last_progress.file_bytes,
                     query_state,
                     remote: None,
+                    reload_applied: None,
                 },
                 EmbeddingChoice::OpenAiCompatible(cfg) => EmbeddingStatus {
                     state,
@@ -1863,6 +1872,7 @@ impl WorkerState {
                     file_bytes: self.last_progress.file_bytes,
                     query_state,
                     remote,
+                    reload_applied: None,
                 },
             },
         }
@@ -4212,6 +4222,7 @@ mod tests {
             file_bytes: 0,
             query_state: None,
             remote: None,
+            reload_applied: None,
         });
         let (reload_applied_tx, _) = watch::channel(0u64);
         let (consent_applied_tx, _) = watch::channel(0u64);
@@ -4312,6 +4323,7 @@ mod tests {
             file_bytes: 0,
             query_state: Some(EmbeddingQueryState::Ready),
             remote: None,
+            reload_applied: None,
         });
         let (reload_applied_tx, _) = watch::channel(0u64);
         let (consent_applied_tx, _) = watch::channel(0u64);
@@ -4509,6 +4521,7 @@ mod tests {
                     model: "m5".into(),
                     project_ids: vec![pid.clone()],
                     include_events: false,
+                    expected_revision: None,
                 },
                 2_000,
             )
@@ -4678,6 +4691,7 @@ mod tests {
                     model: "m10".into(),
                     project_ids: vec![proj.project_id],
                     include_events: false,
+                    expected_revision: None,
                 },
                 2_000,
             )

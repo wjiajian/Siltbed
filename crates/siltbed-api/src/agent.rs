@@ -37,6 +37,46 @@
 //! let client = AgentClient::new(SiltbedPaths::from_root("/tmp/sb-doc"));
 //! let _ = client.review();
 //! ```
+//!
+//! ```compile_fail
+//! use siltbed_api::agent::AgentClient;
+//! use siltbed_core::paths::SiltbedPaths;
+//!
+//! let client = AgentClient::new(SiltbedPaths::from_root("/tmp/sb-doc"));
+//! let _ = client.reflect();
+//! ```
+//!
+//! ```compile_fail
+//! use siltbed_api::agent::AgentClient;
+//! use siltbed_core::paths::SiltbedPaths;
+//!
+//! let client = AgentClient::new(SiltbedPaths::from_root("/tmp/sb-doc"));
+//! let _ = client.reflect_consent_set();
+//! ```
+//!
+//! ```compile_fail
+//! use siltbed_api::agent::AgentClient;
+//! use siltbed_core::paths::SiltbedPaths;
+//!
+//! let client = AgentClient::new(SiltbedPaths::from_root("/tmp/sb-doc"));
+//! let _ = client.reflect_consent_revoke();
+//! ```
+//!
+//! ```compile_fail
+//! use siltbed_api::agent::AgentClient;
+//! use siltbed_core::paths::SiltbedPaths;
+//!
+//! let client = AgentClient::new(SiltbedPaths::from_root("/tmp/sb-doc"));
+//! let _ = client.reflect_run();
+//! ```
+//!
+//! ```compile_fail
+//! use siltbed_api::agent::AgentClient;
+//! use siltbed_core::paths::SiltbedPaths;
+//!
+//! let client = AgentClient::new(SiltbedPaths::from_root("/tmp/sb-doc"));
+//! let _ = client.reflect_reload();
+//! ```
 
 use std::path::PathBuf;
 use std::sync::Arc;

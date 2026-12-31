@@ -635,6 +635,7 @@ async fn zero_connections_when_unconfigured_unconsented_wrong_spec_revoked_and_r
             model: "other-model".into(),
             project_ids: vec![proj_id.clone()],
             include_events: true,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -675,6 +676,7 @@ async fn zero_connections_when_unconfigured_unconsented_wrong_spec_revoked_and_r
             model: "model-a".into(),
             project_ids: vec![proj_id.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -1073,6 +1075,7 @@ async fn strict_egress_boundaries_filter_all_disallowed_entities_and_queries_whi
             model: "embed-v1".into(),
             project_ids: vec![p_allowed.clone()],
             include_events: true,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -1310,6 +1313,7 @@ async fn interleaved_revoke_archive_purge_and_no_egress_abort_subsequent_request
                 model: "embed-v1".into(),
                 project_ids: vec![proj_id.clone()],
                 include_events: false,
+                expected_revision: None,
             })
             .await
             .unwrap();
@@ -1431,6 +1435,7 @@ async fn remote_errors_fallback_cleanly_never_leak_secrets_and_4xx_retries_indiv
             model: "embed-err".into(),
             project_ids: vec![proj_id.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -1643,6 +1648,7 @@ async fn remote_errors_fallback_cleanly_never_leak_secrets_and_4xx_retries_indiv
             model: "embed-err".into(),
             project_ids: vec![proj_id],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -1690,6 +1696,7 @@ async fn secret_file_safety_enforced_with_zero_connections_and_excluded_from_bac
             model: "embed-sec".into(),
             project_ids: vec![proj_id],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -1820,6 +1827,7 @@ async fn caller_identity_and_merged_project_boundaries_block_disallowed_callers_
             model: "embed-cid".into(),
             project_ids: vec![p_a.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -2164,6 +2172,7 @@ async fn session_from_other_project_is_withheld_and_late_allowed_session_trigger
             model: "embed-ses".into(),
             project_ids: vec![p_a.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -2292,6 +2301,7 @@ async fn long_text_with_secret_only_in_second_segment_never_sends_first_segment(
             model: "embed-seg2".into(),
             project_ids: vec![proj_id],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -2367,6 +2377,7 @@ async fn reload_to_off_blocks_new_remote_queries_immediately_while_worker_is_bus
             model: "embed-rld".into(),
             project_ids: vec![proj_id],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -2408,7 +2419,12 @@ async fn reload_to_off_blocks_new_remote_queries_immediately_while_worker_is_bus
 
     // Disable embeddings in config.toml and call `embedding_reload()` while worker is STILL stuck!
     fs::write(paths.config_file(), "version = 1\n[retrieval]\n").unwrap();
-    let _ = daemon.human.embedding_reload().await.unwrap();
+    let timed_out_reload = daemon.human.embedding_reload().await.unwrap();
+    assert_eq!(
+        timed_out_reload.reload_applied,
+        Some(false),
+        "embedding_reload must report reload_applied=Some(false) when worker stays blocked past wait cap"
+    );
 
     // BEFORE releasing the stuck worker request, send a new recall query: it MUST NOT connect!
     let q_after_off = daemon
@@ -2439,9 +2455,13 @@ async fn reload_to_off_blocks_new_remote_queries_immediately_while_worker_is_bus
     );
     assert!(!server.received_string().contains("MUST_NOT_SEND_AFTER_OFF"));
 
-    // Release the stuck worker request -> worker applies `Off`.
+    // Release the stuck worker request -> worker applies `Off`, and a subsequent reload confirms
+    // `reload_applied == Some(true)` while normal status reads omit `reload_applied`.
     let _ = release_tx.send(());
-    let _ = wait_embedding(&daemon.human, |s| s.state == EmbeddingState::Off).await;
+    let off_st = wait_embedding(&daemon.human, |s| s.state == EmbeddingState::Off).await;
+    assert_eq!(off_st.reload_applied, None);
+    let confirmed_reload = daemon.human.embedding_reload().await.unwrap();
+    assert_eq!(confirmed_reload.reload_applied, Some(true));
     assert_eq!(server.connection_count(), conns_while_blocked);
 
     daemon.stop().await;
@@ -2507,6 +2527,7 @@ async fn single_item_4xx_rejection_skips_after_three_failures_and_unblocks_queue
             model: "embed-i9".into(),
             project_ids: vec![proj_id.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
@@ -2541,6 +2562,7 @@ async fn single_item_4xx_rejection_skips_after_three_failures_and_unblocks_queue
             model: "embed-i9".into(),
             project_ids: vec![proj_id],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();

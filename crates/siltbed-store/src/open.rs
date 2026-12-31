@@ -168,7 +168,8 @@ GROUP BY provider
 ";
 
 pub(crate) const MEMORY_HISTORY_VERSIONS_SQL: &str = "
-SELECT mv.id, mv.author_kind, mv.provider, mv.native_session_id, s.id, mv.recorded_at
+SELECT mv.id, mv.author_kind, mv.provider, mv.native_session_id, s.id, mv.recorded_at,
+       EXISTS(SELECT 1 FROM reflect_outputs ro WHERE ro.version_id = mv.id)
 FROM memory_versions mv
 LEFT JOIN sessions s
   ON s.provider = mv.provider AND s.native_session_id = mv.native_session_id
@@ -240,6 +241,16 @@ impl TruthStore {
             return Ok(OpenOutcome::MemoryNotFound);
         };
 
+        if !include_human_only
+            && crate::reflect::is_memory_hidden_from_agent(
+                conn,
+                memory_id.as_str(),
+                mem.effective_version_id.as_deref(),
+            )?
+        {
+            return Ok(OpenOutcome::MemoryNotFound);
+        }
+
         let target_vid = match version_id {
             Some(vid) => vid.as_str().to_string(),
             None => mem
@@ -247,6 +258,16 @@ impl TruthStore {
                 .clone()
                 .unwrap_or_else(|| mem.head_version_id.clone()),
         };
+
+        if !include_human_only
+            && crate::reflect::is_version_hidden_from_agent(
+                conn,
+                &target_vid,
+                mem.effective_version_id.as_deref(),
+            )?
+        {
+            return Ok(OpenOutcome::VersionNotFound);
+        }
 
         let dismissed_versions = if include_human_only {
             HashSet::new()
@@ -269,6 +290,7 @@ impl TruthStore {
             conn,
             memory_id.as_str(),
             &target_vid,
+            mem.effective_version_id.as_deref(),
             include_human_only,
             &dismissed_versions,
         )?;
@@ -786,13 +808,15 @@ fn compute_unverified(
     }
 
     if mem.effective_basis == Some(EffectiveBasis::HumanVerbatim) {
+        let anchor_at = crate::reflect::load_reflect_anchor_at(conn, ver.meta.version_id.as_str())?
+            .unwrap_or(ver.meta.recorded_at);
         let origin = QuoteOrigin {
             scope: mem.scope,
             project_id: mem.project_id.as_deref(),
             origin_project_id: ver.origin_project_id.as_deref(),
             provider: ver.provider.as_deref(),
             native_session_id: ver.native_session_id.as_deref(),
-            recorded_at: ver.meta.recorded_at,
+            recorded_at: anchor_at,
         };
         let verified =
             load_reverified_verbatim_excerpt(conn, ver.meta.version_id.as_str(), &origin)?;
@@ -842,6 +866,7 @@ fn load_other_versions(
     conn: &Connection,
     memory_id: &str,
     selected_version_id: &str,
+    effective_version_id: Option<&str>,
     include_human_only: bool,
     dismissed_versions: &HashSet<String>,
 ) -> Result<(Vec<VersionMeta>, usize), StoreError> {
@@ -854,7 +879,14 @@ fn load_other_versions(
         if meta.version_id.as_str() == selected_version_id {
             continue;
         }
-        if !include_human_only && dismissed_versions.contains(meta.version_id.as_str()) {
+        if !include_human_only
+            && (dismissed_versions.contains(meta.version_id.as_str())
+                || crate::reflect::is_version_hidden_from_agent(
+                    conn,
+                    meta.version_id.as_str(),
+                    effective_version_id,
+                )?)
+        {
             continue;
         }
         total += 1;
@@ -1003,6 +1035,7 @@ fn load_history_versions(
         let native_session_id: Option<String> = row.get(3)?;
         let session_id: Option<String> = row.get(4)?;
         let recorded_at: i64 = row.get(5)?;
+        let background: bool = row.get(6)?;
         out.push(MemoryVersionProvenance {
             version_id: VersionId::from_raw(vid),
             author_kind: parse_stored::<AuthorKind>(&author_s, "memory_versions.author_kind")?,
@@ -1010,6 +1043,7 @@ fn load_history_versions(
             native_session_id,
             session_id: session_id.map(SessionId::from_raw),
             recorded_at,
+            background,
         });
     }
     Ok(out)

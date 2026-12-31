@@ -25,6 +25,7 @@ siltbed-daemon = { workspace = true }
 siltbed-embed = { workspace = true }
 siltbed-human-api = { workspace = true }
 siltbed-mcp = { workspace = true }
+siltbed-reflect = { workspace = true }
 siltbed-store = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

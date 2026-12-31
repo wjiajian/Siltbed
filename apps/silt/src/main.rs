@@ -68,7 +68,7 @@ fn finish_runtime(runtime: tokio::runtime::Runtime, is_daemon: bool) {
     }
 }
 
-fn has_embedding_json_flag<I, S>(args: I) -> bool
+fn has_structured_json_flag<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -77,7 +77,7 @@ where
     let Some(first) = iter.next() else {
         return false;
     };
-    if first.as_ref() != "embedding" {
+    if first.as_ref() != "embedding" && first.as_ref() != "reflect" {
         return false;
     }
     for arg in iter {
@@ -108,15 +108,25 @@ fn main() -> ExitCode {
                 let _ = err.print();
                 return ExitCode::SUCCESS;
             }
-            if has_embedding_json_flag(std::env::args_os()) {
-                return cli::embedding_json::emit_json_error("invalid_arguments");
+            if has_structured_json_flag(std::env::args_os()) {
+                return cli::config_store::emit_json_error("invalid_arguments");
             }
             err.exit();
         }
     };
+    let suppress_stderr_logs = matches!(
+        cli.command,
+        Commands::Human(cli::HumanCommand::Embedding(ref emb)) if emb.is_json()
+    ) || matches!(
+        cli.command,
+        Commands::Human(cli::HumanCommand::Reflect(ref r)) if r.is_json()
+    );
     let paths = match resolve_paths() {
         Ok(p) => p,
         Err(err) => {
+            if suppress_stderr_logs {
+                return cli::config_store::emit_json_error("config_unreadable");
+            }
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
@@ -130,10 +140,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let suppress_stderr_logs = matches!(
-        cli.command,
-        Commands::Human(cli::HumanCommand::Embedding(ref emb)) if emb.is_json()
-    );
     if !suppress_stderr_logs {
         init_stderr_tracing();
     }
@@ -359,6 +365,9 @@ async fn run_doctor(paths: &SiltbedPaths) -> ExitCode {
     if !cli::embedding::print_doctor_line(paths) {
         ok = false;
     }
+    if !cli::reflect::print_doctor_line(paths) {
+        ok = false;
+    }
 
     check_doctor_daemon(paths).await;
 
@@ -389,6 +398,10 @@ async fn check_doctor_daemon(paths: &SiltbedPaths) {
             if let Ok(emb) = client.embedding().await {
                 cli::embedding::print_doctor_query_warning(&emb);
             }
+            let reflect_res = client
+                .reflect(&siltbed_core::api::human::HumanReflectRequest::default())
+                .await;
+            cli::reflect::print_doctor_daemon_note(reflect_res.as_ref().map(|r| &r.status));
         }
         Err(err) => println!("  memoryd:      unreachable ({err})"),
     }

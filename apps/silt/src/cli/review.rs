@@ -83,6 +83,7 @@ pub async fn run_review(paths: &SiltbedPaths, args: ReviewArgs) -> ExitCode {
         project_id: args.project.map(ProjectId::from_raw),
         provider: args.provider,
         native_session_id: args.session,
+        background_only: false,
     };
 
     if args.interactive {

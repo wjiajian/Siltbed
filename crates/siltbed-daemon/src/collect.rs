@@ -18,6 +18,7 @@ use std::time::Instant;
 use siltbed_adapters::{ParseLimits, VendorHomes};
 use siltbed_core::api::human::{MemoryImportSummary, ScanReport, SourceErrorBrief, SourceSetting};
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::reflect::ReflectEngineKind;
 use siltbed_store::{StoreError, TruthStore};
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -35,6 +36,15 @@ pub struct CollectorConfig {
     pub home: Option<PathBuf>,
     pub homes: VendorHomes,
     pub clock: Clock,
+}
+
+/// Callbacks connecting collector events to the background reflection worker (§10.4, §10.5).
+#[derive(Clone, Default)]
+pub struct ReflectCollectorHooks {
+    /// Invoked after every completed collection round.
+    pub on_round_end: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Invoked once when an ignored transcript under `<root>/run/reflect/` is encountered.
+    pub on_session_left_behind: Option<Arc<dyn Fn(ReflectEngineKind) + Send + Sync>>,
 }
 
 #[derive(Debug, Error)]
@@ -240,12 +250,35 @@ pub fn spawn(
     config: CollectorConfig,
     writer: WriterHandle,
 ) -> Result<(CollectorHandle, CollectorThread), CollectError> {
-    spawn_with_limits(config, writer, ParseLimits::default())
+    spawn_with_hooks_and_limits(
+        config,
+        writer,
+        ReflectCollectorHooks::default(),
+        ParseLimits::default(),
+    )
 }
 
+pub fn spawn_with_reflect_hooks(
+    config: CollectorConfig,
+    writer: WriterHandle,
+    reflect_hooks: ReflectCollectorHooks,
+) -> Result<(CollectorHandle, CollectorThread), CollectError> {
+    spawn_with_hooks_and_limits(config, writer, reflect_hooks, ParseLimits::default())
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_with_limits(
     config: CollectorConfig,
     writer: WriterHandle,
+    limits: ParseLimits,
+) -> Result<(CollectorHandle, CollectorThread), CollectError> {
+    spawn_with_hooks_and_limits(config, writer, ReflectCollectorHooks::default(), limits)
+}
+
+fn spawn_with_hooks_and_limits(
+    config: CollectorConfig,
+    writer: WriterHandle,
+    reflect_hooks: ReflectCollectorHooks,
     limits: ParseLimits,
 ) -> Result<(CollectorHandle, CollectorThread), CollectError> {
     let ro_truth = TruthStore::open_read_only(&config.paths.store_db())?;
@@ -272,6 +305,7 @@ pub(crate) fn spawn_with_limits(
     let mut runner = CollectorRunner::new(
         ro_truth,
         writer,
+        &config.paths,
         config.home,
         config.homes,
         config.clock,
@@ -280,6 +314,7 @@ pub(crate) fn spawn_with_limits(
         source_errors,
         memory_imports,
         Arc::clone(&watcher),
+        reflect_hooks,
         #[cfg(test)]
         Arc::clone(&test_hooks),
     );

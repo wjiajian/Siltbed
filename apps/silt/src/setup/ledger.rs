@@ -1005,10 +1005,26 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), LedgerError> {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(PRIVATE_DIR_MODE);
             }
-            builder.create(dir).map_err(|source| LedgerError::Io {
-                context: "create_private_dir",
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(source) => {
+                    return Err(LedgerError::Io {
+                        context: "create_private_dir",
+                        source,
+                    });
+                }
+            }
+            let meta = fs::symlink_metadata(dir).map_err(|source| LedgerError::Io {
+                context: "stat_private_dir",
                 source,
             })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(LedgerError::UnsafePath(
+                    dir.to_path_buf(),
+                    "expected a real directory, not a symlink or file",
+                ));
+            }
         }
         Err(source) => {
             return Err(LedgerError::Io {

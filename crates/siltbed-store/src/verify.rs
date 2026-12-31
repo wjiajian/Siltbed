@@ -29,7 +29,7 @@ use siltbed_core::model::SourceState;
 use crate::StoreError;
 use crate::evidence::{
     BOUND_EVIDENCE_SQL, EVIDENCE_WINDOW_AFTER_MS, EVIDENCE_WINDOW_BEFORE_MS,
-    MESSAGE_HUMAN_TIME_RANGE_SQL, RETRY_EVIDENCE_SQL, message_of_event,
+    MESSAGE_HUMAN_TIME_RANGE_SQL, RETRY_EVIDENCE_SQL, RETRY_REFLECT_EVIDENCE_SQL, message_of_event,
 };
 use crate::memory::AutoVerifyRowOutcome;
 use crate::truth::{CHANGE_LOG_NONCE_BYTES, TruthStore, read_change_log_nonce};
@@ -785,6 +785,7 @@ fn collect_tasks_into(
         let mut bound_stmt = conn.prepare_cached(BOUND_EVIDENCE_SQL)?;
         let mut time_range_stmt = conn.prepare_cached(MESSAGE_HUMAN_TIME_RANGE_SQL)?;
         let mut retry_stmt = conn.prepare_cached(RETRY_EVIDENCE_SQL)?;
+        let mut retry_reflect_stmt = conn.prepare_cached(RETRY_REFLECT_EVIDENCE_SQL)?;
 
         for (provider, dedupe_key) in &new_messages {
             for at in bound_stmt.query_map(params![provider, dedupe_key], position_from_row)? {
@@ -798,17 +799,18 @@ fn collect_tasks_into(
             if let (Some(min_occ), Some(max_occ)) = (min_occ, max_occ) {
                 let min_recorded = min_occ.saturating_sub(EVIDENCE_WINDOW_AFTER_MS);
                 let max_recorded = max_occ.saturating_add(EVIDENCE_WINDOW_BEFORE_MS);
-                for at in retry_stmt.query_map(
-                    params![
-                        provider,
-                        dedupe_key,
-                        min_recorded,
-                        max_recorded,
-                        EVIDENCE_WINDOW_BEFORE_MS,
-                        EVIDENCE_WINDOW_AFTER_MS,
-                    ],
-                    position_from_row,
-                )? {
+                let retry_params = params![
+                    provider,
+                    dedupe_key,
+                    min_recorded,
+                    max_recorded,
+                    EVIDENCE_WINDOW_BEFORE_MS,
+                    EVIDENCE_WINDOW_AFTER_MS,
+                ];
+                for at in retry_stmt.query_map(retry_params, position_from_row)? {
+                    add(at?, TaskTrigger::CandidateSearch);
+                }
+                for at in retry_reflect_stmt.query_map(retry_params, position_from_row)? {
                     add(at?, TaskTrigger::CandidateSearch);
                 }
             }

@@ -2306,6 +2306,7 @@ async fn d4_undo_session_plan_changed_nothing_to_undo_reapproval_and_matches_cli
                 },
             ],
             needs_approval: true,
+            background: false,
         }],
         skipped: Vec::new(),
         needs_approval_count: 1,

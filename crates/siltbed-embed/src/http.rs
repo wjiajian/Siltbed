@@ -11,12 +11,18 @@
 //!   response bodies, request text, API keys, or full URLs.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use siltbed_core::embedding::{EmbedKind, EmbedSpec, VerifiedEgressTexts, check_and_normalize};
 use thiserror::Error;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, NextTimeout, RustlsConnector, TcpConnector, Transport,
+};
 
 use crate::EmbedError;
 use crate::config::OpenAiCompatibleConfig;
@@ -24,9 +30,413 @@ use crate::secrets;
 
 const HTTP_USER_AGENT: &str = "siltbed";
 const MAX_RETRY_AFTER: Duration = Duration::from_hours(1);
+const CANCEL_READ_SLICE: Duration = Duration::from_millis(100);
 const BASE_RESPONSE_OVERHEAD_BYTES: usize = 64 * 1024;
 const PER_ITEM_OVERHEAD_BYTES: usize = 256;
 const BYTES_PER_FLOAT_BOUND: usize = 32;
+
+/// Fixed-code error returned by the shared OpenAI-compatible JSON HTTP client (`docs/MODULES_AND_ACCESS.md` §4.7).
+///
+/// Messages are intentionally static and never contain response bodies, request payloads,
+/// API keys, or full endpoint URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum HttpClientError {
+    #[error("remote endpoint rejected credentials")]
+    Unauthorized,
+    #[error("remote endpoint rate limited the request")]
+    RateLimited { retry_after: Option<Duration> },
+    #[error("remote endpoint rejected the request")]
+    Rejected,
+    #[error("remote endpoint returned a server error")]
+    ServerError,
+    #[error("remote endpoint attempted an HTTP redirect")]
+    Redirect,
+    #[error("remote request timed out")]
+    Timeout,
+    #[error("failed to connect to remote endpoint")]
+    ConnectionFailed,
+    #[error("TLS verification failed for remote endpoint")]
+    TlsError,
+    #[error("remote endpoint returned an invalid response")]
+    BadResponse,
+    #[error("remote API key file is missing or invalid")]
+    ApiKeyMissing,
+    #[error("remote request was cancelled")]
+    Cancelled,
+}
+
+impl HttpClientError {
+    /// Stable machine-readable error code matching §4.7 verbatim.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "http_unauthorized",
+            Self::RateLimited { .. } => "http_rate_limited",
+            Self::Rejected => "http_rejected",
+            Self::ServerError => "http_server_error",
+            Self::Redirect => "http_redirect",
+            Self::Timeout => "timeout",
+            Self::ConnectionFailed => "connection_failed",
+            Self::TlsError => "tls_error",
+            Self::BadResponse => "bad_response",
+            Self::ApiKeyMissing => "api_key_missing",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimited { retry_after } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+/// Target endpoint and authentication settings for [`post_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct HttpJsonEndpoint<'a> {
+    pub url: &'a str,
+    pub is_loopback_http: bool,
+    pub api_key_name: Option<&'a str>,
+    pub secrets_dir: &'a Path,
+}
+
+/// TCP-level connector sitting directly below [`RustlsConnector`] so cancellation checks and
+/// short read slices apply uniformly to TLS handshakes, HTTP response headers, fixed-length bodies,
+/// and chunked bodies (`docs/REFLECT_PLAN.md` §10.8).
+struct CancellableTcpConnector {
+    inner: TcpConnector,
+    cancel: Arc<AtomicBool>,
+    slice_reads: bool,
+    deadline: Instant,
+    #[cfg(test)]
+    after_connect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for CancellableTcpConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellableTcpConnector")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CancellableTcpConnector {
+    fn new(cancel: Arc<AtomicBool>, slice_reads: bool, deadline: Instant) -> Self {
+        Self {
+            inner: TcpConnector::default(),
+            cancel,
+            slice_reads,
+            deadline,
+            #[cfg(test)]
+            after_connect_hook: None,
+        }
+    }
+}
+
+struct CancellableTransport<T: Transport> {
+    inner: T,
+    cancel: Arc<AtomicBool>,
+    slice_reads: bool,
+    deadline: Instant,
+}
+
+impl<T: Transport> std::fmt::Debug for CancellableTransport<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellableTransport")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+fn cancelled_io_err() -> ureq::Error {
+    // Use `ConnectionAborted` (NEVER `Interrupted`, which `std::io::Read::read_to_end` and
+    // `rustls` retry in a tight spin loop instead of aborting).
+    ureq::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "cancelled",
+    ))
+}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+        .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)))
+}
+
+fn is_slice_timeout_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(e) => is_io_timeout(e),
+        _ => false,
+    }
+}
+
+impl Connector<()> for CancellableTcpConnector {
+    type Out = CancellableTransport<<TcpConnector as Connector<()>>::Out>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_io_err());
+        }
+        let Some(transport) = self.inner.connect(details, chained)? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        if let Some(ref hook) = self.after_connect_hook {
+            hook();
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_io_err());
+        }
+        Ok(Some(CancellableTransport {
+            inner: transport,
+            cancel: Arc::clone(&self.cancel),
+            slice_reads: self.slice_reads,
+            deadline: self.deadline,
+        }))
+    }
+}
+
+impl<T: Transport> Transport for CancellableTransport<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_io_err());
+        }
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_io_err());
+        }
+        if !self.slice_reads {
+            return self.inner.await_input(timeout);
+        }
+        let call_deadline = match timeout.after {
+            ureq::unversioned::transport::time::Duration::Exact(d) => {
+                (Instant::now() + d).min(self.deadline)
+            }
+            ureq::unversioned::transport::time::Duration::NotHappening => self.deadline,
+        };
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(cancelled_io_err());
+            }
+            let Some(rem) = call_deadline.checked_duration_since(Instant::now()) else {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            };
+            if rem.is_zero() {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let slice = rem.min(CANCEL_READ_SLICE);
+            let slice_timeout = NextTimeout {
+                after: ureq::unversioned::transport::time::Duration::Exact(slice),
+                reason: timeout.reason,
+                per_read: None,
+                per_write: timeout.per_write,
+            };
+            match self.inner.await_input(slice_timeout) {
+                Ok(has_data) => return Ok(has_data),
+                Err(err) if is_slice_timeout_error(&err) => {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        return Err(cancelled_io_err());
+                    }
+                    if Instant::now() >= call_deadline {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.cancel.load(Ordering::SeqCst) && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+/// Send an HTTP `POST` request with a JSON body using Siltbed's hardened HTTP policy (§4.7):
+/// - Zero redirects (`max_redirects(0)`)
+/// - Environment proxies disabled (`proxy(None)`)
+/// - Fixed `User-Agent: siltbed`
+/// - HTTPS-only unless explicitly marked `is_loopback_http`
+/// - Lazy secret file loading with permission/symlink checks before opening any socket
+/// - Bounded response size (`max_response_bytes`) and global `deadline`
+/// - Fixed error codes that never echo response bodies, request payloads, keys, or URLs
+pub fn post_json(
+    endpoint: &HttpJsonEndpoint<'_>,
+    body_bytes: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+    on_send: impl FnOnce(),
+) -> Result<Vec<u8>, HttpClientError> {
+    post_json_with_connector(
+        endpoint,
+        body_bytes,
+        max_response_bytes,
+        deadline,
+        CancellableTcpConnector::new(Arc::new(AtomicBool::new(false)), false, deadline),
+        on_send,
+    )
+}
+
+/// Like [`post_json`], additionally checking `cancel` before loading secrets, before connecting,
+/// before writing request bytes, and in short read slices below TLS (covering TLS handshake,
+/// response headers, fixed-length bodies, and chunked bodies) so cancellation ends both the worker
+/// thread and TCP connection promptly (`docs/REFLECT_PLAN.md` §10.8).
+pub fn post_json_cancellable(
+    endpoint: &HttpJsonEndpoint<'_>,
+    body_bytes: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    on_send: impl FnOnce(),
+) -> Result<Vec<u8>, HttpClientError> {
+    post_json_with_connector(
+        endpoint,
+        body_bytes,
+        max_response_bytes,
+        deadline,
+        CancellableTcpConnector::new(cancel, true, deadline),
+        on_send,
+    )
+}
+
+fn post_json_with_connector(
+    endpoint: &HttpJsonEndpoint<'_>,
+    body_bytes: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+    connector: CancellableTcpConnector,
+    on_send: impl FnOnce(),
+) -> Result<Vec<u8>, HttpClientError> {
+    let cancel = Arc::clone(&connector.cancel);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(HttpClientError::Cancelled);
+    }
+
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(HttpClientError::Timeout);
+    };
+    if remaining.is_zero() {
+        return Err(HttpClientError::Timeout);
+    }
+
+    // Load API key lazily right before the request; reject before opening any socket.
+    let secret = match endpoint.api_key_name {
+        Some(name) => Some(
+            secrets::read_secret(endpoint.secrets_dir, name)
+                .map_err(|_| HttpClientError::ApiKeyMissing)?,
+        ),
+        None => None,
+    };
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(HttpClientError::Cancelled);
+    }
+
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(HTTP_USER_AGENT)
+        .https_only(!endpoint.is_loopback_http)
+        .timeout_global(Some(remaining))
+        .no_delay(true)
+        .build();
+    let chained_connector = ().chain(connector).chain(RustlsConnector::default());
+    let agent = ureq::Agent::with_parts(config, chained_connector, DefaultResolver::default());
+
+    let mut req = agent
+        .post(endpoint.url)
+        .header("Content-Type", "application/json");
+    if let Some(ref key) = secret {
+        req = req.header("Authorization", &format!("Bearer {}", key.as_str()));
+    }
+
+    on_send();
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(HttpClientError::Cancelled);
+    }
+
+    let response = req.send(body_bytes).map_err(|err| {
+        if cancel.load(Ordering::SeqCst) {
+            HttpClientError::Cancelled
+        } else {
+            classify_ureq_error(&err)
+        }
+    })?;
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(HttpClientError::Cancelled);
+    }
+
+    let status = response.status().as_u16();
+    match status {
+        200 => {}
+        300..=399 => return Err(HttpClientError::Redirect),
+        401 | 403 => return Err(HttpClientError::Unauthorized),
+        429 => {
+            let retry_after = parse_retry_after(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            return Err(HttpClientError::RateLimited { retry_after });
+        }
+        400..=499 => return Err(HttpClientError::Rejected),
+        500..=599 => return Err(HttpClientError::ServerError),
+        _ => return Err(HttpClientError::BadResponse),
+    }
+
+    if let Some(cl) = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > max_response_bytes as u64
+    {
+        return Err(HttpClientError::BadResponse);
+    }
+
+    let mut body_buf = Vec::new();
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take((max_response_bytes as u64).saturating_add(1));
+    reader.read_to_end(&mut body_buf).map_err(|err| {
+        if cancel.load(Ordering::SeqCst) {
+            HttpClientError::Cancelled
+        } else if is_io_timeout(&err) || Instant::now() >= deadline {
+            HttpClientError::Timeout
+        } else {
+            HttpClientError::BadResponse
+        }
+    })?;
+    if body_buf.len() > max_response_bytes {
+        return Err(HttpClientError::BadResponse);
+    }
+
+    Ok(body_buf)
+}
 
 /// Fixed-code error returned by [`HttpEmbedder`] (§4.7).
 ///
@@ -58,6 +468,23 @@ pub enum HttpEmbedError {
     InputTooLong,
     #[error("egress permit spec_id does not match this HTTP embedder")]
     ConsentSpecMismatch,
+}
+
+impl From<HttpClientError> for HttpEmbedError {
+    fn from(err: HttpClientError) -> Self {
+        match err {
+            HttpClientError::Unauthorized => Self::Unauthorized,
+            HttpClientError::RateLimited { retry_after } => Self::RateLimited { retry_after },
+            HttpClientError::Rejected => Self::Rejected,
+            HttpClientError::ServerError => Self::ServerError,
+            HttpClientError::Redirect => Self::Redirect,
+            HttpClientError::Timeout | HttpClientError::Cancelled => Self::Timeout,
+            HttpClientError::ConnectionFailed => Self::ConnectionFailed,
+            HttpClientError::TlsError => Self::TlsError,
+            HttpClientError::BadResponse => Self::BadResponse,
+            HttpClientError::ApiKeyMissing => Self::ApiKeyMissing,
+        }
+    }
 }
 
 impl HttpEmbedError {
@@ -190,34 +617,7 @@ impl HttpEmbedder {
 
         let inputs = self.prepare_inputs(kind, texts, apply_prefix)?;
 
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(HttpEmbedError::Timeout);
-        };
-        if remaining.is_zero() {
-            return Err(HttpEmbedError::Timeout);
-        }
-
-        // Load API key lazily right before the request; reject before opening any socket.
-        let secret = match self.config.api_key_name.as_deref() {
-            Some(name) => Some(
-                secrets::read_secret(&self.secrets_dir, name)
-                    .map_err(|_| HttpEmbedError::ApiKeyMissing)?,
-            ),
-            None => None,
-        };
-
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(HTTP_USER_AGENT)
-            .https_only(!self.config.is_loopback_http)
-            .timeout_global(Some(remaining))
-            .no_delay(true)
-            .build()
-            .into();
-
-        let endpoint = format!("{}/embeddings", self.config.base_url);
+        let url = format!("{}/embeddings", self.config.base_url);
         let payload = EmbeddingsRequestBody {
             model: &self.config.model,
             input: &inputs,
@@ -225,65 +625,15 @@ impl HttpEmbedder {
             dimensions: self.config.send_dimensions.then_some(self.spec.dimensions),
         };
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| HttpEmbedError::BadResponse)?;
-
-        let mut req = agent
-            .post(&endpoint)
-            .header("Content-Type", "application/json");
-        if let Some(ref key) = secret {
-            req = req.header("Authorization", &format!("Bearer {}", key.as_str()));
-        }
-
-        on_send();
-
-        let response = req
-            .send(body_bytes.as_slice())
-            .map_err(|err| classify_ureq_error(&err))?;
-
-        let status = response.status().as_u16();
-        match status {
-            200 => {}
-            300..=399 => return Err(HttpEmbedError::Redirect),
-            401 | 403 => return Err(HttpEmbedError::Unauthorized),
-            429 => {
-                let retry_after = parse_retry_after(
-                    response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok()),
-                );
-                return Err(HttpEmbedError::RateLimited { retry_after });
-            }
-            400..=499 => return Err(HttpEmbedError::Rejected),
-            500..=599 => return Err(HttpEmbedError::ServerError),
-            _ => return Err(HttpEmbedError::BadResponse),
-        }
-
         let max_bytes = max_response_bytes(texts.len(), self.spec.dimensions);
-        if let Some(cl) = response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            && cl > max_bytes as u64
-        {
-            return Err(HttpEmbedError::BadResponse);
-        }
 
-        let mut body_buf = Vec::new();
-        let mut reader = response
-            .into_body()
-            .into_reader()
-            .take((max_bytes as u64).saturating_add(1));
-        reader.read_to_end(&mut body_buf).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
-                HttpEmbedError::Timeout
-            } else {
-                HttpEmbedError::BadResponse
-            }
-        })?;
-        if body_buf.len() > max_bytes {
-            return Err(HttpEmbedError::BadResponse);
-        }
+        let endpoint = HttpJsonEndpoint {
+            url: &url,
+            is_loopback_http: self.config.is_loopback_http,
+            api_key_name: self.config.api_key_name.as_deref(),
+            secrets_dir: &self.secrets_dir,
+        };
+        let body_buf = post_json(&endpoint, &body_bytes, max_bytes, deadline, on_send)?;
 
         parse_and_align_response(&body_buf, texts.len(), self.spec.dimensions)
     }
@@ -399,22 +749,20 @@ fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
 
-fn classify_ureq_error(err: &ureq::Error) -> HttpEmbedError {
+fn classify_ureq_error(err: &ureq::Error) -> HttpClientError {
     match err {
-        ureq::Error::Timeout(_) | ureq::Error::BodyStalled => HttpEmbedError::Timeout,
-        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => HttpEmbedError::Redirect,
+        ureq::Error::Timeout(_) | ureq::Error::BodyStalled => HttpClientError::Timeout,
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => HttpClientError::Redirect,
         ureq::Error::Tls(_)
         | ureq::Error::Rustls(_)
         | ureq::Error::Pem(_)
-        | ureq::Error::TlsRequired => HttpEmbedError::TlsError,
+        | ureq::Error::TlsRequired => HttpClientError::TlsError,
         ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
-            HttpEmbedError::ConnectionFailed
+            HttpClientError::ConnectionFailed
         }
-        ureq::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
-            HttpEmbedError::Timeout
-        }
-        ureq::Error::Io(_) => HttpEmbedError::ConnectionFailed,
-        _ => HttpEmbedError::BadResponse,
+        ureq::Error::Io(io_err) if is_io_timeout(io_err) => HttpClientError::Timeout,
+        ureq::Error::Io(_) => HttpClientError::ConnectionFailed,
+        _ => HttpClientError::BadResponse,
     }
 }
 
@@ -530,14 +878,18 @@ mod tests {
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 conn_c.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut req_buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut content_len = None;
+                let mut chunked = false;
                 let mut header_end = None;
                 loop {
                     match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => panic!("test HTTP server read failed: {e}"),
                         Ok(n) => {
                             req_buf.extend_from_slice(&tmp[..n]);
                             if header_end.is_none()
@@ -546,21 +898,40 @@ mod tests {
                                 header_end = Some(pos + 4);
                                 let hdr_text = String::from_utf8_lossy(&req_buf[..pos]);
                                 for line in hdr_text.lines() {
-                                    if let Some((k, v)) = line.split_once(':')
-                                        && k.eq_ignore_ascii_case("content-length")
-                                    {
-                                        content_len = v.trim().parse::<usize>().ok();
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().ok();
+                                        } else if k.eq_ignore_ascii_case("transfer-encoding")
+                                            && v.to_ascii_lowercase().contains("chunked")
+                                        {
+                                            chunked = true;
+                                        }
                                     }
                                 }
                             }
                             if let Some(hend) = header_end {
-                                let cl = content_len.unwrap_or(0);
-                                if req_buf.len() >= hend + cl {
+                                if let Some(cl) = content_len {
+                                    if req_buf.len() >= hend + cl {
+                                        break;
+                                    }
+                                } else if chunked {
+                                    if req_buf[hend..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                                        break;
+                                    }
+                                } else {
                                     break;
                                 }
                             }
                         }
                     }
+                }
+                let hend = header_end.expect("test HTTP server did not receive full headers");
+                if let Some(cl) = content_len {
+                    assert_eq!(
+                        req_buf.len() - hend,
+                        cl,
+                        "test HTTP server read truncated body"
+                    );
                 }
                 cap_c.lock().unwrap().push(CapturedRequest {
                     raw: String::from_utf8_lossy(&req_buf).into_owned(),
@@ -973,5 +1344,347 @@ mod tests {
             assert_eq!(res.is_ok(), expect_ok);
             assert_eq!(count.load(Ordering::SeqCst), before + 1);
         }
+    }
+
+    #[test]
+    fn post_json_cancellable_checks_before_connect_and_before_write() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Cancel flips right before connect -> zero TCP connections accepted.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let url = format!("http://{addr}/v1/chat/completions");
+            let endpoint = HttpJsonEndpoint {
+                url: &url,
+                is_loopback_http: true,
+                api_key_name: None,
+                secrets_dir: tmp.path(),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_c = Arc::clone(&cancel);
+            let err = post_json_cancellable(
+                &endpoint,
+                b"{\"secret\":\"must_not_send\"}",
+                1024,
+                Instant::now() + Duration::from_secs(5),
+                cancel,
+                move || {
+                    cancel_c.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, HttpClientError::Cancelled);
+            assert!(
+                listener.accept().is_err(),
+                "must NOT connect after cancel flips before connect"
+            );
+        }
+
+        // 2. Cancel flips AFTER TCP connect and BEFORE writing HTTP bytes -> zero bytes sent!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let recv_c = Arc::clone(&received);
+            let srv = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf);
+                    recv_c.lock().unwrap().extend_from_slice(&buf);
+                }
+            });
+
+            let url = format!("http://{addr}/v1/chat/completions");
+            let endpoint = HttpJsonEndpoint {
+                url: &url,
+                is_loopback_http: true,
+                api_key_name: None,
+                secrets_dir: tmp.path(),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_hook = Arc::clone(&cancel);
+            let mut connector =
+                CancellableTcpConnector::new(cancel, true, Instant::now() + Duration::from_secs(5));
+            connector.after_connect_hook = Some(Arc::new(move || {
+                cancel_hook.store(true, Ordering::SeqCst);
+            }));
+            let err = post_json_with_connector(
+                &endpoint,
+                b"{\"secret\":\"must_not_write\"}",
+                1024,
+                Instant::now() + Duration::from_secs(5),
+                connector,
+                || {},
+            )
+            .unwrap_err();
+            srv.join().unwrap();
+            assert_eq!(err, HttpClientError::Cancelled);
+            assert!(
+                received.lock().unwrap().is_empty(),
+                "must NOT write any request bytes after cancel flips before write"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn post_json_cancellable_aborts_hung_response_within_1s_and_preserves_slow_success_and_timeout()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Hung response: flipping `cancel` terminates `post_json_cancellable` and closes the
+        //    TCP socket within 1 second even while the server keeps its socket open!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/v1/chat/completions");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_c = Arc::clone(&cancel);
+            let tmp_root = tmp.path().to_path_buf();
+            let client = thread::spawn(move || {
+                let endpoint = HttpJsonEndpoint {
+                    url: &url,
+                    is_loopback_http: true,
+                    api_key_name: None,
+                    secrets_dir: &tmp_root,
+                };
+                post_json_cancellable(
+                    &endpoint,
+                    b"{}",
+                    1024,
+                    Instant::now() + Duration::from_secs(10),
+                    cancel_c,
+                    || {},
+                )
+            });
+
+            let (mut srv_stream, _) = listener.accept().unwrap();
+            srv_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut req_buf = [0u8; 4096];
+            assert!(srv_stream.read(&mut req_buf).unwrap() > 0);
+
+            let t0 = Instant::now();
+            cancel.store(true, Ordering::SeqCst);
+            let err = client.join().unwrap().unwrap_err();
+            let elapsed = t0.elapsed();
+            assert_eq!(err, HttpClientError::Cancelled);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "cancelled HTTP read must return within 1s, took {elapsed:?}"
+            );
+            // Peer socket must observe EOF (client closed connection) promptly once any remaining
+            // buffered request body bytes are drained.
+            let mut tail = Vec::new();
+            srv_stream
+                .read_to_end(&mut tail)
+                .expect("client socket must close promptly after cancel");
+        }
+
+        // 2. Slow response spanning multiple read slices (~300ms) still succeeds under 5s deadline.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                thread::sleep(Duration::from_millis(320));
+                let body = b"{\"ok\":true}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            });
+            let url = format!("http://{addr}/v1/chat/completions");
+            let endpoint = HttpJsonEndpoint {
+                url: &url,
+                is_loopback_http: true,
+                api_key_name: None,
+                secrets_dir: tmp.path(),
+            };
+            let bytes = post_json_cancellable(
+                &endpoint,
+                b"{}",
+                1024,
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+                || {},
+            )
+            .unwrap();
+            srv.join().unwrap();
+            assert_eq!(bytes, b"{\"ok\":true}");
+        }
+
+        // 3. Overall deadline (~300ms) is still enforced accurately as Timeout when not cancelled.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/v1/chat/completions");
+            let tmp_root = tmp.path().to_path_buf();
+            let t0 = Instant::now();
+            let client = thread::spawn(move || {
+                let endpoint = HttpJsonEndpoint {
+                    url: &url,
+                    is_loopback_http: true,
+                    api_key_name: None,
+                    secrets_dir: &tmp_root,
+                };
+                post_json_cancellable(
+                    &endpoint,
+                    b"{}",
+                    1024,
+                    Instant::now() + Duration::from_millis(300),
+                    Arc::new(AtomicBool::new(false)),
+                    || {},
+                )
+            });
+            let (mut srv_stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = srv_stream.read(&mut buf);
+            let err = client.join().unwrap().unwrap_err();
+            let elapsed = t0.elapsed();
+            assert_eq!(err, HttpClientError::Timeout);
+            assert!(
+                elapsed >= Duration::from_millis(220) && elapsed < Duration::from_secs(2),
+                "expected ~300ms overall timeout, got {elapsed:?}"
+            );
+            drop(srv_stream);
+        }
+    }
+
+    fn run_cancel_mid_flight_case(mode: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = mode == "tls";
+        let flag = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&flag);
+        let secrets_dir = tmp.path().to_path_buf();
+        let handle = thread::spawn(move || {
+            let url = format!("{}://{addr}/v1", if tls { "https" } else { "http" });
+            let ep = HttpJsonEndpoint {
+                url: &url,
+                is_loopback_http: !tls,
+                api_key_name: None,
+                secrets_dir: &secrets_dir,
+            };
+            post_json_cancellable(
+                &ep,
+                b"{}",
+                1024,
+                Instant::now() + Duration::from_secs(5),
+                c,
+                || {},
+            )
+        });
+
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(socket.read(&mut buf).unwrap() > 0);
+        if !tls {
+            if mode == "length" {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                    .unwrap();
+            } else {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+                    .unwrap();
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+        if mode == "success" {
+            socket.write_all(b"1\r\n}\r\n0\r\n\r\n").unwrap();
+            assert_eq!(handle.join().unwrap().unwrap(), b"{}");
+            return;
+        }
+
+        let t0 = Instant::now();
+        flag.store(true, Ordering::SeqCst);
+        while !handle.is_finished() && t0.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let finished_within_1s = handle.is_finished();
+        let elapsed = t0.elapsed();
+        drop(socket);
+        assert!(
+            finished_within_1s,
+            "mode={mode}: worker still active after {elapsed:?} (must exit within 1s on cancel)"
+        );
+        assert_eq!(handle.join().unwrap(), Err(HttpClientError::Cancelled));
+        assert_eq!(
+            Arc::strong_count(&flag),
+            1,
+            "mode={mode}: cancel Arc must have no lingering background owners"
+        );
+    }
+
+    #[test]
+    fn post_json_cancellable_aborts_fixed_length_body_within_1s() {
+        run_cancel_mid_flight_case("length");
+    }
+
+    #[test]
+    fn post_json_cancellable_aborts_chunked_body_within_1s() {
+        run_cancel_mid_flight_case("chunked");
+    }
+
+    #[test]
+    fn post_json_cancellable_aborts_stalled_tls_handshake_within_1s() {
+        run_cancel_mid_flight_case("tls");
+    }
+
+    #[test]
+    fn post_json_cancellable_slow_chunked_response_succeeds() {
+        run_cancel_mid_flight_case("success");
+    }
+
+    #[test]
+    fn post_json_cancellable_stalled_tls_handshake_times_out_as_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secrets_dir = tmp.path().to_path_buf();
+        let t0 = Instant::now();
+        let handle = thread::spawn(move || {
+            let url = format!("https://{addr}/v1");
+            let ep = HttpJsonEndpoint {
+                url: &url,
+                is_loopback_http: false,
+                api_key_name: None,
+                secrets_dir: &secrets_dir,
+            };
+            post_json_cancellable(
+                &ep,
+                b"{}",
+                1024,
+                Instant::now() + Duration::from_millis(300),
+                Arc::new(AtomicBool::new(false)),
+                || {},
+            )
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(socket.read(&mut buf).unwrap() > 0);
+        let err = handle.join().unwrap().unwrap_err();
+        let elapsed = t0.elapsed();
+        drop(socket);
+        assert_eq!(err, HttpClientError::Timeout);
+        assert!(
+            elapsed >= Duration::from_millis(220) && elapsed < Duration::from_secs(2),
+            "expected ~300ms TLS handshake timeout, got {elapsed:?}"
+        );
     }
 }

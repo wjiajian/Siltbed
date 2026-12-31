@@ -1,11 +1,15 @@
 //! Pure-text parsing and comment-preserving editing for `[retrieval]` and `[embedding.*]` in
 //! `config.toml` (`docs/MODULES_AND_ACCESS.md` §4.5, §4.7, §5).
 
+use std::fs;
+use std::io;
+use std::path::Path;
+
 use thiserror::Error;
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 use crate::catalog::{self, BuiltinModel};
-use crate::secrets::validate_secret_name;
+use crate::secrets::{list_secret_entry_names, validate_secret_name};
 use siltbed_core::embedding::{EmbedSpec, Pooling};
 
 const SUPPORTED_CONFIG_VERSION: i64 = 1;
@@ -420,6 +424,11 @@ pub struct UpsertOpenAiCompatibleResult {
     pub profile: OpenAiCompatibleConfig,
     /// Secret name under `<root>/secrets/` to write when `set_api_key` was requested.
     pub secret_name: Option<String>,
+    /// `true` when the secret file must be created exclusively (`O_CREAT | O_EXCL`, never
+    /// overwriting an existing file); `false` only for same-profile same-origin in-place updates.
+    pub secret_create_new: bool,
+    /// Previous secret name rotated away when replacing a profile on a new origin (§11.2).
+    pub replaced_secret_name: Option<String>,
 }
 
 /// Add or update `[embedding.<name>]` (`kind = "openai-compatible"`) in `config.toml` without
@@ -430,6 +439,17 @@ pub struct UpsertOpenAiCompatibleResult {
 pub fn upsert_openai_compatible(
     text: &str,
     input: &UpsertOpenAiCompatibleInput<'_>,
+) -> Result<UpsertOpenAiCompatibleResult, ConfigError> {
+    upsert_openai_compatible_with_secrets_dir(text, input, None)
+}
+
+/// Like [`upsert_openai_compatible`], additionally checking `secrets_dir` on disk when allocating
+/// a fresh secret filename after an origin change (§11.2).
+#[allow(clippy::too_many_lines)]
+pub fn upsert_openai_compatible_with_secrets_dir(
+    text: &str,
+    input: &UpsertOpenAiCompatibleInput<'_>,
+    secrets_dir: Option<&Path>,
 ) -> Result<UpsertOpenAiCompatibleResult, ConfigError> {
     if !validate_profile_name(input.name) {
         return Err(ConfigError::InvalidStructure {
@@ -466,28 +486,38 @@ pub fn upsert_openai_compatible(
     let new_url = normalize_base_url(input.base_url)
         .map_err(|reason| ConfigError::InvalidStructure { reason })?;
 
-    if input.replace && !input.set_api_key && existing.has_api_key {
-        let old_origin = existing
-            .base_url
-            .as_deref()
-            .and_then(|raw| normalize_base_url(raw).ok())
-            .map(|n| (n.scheme, n.host, n.port));
-        let new_origin = (new_url.scheme, new_url.host, new_url.port);
-        if old_origin.as_ref() != Some(&new_origin) {
-            return Err(ConfigError::InvalidStructure {
-                reason: "key_required",
-            });
-        }
+    let old_origin = existing
+        .base_url
+        .as_deref()
+        .and_then(|raw| normalize_base_url(raw).ok())
+        .map(|n| (n.scheme, n.host, n.port));
+    let new_origin = (new_url.scheme, new_url.host, new_url.port);
+    let origin_changed = input.replace && old_origin.as_ref() != Some(&new_origin);
+
+    if origin_changed && !input.set_api_key && existing.has_api_key {
+        return Err(ConfigError::InvalidStructure {
+            reason: "key_required",
+        });
     }
 
-    let target_secret_name = if input.set_api_key {
-        Some(resolve_upsert_secret_name(
+    let (target_secret_name, secret_create_new, replaced_secret_name) = if input.set_api_key {
+        let reuse_in_place = input.replace && !origin_changed;
+        let resolved = resolve_upsert_secret_with_rotation(
             &doc,
             input.name,
             existing.api_key_name,
-        )?)
+            reuse_in_place,
+            Some(input.name),
+            None,
+            secrets_dir,
+        )?;
+        (
+            Some(resolved.secret_name),
+            resolved.create_new,
+            resolved.replaced_secret_name,
+        )
     } else {
-        None
+        (None, false, None)
     };
 
     let dims_i64 = i64::try_from(input.dimensions).map_err(|_| ConfigError::InvalidStructure {
@@ -535,6 +565,8 @@ pub fn upsert_openai_compatible(
             config_text,
             profile: cfg,
             secret_name: target_secret_name,
+            secret_create_new,
+            replaced_secret_name,
         }),
         Some(ConfiguredProfile::Invalid { reason, .. }) => {
             Err(ConfigError::InvalidStructure { reason })
@@ -545,7 +577,7 @@ pub fn upsert_openai_compatible(
     }
 }
 
-fn upsert_str_preserving_decor(table: &mut dyn TableLike, key: &str, new_str: &str) {
+pub fn upsert_str_preserving_decor(table: &mut dyn TableLike, key: &str, new_str: &str) {
     if let Some(item) = table.get_mut(key) {
         if let Some(existing) = item.as_value_mut() {
             if existing.as_str() == Some(new_str) {
@@ -602,7 +634,25 @@ fn upsert_float_preserving_decor(table: &mut dyn TableLike, key: &str, new_float
     table.insert(key, value(new_float));
 }
 
-fn render_doc_preserving_line_endings(original: &str, doc: &DocumentMut) -> String {
+pub fn upsert_bool_preserving_decor(table: &mut dyn TableLike, key: &str, new_bool: bool) {
+    if let Some(item) = table.get_mut(key) {
+        if let Some(existing) = item.as_value_mut() {
+            if existing.as_bool() == Some(new_bool) {
+                return;
+            }
+            let decor = existing.decor().clone();
+            let mut updated = toml_edit::Value::from(new_bool);
+            *updated.decor_mut() = decor;
+            *existing = updated;
+            return;
+        }
+        *item = value(new_bool);
+        return;
+    }
+    table.insert(key, value(new_bool));
+}
+
+pub fn render_doc_preserving_line_endings(original: &str, doc: &DocumentMut) -> String {
     let mut raw_out = doc.to_string();
     let has_content = !original.trim().is_empty();
     let original_ends_with_newline = original.ends_with('\n');
@@ -708,31 +758,172 @@ fn check_upsert_existing_profile(
     })
 }
 
-fn resolve_upsert_secret_name(
+/// Return `true` if `file:<secret_name>` (ASCII case-insensitive) is referenced by any
+/// `[embedding.<other>]` profile (other than `skip_embedding`) or any `[reflect.engines.<other>]`
+/// engine (other than `skip_reflect_engine`) (`docs/REFLECT_PLAN.md` §11.2).
+pub fn is_secret_referenced_in_doc(
     doc: &DocumentMut,
-    name: &str,
-    existing_api_key_name: Option<String>,
-) -> Result<String, ConfigError> {
-    let candidate = existing_api_key_name.unwrap_or_else(|| name.to_owned());
+    secret_name: &str,
+    skip_embedding: Option<&str>,
+    skip_reflect_engine: Option<&str>,
+) -> bool {
+    let matches_secret = |table: &dyn TableLike| {
+        table
+            .get("api_key")
+            .and_then(Item::as_str)
+            .and_then(|raw| raw.strip_prefix("file:"))
+            .is_some_and(|ref_name| ref_name.eq_ignore_ascii_case(secret_name))
+    };
     if let Some(embeddings) = doc.get("embedding").and_then(Item::as_table_like) {
-        let expected_ref = format!("file:{candidate}");
         for (other_name, other_val) in embeddings.iter() {
-            if other_name == name {
+            if skip_embedding == Some(other_name) {
                 continue;
             }
-            if other_val
-                .as_table_like()
-                .and_then(|t| t.get("api_key"))
-                .and_then(Item::as_str)
-                == Some(expected_ref.as_str())
-            {
-                return Err(ConfigError::InvalidStructure {
-                    reason: "key_in_use",
-                });
+            if other_val.as_table_like().is_some_and(matches_secret) {
+                return true;
             }
         }
     }
-    Ok(candidate)
+    if let Some(engines) = doc
+        .get("reflect")
+        .and_then(Item::as_table_like)
+        .and_then(|r| r.get("engines"))
+        .and_then(Item::as_table_like)
+    {
+        for (other_name, other_val) in engines.iter() {
+            if skip_reflect_engine == Some(other_name) {
+                continue;
+            }
+            if other_val.as_table_like().is_some_and(matches_secret) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse `config.toml` text and return `true` if any `[embedding.*]` or `[reflect.engines.*]`
+/// entry references `file:<secret_name>` (ASCII case-insensitive).
+pub fn is_secret_referenced_in_text(text: &str, secret_name: &str) -> Result<bool, ConfigError> {
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let doc = text
+        .parse::<DocumentMut>()
+        .map_err(|_| ConfigError::InvalidToml)?;
+    Ok(is_secret_referenced_in_doc(&doc, secret_name, None, None))
+}
+
+/// Secret filename allocation decision shared by `[embedding.*]` and `[reflect.engines.*]`
+/// (`docs/REFLECT_PLAN.md` §11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUpsertSecret {
+    pub secret_name: String,
+    /// `true` when the secret must be created exclusively (`create_new`), `false` only when
+    /// overwriting the same interface's existing key file on the same origin.
+    pub create_new: bool,
+    pub replaced_secret_name: Option<String>,
+}
+
+/// Resolve the target secret filename (and any previous secret filename rotated away) when
+/// writing an API key for an `[embedding.*]` or `[reflect.engines.*]` entry (§11.2).
+///
+/// Unified single rule:
+/// - ONLY replacing the same interface on the SAME origin (`reuse_in_place == true`) with an
+///   existing valid `api_key` filename overwrites that filename in place (still rejecting with
+///   `key_in_use` if any other config entry references it, ASCII case-insensitive).
+/// - Creating a new interface, changing origin, or adding a key to a previously keyless interface
+///   ALWAYS allocates a brand-new filename via `choose_fresh_secret_name` (unreferenced in `doc`
+///   and absent on disk under `secrets_dir`, ASCII case-insensitive; disk check errors fail closed).
+pub fn resolve_upsert_secret_with_rotation(
+    doc: &DocumentMut,
+    name: &str,
+    existing_api_key_name: Option<String>,
+    reuse_in_place: bool,
+    skip_embedding: Option<&str>,
+    skip_reflect_engine: Option<&str>,
+    secrets_dir: Option<&Path>,
+) -> Result<ResolvedUpsertSecret, ConfigError> {
+    if reuse_in_place && let Some(existing_name) = existing_api_key_name {
+        if is_secret_referenced_in_doc(doc, &existing_name, skip_embedding, skip_reflect_engine) {
+            return Err(ConfigError::InvalidStructure {
+                reason: "key_in_use",
+            });
+        }
+        return Ok(ResolvedUpsertSecret {
+            secret_name: existing_name,
+            create_new: false,
+            replaced_secret_name: None,
+        });
+    }
+
+    let fresh = choose_fresh_secret_name(doc, name, existing_api_key_name.as_deref(), secrets_dir)?;
+    Ok(ResolvedUpsertSecret {
+        secret_name: fresh,
+        create_new: true,
+        replaced_secret_name: existing_api_key_name,
+    })
+}
+
+fn choose_fresh_secret_name(
+    doc: &DocumentMut,
+    base: &str,
+    old_secret_name: Option<&str>,
+    secrets_dir: Option<&Path>,
+) -> Result<String, ConfigError> {
+    const MAX_SECRET_NAME_LEN: usize = 64;
+
+    let disk_entries = match secrets_dir {
+        Some(dir) => list_secret_entry_names(dir)
+            .map_err(|err| ConfigError::InvalidStructure { reason: err.code() })?,
+        None => Vec::new(),
+    };
+
+    let is_available = |candidate: &str| -> Result<bool, ConfigError> {
+        if !validate_secret_name(candidate) {
+            return Ok(false);
+        }
+        if old_secret_name.is_some_and(|old| old.eq_ignore_ascii_case(candidate)) {
+            return Ok(false);
+        }
+        if is_secret_referenced_in_doc(doc, candidate, None, None) {
+            return Ok(false);
+        }
+        if disk_entries
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(candidate))
+        {
+            return Ok(false);
+        }
+        if let Some(dir) = secrets_dir {
+            match fs::symlink_metadata(dir.join(candidate)) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => return Ok(false),
+                Err(_) => {
+                    return Err(ConfigError::InvalidStructure {
+                        reason: "secret_io_error",
+                    });
+                }
+            }
+        }
+        Ok(true)
+    };
+
+    if is_available(base)? {
+        return Ok(base.to_owned());
+    }
+    for n in 2..=9_999usize {
+        let suffix = format!("-{n}");
+        let max_prefix = MAX_SECRET_NAME_LEN.saturating_sub(suffix.len());
+        let prefix = &base[..base.len().min(max_prefix)];
+        let candidate = format!("{prefix}{suffix}");
+        if is_available(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(ConfigError::InvalidStructure {
+        reason: "key_in_use",
+    })
 }
 
 /// Update `config.toml` text to disable embeddings while preserving profiles, other keys, and
@@ -920,19 +1111,21 @@ fn parse_openai_compatible(
     })
 }
 
-struct NormalizedBaseUrl {
-    base_url: String,
-    scheme: &'static str,
-    host: String,
-    port: u16,
-    is_loopback_http: bool,
+/// Validated, normalized `base_url` shared across OpenAI-compatible HTTP clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedBaseUrl {
+    pub base_url: String,
+    pub scheme: &'static str,
+    pub host: String,
+    pub port: u16,
+    pub is_loopback_http: bool,
 }
 
 /// Validate and normalize `base_url` (§4.7):
 /// - Allows `https://`, or `http://` strictly to `127.0.0.1`, `[::1]`, or `localhost`.
 /// - Rejects userinfo (`@`), query (`?`), fragment (`#`), whitespace, and control chars.
 /// - Lowercases scheme and host, trims trailing `/`.
-fn normalize_base_url(raw: &str) -> Result<NormalizedBaseUrl, &'static str> {
+pub fn normalize_base_url(raw: &str) -> Result<NormalizedBaseUrl, &'static str> {
     if raw.is_empty()
         || raw
             .bytes()
@@ -1486,6 +1679,7 @@ timeout_ms = 5000
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn upsert_openai_compatible_creates_replaces_and_preserves_comments_and_keys() {
         let initial = "\
 # header comment
@@ -1559,12 +1753,38 @@ model = \"multilingual-e5-small\"
         assert_eq!(replaced.profile.api_key_name.as_deref(), Some("online"));
         assert!(replaced.config_text.contains("# profile note"));
 
-        // Replacing with `--key-stdin` reuses an existing custom secret name.
+        // Replacing on the SAME origin with `--key-stdin` reuses an existing custom secret name
+        // in place (`replaced_secret_name == None`, §11.2).
         let custom_key_cfg = replaced.config_text.replace(
             "api_key = \"file:online\"",
             "api_key = \"file:custom_secret\"",
         );
-        let replaced_key = upsert_openai_compatible(
+        let replaced_same_origin = upsert_openai_compatible(
+            &custom_key_cfg,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://api.example.com/v3",
+                model: "text-embedding-3-large",
+                dimensions: 3072,
+                min_similarity: 0.6,
+                replace: true,
+                set_api_key: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            replaced_same_origin.secret_name.as_deref(),
+            Some("custom_secret")
+        );
+        assert_eq!(replaced_same_origin.replaced_secret_name, None);
+        assert_eq!(
+            replaced_same_origin.profile.api_key_name.as_deref(),
+            Some("custom_secret")
+        );
+
+        // Replacing on a DIFFERENT origin with `--key-stdin` allocates a fresh secret filename
+        // and reports `replaced_secret_name` so the live file is never overwritten in place (§11.2).
+        let replaced_new_origin = upsert_openai_compatible(
             &custom_key_cfg,
             &UpsertOpenAiCompatibleInput {
                 name: "online",
@@ -1577,10 +1797,18 @@ model = \"multilingual-e5-small\"
             },
         )
         .unwrap();
-        assert_eq!(replaced_key.secret_name.as_deref(), Some("custom_secret"));
-        assert_eq!(
-            replaced_key.profile.api_key_name.as_deref(),
+        assert_ne!(
+            replaced_new_origin.secret_name.as_deref(),
             Some("custom_secret")
+        );
+        assert_eq!(replaced_new_origin.secret_name.as_deref(), Some("online"));
+        assert_eq!(
+            replaced_new_origin.replaced_secret_name.as_deref(),
+            Some("custom_secret")
+        );
+        assert_eq!(
+            replaced_new_origin.profile.api_key_name.as_deref(),
+            Some("online")
         );
     }
 
@@ -1707,21 +1935,20 @@ api_key = \"file:shared_key\"
                 reason: "key_in_use"
             })
         );
-        // New profile whose default secret name is referenced by another profile cannot overwrite it.
-        assert_eq!(
-            upsert_openai_compatible(
-                existing,
-                &UpsertOpenAiCompatibleInput {
-                    name: "shared_key",
-                    replace: false,
-                    set_api_key: true,
-                    ..base_input
-                }
-            ),
-            Err(ConfigError::InvalidStructure {
-                reason: "key_in_use"
-            })
-        );
+        // New profile whose name matches an existing secret allocates a fresh secret filename
+        // instead of overwriting the shared secret (§11.2).
+        let fresh_for_new = upsert_openai_compatible(
+            existing,
+            &UpsertOpenAiCompatibleInput {
+                name: "shared_key",
+                replace: false,
+                set_api_key: true,
+                ..base_input
+            },
+        )
+        .unwrap();
+        assert_eq!(fresh_for_new.secret_name.as_deref(), Some("shared_key-2"));
+        assert!(fresh_for_new.secret_create_new);
         // Invalid URL / dimensions / min_similarity validated through parse_profile.
         assert_eq!(
             upsert_openai_compatible(
@@ -2193,6 +2420,274 @@ embedding.online.min_similarity = 0.50 # s
         assert!(
             builtin_updated_nl.ends_with("\r\n"),
             "with_builtin must preserve trailing CRLF: {builtin_updated_nl:?}"
+        );
+    }
+
+    #[test]
+    fn embed_config_edits_do_not_disturb_reflect_sections_or_comments() {
+        let initial = "\
+# global comment
+version = 1
+
+[retrieval]
+embedding = \"online\" # active embed
+
+[embedding.online]
+kind = \"openai-compatible\"
+base_url = \"https://embed.example.com/v1\"
+model = \"embed-v1\"
+dimensions = 512
+min_similarity = 0.5
+
+# reflect section must stay untouched
+[reflect]
+claude_code = \"claude\" # keep source comment
+codex = \"my-api\"
+
+[reflect.engines.claude]
+kind = \"claude-code\"
+program = \"/opt/homebrew/bin/claude\"
+model = \"sonnet\" # keep model comment
+
+[reflect.engines.my-api]
+kind = \"openai-compatible\"
+base_url = \"https://api.example.com/v1\"
+model = \"gpt-5\"
+api_key = \"file:my-api\"
+json_schema = true
+";
+
+        let reflect_block = "\
+# reflect section must stay untouched
+[reflect]
+claude_code = \"claude\" # keep source comment
+codex = \"my-api\"
+
+[reflect.engines.claude]
+kind = \"claude-code\"
+program = \"/opt/homebrew/bin/claude\"
+model = \"sonnet\" # keep model comment
+
+[reflect.engines.my-api]
+kind = \"openai-compatible\"
+base_url = \"https://api.example.com/v1\"
+model = \"gpt-5\"
+api_key = \"file:my-api\"
+json_schema = true";
+
+        // 1. parse() ignores [reflect]
+        assert!(matches!(
+            parse(initial),
+            EmbeddingChoice::OpenAiCompatible(c) if c.profile_name == "online"
+        ));
+
+        // 2. with_off preserves [reflect] verbatim
+        let off = with_off(initial).unwrap();
+        assert!(
+            off.contains(reflect_block),
+            "with_off broke [reflect]:\n{off}"
+        );
+
+        // 3. with_builtin preserves [reflect] verbatim
+        let e5 = catalog::find("multilingual-e5-small").unwrap();
+        let builtin = with_builtin(&off, e5).unwrap();
+        assert!(
+            builtin.contains(reflect_block),
+            "with_builtin broke [reflect]:\n{builtin}"
+        );
+
+        // 4. upsert_openai_compatible preserves [reflect] verbatim
+        let upserted = upsert_openai_compatible(
+            &builtin,
+            &UpsertOpenAiCompatibleInput {
+                name: "online2",
+                base_url: "https://embed2.example.com/v1",
+                model: "embed-v2",
+                dimensions: 1024,
+                min_similarity: 0.6,
+                replace: false,
+                set_api_key: false,
+            },
+        )
+        .unwrap()
+        .config_text;
+        assert!(
+            upserted.contains(reflect_block),
+            "upsert_openai_compatible broke [reflect]:\n{upserted}"
+        );
+
+        // 5. with_profile preserves [reflect] verbatim
+        let switched = with_profile(&upserted, "online2").unwrap();
+        assert!(
+            switched.contains(reflect_block),
+            "with_profile broke [reflect]:\n{switched}"
+        );
+    }
+
+    #[test]
+    fn upsert_openai_compatible_rejects_secret_referenced_by_reflect_engine() {
+        // 1. Adding a NEW embedding profile with the same name as a reflect secret allocates a
+        //    fresh secret filename instead of overwriting the reflect secret (§11.2).
+        let initial = "\
+version = 1
+
+[reflect.engines.shared]
+kind = \"openai-compatible\"
+base_url = \"https://reflect.example.com/v1\"
+model = \"gpt-5\"
+api_key = \"file:shared-secret\"
+";
+        let added = upsert_openai_compatible(
+            initial,
+            &UpsertOpenAiCompatibleInput {
+                name: "shared-secret",
+                base_url: "https://embed.example.com/v1",
+                model: "embed-v1",
+                dimensions: 512,
+                min_similarity: 0.5,
+                replace: false,
+                set_api_key: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(added.secret_name.as_deref(), Some("shared-secret-2"));
+        assert!(added.secret_create_new);
+
+        // 2. Replacing an existing embedding profile on the SAME origin whose secret is also
+        //    referenced by `[reflect.engines.*]` MUST still fail with `key_in_use`.
+        let shared_same_origin = format!(
+            "{initial}\n[embedding.shared_embed]\nkind = \"openai-compatible\"\nbase_url = \"https://embed.example.com/v1\"\nmodel = \"embed-v1\"\ndimensions = 512\nmin_similarity = 0.5\napi_key = \"file:SHARED-SECRET\"\n"
+        );
+        let err = upsert_openai_compatible(
+            &shared_same_origin,
+            &UpsertOpenAiCompatibleInput {
+                name: "shared_embed",
+                base_url: "https://embed.example.com/v2",
+                model: "embed-v2",
+                dimensions: 512,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::InvalidStructure {
+                reason: "key_in_use"
+            }
+        );
+    }
+
+    #[test]
+    fn upsert_openai_compatible_origin_rotation_and_ascii_case_insensitive_checks() {
+        // 1. Adding a new profile when `[reflect.engines.*]` uses `file:ONLINE` skips `online`
+        //    (ASCII case-insensitive) and allocates a fresh filename `online-2` (§11.2).
+        let with_reflect_upper = r#"version = 1
+[reflect.engines.api]
+kind = "openai-compatible"
+base_url = "https://chat.example/v1"
+model = "gpt-5"
+api_key = "file:ONLINE"
+"#;
+        let fresh_new = upsert_openai_compatible(
+            with_reflect_upper,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://embed.example/v1",
+                model: "embed-v1",
+                dimensions: 256,
+                min_similarity: 0.5,
+                replace: false,
+                set_api_key: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(fresh_new.secret_name.as_deref(), Some("online-2"));
+        assert!(fresh_new.secret_create_new);
+
+        // 2. Profile re-saving its own uppercase key on the SAME origin still overwrites in place.
+        let own_upper = r#"version = 1
+[embedding.online]
+kind = "openai-compatible"
+base_url = "https://old.example/v1"
+model = "embed-v1"
+dimensions = 256
+min_similarity = 0.5
+api_key = "file:ONLINE"
+"#;
+        let same_origin = upsert_openai_compatible(
+            own_upper,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://old.example/v2",
+                model: "embed-v2",
+                dimensions: 256,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(same_origin.secret_name.as_deref(), Some("ONLINE"));
+        assert!(!same_origin.secret_create_new);
+        assert_eq!(same_origin.replaced_secret_name, None);
+
+        // 3. Changing origin allocates a fresh name skipping old (CI), config refs (CI), and disk
+        //    entries (CI), and fails closed if `secrets_dir` cannot be inspected.
+        let tmp = tempfile::Builder::new()
+            .prefix("sbecfg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let secrets_dir = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(secrets_dir.join("ONLINE"), b"old-secret").unwrap();
+        std::fs::write(secrets_dir.join("ONLINE-2"), b"stale-disk-file").unwrap();
+
+        let with_other_ref = format!(
+            "{own_upper}\n[reflect.engines.other]\nkind = \"openai-compatible\"\nbase_url = \"https://other.example/v1\"\nmodel = \"m\"\napi_key = \"file:Online-3\"\n"
+        );
+        let rotated = upsert_openai_compatible_with_secrets_dir(
+            &with_other_ref,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://new.example/v1",
+                model: "embed-v2",
+                dimensions: 256,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: true,
+            },
+            Some(&secrets_dir),
+        )
+        .unwrap();
+        assert_eq!(rotated.secret_name.as_deref(), Some("online-4"));
+        assert!(rotated.secret_create_new);
+        assert_eq!(rotated.replaced_secret_name.as_deref(), Some("ONLINE"));
+        assert_eq!(rotated.profile.api_key_name.as_deref(), Some("online-4"));
+
+        // Uninspectable secrets_dir (file instead of dir) must fail closed, never guess.
+        let not_a_dir = tmp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let disk_err = upsert_openai_compatible_with_secrets_dir(
+            own_upper,
+            &UpsertOpenAiCompatibleInput {
+                name: "online",
+                base_url: "https://new.example/v1",
+                model: "embed-v2",
+                dimensions: 256,
+                min_similarity: 0.5,
+                replace: true,
+                set_api_key: true,
+            },
+            Some(&not_a_dir),
+        )
+        .unwrap_err();
+        assert_eq!(
+            disk_err,
+            ConfigError::InvalidStructure {
+                reason: "secret_symlink"
+            }
         );
     }
 }

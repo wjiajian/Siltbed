@@ -221,6 +221,7 @@ pub(crate) fn passes_for_words_of_the_user(event: &NormalizedEvent, quote: &str)
         quote: Some(quote),
         body: quote,
         allow_global_policy_override: false,
+        background_reflection: false,
     });
     matches!(decision.eligibility, BootstrapEligibility::Eligible(_))
 }

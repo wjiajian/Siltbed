@@ -115,6 +115,9 @@ pub struct UndoMemoryPlan {
     pub actions: Vec<UndoAction>,
     /// True when undo writes a `proposed` compensating version that must be re-approved in `silt review`.
     pub needs_approval: bool,
+    /// True when this memory's undone session version(s) came from background reflection (§10.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Untouched memory surfaced in the preview with the reason it will not be modified.
@@ -146,6 +149,9 @@ pub struct UndoSkippedMemory {
     /// Latest `memory_reviews.seq` observed on this memory when planning (hashed into `plan_token`).
     #[serde(default)]
     pub latest_review_seq: Option<i64>,
+    /// True when this skipped memory's session version(s) came from background reflection (§10.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Dry-run preview produced by `TruthStore::plan_undo_session`.
@@ -253,6 +259,9 @@ pub struct UndoMemoryResult {
     #[serde(default)]
     pub compensating_version_id: Option<VersionId>,
     pub needs_approval: bool,
+    /// True when this memory's undone session version(s) came from background reflection (§10.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Execution report returned by `TruthStore::undo_session` (contains no titles or text).
@@ -318,6 +327,7 @@ mod tests {
                     },
                 ],
                 needs_approval: true,
+                background: false,
             }],
             skipped: vec![UndoSkippedMemory {
                 memory_id: MemoryId::from_raw("m-2"),
@@ -331,6 +341,7 @@ mod tests {
                 archived_at: None,
                 superseded_by: None,
                 latest_review_seq: Some(22),
+                background: false,
             }],
             needs_approval_count: 1,
         }

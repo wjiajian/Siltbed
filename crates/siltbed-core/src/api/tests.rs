@@ -351,6 +351,16 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         project_id: Some(ProjectId::from_raw("p-1")),
         provider: Some("claude_code".to_string()),
         native_session_id: Some("ns-1".to_string()),
+        background_only: false,
+    });
+    let default_req_json = serde_json::to_value(HumanReviewRequest::default()).unwrap();
+    assert!(
+        default_req_json.get("background_only").is_none(),
+        "background_only=false must be omitted for wire compatibility with older daemons"
+    );
+    assert_roundtrip(&HumanReviewRequest {
+        background_only: true,
+        ..HumanReviewRequest::default()
     });
     let eff_info = EffectiveVersionReviewInfo {
         version_id: VersionId::from_raw("v-0"),
@@ -401,12 +411,22 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         pending_supersede: Some(sample_supersede_snapshot()),
         head_evidence: vec![evidence_summary],
         effective_evidence_stale: true,
+        background: false,
     };
     assert_roundtrip(&review_item);
-    assert_eq!(
-        serde_json::to_value(&review_item).unwrap()["head_content_hash"],
-        json!(SAMPLE_HASH_HEX)
+    let review_json = serde_json::to_value(&review_item).unwrap();
+    assert_eq!(review_json["head_content_hash"], json!(SAMPLE_HASH_HEX));
+    assert!(
+        review_json.get("background").is_none(),
+        "background=false must be omitted for wire compatibility"
     );
+    let mut bg_review = review_item.clone();
+    bg_review.background = true;
+    assert_eq!(
+        serde_json::to_value(&bg_review).unwrap()["background"],
+        json!(true)
+    );
+    assert_roundtrip(&bg_review);
     assert_roundtrip(&BootstrapQuery {
         project_id: Some(ProjectId::from_raw("p-1")),
     });
@@ -814,9 +834,38 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
             retry_at_ms: Some(180_000),
         }),
         remote: None,
+        reload_applied: None,
     };
     assert_roundtrip(&EmbeddingStatus::off());
     assert_roundtrip(&EmbeddingStatus::config_invalid("unknown_model"));
+    // `reload_applied: None` must be omitted from JSON, and older daemon JSON without
+    // `reload_applied` must deserialize cleanly to `None`; `Some(true)` and `Some(false)` must
+    // roundtrip cleanly on both `EmbeddingStatus` and `ReflectStatus` (§11.2).
+    let off_emb_json = serde_json::to_string(&EmbeddingStatus::off()).unwrap();
+    assert!(!off_emb_json.contains("reload_applied"));
+    assert_eq!(
+        serde_json::from_str::<EmbeddingStatus>(&off_emb_json).unwrap(),
+        EmbeddingStatus::off()
+    );
+    let mut emb_applied = EmbeddingStatus::off();
+    emb_applied.reload_applied = Some(true);
+    assert_roundtrip(&emb_applied);
+    let mut emb_timeout = EmbeddingStatus::off();
+    emb_timeout.reload_applied = Some(false);
+    assert_roundtrip(&emb_timeout);
+
+    let off_ref_json = serde_json::to_string(&crate::api::human::ReflectStatus::off(0)).unwrap();
+    assert!(!off_ref_json.contains("reload_applied"));
+    assert_eq!(
+        serde_json::from_str::<crate::api::human::ReflectStatus>(&off_ref_json).unwrap(),
+        crate::api::human::ReflectStatus::off(0)
+    );
+    let mut ref_applied = crate::api::human::ReflectStatus::off(0);
+    ref_applied.reload_applied = Some(true);
+    assert_roundtrip(&ref_applied);
+    let mut ref_timeout = crate::api::human::ReflectStatus::off(0);
+    ref_timeout.reload_applied = Some(false);
+    assert_roundtrip(&ref_timeout);
     assert_roundtrip(&EmbeddingStatus {
         state: EmbeddingState::AwaitingConsent,
         query_state: None,
@@ -894,7 +943,32 @@ fn all_wire_structs_roundtrip_and_hash_uses_hex() {
         model: "embed-v1".to_string(),
         project_ids: vec![ProjectId::from_raw("proj-1")],
         include_events: false,
+        expected_revision: Some(3),
     });
+    assert_roundtrip(&HumanEmbeddingConsentSetRequest {
+        spec_id: "a".repeat(64),
+        endpoint: "https://api.example.com/v1".to_string(),
+        model: "embed-v1".to_string(),
+        project_ids: vec![ProjectId::from_raw("proj-1")],
+        include_events: true,
+        expected_revision: None,
+    });
+    assert_roundtrip(&crate::api::human::HumanReflectConsentSetRequest {
+        sources: vec![crate::api::human::HumanReflectConsentSetSource {
+            provider: crate::model::SourceProvider::Codex,
+            engine_id: "b".repeat(64),
+        }],
+        project_ids: vec![ProjectId::from_raw("proj-1")],
+        include_backlog: false,
+        expected_revision: 2,
+    });
+    // `expected_revision` is required on `HumanReflectConsentSetRequest` (§11.2).
+    assert!(
+        serde_json::from_str::<crate::api::human::HumanReflectConsentSetRequest>(
+            r#"{"sources":[],"project_ids":[],"include_backlog":false}"#
+        )
+        .is_err()
+    );
     assert_roundtrip(&EmbeddingStatus {
         state: EmbeddingState::Idle,
         query_state: Some(EmbeddingQueryState::Ready),
@@ -1468,10 +1542,48 @@ fn d1_human_api_types_roundtrip_reject_unknown_fields_and_preserve_review_compat
             recorded_at: 1_700_000_000_000,
             approved_at: Some(1_700_000_000_500),
             provider: Some("claude_code".to_string()),
+            background: false,
         }],
         total: 1,
         next_cursor: Some(mem_cursor),
     });
+    let mem_item_json = serde_json::to_value(&MemoryListItem {
+        memory_id: MemoryId::from_raw("m-1"),
+        version_id: VersionId::from_raw("v-1"),
+        scope: Scope::Project,
+        project_id: Some(ProjectId::from_raw("p-1")),
+        lifecycle: Lifecycle::Durable,
+        topic_key: None,
+        category: Category::Decision,
+        stance: Stance::Affirmed,
+        title: "Use WAL".to_string(),
+        body_excerpt: "SQLite runs in WAL mode.".to_string(),
+        body_chars: 24,
+        head_state: HeadState::Proposed,
+        effective_basis: None,
+        has_pending_update: false,
+        pinned: false,
+        archived_at: None,
+        superseded_by: None,
+        valid_from: None,
+        valid_to: None,
+        expires_at: None,
+        active_now: true,
+        recorded_at: 1_700_000_000_000,
+        approved_at: None,
+        provider: Some("claude_code".to_string()),
+        background: false,
+    })
+    .unwrap();
+    assert!(mem_item_json.get("background").is_none());
+    let mut mem_item_bg: MemoryListItem = serde_json::from_value(mem_item_json).unwrap();
+    assert!(!mem_item_bg.background);
+    mem_item_bg.background = true;
+    assert_eq!(
+        serde_json::to_value(&mem_item_bg).unwrap()["background"],
+        json!(true)
+    );
+    assert_roundtrip(&mem_item_bg);
 
     assert_roundtrip(&HumanMemoryHistoryRequest {
         memory_id: MemoryId::from_raw("m-1"),
@@ -1488,6 +1600,7 @@ fn d1_human_api_types_roundtrip_reject_unknown_fields_and_preserve_review_compat
             native_session_id: Some("ns-1".to_string()),
             session_id: Some(SessionId::from_raw("s-1")),
             recorded_at: 2_000,
+            background: false,
         }],
         versions_total: 2,
         actions: vec![MemoryReviewActionItem {

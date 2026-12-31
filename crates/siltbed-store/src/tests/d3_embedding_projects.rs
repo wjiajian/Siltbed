@@ -190,6 +190,7 @@ fn embedding_projects_merges_dedupes_excludes_blocked_and_matches_consent_valida
                 model: "embed-1".into(),
                 project_ids: ids,
                 include_events: true,
+                expected_revision: None,
             },
             1_700_000_000_100,
         )

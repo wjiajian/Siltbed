@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod approval;
+pub mod config_store;
 pub mod embedding;
 pub mod embedding_json;
 pub mod format;
@@ -10,6 +11,8 @@ pub mod page;
 pub mod preview;
 pub mod purge;
 pub mod read;
+pub mod reflect;
+pub mod reflect_json;
 pub mod review;
 pub mod source;
 pub mod status;
@@ -29,6 +32,7 @@ use self::page::PageArgs;
 use self::preview::PreviewArgs;
 use self::purge::PurgeArgs;
 use self::read::{OpenArgs, RecallArgs};
+use self::reflect::ReflectArgs;
 use self::review::ReviewArgs;
 use self::source::SourceArgs;
 use self::status::BackupArgs;
@@ -43,6 +47,8 @@ pub enum HumanCommand {
     Source(SourceArgs),
     /// Manage optional local embedding models and background vector computation.
     Embedding(EmbeddingArgs),
+    /// Manage background reflection engines, consent, status, and manual runs.
+    Reflect(ReflectArgs),
     /// Show memoryd, index, truth store, and project status.
     Status,
     /// List pending memory reviews, or process them interactively (`--interactive`).
@@ -93,6 +99,7 @@ pub async fn run(command: HumanCommand, paths: SiltbedPaths) -> ExitCode {
         HumanCommand::Access(args) => access::run_access(&paths, args).await,
         HumanCommand::Source(args) => source::run_source(&paths, args).await,
         HumanCommand::Embedding(args) => embedding::run_embedding(&paths, args).await,
+        HumanCommand::Reflect(args) => reflect::run_reflect(&paths, args).await,
         HumanCommand::Status => status::run_status(&paths).await,
         HumanCommand::Review(args) => review::run_review(&paths, args).await,
         HumanCommand::Recall(args) => read::run_recall(&paths, args).await,

@@ -1659,3 +1659,319 @@ async fn collector_antigravity_default_and_custom_dir_do_not_cross_scan_layouts(
     collector_thread.shut_down();
     writer_thread.shut_down();
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn collector_ignores_reflect_run_dir_sessions_across_claude_codex_symlinks_private_and_late_cwd()
+ {
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+
+    use siltbed_core::reflect::ReflectEngineKind;
+
+    use super::{ReflectCollectorHooks, spawn_with_reflect_hooks};
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sbcolref")
+        .tempdir_in("/tmp")
+        .unwrap();
+
+    // Put Siltbed root under a symlinked parent directory to verify symlink + macOS `/private` matching.
+    let real_parent = tmp.path().join("real-parent");
+    let link_parent = tmp.path().join("link-parent");
+    let real_root = real_parent.join("s");
+    fs::create_dir_all(&real_root).unwrap();
+    symlink(&real_parent, &link_parent).unwrap();
+
+    // Also directly verify a symlinked root itself matches via `is_cwd_inside_reflect_run_dir_path`.
+    let direct_link_root = tmp.path().join("direct-link-root");
+    symlink(&real_root, &direct_link_root).unwrap();
+    assert!(siltbed_store::is_cwd_inside_reflect_run_dir_path(
+        &fs::canonicalize(&real_root)
+            .unwrap()
+            .join("run/reflect/r-0123456789abcdef/cwd")
+            .to_string_lossy(),
+        &direct_link_root.join("run/reflect").to_string_lossy(),
+    ));
+
+    let paths = SiltbedPaths::from_root(link_parent.join("s"));
+    let truth = TruthStore::open_or_init_at(&paths, 1_700_000_000_000).unwrap();
+    let (writer, writer_thread) = writer::spawn(truth).unwrap();
+
+    let claude_root = tmp.path().join("claude");
+    let codex_root = tmp.path().join("codex");
+    let claude_proj = claude_root.join("projects/p-reflect");
+    let codex_day = codex_root.join("sessions/2026/12/31");
+    fs::create_dir_all(&claude_proj).unwrap();
+    fs::create_dir_all(&codex_day).unwrap();
+
+    let canon_reflect_dir = fs::canonicalize(&real_root).unwrap().join("run/reflect");
+    let canon_reflect_str = canon_reflect_dir.to_string_lossy().into_owned();
+    let non_private_reflect = canon_reflect_str
+        .strip_prefix("/private")
+        .unwrap_or(&canon_reflect_str)
+        .to_owned();
+    let link_reflect_str = paths.reflect_run_dir().to_string_lossy().into_owned();
+
+    // 1. Claude Code: cwd via canonical `/private/...` on line 1 -> MUST be ignored.
+    let claude_uuid_1 = "11111111-1111-4111-8111-111111111111";
+    fs::write(
+        claude_proj.join(format!("{claude_uuid_1}.jsonl")),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "uuid": "c1-u1",
+                "timestamp": "2026-12-31T01:00:00Z",
+                "cwd": format!("{canon_reflect_str}/r-0123456789abcdef/cwd"),
+                "message": {"role": "user", "content": "LEAKED_CLAUDE_LINE1"}
+            })
+        ),
+    )
+    .unwrap();
+
+    // 2. Claude Code: cwd appears AFTER line 1 (past head scan > 100 lines, via non-`/private` path)
+    // -> MUST be completely ignored (zero partial ingest).
+    let claude_uuid_2 = "22222222-2222-4222-8222-222222222222";
+    let mut late_claude = String::new();
+    for i in 0..105 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            late_claude,
+            "{}",
+            json!({
+                "type": "user",
+                "uuid": format!("c2-u{i}"),
+                "timestamp": "2026-12-31T01:01:00Z",
+                "message": {"role": "user", "content": format!("LEAKED_CLAUDE_LATE_{i}")}
+            })
+        );
+    }
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            late_claude,
+            "{}",
+            json!({
+                "type": "user",
+                "uuid": "c2-u-final",
+                "timestamp": "2026-12-31T01:02:00Z",
+                "cwd": format!("{non_private_reflect}/r-fedcba9876543210/cwd"),
+                "message": {"role": "user", "content": "LEAKED_CLAUDE_LATE_FINAL"}
+            })
+        );
+    }
+    fs::write(
+        claude_proj.join(format!("{claude_uuid_2}.jsonl")),
+        late_claude,
+    )
+    .unwrap();
+
+    // 3. Claude Code: sibling path `<root>/run/reflect-other/cwd` -> MUST NOT be ignored!
+    let claude_uuid_ok = "33333333-3333-4333-8333-333333333333";
+    fs::write(
+        claude_proj.join(format!("{claude_uuid_ok}.jsonl")),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "uuid": "c3-ok",
+                "timestamp": "2026-12-31T01:03:00Z",
+                "cwd": format!("{link_reflect_str}-other/cwd"),
+                "message": {"role": "user", "content": "LEGIT_SIBLING_SESSION"}
+            })
+        ),
+    )
+    .unwrap();
+
+    // 4. Codex: cwd on line 2 (`turn_context` after line 1 `event_msg`), via symlinked root -> MUST be ignored.
+    let codex_uuid_1 = "44444444-4444-4444-8444-444444444444";
+    let codex_late = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "event_msg",
+            "ordinal": 1,
+            "timestamp": "2026-12-31T01:04:00Z",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "codex-m1",
+                    "content": [{"type": "input_text", "text": "LEAKED_CODEX_BEFORE_CWD"}]
+                }
+            }
+        }),
+        json!({
+            "type": "turn_context",
+            "payload": {
+                "cwd": format!("{link_reflect_str}/r-aaaaaaaaaaaaaaaa/cwd")
+            }
+        }),
+    );
+    fs::write(
+        codex_day.join(format!("rollout-2026-12-31T01-04-00-{codex_uuid_1}.jsonl")),
+        codex_late,
+    )
+    .unwrap();
+
+    // 5. Codex: `session_meta` on line 1 with canonical `/private` cwd -> MUST be ignored.
+    let codex_uuid_2 = "55555555-5555-4555-8555-555555555555";
+    let codex_head = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": codex_uuid_2,
+                "cwd": format!("{canon_reflect_str}/r-bbbbbbbbbbbbbbbb/cwd")
+            }
+        }),
+        json!({
+            "type": "event_msg",
+            "ordinal": 1,
+            "timestamp": "2026-12-31T01:05:00Z",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "codex-m2",
+                    "content": [{"type": "input_text", "text": "LEAKED_CODEX_LINE1"}]
+                }
+            }
+        }),
+    );
+    fs::write(
+        codex_day.join(format!("rollout-2026-12-31T01-05-00-{codex_uuid_2}.jsonl")),
+        codex_head,
+    )
+    .unwrap();
+
+    let leaked_events: Arc<Mutex<Vec<ReflectEngineKind>>> = Arc::new(Mutex::new(Vec::new()));
+    let leaked_cb_ref = Arc::clone(&leaked_events);
+    let round_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let round_cb_ref = Arc::clone(&round_count);
+
+    let (collector, collector_thread) = spawn_with_reflect_hooks(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes: VendorHomes {
+                claude: Some(claude_root.clone()),
+                codex: Some(codex_root.clone()),
+                gemini: None,
+                t3: None,
+            },
+            clock: Arc::new(|| 1_700_000_010_000),
+        },
+        writer.clone(),
+        ReflectCollectorHooks {
+            on_round_end: Some(Arc::new(move || {
+                round_cb_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })),
+            on_session_left_behind: Some(Arc::new(move |kind| {
+                leaked_cb_ref.lock().unwrap().push(kind);
+            })),
+        },
+    )
+    .unwrap();
+
+    // Round 1: scans all 5 files; 4 leaked ignored, 1 sibling ingested.
+    let report1 = tokio::time::timeout(Duration::from_secs(15), collector.scan())
+        .await
+        .expect("scan 1 timed out")
+        .unwrap();
+    assert!(
+        report1.source_errors.is_empty(),
+        "ignored reflect transcripts must never enter source_errors: {:?}",
+        report1.source_errors
+    );
+
+    let ro = TruthStore::open_read_only(&paths.store_db()).unwrap();
+    let status = ro.store_status().unwrap();
+    assert_eq!(
+        status.sessions, 1,
+        "only the legit sibling session should be stored"
+    );
+    assert_eq!(
+        status.events, 1,
+        "only the legit sibling event should be stored"
+    );
+    assert_eq!(
+        status.sources, 5,
+        "all 5 sources should advance their cursor in sources"
+    );
+    let projects = ro.list_projects().unwrap();
+    assert_eq!(
+        projects.len(),
+        1,
+        "no project may be created for ignored reflect dirs"
+    );
+
+    let leaks_after_r1 = leaked_events.lock().unwrap().clone();
+    assert_eq!(
+        leaks_after_r1
+            .iter()
+            .filter(|&&k| k == ReflectEngineKind::ClaudeCode)
+            .count(),
+        2
+    );
+    assert_eq!(
+        leaks_after_r1
+            .iter()
+            .filter(|&&k| k == ReflectEngineKind::Codex)
+            .count(),
+        2
+    );
+    assert!(round_count.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    // Round 2: files unchanged -> skipped via stored cursor/file sig, ZERO extra pause notifications!
+    let report2 = tokio::time::timeout(Duration::from_secs(15), collector.scan())
+        .await
+        .expect("scan 2 timed out")
+        .unwrap();
+    assert_eq!(report2.source_errors, Vec::new());
+    assert_eq!(
+        leaked_events.lock().unwrap().len(),
+        leaks_after_r1.len(),
+        "second round must not re-read or re-notify for already-ignored files"
+    );
+
+    collector_thread.shut_down();
+    writer_thread.shut_down();
+
+    // Simulate daemon restart: pre-existing ignored files on disk must NOT trigger pause again!
+    let leaks_after_restart: Arc<Mutex<Vec<ReflectEngineKind>>> = Arc::new(Mutex::new(Vec::new()));
+    let leaks_restart_ref = Arc::clone(&leaks_after_restart);
+    let truth2 = TruthStore::open_or_init_at(&paths, 1_700_000_020_000).unwrap();
+    let (writer2, writer_thread2) = writer::spawn(truth2).unwrap();
+    let (collector2, collector_thread2) = spawn_with_reflect_hooks(
+        CollectorConfig {
+            paths: paths.clone(),
+            home: None,
+            homes: VendorHomes {
+                claude: Some(claude_root),
+                codex: Some(codex_root),
+                gemini: None,
+                t3: None,
+            },
+            clock: Arc::new(|| 1_700_000_020_000),
+        },
+        writer2.clone(),
+        ReflectCollectorHooks {
+            on_round_end: None,
+            on_session_left_behind: Some(Arc::new(move |kind| {
+                leaks_restart_ref.lock().unwrap().push(kind);
+            })),
+        },
+    )
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(15), collector2.scan())
+        .await
+        .expect("scan after restart timed out")
+        .unwrap();
+    assert!(
+        leaks_after_restart.lock().unwrap().is_empty(),
+        "pre-existing ignored files must pause at most once across restarts"
+    );
+    collector_thread2.shut_down();
+    writer_thread2.shut_down();
+}

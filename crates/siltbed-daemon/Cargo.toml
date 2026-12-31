@@ -19,11 +19,13 @@ serde_json = { workspace = true }
 siltbed-adapters = { workspace = true }
 siltbed-core = { workspace = true }
 siltbed-embed = { workspace = true }
+siltbed-reflect = { workspace = true }
 siltbed-rpc = { workspace = true }
 siltbed-store = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 siltbed-api = { workspace = true }

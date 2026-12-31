@@ -6,6 +6,7 @@
    - `siltbed-core`：纯领域逻辑、无任何 I/O、无数据库或网络依赖。
    - `siltbed-adapters`：只依赖 `siltbed-core`，不依赖 `rusqlite` 或 `siltbed-store`。
    - `siltbed-embed`：只依赖 `siltbed-core`；模型运行库与下载用的网络库只在这里，不得碰数据库。
+   - `siltbed-reflect`：只依赖 `siltbed-core` 与 `siltbed-embed`（密钥文件与 HTTP 的公共部分）；启动本机 Agent 与请求对话接口只在这里，不得碰数据库。
    - `siltbed-store`：唯一直接依赖 `rusqlite` 的 crate；启动必须断言 SQLite >= 3.51.3。
    - `siltbed-mcp`：仅依赖 `siltbed-core` 与 `siltbed-api` 中的 `AgentApi`，**禁止引入 `HumanApi`**（审批、锁定、硬删除在编译期对 MCP 不可见）。
    - `siltbed-app`：桌面客户端的逻辑，只依赖 `siltbed-core`、`siltbed-rpc`、`siltbed-human-api`，不得依赖 Tauri、store、daemon、embed、adapters（测试除外）；`siltbed-mcp` 不得依赖它。

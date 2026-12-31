@@ -1240,6 +1240,7 @@ fn s16_egress_shares_t3_stripped_chunks_and_hash_with_vector_store() {
                 model: "test-model".into(),
                 project_ids: vec![pid.clone()],
                 include_events: true,
+                expected_revision: None,
             },
             1_050,
         )

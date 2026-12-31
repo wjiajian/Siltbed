@@ -776,6 +776,7 @@ impl SiltbedApp {
             model: remote_after.model.clone(),
             project_ids,
             include_events: input.include_events,
+            expected_revision: Some(input.expected_consent_revision),
         };
         let consent = self
             .transport

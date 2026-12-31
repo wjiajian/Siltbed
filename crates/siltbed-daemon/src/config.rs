@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use siltbed_adapters::VendorHomes;
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::reflect::REFLECT_QUIET_MS;
 use siltbed_embed::catalog::BuiltinModel;
 use siltbed_embed::{Embedder, LocalEmbedder};
+use siltbed_reflect::config::ReflectEngineConfig;
+use siltbed_reflect::{ConfiguredReflectEngine, ReflectEngine, ReflectRuntimePaths};
 
 use crate::clock::{Clock, system_clock};
 
@@ -69,6 +72,15 @@ pub const DEFAULT_VECTOR_QUERY_RETRY_MAX: Duration = Duration::from_hours(1);
 /// Default rest between remote HTTP embedding requests (200 ms, §4.7).
 pub const DEFAULT_VECTOR_REMOTE_REST: Duration = Duration::from_millis(200);
 
+/// Default initial backoff when a reflection engine pauses (10 minutes, §10.5).
+pub const DEFAULT_REFLECT_RETRY_INITIAL: Duration = Duration::from_mins(10);
+
+/// Default maximum backoff when a reflection engine pauses (6 hours, §10.5).
+pub const DEFAULT_REFLECT_RETRY_MAX: Duration = Duration::from_hours(6);
+
+/// Default per-call timeout for a reflection engine invocation (180 seconds, §10.4).
+pub const DEFAULT_REFLECT_CALL_TIMEOUT: Duration = siltbed_reflect::process::MAX_RUN_DURATION;
+
 /// Factory constructing an [`Embedder`] for an enabled built-in model.
 pub type EmbedderFactory =
     Arc<dyn Fn(&Path, &'static BuiltinModel) -> Arc<dyn Embedder> + Send + Sync>;
@@ -76,6 +88,15 @@ pub type EmbedderFactory =
 /// Default embedder factory creating lazy [`LocalEmbedder`] instances.
 pub fn default_embedder_factory() -> EmbedderFactory {
     Arc::new(|models_dir, model| Arc::new(LocalEmbedder::new(models_dir, model)))
+}
+
+/// Factory constructing a [`ReflectEngine`] for a validated [`ReflectEngineConfig`] (§10.4).
+pub type ReflectEngineFactory =
+    Arc<dyn Fn(&ReflectEngineConfig, &ReflectRuntimePaths) -> Arc<dyn ReflectEngine> + Send + Sync>;
+
+/// Default reflection engine factory creating [`ConfiguredReflectEngine`] instances.
+pub fn default_reflect_engine_factory() -> ReflectEngineFactory {
+    Arc::new(|cfg, runtime| Arc::new(ConfiguredReflectEngine::new(cfg.clone(), runtime.clone())))
 }
 
 /// Runtime configuration for [`crate::BoundDaemon`].
@@ -106,6 +127,12 @@ pub struct DaemonConfig {
     pub vector_query_idle_unload: Duration,
     pub vector_query_retry_initial: Duration,
     pub vector_query_retry_max: Duration,
+    pub reflect_engine_factory: ReflectEngineFactory,
+    pub reflect_probe_local_agents: bool,
+    pub reflect_quiet_ms: i64,
+    pub reflect_retry_initial: Duration,
+    pub reflect_retry_max: Duration,
+    pub reflect_call_timeout: Duration,
 }
 
 impl DaemonConfig {
@@ -138,6 +165,12 @@ impl DaemonConfig {
             vector_query_idle_unload: DEFAULT_VECTOR_QUERY_IDLE_UNLOAD,
             vector_query_retry_initial: DEFAULT_VECTOR_QUERY_RETRY_INITIAL,
             vector_query_retry_max: DEFAULT_VECTOR_QUERY_RETRY_MAX,
+            reflect_engine_factory: default_reflect_engine_factory(),
+            reflect_probe_local_agents: true,
+            reflect_quiet_ms: REFLECT_QUIET_MS,
+            reflect_retry_initial: DEFAULT_REFLECT_RETRY_INITIAL,
+            reflect_retry_max: DEFAULT_REFLECT_RETRY_MAX,
+            reflect_call_timeout: DEFAULT_REFLECT_CALL_TIMEOUT,
         }
     }
 
@@ -240,6 +273,38 @@ impl DaemonConfig {
     pub fn with_vector_query_retry_bounds(mut self, initial: Duration, max: Duration) -> Self {
         self.vector_query_retry_initial = initial;
         self.vector_query_retry_max = max.max(initial);
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflect_engine_factory(mut self, factory: ReflectEngineFactory) -> Self {
+        self.reflect_engine_factory = factory;
+        self.reflect_probe_local_agents = false;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflect_probe_local_agents(mut self, enabled: bool) -> Self {
+        self.reflect_probe_local_agents = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflect_quiet_ms(mut self, quiet_ms: i64) -> Self {
+        self.reflect_quiet_ms = quiet_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflect_retry_bounds(mut self, initial: Duration, max: Duration) -> Self {
+        self.reflect_retry_initial = initial;
+        self.reflect_retry_max = max.max(initial);
+        self
+    }
+
+    #[must_use]
+    pub fn with_reflect_call_timeout(mut self, timeout: Duration) -> Self {
+        self.reflect_call_timeout = timeout;
         self
     }
 

@@ -406,7 +406,8 @@ fn skip_chars(text: &str, count: usize) -> &str {
 }
 
 /// Everything the request asks of a version of a memory.
-const MEMORIES_SQL: &str = "
+const MEMORIES_SQL: &str = concat!(
+    "
 SELECT m.id, v.id AS version_id, m.scope, m.project_id, m.lifecycle, m.head_state,
        m.superseded_by, m.pinned_at, m.archived_at, v.category, v.stance, v.title, v.body,
        v.supersedes_memory_id, v.recorded_at,
@@ -418,13 +419,17 @@ WHERE (:projects IS NULL OR m.scope = 'global'
        OR m.project_id IN (SELECT value FROM json_each(:projects)))
   AND (:human_only
        OR (m.archived_at IS NULL AND m.superseded_by IS NULL
-           AND (m.head_state <> 'dismissed' OR v.id IS m.effective_version_id)))
+           AND (m.head_state <> 'dismissed' OR v.id IS m.effective_version_id)
+           AND ",
+    crate::reflect::agent_visible_version_sql!(),
+    "))
   AND v.recorded_at BETWEEN :from AND :to
   AND (:as_of IS NULL OR v.recorded_at <= :as_of)
   AND (v.valid_from IS NULL OR v.valid_from <= ifnull(:as_of, :now))
   AND (v.valid_to IS NULL OR v.valid_to > ifnull(:as_of, :now))
   AND (v.expires_at IS NULL OR v.expires_at > :now OR :as_of IS NOT NULL)
-";
+"
+);
 const ONE_VERSION: &str = "AND v.id = :version";
 
 /// Everything the request asks of an event, except not to be left out with a session.
@@ -743,13 +748,16 @@ impl<'a> Search<'a> {
                 .query_row([memory.version_id.as_str()], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?;
+            let anchor_at =
+                crate::reflect::load_reflect_anchor_at(self.truth, memory.version_id.as_str())?
+                    .unwrap_or(memory.recorded_at);
             let origin = QuoteOrigin {
                 scope: memory.scope,
                 project_id: memory.project_id.as_ref().map(ProjectId::as_str),
                 origin_project_id: origin_project_id.as_deref(),
                 provider: provider.as_deref(),
                 native_session_id: native_session_id.as_deref(),
-                recorded_at: memory.recorded_at,
+                recorded_at: anchor_at,
             };
             if load_reverified_verbatim_excerpt(self.truth, memory.version_id.as_str(), &origin)?
                 .is_none()

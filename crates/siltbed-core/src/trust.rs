@@ -18,7 +18,7 @@ use crate::quote::{
 };
 
 /// Monotonic trust gate rule version persisted into `memory_evidence.gate_version` (§3.1).
-pub const TRUST_GATE_VERSION: u32 = 6;
+pub const TRUST_GATE_VERSION: u32 = 7;
 
 /// Minimum alphanumeric/ideograph character count (after normalization) for a human quote
 /// to qualify for `human_verbatim` per §3.1 (punctuation and invisible chars excluded).
@@ -74,6 +74,8 @@ pub struct BootstrapCandidate<'a> {
     /// L2 version body text.
     pub body: &'a str,
     pub allow_global_policy_override: bool,
+    /// True when produced by background reflection (`docs/REFLECT_PLAN.md` §4, §10.2).
+    pub background_reflection: bool,
 }
 
 /// Decision produced by the trust gate for a memory version.
@@ -111,6 +113,7 @@ pub enum PromotionDenialReason {
     QuoteNotFullSentence,
     QuestionSentenceForbidden,
     MissingPersistentIntent,
+    BackgroundReflection,
 }
 
 impl PromotionDenialReason {
@@ -136,6 +139,7 @@ impl PromotionDenialReason {
             Self::QuoteNotFullSentence => "quote_not_full_sentence",
             Self::QuestionSentenceForbidden => "question_sentence_forbidden",
             Self::MissingPersistentIntent => "missing_persistent_intent",
+            Self::BackgroundReflection => "background_reflection",
         }
     }
 }
@@ -202,6 +206,12 @@ pub fn evaluate_bootstrap_eligibility(c: &BootstrapCandidate<'_>) -> BootstrapDe
             .event_text
             .zip(c.quote)
             .and_then(|(ev, q)| locate_quote_bounded(ev, q, 1).0.into_iter().next());
+        if c.background_reflection {
+            return BootstrapDecision::proposed(
+                vec![PromotionDenialReason::BackgroundReflection],
+                located_span,
+            );
+        }
         return BootstrapDecision::handoff_metadata(located_span);
     }
 
@@ -210,6 +220,12 @@ pub fn evaluate_bootstrap_eligibility(c: &BootstrapCandidate<'_>) -> BootstrapDe
             .event_text
             .zip(c.quote)
             .and_then(|(ev, q)| locate_quote_bounded(ev, q, 1).0.into_iter().next());
+        if c.background_reflection {
+            return BootstrapDecision::proposed(
+                vec![PromotionDenialReason::BackgroundReflection],
+                located_span,
+            );
+        }
         return BootstrapDecision::eligible(EffectiveBasis::HumanApproved, None, located_span);
     }
 
@@ -226,6 +242,9 @@ fn evaluate_global_agent(c: &BootstrapCandidate<'_>) -> BootstrapDecision {
         .zip(c.quote)
         .and_then(|(ev, q)| locate_quote_bounded(ev, q, 1).0.into_iter().next());
 
+    if c.background_reflection {
+        reasons.push(PromotionDenialReason::BackgroundReflection);
+    }
     if !c.allow_global_policy_override {
         reasons.push(PromotionDenialReason::GlobalScopeRequiresApproval);
     }
@@ -255,6 +274,9 @@ fn evaluate_global_agent(c: &BootstrapCandidate<'_>) -> BootstrapDecision {
 fn evaluate_project_agent(c: &BootstrapCandidate<'_>) -> BootstrapDecision {
     let mut reasons = Vec::new();
 
+    if c.background_reflection {
+        reasons.push(PromotionDenialReason::BackgroundReflection);
+    }
     if !matches!(
         c.current_effective_basis,
         None | Some(EffectiveBasis::HumanVerbatim)
@@ -569,6 +591,7 @@ mod tests {
             quote: Some(BASE_ZH_EVENT),
             body: BASE_ZH_EVENT,
             allow_global_policy_override: false,
+            background_reflection: false,
         }
     }
 
@@ -587,7 +610,61 @@ mod tests {
             quote: Some(BASE_EN_EVENT),
             body: BASE_EN_EVENT,
             allow_global_policy_override: false,
+            background_reflection: false,
         }
+    }
+
+    #[test]
+    fn background_reflection_is_always_proposed_only_even_when_verbatim_or_privileged() {
+        // Project verbatim quote with identical body: normal agent passes, background is denied.
+        let mut proj = base_agent_project_candidate();
+        assert_eq!(
+            evaluate_bootstrap_eligibility(&proj).eligibility,
+            BootstrapEligibility::Eligible(EffectiveBasis::HumanVerbatim)
+        );
+        proj.background_reflection = true;
+        let d_proj = evaluate_bootstrap_eligibility(&proj);
+        assert_eq!(d_proj.eligibility, BootstrapEligibility::ProposedOnly);
+        assert_eq!(
+            d_proj.reasons,
+            vec![PromotionDenialReason::BackgroundReflection]
+        );
+        assert!(d_proj.verified_span.is_none());
+        assert!(d_proj.located_span.is_some());
+
+        // Global with policy override still denied when background_reflection is true.
+        let mut glob = base_agent_project_candidate();
+        glob.scope = Scope::Global;
+        glob.allow_global_policy_override = true;
+        glob.background_reflection = true;
+        let d_glob = evaluate_bootstrap_eligibility(&glob);
+        assert_eq!(d_glob.eligibility, BootstrapEligibility::ProposedOnly);
+        assert!(
+            d_glob
+                .reasons
+                .contains(&PromotionDenialReason::BackgroundReflection)
+        );
+
+        // Handoff and Human actor still forced to ProposedOnly when background_reflection is true.
+        let mut handoff = base_agent_project_candidate();
+        handoff.lifecycle = Lifecycle::Handoff;
+        handoff.background_reflection = true;
+        let d_handoff = evaluate_bootstrap_eligibility(&handoff);
+        assert_eq!(d_handoff.eligibility, BootstrapEligibility::ProposedOnly);
+        assert_eq!(
+            d_handoff.reasons,
+            vec![PromotionDenialReason::BackgroundReflection]
+        );
+
+        let mut human = base_agent_project_candidate();
+        human.actor = WriteActor::Human;
+        human.background_reflection = true;
+        let d_human = evaluate_bootstrap_eligibility(&human);
+        assert_eq!(d_human.eligibility, BootstrapEligibility::ProposedOnly);
+        assert_eq!(
+            d_human.reasons,
+            vec![PromotionDenialReason::BackgroundReflection]
+        );
     }
 
     #[test]
@@ -1890,6 +1967,7 @@ mod tests {
                         quote: Some(&q),
                         body: &q,
                         allow_global_policy_override: false,
+                        background_reflection: false,
                     };
                     let d = evaluate_bootstrap_eligibility(&c);
                     std::hint::black_box(&d.reasons);

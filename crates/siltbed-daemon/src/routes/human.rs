@@ -1,7 +1,7 @@
 //! Human administrative RPC handlers (`/v1/human/*`, §3.14).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,11 +21,13 @@ use siltbed_core::api::human::{
     HumanEmbeddingProjectsResponse, HumanMaintenanceResponse, HumanMemoriesRequest,
     HumanMemoriesResponse, HumanMemoryHistoryRequest, HumanOpenRequest, HumanPageRequest,
     HumanPinRequest, HumanPurgePlanRequest, HumanPurgePlanResponse, HumanPurgeRequest,
-    HumanPurgeResponse, HumanRecallRequest, HumanRestoreRequest, HumanReviewRequest,
+    HumanPurgeResponse, HumanRecallRequest, HumanReflectConsentSetRequest, HumanReflectRequest,
+    HumanReflectResponse, HumanReflectRunResponse, HumanRestoreRequest, HumanReviewRequest,
     HumanReviewResponse, HumanRevokeRequest, HumanSessionEventsRequest,
     HumanSessionMemoriesRequest, HumanSessionsRequest, HumanSessionsResponse,
     HumanSourceSetRequest, HumanSourcesResponse, HumanUnpinRequest, MAX_MAINTENANCE_BACKUPS,
-    MaintenanceBackupItem, MemoryHistoryOutcome, ReviewCursor, ScanReport, SessionEventsOutcome,
+    MaintenanceBackupItem, MemoryHistoryOutcome, ReflectAdditionalPartyProject,
+    ReflectConsentPreview, ReflectStatus, ReviewCursor, ScanReport, SessionEventsOutcome,
     SessionMemoriesOutcome, SourceSetAction, SourceSetting, SourceStatusItem,
 };
 use siltbed_core::api::limits::{MAX_PENDING_REVIEWS_LIMIT, REVIEW_PAGE_BYTES};
@@ -48,10 +50,15 @@ use siltbed_core::api::undo::{
 use siltbed_core::bootstrap::render_bootstrap;
 use siltbed_core::budget::estimate_tokens;
 use siltbed_core::ids::MemoryId;
-use siltbed_core::model::SourceProvider;
+use siltbed_core::model::{AgentAccessMode, SourceProvider};
 use siltbed_core::page::render_page_human;
 use siltbed_core::paths::SiltbedPaths;
+use siltbed_core::reflect::{
+    REFLECT_MAX_SESSION_FAILURES, ReflectConsent, ReflectConsentSetRequest, ReflectConsentSource,
+    ReflectConsentState, ReflectConsentValidationError,
+};
 use siltbed_core::trust::WriteActor;
+use siltbed_reflect::config::ReflectChoice;
 use siltbed_rpc::RPC_VERSION;
 use siltbed_rpc::routes::error_codes;
 use siltbed_store::{
@@ -79,7 +86,10 @@ pub(crate) async fn handle_review(
         .limit
         .unwrap_or(MAX_PENDING_REVIEWS_LIMIT)
         .min(MAX_PENDING_REVIEWS_LIMIT);
-    let filter = req.filter;
+    let mut filter = req.filter;
+    if req.background_only {
+        filter.background_only = true;
+    }
 
     let items = state
         .readers
@@ -245,6 +255,7 @@ pub(crate) async fn handle_approve(
 
     if let ApproveOutcome::Approved { commit_seq, .. } = &outcome {
         state.record_api_write_seq(*commit_seq);
+        state.reflect.wake();
     }
     Ok(Json(outcome))
 }
@@ -270,6 +281,7 @@ pub(crate) async fn handle_dismiss(
 
     if let DismissOutcome::Dismissed { commit_seq, .. } = &outcome {
         state.record_api_write_seq(*commit_seq);
+        state.reflect.wake();
     }
     Ok(Json(outcome))
 }
@@ -298,6 +310,7 @@ pub(crate) async fn handle_dismiss_session(
     } = &outcome
     {
         state.record_api_write_seq(*seq);
+        state.reflect.wake();
     }
     Ok(Json(outcome))
 }
@@ -322,10 +335,13 @@ pub(crate) async fn handle_undo_session(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<HumanUndoSessionRequest>,
 ) -> Result<Json<UndoSessionOutcome>, HttpError> {
+    let send_guard = state.reflect.pause_sending_and_cancel();
+    let stop_wait = send_guard.stop_wait();
     let now_ms = state.now_ms();
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
+            let _send_guard = send_guard;
             truth.undo_session(
                 &req.provider,
                 &req.native_session_id,
@@ -337,10 +353,11 @@ pub(crate) async fn handle_undo_session(
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
 
-    if let UndoSessionOutcome::Undone(ref report) = outcome
-        && let Some(seq) = report.commit_seq
-    {
-        state.record_api_write_seq(seq);
+    if let UndoSessionOutcome::Undone(ref report) = outcome {
+        if let Some(seq) = report.commit_seq {
+            state.record_api_write_seq(seq);
+        }
+        let _ = stop_wait.wait().await;
     }
     Ok(Json(outcome))
 }
@@ -373,6 +390,8 @@ pub(crate) async fn handle_archive(
     State(state): State<AppState>,
     StrictJson(req): StrictJson<HumanArchiveRequest>,
 ) -> Result<Json<ArchiveOutcome>, HttpError> {
+    let send_guard = state.reflect.pause_sending_and_cancel();
+    let stop_wait = send_guard.stop_wait();
     let now_ms = state.now_ms();
     let store_req = ArchiveRequest {
         memory_id: req.memory_id,
@@ -385,6 +404,7 @@ pub(crate) async fn handle_archive(
     let outcome = state
         .writer
         .run(Priority::High, move |truth| {
+            let _send_guard = send_guard;
             truth.archive_with_expected_state(&store_req, expected_state.as_ref(), now_ms)
         })
         .await
@@ -394,6 +414,7 @@ pub(crate) async fn handle_archive(
         ArchiveOutcome::Archived { commit_seq, .. }
         | ArchiveOutcome::ProposedArchive { commit_seq, .. } => {
             state.record_api_write_seq(*commit_seq);
+            let _ = stop_wait.wait().await;
         }
         _ => {}
     }
@@ -651,17 +672,38 @@ pub(crate) async fn handle_access_set(
             "at least one access policy field must be specified",
         ));
     }
+    let send_guard = (req.agent_mode == Some(AgentAccessMode::HumanOnly))
+        .then(|| state.reflect.pause_sending_and_cancel());
+    let mut stop_wait = send_guard
+        .as_ref()
+        .map(crate::reflect_thread::ReflectSendPauseGuard::stop_wait)
+        .unwrap_or_default();
     let now_ms = state.now_ms();
     let policy_cell = Arc::clone(&state.access_policy);
-    let updated = state
+    let reflect = state.reflect.clone();
+    let (updated, extra_wait) = state
         .writer
         .run(Priority::High, move |truth| {
+            let _send_guard = send_guard;
             let next = truth.set_access_policy(req.agent_mode, req.require_terminal, now_ms)?;
             policy_cell.set(next);
-            Ok(next)
+            let extra = if next.agent_mode == AgentAccessMode::HumanOnly {
+                Some(reflect.cancel_in_flight_and_wake())
+            } else {
+                reflect.wake();
+                None
+            };
+            Ok((next, extra))
         })
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
+
+    if let Some(extra) = extra_wait {
+        stop_wait = stop_wait.merge(extra);
+    }
+    if updated.agent_mode == AgentAccessMode::HumanOnly {
+        let _ = stop_wait.wait().await;
+    }
 
     Ok(Json(updated))
 }
@@ -840,6 +882,342 @@ pub(crate) async fn handle_embedding_projects(
     Ok(Json(resp))
 }
 
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn handle_reflect(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanReflectRequest>,
+) -> Result<Json<HumanReflectResponse>, HttpError> {
+    let reflect = state.reflect.clone();
+    let now_ms = state.now_ms();
+    let choice = reflect.current_choice();
+    let run_dir = reflect.reflect_run_dir().to_owned();
+
+    let result = state
+        .readers
+        .with_truth(move |truth| {
+            let status = reflect.status_from_truth(truth)?;
+            let Some(preview_req) = req.preview else {
+                return Ok(Ok(HumanReflectResponse {
+                    status,
+                    preview: None,
+                }));
+            };
+
+            let ReflectChoice::Enabled(selection) = choice else {
+                return Ok(Err(HttpError::bad_request(
+                    "background reflection is not configured",
+                )));
+            };
+
+            // Select requested sources (or all configured sources when omitted).
+            let chosen_providers: Vec<SourceProvider> = match preview_req.sources {
+                Some(list) => {
+                    if list.is_empty() {
+                        return Ok(Err(HttpError::bad_request(
+                            "at least one reflection source is required",
+                        )));
+                    }
+                    let mut seen = BTreeSet::new();
+                    let mut uniq = Vec::with_capacity(list.len());
+                    for p in list {
+                        if seen.insert(p) {
+                            uniq.push(p);
+                        }
+                    }
+                    uniq
+                }
+                None => selection.sources().keys().copied().collect(),
+            };
+
+            let mut preview_sources = Vec::with_capacity(chosen_providers.len());
+            let mut provider_set = HashSet::with_capacity(chosen_providers.len());
+            let mut additional_party_sources = Vec::new();
+            let mut additional_party_set = HashSet::new();
+            for provider in chosen_providers {
+                let Some(cfg) = selection.get(provider) else {
+                    return Ok(Err(HttpError::bad_request(
+                        "requested source is not configured under [reflect]",
+                    )));
+                };
+                if cfg.is_additional_party_for(provider) {
+                    additional_party_sources.push(provider);
+                    additional_party_set.insert(provider);
+                }
+                provider_set.insert(provider);
+                preview_sources.push(ReflectConsentSource {
+                    provider,
+                    engine_id: cfg.engine_id(),
+                    engine_kind: cfg.kind(),
+                    destination: cfg.destination(),
+                    model: cfg.effective_model().to_owned(),
+                });
+            }
+
+            // Resolve candidate projects identically to `handle_embedding_consent`.
+            let (resolved_projects, allowed_set) =
+                if let Some(ref project_ids) = preview_req.project_ids {
+                    match validate_consent_projects(truth, project_ids) {
+                        Ok(summaries) => {
+                            let set: BTreeSet<String> = summaries
+                                .iter()
+                                .map(|p| p.project_id.as_str().to_owned())
+                                .collect();
+                            (summaries, set)
+                        }
+                        Err(err) => return Ok(Err(map_consent_validation_error(&err))),
+                    }
+                } else if preview_req.cwd.is_some()
+                    || preview_req.git_remote.is_some()
+                    || preview_req.git_common_dir.is_some()
+                {
+                    let identity = ProjectIdentity {
+                        name: None,
+                        git_remote: preview_req.git_remote.clone(),
+                        git_common_dir: preview_req.git_common_dir.clone(),
+                        t3_workspace: None,
+                        cwd: preview_req.cwd.clone(),
+                    };
+                    if let Some(pid) = truth.find_project(&identity)? {
+                        match validate_consent_projects(truth, &[pid]) {
+                            Ok(summaries) => {
+                                let set: BTreeSet<String> = summaries
+                                    .iter()
+                                    .map(|p| p.project_id.as_str().to_owned())
+                                    .collect();
+                                (summaries, set)
+                            }
+                            Err(err) => return Ok(Err(map_consent_validation_error(&err))),
+                        }
+                    } else {
+                        (Vec::new(), BTreeSet::new())
+                    }
+                } else if let Some(ref active) = status.consent {
+                    let all_projects = truth.list_projects()?;
+                    let by_id: HashMap<String, _> = all_projects
+                        .into_iter()
+                        .map(|p| (p.project_id.as_str().to_owned(), p))
+                        .collect();
+                    let summaries: Vec<_> = active
+                        .allowed_projects
+                        .iter()
+                        .filter_map(|pid| by_id.get(pid.as_str()).cloned())
+                        .collect();
+                    let set: BTreeSet<String> = active
+                        .allowed_projects
+                        .iter()
+                        .map(|p| p.as_str().to_owned())
+                        .collect();
+                    (summaries, set)
+                } else {
+                    (Vec::new(), BTreeSet::new())
+                };
+
+            let scope_stats = if allowed_set.is_empty() {
+                siltbed_store::ReflectPreviewScopeStats::default()
+            } else {
+                truth.preview_reflect_scope(
+                    &provider_set,
+                    &additional_party_set,
+                    &allowed_set,
+                    preview_req.include_backlog,
+                    now_ms,
+                    REFLECT_MAX_SESSION_FAILURES,
+                    Some(&run_dir),
+                )?
+            };
+
+            let additional_party_projects = if additional_party_sources.is_empty() {
+                Vec::new()
+            } else {
+                resolved_projects
+                    .iter()
+                    .map(|p| ReflectAdditionalPartyProject {
+                        project_id: p.project_id.clone(),
+                        name: p.name.clone(),
+                        sources: additional_party_sources.clone(),
+                        sessions: scope_stats
+                            .additional_party_sessions_by_project
+                            .get(p.project_id.as_str())
+                            .copied()
+                            .unwrap_or(0),
+                    })
+                    .collect()
+            };
+
+            Ok(Ok(HumanReflectResponse {
+                status,
+                preview: Some(ReflectConsentPreview {
+                    sources: preview_sources,
+                    additional_party_sources,
+                    resolved_projects,
+                    include_backlog: preview_req.include_backlog,
+                    sessions: scope_stats.sessions,
+                    chars: scope_stats.chars,
+                    additional_party_projects,
+                }),
+            }))
+        })
+        .await
+        .map_err(|err| state.map_read_error(err))?;
+
+    result.map(Json)
+}
+
+pub(crate) async fn handle_reflect_consent_set(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<HumanReflectConsentSetRequest>,
+) -> Result<Json<ReflectConsent>, HttpError> {
+    if req.sources.is_empty() {
+        return Err(HttpError::bad_request(
+            "at least one reflection source is required",
+        ));
+    }
+
+    let ReflectChoice::Enabled(selection) = state.reflect.current_choice() else {
+        return Err(HttpError::new(
+            StatusCode::CONFLICT,
+            error_codes::REFLECT_ENGINE_MISMATCH,
+            "reflection configuration does not match requested engine_id",
+        ));
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut store_sources = Vec::with_capacity(req.sources.len());
+    for entry in req.sources {
+        if !seen.insert(entry.provider) {
+            return Err(HttpError::bad_request("duplicate reflection source"));
+        }
+        let Some(cfg) = selection.get(entry.provider) else {
+            return Err(HttpError::new(
+                StatusCode::CONFLICT,
+                error_codes::REFLECT_ENGINE_MISMATCH,
+                "reflection source is not configured in daemon",
+            ));
+        };
+        let live_id = cfg.engine_id();
+        if live_id != entry.engine_id {
+            return Err(HttpError::new(
+                StatusCode::CONFLICT,
+                error_codes::REFLECT_ENGINE_MISMATCH,
+                "reflection engine_id does not match current daemon configuration",
+            ));
+        }
+        store_sources.push(ReflectConsentSource {
+            provider: entry.provider,
+            engine_id: live_id,
+            engine_kind: cfg.kind(),
+            destination: cfg.destination(),
+            model: cfg.effective_model().to_owned(),
+        });
+    }
+
+    let store_req = ReflectConsentSetRequest {
+        sources: store_sources,
+        project_ids: req.project_ids,
+        include_backlog: req.include_backlog,
+        expected_revision: Some(req.expected_revision),
+    };
+    let now_ms = state.now_ms();
+    let reflect = state.reflect.clone();
+    let res = state
+        .writer
+        .run(Priority::High, move |truth| {
+            match truth.set_reflect_consent(&store_req, now_ms) {
+                Ok(consent) => {
+                    let stop_wait = reflect.notify_consent_updated();
+                    let _ = reflect.status_from_truth(truth);
+                    Ok(Ok((consent, stop_wait)))
+                }
+                Err(err) => Ok(Err(err)),
+            }
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    match res {
+        Ok((consent, stop_wait)) => {
+            let _ = stop_wait.wait().await;
+            Ok(Json(consent))
+        }
+        Err(err) => Err(map_reflect_consent_validation_error(&err)),
+    }
+}
+
+pub(crate) async fn handle_reflect_consent_revoke(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Result<Json<ReflectConsentState>, HttpError> {
+    // Pause new reflect sends and cancel any in-flight run atomically BEFORE queueing on writer.
+    let send_guard = state.reflect.pause_sending_and_cancel();
+    let stop_wait = send_guard.stop_wait();
+    let now_ms = state.now_ms();
+    let reflect = state.reflect.clone();
+    let (revoked, extra_wait) = state
+        .writer
+        .run(Priority::High, move |truth| {
+            let _send_guard = send_guard;
+            let next = truth.revoke_reflect_consent(now_ms)?;
+            let extra = reflect.notify_consent_revoked();
+            let _ = reflect.status_from_truth(truth);
+            Ok((next, extra))
+        })
+        .await
+        .map_err(|err| HttpError::from_writer(&err))?;
+
+    let _ = stop_wait.merge(extra_wait).wait().await;
+    Ok(Json(revoked))
+}
+
+pub(crate) async fn handle_reflect_run(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Json<HumanReflectRunResponse> {
+    let (accepted, status) = state.reflect.run_now().await;
+    Json(HumanReflectRunResponse { accepted, status })
+}
+
+pub(crate) async fn handle_reflect_reload(
+    State(state): State<AppState>,
+    StrictJson(_req): StrictJson<EmptyRequest>,
+) -> Json<ReflectStatus> {
+    Json(state.reflect.reload().await)
+}
+
+fn map_reflect_consent_validation_error(err: &ReflectConsentValidationError) -> HttpError {
+    match err {
+        ReflectConsentValidationError::NoSources => {
+            HttpError::bad_request("at least one reflection source is required")
+        }
+        ReflectConsentValidationError::DuplicateSource(_) => {
+            HttpError::bad_request("duplicate reflection source")
+        }
+        ReflectConsentValidationError::InvalidEngineId => {
+            HttpError::bad_request("invalid reflection engine_id")
+        }
+        ReflectConsentValidationError::InvalidDestination => {
+            HttpError::bad_request("invalid reflection destination")
+        }
+        ReflectConsentValidationError::InvalidModel => {
+            HttpError::bad_request("invalid reflection model")
+        }
+        ReflectConsentValidationError::NoProjects => {
+            HttpError::bad_request("at least one eligible project must be specified")
+        }
+        ReflectConsentValidationError::ProjectNotFound(_) => {
+            HttpError::bad_request("referenced project does not exist")
+        }
+        ReflectConsentValidationError::ProjectNotEligible { reason, .. } => {
+            HttpError::bad_request(reason)
+        }
+        ReflectConsentValidationError::ConsentChanged => HttpError::new(
+            StatusCode::CONFLICT,
+            error_codes::CONSENT_CHANGED,
+            "reflection consent changed before write",
+        ),
+        ReflectConsentValidationError::Store(_) => HttpError::internal(),
+    }
+}
+
 fn map_consent_validation_error(err: &ConsentValidationError) -> HttpError {
     match err {
         ConsentValidationError::InvalidSpecId => HttpError::bad_request("invalid spec_id"),
@@ -852,6 +1230,11 @@ fn map_consent_validation_error(err: &ConsentValidationError) -> HttpError {
             HttpError::bad_request("referenced project does not exist")
         }
         ConsentValidationError::ProjectNotEligible { reason, .. } => HttpError::bad_request(reason),
+        ConsentValidationError::ConsentChanged => HttpError::new(
+            StatusCode::CONFLICT,
+            error_codes::CONSENT_CHANGED,
+            "embedding consent changed before write",
+        ),
         ConsentValidationError::Store(_) => HttpError::internal(),
     }
 }
@@ -1256,6 +1639,9 @@ async fn run_purge(
     state: AppState,
     req: HumanPurgeRequest,
 ) -> Result<HumanPurgeResponse, HttpError> {
+    // Hold pause-sending guard and cancel any in-flight reflection BEFORE acquiring locks/writer.
+    let send_guard = state.reflect.pause_sending_and_cancel();
+    let stop_wait = send_guard.stop_wait();
     // Lock order (§3.13, §4.5): maintenance_lock -> writer job -> index_lock -> vectors_lock.
     let guard = state.maintenance.lock().await;
     let now_ms = state.now_ms();
@@ -1267,6 +1653,7 @@ async fn run_purge(
     let response = state
         .writer
         .run(Priority::High, move |truth| {
+            let _send_guard = send_guard;
             let _guard = guard;
             let outcome = truth.purge_planned(&req.target, &req.plan_token, now_ms)?;
             let cleanup = if matches!(&outcome, PurgeOutcome::Purged(_)) {
@@ -1300,10 +1687,11 @@ async fn run_purge(
         .await
         .map_err(|err| HttpError::from_writer(&err))?;
 
-    if let PurgeOutcome::Purged(ref report) = response.outcome
-        && let Some(seq) = report.commit_seq
-    {
-        state.record_api_write_seq(seq);
+    if let PurgeOutcome::Purged(ref report) = response.outcome {
+        if let Some(seq) = report.commit_seq {
+            state.record_api_write_seq(seq);
+        }
+        let _ = stop_wait.wait().await;
     }
 
     Ok(response)

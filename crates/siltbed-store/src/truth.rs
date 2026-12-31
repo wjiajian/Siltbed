@@ -14,10 +14,17 @@ use siltbed_core::api::human::{
     AccessPolicy, EmbeddingConsent, EmbeddingConsentState, HumanEmbeddingConsentSetRequest,
     SourceSetting,
 };
+use siltbed_core::ids::SessionId;
 use siltbed_core::model::{AgentAccessMode, SourceProvider};
 use siltbed_core::paths::SiltbedPaths;
 use siltbed_core::redact::{
     RedactError, RedactionResult, RedactorConfig, redact, redact_with_config,
+};
+use siltbed_core::reflect::{
+    ReflectAbortReason, ReflectCandidatesRequest, ReflectCandidatesResponse, ReflectConsent,
+    ReflectConsentSetRequest, ReflectConsentState, ReflectConsentValidationError,
+    ReflectMaterialOutcome, ReflectMaterialRequest, ReflectSessionRecord, ReflectStatusCounts,
+    ReflectStatusCountsRequest, WriteReflectProposalsOutcome, WriteReflectProposalsRequest,
 };
 use uuid::Uuid;
 
@@ -38,6 +45,7 @@ const MIGRATION_0002: &str = include_str!("../migrations/0002_memory_imports.sql
 const MIGRATION_0003: &str = include_str!("../migrations/0003_access_policy.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_embedding_consent.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_source_settings.sql");
+const MIGRATION_0006: &str = include_str!("../migrations/0006_reflect.sql");
 
 /// Ordered schema migration scripts; index `i` upgrades from schema version `i` to `i + 1`.
 const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] = [
@@ -46,6 +54,7 @@ const MIGRATIONS: [&str; STORE_SCHEMA_VERSION as usize] = [
     MIGRATION_0003,
     MIGRATION_0004,
     MIGRATION_0005,
+    MIGRATION_0006,
 ];
 
 /// Length in bytes of the CSPRNG-generated `tombstone_hmac_key` stored in `meta`.
@@ -600,6 +609,228 @@ impl TruthStore {
             active: None,
             revision: next_rev,
         })
+    }
+
+    /// Read the persisted background reflection consent state (`docs/REFLECT_PLAN.md` §10.1).
+    ///
+    /// Read-only connections to un-upgraded v1–v5 stores report no active consent (`revision = 0`).
+    pub fn reflect_consent(&self) -> Result<ReflectConsentState, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(ReflectConsentState {
+                active: None,
+                revision: 0,
+            });
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::read_reflect_consent_in_conn(&self.conn)
+    }
+
+    /// Grant or atomically replace background reflection consent (§10.1).
+    pub fn set_reflect_consent(
+        &mut self,
+        req: &ReflectConsentSetRequest,
+        now_ms: i64,
+    ) -> Result<ReflectConsent, ReflectConsentValidationError> {
+        let tx = self
+            .write_tx()
+            .map_err(|err| ReflectConsentValidationError::Store(err.to_string()))?;
+        let consent = crate::reflect::set_reflect_consent_in_tx(&tx, req, now_ms)?;
+        tx.commit()
+            .map_err(|err| ReflectConsentValidationError::Store(err.to_string()))?;
+        Ok(consent)
+    }
+
+    /// Revoke any active background reflection consent and increment `revision` (§10.1).
+    pub fn revoke_reflect_consent(
+        &mut self,
+        _now_ms: i64,
+    ) -> Result<ReflectConsentState, StoreError> {
+        let tx = self.write_tx()?;
+        let current_rev: i64 = tx
+            .query_row(
+                "SELECT revision FROM reflect_consent WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .unwrap_or(0);
+        let next_rev = current_rev.checked_add(1).ok_or(StoreError::CorruptData {
+            context: "reflect_consent.revision",
+        })?;
+        crate::reflect::write_voided_reflect_consent_in_tx(&tx, next_rev)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(ReflectConsentState {
+            active: None,
+            revision: next_rev,
+        })
+    }
+
+    /// Select sessions eligible for background reflection (`docs/REFLECT_PLAN.md` §3, §10.3).
+    pub fn list_reflect_candidates(
+        &self,
+        req: &ReflectCandidatesRequest,
+    ) -> Result<ReflectCandidatesResponse, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(ReflectCandidatesResponse {
+                consent_revision: 0,
+                candidates: Vec::new(),
+            });
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::list_reflect_candidates_in_conn(&self.conn, self.redactor_override, req)
+    }
+
+    /// Assemble sanitized, bounded reflection material for one session (`docs/REFLECT_PLAN.md` §3, §10.3).
+    pub fn load_reflect_material(
+        &self,
+        req: &ReflectMaterialRequest,
+    ) -> Result<ReflectMaterialOutcome, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(ReflectMaterialOutcome::Aborted(
+                ReflectAbortReason::NoConsent,
+            ));
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::load_reflect_material_in_conn(&self.conn, self.redactor_override, req)
+    }
+
+    /// Atomically re-verify consent/session/project/events/quotes and persist background
+    /// reflection proposals inside one `IMMEDIATE` transaction (`docs/REFLECT_PLAN.md` §10.2).
+    pub fn write_reflect_proposals(
+        &mut self,
+        req: &WriteReflectProposalsRequest,
+        now_ms: i64,
+    ) -> Result<WriteReflectProposalsOutcome, StoreError> {
+        let redactor_override = self.redactor_override;
+        let tx = self.write_tx()?;
+        let outcome =
+            crate::reflect::write_reflect_proposals_in_tx(&tx, redactor_override, req, now_ms)?;
+        if matches!(outcome, WriteReflectProposalsOutcome::Committed(_)) {
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Record a per-session reflection failure (`bad_output` / `exit_failed`) without clearing
+    /// `blocked` state (`docs/REFLECT_PLAN.md` §10.1, §10.5).
+    pub fn record_reflect_session_failure(
+        &mut self,
+        session_id: &SessionId,
+        error_code: &str,
+        now_ms: i64,
+    ) -> Result<Option<ReflectSessionRecord>, StoreError> {
+        let tx = self.write_tx()?;
+        let record = crate::reflect::record_reflect_session_failure_in_tx(
+            &tx, session_id, error_code, now_ms,
+        )?;
+        if record.is_some() {
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+        Ok(record)
+    }
+
+    /// Read one session's persisted `reflect_sessions` record, if any (`docs/REFLECT_PLAN.md` §10.1).
+    pub fn reflect_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<ReflectSessionRecord>, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(None);
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::load_reflect_session_in_conn(&self.conn, session_id.as_str())
+    }
+
+    /// Pure-count reflection status snapshot (zero titles/bodies, `docs/REFLECT_PLAN.md` §4, §10.5).
+    pub fn reflect_status_counts(
+        &self,
+        req: &ReflectStatusCountsRequest,
+    ) -> Result<ReflectStatusCounts, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(ReflectStatusCounts::default());
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::reflect_status_counts_in_conn(&self.conn, self.redactor_override, req)
+    }
+
+    /// Fast pre-chunk preflight check verifying consent, `engine_id`, access mode, session state,
+    /// and project egress eligibility (§10.5).
+    pub fn verify_reflect_preflight(
+        &self,
+        session_id: &SessionId,
+        expected_consent_revision: i64,
+        expected_engine_id: &str,
+        reflect_run_dir: Option<&str>,
+    ) -> Result<Result<(), ReflectAbortReason>, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(Err(ReflectAbortReason::NoConsent));
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::verify_reflect_preflight_in_conn(
+            &self.conn,
+            session_id,
+            expected_consent_revision,
+            expected_engine_id,
+            reflect_run_dir,
+        )
+    }
+
+    /// Earliest timestamp (`last_event_at + quiet_ms`) when an otherwise-eligible session finishes
+    /// its quiet period (§10.5).
+    pub fn next_quiet_reflect_session_at(
+        &self,
+        req: &ReflectCandidatesRequest,
+        allowed_engine_ids: &std::collections::HashMap<SourceProvider, String>,
+    ) -> Result<Option<i64>, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(None);
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::next_quiet_reflect_session_at_in_conn(
+            &self.conn,
+            self.redactor_override,
+            req,
+            allowed_engine_ids,
+        )
+    }
+
+    /// Preview session count, character count, and per-project third-party session counts for a
+    /// candidate background reflection consent (§10.6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_reflect_scope(
+        &self,
+        providers: &std::collections::HashSet<SourceProvider>,
+        additional_party_providers: &std::collections::HashSet<SourceProvider>,
+        allowed_projects: &std::collections::BTreeSet<String>,
+        include_backlog: bool,
+        cutoff_ms: i64,
+        max_session_failures: u32,
+        reflect_run_dir: Option<&str>,
+    ) -> Result<crate::reflect::ReflectPreviewScopeStats, StoreError> {
+        let ver = self.schema_version()?;
+        if ver < 6 {
+            return Ok(crate::reflect::ReflectPreviewScopeStats::default());
+        }
+        let _snap = ReadSnapshotGuard::begin(&self.conn)?;
+        crate::reflect::preview_reflect_scope_in_conn(
+            &self.conn,
+            self.redactor_override,
+            providers,
+            additional_party_providers,
+            allowed_projects,
+            include_backlog,
+            cutoff_ms,
+            max_session_failures,
+            reflect_run_dir,
+        )
     }
 
     /// Read persisted conversation source settings for all built-in providers (§8.2).
@@ -1226,6 +1457,62 @@ pub fn probe_embedding_consent(
         }));
     }
     crate::egress::read_embedding_consent_in_conn(&conn).map(Some)
+}
+
+/// Probe the persisted `reflect_consent` of an existing store read-only without creating
+/// `-wal`/`-shm` sidecars when no non-empty WAL is present (`docs/REFLECT_PLAN.md` §10.1).
+pub fn probe_reflect_consent(
+    paths: &SiltbedPaths,
+) -> Result<Option<ReflectConsentState>, StoreError> {
+    assert_sqlite_version()?;
+    let root = paths.root();
+    if !validate_existing_dir(root, "root_dir")? {
+        return Ok(None);
+    }
+    let store_path = paths.store_db();
+    let Some(meta) = validate_regular_file_in_dir(root, &store_path, "store.db", "store_db")?
+    else {
+        return Ok(None);
+    };
+    if meta.len() == 0 {
+        return Ok(None);
+    }
+    if !crate::backup::has_sqlite_magic_header(&store_path)? {
+        return Err(StoreError::StoreCorrupt {
+            reason: "sqlite_notadb",
+        });
+    }
+
+    let wal_non_empty = is_wal_non_empty(paths)?;
+    let conn = open_probe(&store_path, wal_non_empty)?;
+    let ver_raw: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sqlite_err)?;
+    let ver = u32::try_from(ver_raw).map_err(|_| StoreError::StoreCorrupt {
+        reason: "invalid_schema_version",
+    })?;
+    if ver > STORE_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion { found: ver });
+    }
+    if ver == 0 {
+        let objects: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .map_err(map_sqlite_err)?;
+        if objects == 0 {
+            return Ok(None);
+        }
+        return Err(StoreError::StoreCorrupt {
+            reason: "schema_version_zero",
+        });
+    }
+    if ver < 6 {
+        let _ = verify_required_meta(&conn, ver)?;
+        return Ok(Some(ReflectConsentState {
+            active: None,
+            revision: 0,
+        }));
+    }
+    crate::reflect::read_reflect_consent_in_conn(&conn).map(Some)
 }
 
 /// Probe persisted `source_settings` of an existing store read-only without creating `store.db`,

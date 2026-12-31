@@ -52,6 +52,13 @@ pub const HUMAN_EMBEDDING_CONSENT_SET: &str = "/v1/human/embedding_consent_set";
 pub const HUMAN_EMBEDDING_CONSENT_REVOKE: &str = "/v1/human/embedding_consent_revoke";
 pub const HUMAN_EMBEDDING_PROJECTS: &str = "/v1/human/embedding_projects";
 
+// Human background reflection routes (§10.6)
+pub const HUMAN_REFLECT: &str = "/v1/human/reflect";
+pub const HUMAN_REFLECT_CONSENT_SET: &str = "/v1/human/reflect_consent_set";
+pub const HUMAN_REFLECT_CONSENT_REVOKE: &str = "/v1/human/reflect_consent_revoke";
+pub const HUMAN_REFLECT_RUN: &str = "/v1/human/reflect_run";
+pub const HUMAN_REFLECT_RELOAD: &str = "/v1/human/reflect_reload";
+
 // Human conversation source routes
 pub const HUMAN_SOURCES: &str = "/v1/human/sources";
 pub const HUMAN_SOURCE_SET: &str = "/v1/human/source_set";
@@ -92,6 +99,8 @@ pub mod error_codes {
     pub const SOURCE_DIR_TOO_BROAD: &str = "source_dir_too_broad";
     pub const SOURCE_DIR_OVERLAP: &str = "source_dir_overlap";
     pub const SOURCE_DIR_INVALID: &str = "source_dir_invalid";
+    pub const REFLECT_ENGINE_MISMATCH: &str = "reflect_engine_mismatch";
+    pub const CONSENT_CHANGED: &str = "consent_changed";
     /// Fallback code synthesized client-side when a non-2xx HTTP body is not a valid `ErrorEnvelope`.
     pub const HTTP_ERROR: &str = "http_error";
 }

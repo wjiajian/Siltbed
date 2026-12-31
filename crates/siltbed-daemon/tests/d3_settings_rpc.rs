@@ -208,6 +208,7 @@ async fn embedding_projects_rpc_works_under_human_only_and_feeds_consent_set() {
             model: "embed-v1".into(),
             project_ids: vec![pid_alpha.clone()],
             include_events: false,
+            expected_revision: None,
         })
         .await
         .unwrap();
